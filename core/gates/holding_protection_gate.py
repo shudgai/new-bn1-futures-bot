@@ -1586,9 +1586,11 @@ class HoldingProtectionExitGate:
             kc_lower = float(curr.get('kc_lower', 0.0))
             kc_middle = float(curr.get('kc_middle', curr.get('kc_basis', 0.0)))
 
+            ma5_val = float(curr.get('ma5', 0.0))
             if side == 'LONG':
                 adverse_body = max(curr_open - quote, curr_open - curr_close)
-                crossed = (quote < kc_middle) or (curr_close < kc_middle)
+                # 第一時間避險搶先出場：貫穿中軌或跌破 MA5 防守線
+                crossed = (quote < kc_middle) or (curr_close < kc_middle) or (ma5_val > 0 and quote < ma5_val)
                 if adverse_body >= 1.5 * atr and kc_middle > 0 and crossed:
                     return 'EXIT_BY_EXTREME_WATERFALL', {
                         'adverse_body': adverse_body, 'atr': atr,
@@ -1598,7 +1600,8 @@ class HoldingProtectionExitGate:
 
             elif side == 'SHORT':
                 adverse_body = max(quote - curr_open, curr_close - curr_open)
-                crossed = (quote > kc_middle) or (curr_close > kc_middle)
+                # 第一時間避險搶先出場：貫穿中軌或突破 MA5 防守線
+                crossed = (quote > kc_middle) or (curr_close > kc_middle) or (ma5_val > 0 and quote > ma5_val)
                 if adverse_body >= 1.5 * atr and kc_middle > 0 and crossed:
                     return 'EXIT_BY_EXTREME_WATERFALL', {
                         'adverse_body': adverse_body, 'atr': atr,

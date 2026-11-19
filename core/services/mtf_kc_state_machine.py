@@ -542,12 +542,14 @@ def _kc_midline_entry_problem(frame: Any, timeframe_ms: float, side: str, prefix
 
     slope_atr = abs(delta) / float(atr)
     slope_pct = abs(float(middle[2]) - float(middle[0])) / abs(float(middle[2]))
+    min_slope_atr = 0.015 if prefix == "HTF" else 0.05
+    min_slope_pct = 0.0001 if prefix == "HTF" else 0.0003
     if (
-        slope_atr < 0.05
-        and not math.isclose(slope_atr, 0.05, rel_tol=1e-9, abs_tol=0.0)
+        slope_atr < min_slope_atr
+        and not math.isclose(slope_atr, min_slope_atr, rel_tol=1e-9, abs_tol=0.0)
     ) or (
-        slope_pct < 0.0003
-        and not math.isclose(slope_pct, 0.0003, rel_tol=1e-9, abs_tol=0.0)
+        slope_pct < min_slope_pct
+        and not math.isclose(slope_pct, min_slope_pct, rel_tol=1e-9, abs_tol=0.0)
     ):
         return f"BLOCKED_{prefix}_KC_MIDLINE_FLAT"
     return None

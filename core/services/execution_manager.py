@@ -925,6 +925,34 @@ class ExecutionManager:
         if not isinstance(metadata, dict):
             metadata = {}
         if position is not None:
+            # 🚨 全域最高緊急風控：無論手動開倉或自動開倉，單根極端大瀑布立即在第一時間市價平倉避險！
+            from core.services.exits.abnormal_candle_exit import (
+                live_adverse_waterfall_evidence,
+            )
+
+            waterfall_evidence = live_adverse_waterfall_evidence(
+                position, frame_1m, quote,
+            )
+            if waterfall_evidence is not None:
+                waterfall_reason = "EXIT_BY_EXTREME_WATERFALL"
+                pos_side = str(position.get("side") or "").upper()
+                logger.critical(
+                    f"⚡ [IMMEDIATE_WATERFALL_EXIT] {symbol} {pos_side} 盤中偵測到極端反向大瀑布！第一時間立即市價平倉避險！"
+                )
+                closed = await cls.close_position(
+                    account,
+                    symbol,
+                    quote,
+                    waterfall_reason,
+                    meta={"raw_df": frame_1m, "is_bar_closed": False, "evidence": waterfall_evidence},
+                )
+                return {
+                    "status": "EXIT_EXECUTED" if closed else "HOLD",
+                    "symbol": symbol,
+                    "reason": waterfall_reason,
+                    "success": bool(closed),
+                }
+
             from core.services.exits.priority_exit_manager import (
                 evaluate_and_execute_exit,
             )
@@ -7168,7 +7196,19 @@ class ExecutionManager:
             if structure_problem:
                 cls._last_open_error[symbol] = structure_problem
                 return False
-            if not manual_entry and not wait_authority:
+            from core.symbol_aliases import is_meme_breakout_symbol
+            from core.services.entry_methods import MEME_GATE_ENTRY, EARLY_BASE_BREAKOUT
+            frame_15m = (meta or {}).get("frame_15m")
+            if not isinstance(frame_15m, pd.DataFrame):
+                frames = getattr(account, "_macro_trend_frame_15m", {})
+                frame_15m = frames.get(symbol) if isinstance(frames, dict) else None
+            is_meme_entry_method = (
+                is_meme_breakout_symbol(symbol)
+                or (meta or {}).get("entry_mode") == "WILD_SWING"
+                or (meta or {}).get("entry_method_authority") in (MEME_GATE_ENTRY, EARLY_BASE_BREAKOUT)
+            )
+            # 妖幣純 1m 級別極速進場若無配置 15m frame，豁免 15m MTF 檢查，避免未知資料錯誤攔截
+            if not manual_entry and not wait_authority and not (is_meme_entry_method and frame_15m is None):
                 from core.services.mtf_kc_state_machine import (
                     _detect_ltf_outer_band_turn_state,
                     _has_ltf_outer_band_valley_or_peak_turn,
@@ -7178,10 +7218,6 @@ class ExecutionManager:
                     mtf_entry_midline_problem,
                 )
 
-                frame_15m = (meta or {}).get("frame_15m")
-                if not isinstance(frame_15m, pd.DataFrame):
-                    frames = getattr(account, "_macro_trend_frame_15m", {})
-                    frame_15m = frames.get(symbol) if isinstance(frames, dict) else None
                 raw_frame_1m = (meta or {}).get("raw_df")
                 if isinstance(raw_frame_1m, pd.DataFrame):
                     midline_problem = mtf_entry_midline_problem(

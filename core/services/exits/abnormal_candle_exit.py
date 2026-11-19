@@ -52,6 +52,9 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
         if (not math.isfinite(opened_ms) or opened_ms <= 0 or opened_ms > now
                 or stamp < math.floor(opened_ms / interval) * interval):
             raise ValueError("waterfall predates position")
+        # 開倉瞬態保護：持倉未滿 15 秒時，嚴禁被即時成交流瞬態毛刺秒級瀑布平倉
+        if now - opened_ms < 15000:
+            return None
         middle_value = current.get("kc_middle")
         if "live_kc_middle" in frame.attrs:
             if float(frame.attrs["live_kc_middle_bar_timestamp"]) != stamp:
@@ -73,7 +76,14 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
         threshold = 1.5 * atr
         if body < threshold and not math.isclose(body, threshold, rel_tol=1e-12, abs_tol=0):
             return None
-        if sign * (price - middle) >= 0:
+        # 實體跌幅防護：單根瀑布實體跌幅至少須達 0.5%，防止 ATR 壓縮時 0.2%~0.3% 的微幅跳價被誤判為瀑布
+        if opening > 0 and (body / opening) < 0.005:
+            return None
+        # 🚨 大瀑布核心鐵律（嚴格遵循 AGENTS.md 與防洗盤協議）：
+        # 單根反向巨型大瀑布必須實體貫穿 KC 中軌 (sign * (price - middle) < 0)！
+        # 絕不可單憑破 MA5 就平倉，只要未貫穿中軌且中軌未轉向，死抱續抱，嚴禁被 MA5 抖動洗出場！
+        crossed_mid = sign * (price - middle) < 0
+        if not crossed_mid:
             return None
         return {
             "exit_type": "ABNORMAL_CANDLE", "trigger": "LIVE_ADVERSE_WATERFALL",

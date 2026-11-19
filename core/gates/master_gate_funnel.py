@@ -643,8 +643,69 @@ class MasterGateFunnel:
             and (m.open_price <= m.kc_middle or m.open_price <= m.ma15_curr)
         )
 
-    @staticmethod
-    def is_squeeze_breakout_long(m: MarketSnapshot) -> bool:
+    @classmethod
+    def is_squeeze_breakout(cls, m: MarketSnapshot, side: str) -> bool:
+        """判定是否為收口擠壓後的強勢實體突破 (多空對稱)。"""
+        if not m.is_closed or not math.isfinite(m.atr) or m.atr <= 0:
+            return False
+        kc_width = m.kc_upper - m.kc_lower
+        if not (math.isfinite(kc_width) and kc_width > 0):
+            return False
+        # 擠壓狀態使用既有專案定義 (相對收斂或絕對收斂 < 1.5% 通道帶寬)
+        kc_width_ratio = (kc_width / m.quote) if (m.quote and m.quote > 0) else 1.0
+        is_abs_squeezed = kc_width_ratio < 0.015
+        if math.isfinite(m.kc_width_max_20) and m.kc_width_max_20 > 0:
+            limit = MEME_SQUEEZE_RELATIVE_RATIO * m.kc_width_max_20
+            is_squeezed = (
+                kc_width < limit
+                or math.isclose(kc_width, limit, rel_tol=1e-9)
+                or (m.kc_width_prev is not None and m.kc_width_prev <= limit)
+                or is_abs_squeezed
+            )
+        else:
+            is_squeezed = is_abs_squeezed
+        if not is_squeezed:
+            return False
+
+        sign = 1 if side == "LONG" else -1
+        body = sign * (m.close_price - m.open_price)
+        body_req = 0.35 * m.atr
+        # 實體符合強勢突破標準
+        if not (body >= body_req or math.isclose(body, body_req, rel_tol=1e-9)):
+            return False
+        # 突破方向與 MA5/MA15 一致
+        if sign * (m.ma5_curr - m.ma15_curr) <= 0:
+            return False
+        # MA5 斜率方向一致
+        if sign * (m.ma5_curr - m.ma5_prev) <= 0:
+            return False
+        # MA5 與 MA15 距離正在擴大
+        spread_curr = sign * (m.ma5_curr - m.ma15_curr)
+        spread_prev = sign * (m.ma5_prev - m.ma15_prev)
+        if spread_curr < spread_prev:
+            return False
+        # 價格有實際突破行為 (突破外軌或有效突破中軌)
+        if side == "LONG":
+            valid_break = (
+                m.close_price > m.kc_upper
+                or (m.open_price <= m.kc_middle and m.close_price > m.kc_middle + 0.15 * m.atr)
+            )
+        else:
+            valid_break = (
+                m.close_price < m.kc_lower
+                or (m.open_price >= m.kc_middle and m.close_price < m.kc_middle - 0.15 * m.atr)
+            )
+        return bool(valid_break)
+
+    @classmethod
+    def is_squeeze_breakout_short(cls, m: MarketSnapshot) -> bool:
+        """空單收口擠壓突破。"""
+        return cls.is_squeeze_breakout(m, "SHORT")
+
+    @classmethod
+    def is_squeeze_breakout_long(cls, m: MarketSnapshot) -> bool:
+        if cls.is_squeeze_breakout(m, "LONG"):
+            return True
         body = m.close_price - m.open_price
         threshold = 0.70 * m.atr
         return (
@@ -977,6 +1038,8 @@ class MasterGateFunnel:
         if side == "SHORT":
             if cls.is_top_pivot_short(m):
                 return "TRIGGER_TOP_PIVOT_CROSS"
+            if cls.is_squeeze_breakout_short(m):
+                return "TRIGGER_1148_SQUEEZE_BREAKOUT"
             if cls.is_big_body_breakout(m, "SHORT"):
                 return "TRIGGER_EARLY_BREAKDOWN_CHANNEL"
             if cls.is_outer_rail_continuation(m, "SHORT"):
@@ -986,6 +1049,8 @@ class MasterGateFunnel:
         elif side == "LONG":
             if cls.is_bottom_pivot_long(m):
                 return "TRIGGER_BOTTOM_PIVOT_CROSS"
+            if cls.is_squeeze_breakout_long(m):
+                return "TRIGGER_1148_SQUEEZE_BREAKOUT"
             if cls.is_big_body_breakout(m, "LONG"):
                 return "TRIGGER_EARLY_BREAKOUT_CHANNEL"
             if cls.is_outer_rail_continuation(m, "LONG"):
@@ -1443,20 +1508,24 @@ class MasterGateFunnel:
             "TRIGGER_A_EARLY_BODY_BREAKDOWN",
             "TRIGGER_A_SQUEEZE_EXPANSION",
         }
+        is_squeeze_long = cls.is_squeeze_breakout(m, "LONG")
+        is_squeeze_short = cls.is_squeeze_breakout(m, "SHORT")
         # 🚨 阻斷天花板追多 / 地板追空 (Anti-FOMO Overbought / Oversold Ceiling Block)
         # 1. 天花板追多一票否決：當 1m 收盤價遠離 KC 上軌 (close > KC_Upper + 0.8 * ATR)，
         #    且 MA5 距離 MA15 乖離過大時，100% 傳回 False 阻斷開多，嚴禁買在長陽線頂部天花板！
+        #    （Squeeze Breakout 擠壓強勢破軌豁免此項，避免將剛起漲的第一根大陽線誤殺為天花板追高）
         # 2. 地板追空一票否決：當 1m 收盤價遠離 KC 下軌 (close < KC_Lower - 0.8 * ATR)，
         #    且 MA5 距離 MA15 乖離過大時，100% 傳回 False 阻斷開空，嚴禁空在長陰線底部地板！
-        if side == "LONG" and not breakout_priority and (m.close_price > m.kc_upper + 0.8 * m.atr or m.quote > m.kc_upper + 0.8 * m.atr):
+        #    （Squeeze Breakout 擠壓強勢破軌豁免此項，避免將剛起跌的第一根大陰線誤殺為地板追空）
+        if side == "LONG" and not breakout_priority and not is_squeeze_long and (m.close_price > m.kc_upper + 0.8 * m.atr or m.quote > m.kc_upper + 0.8 * m.atr):
             return block("BLOCKED_LONG_OVERBOUGHT_CEILING_FOMO")
-        if side == "SHORT" and not breakout_priority and (m.close_price < m.kc_lower - 0.8 * m.atr or m.quote < m.kc_lower - 0.8 * m.atr):
+        if side == "SHORT" and not breakout_priority and not is_squeeze_short and (m.close_price < m.kc_lower - 0.8 * m.atr or m.quote < m.kc_lower - 0.8 * m.atr):
             return block("BLOCKED_SHORT_OVERSOLD_FLOOR_FOMO")
 
         band_limit = (
             3.0 if breakout_priority
             else 0.8 if big_body_breakout and extreme_over
-            else 1.5 if squeeze_breakout_long
+            else 1.5 if (is_squeeze_long or is_squeeze_short or squeeze_breakout_long)
             else 1.2 if side == "LONG" and cls.is_expansion(m, side)
             else 0.8
         )
@@ -2125,8 +2194,20 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             )
             if m.kc_middle >= m.kc_middle_prev and not (flat_top_pivot_authorized or flat_early_base_short_authorized):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_ON_BULLISH_TREND", details)
-            if m.ma15_curr > m.ma15_prev:
-                return GateDecision(False, "HOLD", "BLOCKED_SHORT_BY_MA15_UPWARD_SLOPE", details)
+            # MA15 斜率與強勢破位容差審查 (多單/空單對稱，允許最多 0.05 ATR 滯後慣性)
+            is_strong_breakdown = (
+                m.is_closed
+                and m.open_price >= m.kc_middle and m.close_price < m.kc_middle
+                and m.ma5_curr < m.ma15_curr
+                and m.ma5_curr < m.ma5_prev
+                and (m.ma15_curr - m.ma5_curr) >= (m.ma15_prev - m.ma5_prev)
+                and (cls.is_big_body_breakout(m, "SHORT") or cls.is_squeeze_breakout(m, "SHORT") or (m.open_price - m.close_price >= 0.20 * m.atr))
+            )
+            ma15_up_slope = m.ma15_curr - m.ma15_prev
+            ma15_tolerance = 0.05 * m.atr
+            if ma15_up_slope > 0:
+                if not (is_strong_breakdown and (ma15_up_slope <= ma15_tolerance or math.isclose(ma15_up_slope, ma15_tolerance, rel_tol=1e-9, abs_tol=0))):
+                    return GateDecision(False, "HOLD", "BLOCKED_SHORT_BY_MA15_UPWARD_SLOPE", details)
 
             # 5. 【標頭為『KC 向上 (只評估多單)』100% 封鎖開空】：
             header_mode = cls.resolve_kc_header_mode(m)
@@ -2140,10 +2221,18 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             effective_atr = meme_distance_atr(m.symbol, m.atr) if is_meme_breakout_symbol(m.symbol) else m.atr
             lower_wick = min(m.open_price, m.close_price) - m.low_price
             candle_span = m.high_price - m.low_price
+            body_size = abs(m.close_price - m.open_price)
             lower_wick_ratio = lower_wick / (candle_span + 1e-8)
+            lower_wick_body_ratio = lower_wick / (body_size + 1e-8)
+            is_tiny_body = (math.isfinite(m.atr) and m.atr > 0 and body_size < 0.15 * m.atr) or body_size == 0
             is_cross_aligned_short = cls.is_ma_cross_slope_entry(m, "SHORT") or cls.is_slope_aligned_trend_entry(m, "SHORT")
             if not is_cross_aligned_short:
-                if lower_wick >= 0.4 * effective_atr or math.isclose(lower_wick, 0.4 * effective_atr, rel_tol=1e-9) or lower_wick_ratio > 0.40:
+                max_body_ratio = 1.35 if (_is_meme and not is_tiny_body) else 0.70
+                max_span_ratio = 0.58 if (_is_meme and not is_tiny_body) else 0.40
+                atr_threshold = (0.75 if _is_meme else 0.4) * effective_atr
+                if (lower_wick >= atr_threshold or math.isclose(lower_wick, atr_threshold, rel_tol=1e-9)
+                    or lower_wick_ratio > max_span_ratio
+                    or lower_wick_body_ratio > max_body_ratio):
                     return GateDecision(False, "HOLD", "BLOCKED_SHORT_LONG_LOWER_WICK_V_TRAP", details)
 
             # 7. 破軌真偽檢驗 (通道張口、均線斜率等)
@@ -2162,7 +2251,7 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             # 8. 【KC 下軌超賣區與布林下軌防追空 100% 封鎖開空】：
             #    當價格低於 KC 中軌且貼近或低於 KC 下軌 (close <= kc_lower + 0.3 * atr 或 quote <= kc_lower + 0.3 * atr)，
             #    或跌破布林下軌 (close < bb_lower) 進入超賣區時，【100% 嚴禁地板追空】！
-            #    （新鮮下軌突破 <= 0.8 ATR 深度將豁免，避免將剛起跌的假超賣阻擋）
+            #    （新鮮下軌突破 <= 0.8 ATR 深度或強勢 Squeeze 突破將豁免，避免將剛起跌的假超賣阻擋）
             is_fresh_breakdown = (
                 m.open_price > m.kc_lower > m.close_price
                 and (m.kc_lower - m.close_price) <= 0.8 * m.atr
@@ -2170,11 +2259,12 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 and m.ma15_curr < m.ma15_prev
                 and m.kc_middle < m.kc_middle_prev
             )
+            is_squeeze_short = cls.is_squeeze_breakout(m, "SHORT")
             oversold_band = m.kc_lower + 0.3 * m.atr
             bb_low = extracted.get("bb_lower")
-            if not is_fresh_breakdown and bb_low is not None and math.isfinite(bb_low) and m.close_price <= bb_low:
+            if not is_fresh_breakdown and not is_squeeze_short and bb_low is not None and math.isfinite(bb_low) and m.close_price <= bb_low:
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_BB_LOWER_OVERSOLD_FLOOR", {**details, "bb_lower": bb_low, "close": m.close_price})
-            if not is_fresh_breakdown and (m.close_price <= oversold_band or m.quote <= oversold_band):
+            if not is_fresh_breakdown and not is_squeeze_short and (m.close_price <= oversold_band or m.quote <= oversold_band):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_OVERSOLD_FLOOR_FOMO", details)
 
             # 呼叫底層詳細漏斗驗證觸發點 (免除重複 validate_open_signal 迴圈)
@@ -2296,16 +2386,35 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_ON_BEARISH_TREND", details)
             if str(m.macro_trend).upper() == "BEARISH":
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_MACRO_TREND_CONFLICT", details)
+            # MA15 斜率與強勢破位容差審查 (多單對稱，允許最多 0.05 ATR 滯後慣性)
+            is_strong_breakout = (
+                m.is_closed
+                and m.open_price <= m.kc_middle and m.close_price > m.kc_middle
+                and m.ma5_curr > m.ma15_curr
+                and m.ma5_curr > m.ma5_prev
+                and (m.ma5_curr - m.ma15_curr) >= (m.ma5_prev - m.ma15_prev)
+                and (cls.is_big_body_breakout(m, "LONG") or cls.is_squeeze_breakout(m, "LONG") or (m.close_price - m.open_price >= 0.20 * m.atr))
+            )
+            ma15_down_slope = m.ma15_prev - m.ma15_curr
+            ma15_tolerance = 0.05 * m.atr
+            if ma15_down_slope > 0:
+                if not (is_strong_breakout and (ma15_down_slope <= ma15_tolerance or math.isclose(ma15_down_slope, ma15_tolerance, rel_tol=1e-9, abs_tol=0))):
+                    return GateDecision(False, "HOLD", "BLOCKED_LONG_BY_MA15_DOWNWARD_SLOPE", details)
             if curr_sl is not None and prev_sl is not None and curr_sl <= prev_sl:
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_MULTI_BAR_STRUCTURE_NOT_HL", details)
             if m.ma5_curr <= m.ma15_curr and not cls.is_ma_cross_slope_entry(m, "LONG"):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_MA5_NOT_ABOVE_MA15", details)
 
-            # 4.1 長上影避雷針防護 (上影線佔整根 K 棒總長度不得超過 40%)
+            # 4.1 長上影避雷針防護 (高波動妖幣放寬至 1.35 實體比，極小實體/十字星維持 0.70 / 0.40)
             upper_wick = m.high_price - max(m.open_price, m.close_price)
             candle_span_long = m.high_price - m.low_price
+            body_size_long = abs(m.close_price - m.open_price)
             upper_wick_ratio = upper_wick / (candle_span_long + 1e-8)
-            if upper_wick_ratio > 0.40:
+            upper_wick_body_ratio = upper_wick / (body_size_long + 1e-8)
+            is_tiny_body_long = (math.isfinite(m.atr) and m.atr > 0 and body_size_long < 0.15 * m.atr) or body_size_long == 0
+            max_body_ratio_long = 1.35 if (_is_meme and not is_tiny_body_long) else 0.70
+            max_span_ratio_long = 0.58 if (_is_meme and not is_tiny_body_long) else 0.40
+            if upper_wick_ratio > max_span_ratio_long or upper_wick_body_ratio > max_body_ratio_long:
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_LIGHTNING_ROD_UPPER_WICK", details)
 
             # 4.2 MA5 乖離防追高保護：價格不能離 MA5 太遠 (乖離率 < 1.2% 或 <= 1.2 ATR)
@@ -2326,7 +2435,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             )
             if not breakout_ok:
                 return GateDecision(False, "HOLD", breakout_reason, details)
-            if not (cls.is_big_body_breakout(m, "LONG") and m.open_price <= m.kc_middle) and (
+            is_squeeze_long = cls.is_squeeze_breakout(m, "LONG")
+            if not is_squeeze_long and not (cls.is_big_body_breakout(m, "LONG") and m.open_price <= m.kc_middle) and (
                 m.close_price > m.kc_upper + 0.8 * m.atr or m.quote > m.kc_upper + 0.8 * m.atr
             ):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_OVERBOUGHT_CEILING_FOMO", details)

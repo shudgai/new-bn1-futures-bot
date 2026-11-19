@@ -1560,8 +1560,6 @@ class TradingEngine:
                     eval_frame.attrs["live_kc_middle_bar_timestamp"] = current_minute_ms
 
                 waterfall_evidence = live_adverse_waterfall_evidence(pos, eval_frame, price, now_ms=quote_ms)
-                if waterfall_evidence is None and quote_ms is not None:
-                    waterfall_evidence = live_adverse_waterfall_evidence(pos, eval_frame, price, now_ms=None)
                 if waterfall_evidence is not None:
                     waterfall_reason = "EXIT_BY_EXTREME_WATERFALL"
                     self.account.log(

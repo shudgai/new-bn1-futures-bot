@@ -392,9 +392,9 @@ def test_priority_four_requires_flat_transition_and_closed_ltf_break():
 def test_true_pivot_closes_without_mtf_or_flat_condition(monkeypatch):
     from core.gates import holding_protection_gate
 
-    for side, pivot_type in (
-        ("LONG", "TRUE_PEAK_CONFIRMED"),
-        ("SHORT", "TRUE_VALLEY_CONFIRMED"),
+    for side, pivot_type, middles in (
+        ("LONG", "TRUE_PEAK_CONFIRMED", (100.2, 100.1, 100.0)),
+        ("SHORT", "TRUE_VALLEY_CONFIRMED", (99.8, 99.9, 100.0)),
     ):
         monkeypatch.setattr(
             holding_protection_gate,
@@ -404,7 +404,7 @@ def test_true_pivot_closes_without_mtf_or_flat_condition(monkeypatch):
         now = time.time()
         result = evaluate_priority_exit(
             _position(side),
-            _ltf(now, quote=100.0),
+            _ltf(now, quote=100.0, closed_middles=middles),
             None,
             100.0,
             {},
@@ -412,6 +412,30 @@ def test_true_pivot_closes_without_mtf_or_flat_condition(monkeypatch):
         )
         assert result["priority"] == 1
         assert result["reason"] == "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY"
+
+
+def test_kc_middle_protects_against_premature_pivot_exit(monkeypatch):
+    """中軌沒往下不要平倉：KC 中軌持續向上時，哪怕觸發真波峰亦一票否決平倉續抱。"""
+    from core.gates import holding_protection_gate
+
+    monkeypatch.setattr(
+        holding_protection_gate,
+        "has_confirmed_true_pivot",
+        lambda *_args: (True, "TRUE_PEAK_CONFIRMED", {}),
+    )
+    now = time.time()
+    # 中軌持續向上 (99.8 -> 99.9 -> 100.0) 且價格 100.5 守在中軌之上
+    result = evaluate_priority_exit(
+        _position("LONG"),
+        _ltf(now, quote=100.5, closed_middles=(99.8, 99.9, 100.0)),
+        None,
+        100.5,
+        {},
+        now=now,
+    )
+    assert result["priority"] is None
+    assert result["reason"] is None
+    assert result["hold_reason"] == "VETO_HOLD_KC_MIDDLE_UPTREND"
 
 
 def test_p0_execution_persists_cooldown_and_short_lived_close_authority():
@@ -594,3 +618,54 @@ def test_invalid_persisted_cooldown_state_fails_closed(cooldown_state):
     assert entry_circuit_breaker_cooldown_problem(
         account, "X/USDT",
     ) == "BLOCKED_CIRCUIT_BREAKER_COOLDOWN_STATE_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("side", "closed_middles", "quotes"),
+    [
+        (
+            "SHORT",
+            (100.2, 100.1, 100.0),
+            (99.9, 99.8, 99.9, 100.0),
+        ),
+        (
+            "LONG",
+            (99.8, 99.9, 100.0),
+            (100.1, 100.2, 100.1, 100.0),
+        ),
+    ],
+)
+def test_ma5_reversal_vetoed_when_kc_middle_structure_held(side, closed_middles, quotes, monkeypatch):
+    from core.gates import holding_protection_gate
+
+    pivot_type = "TRUE_PEAK_CONFIRMED" if side == "LONG" else "TRUE_VALLEY_CONFIRMED"
+    monkeypatch.setattr(
+        holding_protection_gate,
+        "has_confirmed_true_pivot",
+        lambda *_args: (False, pivot_type, {}),
+    )
+    now = time.time()
+    position = _position(side)
+    metadata = {}
+
+    results = []
+    for quote in quotes:
+        live_frame = _ltf(
+            now, current_open=quote, quote=quote, closed_close=quotes[0],
+            closed_middles=closed_middles,
+        )
+        earlier_closed = live_frame.iloc[0].copy()
+        earlier_closed["timestamp"] = float(earlier_closed["timestamp"]) - 60_000
+        live_frame = pd.concat(
+            [earlier_closed.to_frame().T, live_frame], ignore_index=True,
+        )
+        live_frame.attrs.update(
+            timeframe_ms=60_000.0, snapshot_ms=now * 1000.0,
+        )
+        results.append(evaluate_priority_exit(
+            position, live_frame, None, quote, metadata, now=now,
+        ))
+
+    assert [result["priority"] for result in results] == [None, None, None, None]
+    assert results[-1]["hold_reason"] == "VETO_HOLD_KC_MIDDLE_STRUCTURE"
+

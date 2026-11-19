@@ -567,24 +567,73 @@ def evaluate_priority_exit(
     )
     state_changed = state_changed or ma5_state_changed
     if ma5_turn_evidence is not None:
-        return {
-            "priority": 3,
-            "reason": "PRIORITY_EXIT_P3_MA5_DIRECTION_REVERSAL",
-            "state_changed": state_changed,
-            "evidence": ma5_turn_evidence,
-        }
+        # 🚨 守穩中軌結構續抱鐵律 (AGENTS.md 第二階段)：
+        # 空單：只要最新收盤價/價格仍受壓制在 KC 中軌之下，且中軌未反向上行 (kc_mid <= prev_kc_mid 且 ltf_direction != "UPTREND")，
+        #       一票否決 MA5 盤中微幅抖動平倉 (VETO_HOLD_KC_MIDDLE_STRUCTURE)，死抱主跌段！
+        # 多單：只要最新收盤價/價格仍穩守在 KC 中軌之上，且中軌未反向下行 (kc_mid >= prev_kc_mid 且 ltf_direction != "DOWNTREND")，
+        #       一票否決 MA5 盤中微幅抖動平倉 (VETO_HOLD_KC_MIDDLE_STRUCTURE)，死抱主升段！
+        from core.services.candle_data import closed_entry_candles
+        closed_1m = closed_entry_candles(frame_1m)
+        kc_held = False
+        if closed_1m is not None and len(closed_1m) >= 2:
+            last_closed = closed_1m.iloc[-1]
+            last_mid = float(last_closed.get("kc_middle") or 0.0)
+            prev_mid = float(closed_1m.iloc[-2].get("kc_middle") or 0.0)
+            has_valid_kc = last_mid > 0 and prev_mid > 0 and math.isfinite(last_mid) and math.isfinite(prev_mid)
+            if has_valid_kc:
+                if side == "SHORT":
+                    kc_mid_slope_down = last_mid <= prev_mid or math.isclose(last_mid, prev_mid, rel_tol=1e-9)
+                    price_under_structure = price <= last_mid or math.isclose(price, last_mid, rel_tol=1e-9)
+                    if kc_mid_slope_down and price_under_structure and ltf_direction != "UPTREND":
+                        kc_held = True
+                elif side == "LONG":
+                    kc_mid_slope_up = last_mid >= prev_mid or math.isclose(last_mid, prev_mid, rel_tol=1e-9)
+                    price_above_structure = price >= last_mid or math.isclose(price, last_mid, rel_tol=1e-9)
+                    if kc_mid_slope_up and price_above_structure and ltf_direction != "DOWNTREND":
+                        kc_held = True
+
+        if kc_held:
+            trend_hold_reason = "VETO_HOLD_KC_MIDDLE_STRUCTURE"
+        else:
+            return {
+                "priority": 3,
+                "reason": "PRIORITY_EXIT_P3_MA5_DIRECTION_REVERSAL",
+                "state_changed": state_changed,
+                "evidence": ma5_turn_evidence,
+            }
 
     if pivot_confirmed:
-        return {
-            "priority": 1,
-            "reason": "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
-            "state_changed": state_changed,
-            "evidence": {
-                **pivot_evidence,
-                "side": side,
-                "quote": price,
-            },
-        }
+        # 🚨 使用者最新授權核心鐵律：「中軌沒往下不要平倉」
+        # 多單：KC 中軌未明確走平或向下拐頭時（中軌斜率持續向上 kc_mid > prev_mid 且價格守在中軌之上），嚴禁平多，續抱主升浪！
+        # 空單：KC 中軌未明確走平或向上拐頭時（中軌斜率持續向下 kc_mid < prev_mid 且價格壓在中軌之下），嚴禁平空，續抱主跌浪！
+        from core.services.candle_data import closed_entry_candles
+        closed_1m = closed_entry_candles(frame_1m)
+        kc_mid_protective_hold = False
+        if closed_1m is not None and len(closed_1m) >= 2:
+            last_closed = closed_1m.iloc[-1]
+            last_mid = float(last_closed.get("kc_middle") or 0.0)
+            prev_mid = float(closed_1m.iloc[-2].get("kc_middle") or 0.0)
+            if last_mid > 0 and prev_mid > 0 and math.isfinite(last_mid) and math.isfinite(prev_mid):
+                if side == "LONG":
+                    if last_mid > prev_mid and (price >= last_mid or math.isclose(price, last_mid, rel_tol=1e-9)):
+                        kc_mid_protective_hold = True
+                elif side == "SHORT":
+                    if last_mid < prev_mid and (price <= last_mid or math.isclose(price, last_mid, rel_tol=1e-9)):
+                        kc_mid_protective_hold = True
+
+        if kc_mid_protective_hold:
+            trend_hold_reason = "VETO_HOLD_KC_MIDDLE_UPTREND" if side == "LONG" else "VETO_HOLD_KC_MIDDLE_DOWNTREND"
+        else:
+            return {
+                "priority": 1,
+                "reason": "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
+                "state_changed": state_changed,
+                "evidence": {
+                    **pivot_evidence,
+                    "side": side,
+                    "quote": price,
+                },
+            }
 
     reversal_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
     if htf.get("valid") and htf_state == reversal_direction:

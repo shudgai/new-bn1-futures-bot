@@ -14,7 +14,8 @@ from core.services.candle_data import closed_entry_candles
 HTF_SLOPE_THRESHOLD = 0.02
 LTF_SHORT_SLOPE_MIN = 0.15
 LTF_LONG_SLOPE_MIN = 0.35
-MAX_ENTRY_BAND_RATIO = 0.65
+# 2026-11-19: 允許在整條 KC 通道內及剛破軌（<= 0.5 ATR，即半通道 2.0 ATR * 1.25 = 2.5 ATR）順勢開倉，避免 0.65 誤殺主升浪順勢單與破軌單
+MAX_ENTRY_BAND_RATIO = 1.25
 KC_OVERALL_UP_ALIGNED = "UP_ALIGNED"
 KC_OVERALL_DOWN_ALIGNED = "DOWN_ALIGNED"
 KC_OVERALL_CHOP_BOX = "CHOP_BOX"

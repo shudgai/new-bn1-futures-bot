@@ -807,27 +807,26 @@ class ExitGate:
                 and not meme_strategy_disaster_disabled(symbol, "EXIT_BY_EXTREME_WATERFALL")):
             c_open_v = float(c_curr["open"])
             c_close_v = float(c_curr["close"])
+            ma5_val = float(c_curr.get("ma5", 0.0))
             if side == "LONG":
                 is_heavy_selling_dump = bool(
-                    c_open_v - c_close_v >= 1.5 * atr_val
-                    and c_open_v >= kc_mid
-                    and c_close_v < kc_mid
+                    (c_open_v - c_close_v >= 1.5 * atr_val)
+                    and ((c_open_v >= kc_mid and c_close_v < kc_mid) or (ma5_val > 0 and c_close_v < ma5_val))
                 )
                 if is_heavy_selling_dump:
                     return True, "EXIT_BY_EXTREME_WATERFALL", {
                         **meta,
-                        "cause": f"高位大賣壓極端瀑布避險: 單根大陰棒實體={c_open_v-c_close_v:.6f}，達 1.5 ATR 並貫穿 KC 中軌，立即市價平多！",
+                        "cause": f"高位大賣壓極端瀑布第一時間避險: 單根大陰棒實體={c_open_v-c_close_v:.6f}，達 1.5 ATR 且跌破防守線，立即市價平多！",
                     }
             elif side == "SHORT":
                 is_heavy_buying_surge = bool(
-                    c_close_v - c_open_v >= 1.5 * atr_val
-                    and c_open_v <= kc_mid
-                    and c_close_v > kc_mid
+                    (c_close_v - c_open_v >= 1.5 * atr_val)
+                    and ((c_open_v <= kc_mid and c_close_v > kc_mid) or (ma5_val > 0 and c_close_v > ma5_val))
                 )
                 if is_heavy_buying_surge:
                     return True, "EXIT_BY_EXTREME_WATERFALL", {
                         **meta,
-                        "cause": f"低位大買盤垂直軋空避險: 單根大陽棒實體={c_close_v-c_open_v:.6f}，達 1.5 ATR 並貫穿 KC 中軌，立即市價平空！",
+                        "cause": f"低位大買盤垂直軋空第一時間避險: 單根大陽棒實體={c_close_v-c_open_v:.6f}，達 1.5 ATR 且突破防守線，立即市價平空！",
                     }
 
         # ══════════════════════════════════════════════════════════════════
