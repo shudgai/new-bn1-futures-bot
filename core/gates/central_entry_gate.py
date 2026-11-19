@@ -170,12 +170,14 @@ class CentralEntryGate:
         two_bar_breakout_authorized = False
         bearish_pullback_authorized = False
         mtf_state_machine_authorized = False
+        early_base_authorized = False
         if has_entry_method_context:
             from core.services.entry_methods import (
                 KC_BEARISH_PULLBACK_RESUMPTION,
                 MTF_KC_STATE_MACHINE,
                 KC_OUTER_PIVOT_REVERSAL,
                 KC_TWO_BAR_BREAKOUT,
+                EARLY_BASE_BREAKOUT,
                 revalidate_entry_method,
             )
             method_authorized, method_reason = revalidate_entry_method(
@@ -200,11 +202,27 @@ class CentralEntryGate:
                 entry_method_context.get("entry_method_authority")
                 == MTF_KC_STATE_MACHINE
             )
+            early_base_authorized = (
+                entry_method_context.get("entry_method_authority") == EARLY_BASE_BREAKOUT
+                or (
+                    isinstance(entry_method_context.get("entry_method_signal"), dict)
+                    and entry_method_context.get("entry_method_signal", {}).get("trigger") in ("EARLY_BASE_LONG", "EARLY_BASE_SHORT")
+                )
+                or entry_method_context.get("trigger") in ("EARLY_BASE_LONG", "EARLY_BASE_SHORT")
+            )
             if not mtf_state_machine_authorized:
                 from core.services.candle_data import closed_entry_candles
                 closed_frame = closed_entry_candles(klines_or_snapshot)
                 closed_frame.attrs.update(klines_or_snapshot.attrs)
                 klines_or_snapshot = closed_frame
+        if not early_base_authorized:
+            early_base_authorized = (
+                "EARLY_BASE" in source_upper
+                or (isinstance(klines_or_snapshot, dict) and (
+                    str(klines_or_snapshot.get("trigger") or "") in ("EARLY_BASE_LONG", "EARLY_BASE_SHORT")
+                    or str(klines_or_snapshot.get("entry_type") or "") == "EARLY_BASE_BREAKOUT"
+                ))
+            )
         swing_pivot_signal = not has_entry_method_context and (
             "SWING_PIVOT" in source_upper or bool(
             isinstance(klines_or_snapshot, dict)
@@ -296,6 +314,7 @@ class CentralEntryGate:
                 allow_bearish_pullback_override=bearish_pullback_authorized,
                 allow_confirmed_breakout_override=two_bar_breakout_authorized,
                 allow_confirmed_pivot_override=outer_pivot_authorized,
+                allow_early_base_breakout=early_base_authorized,
             )
             if not meme_gate.can_execute:
                 return GateCheckResult(
@@ -411,6 +430,7 @@ class CentralEntryGate:
         kc_mid_prev_val = float(parsed.get("kc_middle_prev", kc_mid_val - kc_mid_slope_val))
         flat_two_bar_breakout_authorized = False
         flat_outer_pivot_authorized = False
+        flat_early_base_authorized = False
         if outer_pivot_authorized:
             from core.gates.master_gate_funnel import is_kc_middle_flat
             flat_outer_pivot_authorized = is_kc_middle_flat(
@@ -421,6 +441,13 @@ class CentralEntryGate:
         if two_bar_breakout_authorized:
             from core.gates.master_gate_funnel import is_kc_middle_flat
             flat_two_bar_breakout_authorized = is_kc_middle_flat(
+                kc_mid_val,
+                kc_mid_prev_val,
+                float(atr),
+            )
+        if early_base_authorized:
+            from core.gates.master_gate_funnel import is_kc_middle_flat
+            flat_early_base_authorized = is_kc_middle_flat(
                 kc_mid_val,
                 kc_mid_prev_val,
                 float(atr),
@@ -550,11 +577,13 @@ class CentralEntryGate:
             }
         elif meme_symbol:
             if side == "LONG" and (kc_mid_slope_val <= 0.0 or kc_mid_val <= kc_mid_prev_val):
-                if flat_two_bar_breakout_authorized or flat_outer_pivot_authorized:
+                if flat_two_bar_breakout_authorized or flat_outer_pivot_authorized or flat_early_base_authorized:
                     checks["kc_middle_direction"] = {
                         "status": "PASS",
                         "reason": (
-                            "VERIFIED_FLAT_KC_TWO_BAR_BREAKOUT"
+                            "VERIFIED_FLAT_KC_EARLY_BASE_BREAKOUT"
+                            if flat_early_base_authorized
+                            else "VERIFIED_FLAT_KC_TWO_BAR_BREAKOUT"
                             if flat_two_bar_breakout_authorized
                             else "VERIFIED_FLAT_KC_OUTER_PIVOT"
                         ),
@@ -579,11 +608,13 @@ class CentralEntryGate:
                         checks=checks,
                     )
             if side == "SHORT" and (kc_mid_slope_val >= 0.0 or kc_mid_val >= kc_mid_prev_val):
-                if flat_two_bar_breakout_authorized or flat_outer_pivot_authorized:
+                if flat_two_bar_breakout_authorized or flat_outer_pivot_authorized or flat_early_base_authorized:
                     checks["kc_middle_direction"] = {
                         "status": "PASS",
                         "reason": (
-                            "VERIFIED_FLAT_KC_TWO_BAR_BREAKOUT"
+                            "VERIFIED_FLAT_KC_EARLY_BASE_BREAKOUT"
+                            if flat_early_base_authorized
+                            else "VERIFIED_FLAT_KC_TWO_BAR_BREAKOUT"
                             if flat_two_bar_breakout_authorized
                             else "VERIFIED_FLAT_KC_OUTER_PIVOT"
                         ),
@@ -634,7 +665,7 @@ class CentralEntryGate:
             kc_middle_prev=(
                 kc_mid_prev_val
                 if meme_symbol and not (
-                    flat_two_bar_breakout_authorized or flat_outer_pivot_authorized
+                    flat_two_bar_breakout_authorized or flat_outer_pivot_authorized or flat_early_base_authorized
                 )
                 else None
             ),
@@ -671,7 +702,7 @@ class CentralEntryGate:
             "BLOCKED_DIRECTION_LOCK_SHORT_KC_SLOPE_NOT_DOWN",
         }
         flat_structure_kc_lock_veto = (
-            (flat_two_bar_breakout_authorized or flat_outer_pivot_authorized)
+            (flat_two_bar_breakout_authorized or flat_outer_pivot_authorized or flat_early_base_authorized)
             and dir_reason in {
                 "BLOCKED_DIRECTION_LOCK_LONG_KC_SLOPE_NOT_UP",
                 "BLOCKED_DIRECTION_LOCK_SHORT_KC_SLOPE_NOT_DOWN",
@@ -702,6 +733,10 @@ class CentralEntryGate:
         if flat_outer_pivot_authorized and flat_structure_kc_lock_veto:
             checks["direction_master_lock"].update(
                 status="PASS", reason="VERIFIED_FLAT_KC_OUTER_PIVOT",
+            )
+        if flat_early_base_authorized and flat_structure_kc_lock_veto:
+            checks["direction_master_lock"].update(
+                status="PASS", reason="VERIFIED_FLAT_KC_EARLY_BASE_BREAKOUT",
             )
         pv_lag_only_exempt = pv_flip_verified or (peak_valley_verified and dir_reason in {
             "BLOCKED_DIRECTION_LOCK_LONG_BELOW_MID",
@@ -791,7 +826,7 @@ class CentralEntryGate:
                     independent_kc_direction=(
                         outer_pivot_authorized or meme_lagging_kc_override
                         or peak_valley_verified or flat_two_bar_breakout_authorized
-                        or flat_outer_pivot_authorized
+                        or flat_outer_pivot_authorized or flat_early_base_authorized
                     ),
                     meme_policy=meme_policy,
                     meme_low_trend_override=meme_symbol,
@@ -799,7 +834,7 @@ class CentralEntryGate:
                     meme_structural_entry=meme_structural_entry,
                     strict_consolidation=True,
                     confirmed_flat_kc_structure=(
-                        flat_two_bar_breakout_authorized or flat_outer_pivot_authorized
+                        flat_two_bar_breakout_authorized or flat_outer_pivot_authorized or flat_early_base_authorized
                     ),
                 )
                 strict_regime_reasons = {
@@ -854,13 +889,13 @@ class CentralEntryGate:
                     independent_kc_direction=(
                         outer_pivot_authorized or meme_lagging_kc_override
                         or peak_valley_verified or flat_two_bar_breakout_authorized
-                        or flat_outer_pivot_authorized
+                        or flat_outer_pivot_authorized or flat_early_base_authorized
                     ),
                     meme_policy=meme_policy, expansion=meme_expansion,
                     meme_low_trend_override=meme_symbol,
                     meme_structural_entry=meme_structural_entry,
                     confirmed_flat_kc_structure=(
-                        flat_two_bar_breakout_authorized or flat_outer_pivot_authorized
+                        flat_two_bar_breakout_authorized or flat_outer_pivot_authorized or flat_early_base_authorized
                     ),
                 )
                 raw_blocked, raw_reason, raw_evidence = raw_bl
@@ -898,13 +933,13 @@ class CentralEntryGate:
                     independent_kc_direction=(
                         outer_pivot_authorized or meme_lagging_kc_override
                         or peak_valley_verified or flat_two_bar_breakout_authorized
-                        or flat_outer_pivot_authorized
+                        or flat_outer_pivot_authorized or flat_early_base_authorized
                     ),
                     meme_policy=meme_policy, expansion=meme_expansion,
                     meme_low_trend_override=meme_symbol,
                     meme_structural_entry=meme_structural_entry,
                     confirmed_flat_kc_structure=(
-                        flat_two_bar_breakout_authorized or flat_outer_pivot_authorized
+                        flat_two_bar_breakout_authorized or flat_outer_pivot_authorized or flat_early_base_authorized
                     ),
                 )
         blocked, block_reason, block_evidence = blacklist

@@ -39,6 +39,7 @@ KC_MIDLINE_MOMENTUM = "KC_MIDLINE_MOMENTUM"
 KC_DUAL_TREND_LOCATION = "KC_DUAL_TREND_LOCATION"
 KC_BEARISH_PULLBACK_RESUMPTION = "KC_BEARISH_PULLBACK_RESUMPTION"
 MTF_KC_STATE_MACHINE = "MTF_KC_STATE_MACHINE"
+EARLY_BASE_BREAKOUT = "EARLY_BASE_BREAKOUT"
 # Import compatibility only; persisted literal MA3 authorities are not accepted.
 MA3_MA15_CROSS = MA5_MA15_CROSS
 
@@ -55,11 +56,13 @@ ENTRY_METHODS = frozenset({
     KC_DUAL_TREND_LOCATION,
     KC_BEARISH_PULLBACK_RESUMPTION,
     MTF_KC_STATE_MACHINE,
+    EARLY_BASE_BREAKOUT,
 })
 
 _METHOD_RULES = {
     KC_TWO_BAR_BREAKOUT: ("BREAKOUT", "KC_OUTER_BREAKOUT"),
     KC_EARLY_MIDLINE_BREAK: ("BREAKOUT", "CONFIRMED_EARLY_MIDLINE_BREAK"),
+    EARLY_BASE_BREAKOUT: ("BREAKOUT", "CONFIRMED_EARLY_BASE_BREAKOUT"),
     MEME_GATE_ENTRY: ("BREAKOUT", "CONFIRMED_MEME_GATE_TRIGGER"),
     POST_CLOSE_KC_REENTRY: ("CONTINUATION", "POST_CLOSE_KC_REENTRY"),
     THREE_BAR_PIVOT_REVERSAL: (
@@ -333,6 +336,19 @@ def evaluate_entry_method(
                     candidates.append(signal)
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError) as exc:
             logger.warning("MEME_GATE_ENTRY_DATA_BLOCK symbol=%s error=%s", symbol, exc)
+
+    if expected_method in (None, EARLY_BASE_BREAKOUT):
+        from core.services.early_base_breakout import evaluate_early_base_breakout
+        for side in ("LONG", "SHORT"):
+            early_eval = evaluate_early_base_breakout(frame, side, quote=current_quote)
+            if early_eval.get("authorized"):
+                signal = _new_signal(EARLY_BASE_BREAKOUT, side, bars, last_exit_timestamp=last_exit_timestamp)
+                signal.update(
+                    entry_atr=early_eval["details"]["atr"],
+                    trigger=early_eval["trigger"],
+                    early_base_details=early_eval["details"],
+                )
+                candidates.append(signal)
 
     if expected_method in (None, KC_EARLY_MIDLINE_BREAK):
         from core.services.exits.trend_lock import _closed_snapshot_fresh
@@ -804,6 +820,9 @@ def evaluate_entry_method(
                 allow_confirmed_pivot_override=(
                     signal["method"] == KC_OUTER_PIVOT_REVERSAL
                 ),
+                allow_early_base_breakout=(
+                    signal["method"] == EARLY_BASE_BREAKOUT
+                ),
             ).can_execute
         ]
     if not candidates:
@@ -814,6 +833,7 @@ def evaluate_entry_method(
 
     priority = (
         KC_BEARISH_PULLBACK_RESUMPTION,
+        EARLY_BASE_BREAKOUT,
         MEME_GATE_ENTRY,
         KC_DUAL_TREND_LOCATION,
         KC_OUTER_PIVOT_REVERSAL,
@@ -915,7 +935,7 @@ def revalidate_entry_method(
     if closed_for_dir is not None and len(closed_for_dir) >= 2:
         c_curr_mid = float(closed_for_dir.iloc[-1].get("kc_middle", 0.0))
         c_prev_mid = float(closed_for_dir.iloc[-2].get("kc_middle", c_curr_mid))
-        is_reversal_method = method in (KC_OUTER_PIVOT_REVERSAL, THREE_BAR_PIVOT_REVERSAL)
+        is_reversal_method = method in (KC_OUTER_PIVOT_REVERSAL, THREE_BAR_PIVOT_REVERSAL, EARLY_BASE_BREAKOUT)
         if c_curr_mid > c_prev_mid and str(side).upper() == "SHORT" and not is_reversal_method:
             return False, "BLOCKED_SHORT_ON_KC_UPWARD_TREND"
         if c_curr_mid < c_prev_mid and str(side).upper() == "LONG" and not is_reversal_method:
@@ -931,7 +951,7 @@ def revalidate_entry_method(
     expected = context.get("entry_method_signal")
     confirmed_flat_structure = False
     if (
-        method in (KC_TWO_BAR_BREAKOUT, KC_OUTER_PIVOT_REVERSAL)
+        method in (KC_TWO_BAR_BREAKOUT, KC_OUTER_PIVOT_REVERSAL, EARLY_BASE_BREAKOUT)
         and isinstance(expected, Mapping)
     ):
         verified_signal = evaluate_entry_method(
@@ -965,6 +985,9 @@ def revalidate_entry_method(
             ),
             allow_confirmed_pivot_override=(
                 confirmed_flat_structure and method == KC_OUTER_PIVOT_REVERSAL
+            ),
+            allow_early_base_breakout=(
+                confirmed_flat_structure and method == EARLY_BASE_BREAKOUT
             ),
         )
         if not gate.can_execute:
@@ -1097,7 +1120,7 @@ def revalidate_entry_method(
         ma5 = _number(current, "ma5")
         if ma5 is None or ma5 <= 0:
             return False, "BLOCKED_ENTRY_METHOD_BREAKOUT_MA5_INVALID"
-    elif method not in (POST_CLOSE_KC_REENTRY, KC_DUAL_TREND_LOCATION) and not (
+    elif method not in (POST_CLOSE_KC_REENTRY, KC_DUAL_TREND_LOCATION, EARLY_BASE_BREAKOUT) and not (
         method == KC_OUTER_PIVOT_REVERSAL and is_meme_breakout_symbol(symbol)
     ):
         long_position_max, short_position_min = 0.35, 0.65
@@ -1152,7 +1175,7 @@ def revalidate_entry_method(
     ):
         return False, "BLOCKED_ENTRY_METHOD_MACRO_SHORT_EXHAUSTION_WICK"
 
-    if method in (KC_EARLY_MIDLINE_BREAK, MEME_GATE_ENTRY):
+    if method in (KC_EARLY_MIDLINE_BREAK, MEME_GATE_ENTRY, EARLY_BASE_BREAKOUT):
         return True, "ENTRY_METHOD_REVALIDATED:" + method
 
     pattern, confirmation = _METHOD_RULES[method]

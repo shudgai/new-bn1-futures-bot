@@ -235,9 +235,14 @@ def market_snapshot_from_frame(frame, symbol, quote, macro_trend=None) -> Market
     has_explicit_macro_frame = macro_frame is not None
     if macro_frame is None:
         macro_frame = closed
-    calculated_macro = str(DataPipeline.calculate_snapshot(
+    calculated_snapshot = DataPipeline.calculate_snapshot(
         symbol, macro_frame, current_price=float(current["close"]),
-    ).macro_trend).upper()
+    )
+    calculated_macro = (
+        str(calculated_snapshot.macro_trend).upper()
+        if calculated_snapshot is not None
+        else "NEUTRAL"
+    )
     kc_mid_diff = float(current["kc_middle"]) - float(previous["kc_middle"])
     kc_slope_macro = "BULLISH" if kc_mid_diff > 0 else ("BEARISH" if kc_mid_diff < 0 else "NEUTRAL")
     explicit_attr_macro = str(frame.attrs.get("macro_trend") or "").upper()
@@ -291,6 +296,7 @@ def evaluate_meme_entry_frame(
     allow_bearish_pullback_override=False,
     allow_confirmed_breakout_override=False,
     allow_confirmed_pivot_override=False,
+    allow_early_base_breakout=False,
 ):
     """Common qualification only; independent entry/order authority is still required."""
     from core.symbol_aliases import is_meme_breakout_symbol
@@ -358,6 +364,7 @@ def evaluate_meme_entry_frame(
             allow_bearish_pullback_override=allow_bearish_pullback_override,
             allow_confirmed_breakout_override=allow_confirmed_breakout_override,
             allow_confirmed_pivot_override=allow_confirmed_pivot_override,
+            allow_early_base_breakout=allow_early_base_breakout,
         )
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError) as exc:
         logger.error("MEME_GATE_DATA_BLOCK symbol=%s error=%s", symbol, exc)
@@ -990,6 +997,7 @@ class MasterGateFunnel:
         *,
         allow_confirmed_breakout_override: bool = False,
         allow_confirmed_pivot_override: bool = False,
+        allow_confirmed_early_base_override: bool = False,
     ) -> Optional[str]:
         """Reject flat KC direction and MA5 clustering around its middle for every entry.
 
@@ -1037,10 +1045,16 @@ class MasterGateFunnel:
             and kc_flat
             and macro_direction == ("BULLISH" if side == "LONG" else "BEARISH")
         )
+        flat_early_base_authorized = (
+            allow_confirmed_early_base_override
+            and kc_flat
+            and macro_direction != ("BEARISH" if side == "LONG" else "BULLISH")
+        )
         flat_structure_authorized = (
             priority_flat_pivot_authorized
             or flat_breakout_authorized
             or flat_pivot_authorized
+            or flat_early_base_authorized
         )
         if kc_flat and pivot_turn and not flat_structure_authorized:
             return f"BLOCKED_{side}_KC_MIDDLE_TOO_FLAT"
@@ -1048,6 +1062,7 @@ class MasterGateFunnel:
             sign * (m.kc_middle - m.kc_middle_prev) <= 0
             and not flat_pivot_authorized
             and not flat_breakout_authorized
+            and not flat_early_base_authorized
         ):
             return f"BLOCKED_{side}_KC_DIRECTION"
         if not pivot_turn and not breakout_priority and not flat_structure_authorized:
@@ -1085,6 +1100,7 @@ class MasterGateFunnel:
         allow_bearish_pullback_override: bool = False,
         allow_confirmed_breakout_override: bool = False,
         allow_confirmed_pivot_override: bool = False,
+        allow_early_base_breakout: bool = False,
     ) -> GateDecision:
         details = {"symbol": m.symbol, "quote": m.quote, "macro": m.macro_trend}
         def block(reason):
@@ -1108,7 +1124,16 @@ class MasterGateFunnel:
             confirmed_pivot_authorized
             and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
         )
-        flat_structure_authorized = flat_breakout_authorized or flat_pivot_authorized
+        flat_early_base_authorized = (
+            allow_early_base_breakout
+            and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
+            and macro_direction != ("BEARISH" if side == "LONG" else "BULLISH")
+        )
+        flat_structure_authorized = (
+            flat_breakout_authorized
+            or flat_pivot_authorized
+            or flat_early_base_authorized
+        )
         try:
             priority = cls.priority_channel(m, side)
         except (TypeError, ValueError):
@@ -1312,6 +1337,7 @@ class MasterGateFunnel:
             priority,
             allow_confirmed_breakout_override=flat_breakout_authorized,
             allow_confirmed_pivot_override=flat_pivot_authorized,
+            allow_confirmed_early_base_override=flat_early_base_authorized,
         )
         if trend_block:
             return block(trend_block)
@@ -1432,13 +1458,28 @@ class MasterGateFunnel:
     # 🟢 開多審查門檻 (Open Long Gate)
     # ─────────────────────────────────────────────────────────────
     @classmethod
-    def evaluate_open_long(cls, m: MarketSnapshot, is_in_cooldown: bool = False) -> GateDecision:
+    def evaluate_open_long(
+        cls,
+        m: MarketSnapshot,
+        is_in_cooldown: bool = False,
+        *,
+        allow_early_base_breakout: bool = False,
+    ) -> GateDecision:
         flat_bottom_pivot_authorized = (
             is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
             and cls.is_bottom_pivot_long(m)
         )
+        flat_early_base_authorized = (
+            allow_early_base_breakout
+            and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
+        )
         # 🚨 第一道最高權限硬鎖：必須交由 MasterOpenGatekeeper 執行一票否決驗證
-        top_decision = MasterOpenGatekeeper.validate_open_signal(m, "LONG", is_in_cooldown=is_in_cooldown)
+        top_decision = MasterOpenGatekeeper.validate_open_signal(
+            m,
+            "LONG",
+            is_in_cooldown=is_in_cooldown,
+            allow_early_base_breakout=allow_early_base_breakout,
+        )
         if not top_decision.can_execute:
             return top_decision
 
@@ -1448,12 +1489,15 @@ class MasterGateFunnel:
             is_in_cooldown,
             allow_kc_location_override=flat_bottom_pivot_authorized,
             allow_confirmed_pivot_override=flat_bottom_pivot_authorized,
+            allow_early_base_breakout=flat_early_base_authorized,
         )
         if not filtered.can_execute:
             return filtered
         details = filtered.details
         trigger_hit = None
-        if cls.is_bottom_pivot_long(m):
+        if flat_early_base_authorized:
+            trigger_hit = "EARLY_BASE_LONG"
+        elif cls.is_bottom_pivot_long(m):
             trigger_hit = "TRIGGER_BOTTOM_PIVOT_CROSS"
         elif cls.is_early_breakout_long(m):
             trigger_hit = "TRIGGER_1145_EARLY_BREAKOUT"
@@ -1476,6 +1520,8 @@ class MasterGateFunnel:
             trigger_hit = "TRIGGER_ALIGNED_TREND_SLOPES"
         if not trigger_hit:
             trigger_hit = cls.priority_channel(m, "LONG")
+        if not trigger_hit and flat_early_base_authorized:
+            trigger_hit = "EARLY_BASE_LONG"
 
         if not trigger_hit:
             return GateDecision(False, "HOLD", "WAIT_VALID_LONG_TRIGGER", details)
@@ -1488,13 +1534,28 @@ class MasterGateFunnel:
     # 🔴 開空審查門檻 (Open Short Gate)
     # ─────────────────────────────────────────────────────────────
     @classmethod
-    def evaluate_open_short(cls, m: MarketSnapshot, is_in_cooldown: bool = False) -> GateDecision:
+    def evaluate_open_short(
+        cls,
+        m: MarketSnapshot,
+        is_in_cooldown: bool = False,
+        *,
+        allow_early_base_breakout: bool = False,
+    ) -> GateDecision:
         flat_top_pivot_authorized = (
             is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
             and cls.is_top_pivot_short(m)
         )
+        flat_early_base_authorized = (
+            allow_early_base_breakout
+            and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
+        )
         # 🚨 第一道最高權限硬鎖：必須交由 MasterOpenGatekeeper 執行一票否決驗證
-        top_decision = MasterOpenGatekeeper.validate_open_signal(m, "SHORT", is_in_cooldown=is_in_cooldown)
+        top_decision = MasterOpenGatekeeper.validate_open_signal(
+            m,
+            "SHORT",
+            is_in_cooldown=is_in_cooldown,
+            allow_early_base_breakout=allow_early_base_breakout,
+        )
         if not top_decision.can_execute:
             return top_decision
 
@@ -1504,6 +1565,7 @@ class MasterGateFunnel:
             is_in_cooldown,
             allow_kc_location_override=flat_top_pivot_authorized,
             allow_confirmed_pivot_override=flat_top_pivot_authorized,
+            allow_early_base_breakout=flat_early_base_authorized,
         )
         if not filtered.can_execute:
             return filtered
@@ -1516,7 +1578,9 @@ class MasterGateFunnel:
             and (m.close_price < m.open_price)
             and (kc_slope < 0)
         )
-        if cls.is_top_pivot_short(m):
+        if flat_early_base_authorized:
+            trigger_hit = "EARLY_BASE_SHORT"
+        elif cls.is_top_pivot_short(m):
             trigger_hit = "TRIGGER_TOP_PIVOT_CROSS"
         elif cls.is_big_body_breakout(m, "SHORT"):
             trigger_hit = "TRIGGER_EARLY_BREAKDOWN_CHANNEL"
@@ -1548,6 +1612,8 @@ class MasterGateFunnel:
 
         if not trigger_hit:
             trigger_hit = cls.priority_channel(m, "SHORT")
+        if not trigger_hit and flat_early_base_authorized:
+            trigger_hit = "EARLY_BASE_SHORT"
 
         if not trigger_hit:
             return GateDecision(False, "HOLD", "WAIT_VALID_SHORT_TRIGGER", details)
@@ -1829,6 +1895,7 @@ class MasterOpenGatekeeper(MasterGateFunnel):
         side: str,
         is_in_cooldown: bool = False,
         *,
+        allow_early_base_breakout: bool = False,
         current_swing_low: Optional[float] = None,
         prev_swing_low: Optional[float] = None,
         current_swing_high: Optional[float] = None,
@@ -1847,6 +1914,7 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             m,
             side,
             is_in_cooldown=is_in_cooldown,
+            allow_early_base_breakout=allow_early_base_breakout,
             current_swing_low=current_swing_low,
             prev_swing_low=prev_swing_low,
             current_swing_high=current_swing_high,
@@ -1869,6 +1937,7 @@ class MasterOpenGatekeeper(MasterGateFunnel):
         side: str,
         is_in_cooldown: bool = False,
         *,
+        allow_early_base_breakout: bool = False,
         current_swing_low: Optional[float] = None,
         prev_swing_low: Optional[float] = None,
         current_swing_high: Optional[float] = None,
@@ -2024,7 +2093,11 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
                 and cls.is_top_pivot_short(m)
             )
-            if m.kc_middle >= m.kc_middle_prev and not flat_top_pivot_authorized:
+            flat_early_base_short_authorized = (
+                allow_early_base_breakout
+                and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
+            )
+            if m.kc_middle >= m.kc_middle_prev and not (flat_top_pivot_authorized or flat_early_base_short_authorized):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_ON_BULLISH_TREND", details)
             if m.ma15_curr > m.ma15_prev:
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_BY_MA15_UPWARD_SLOPE", details)
@@ -2079,7 +2152,12 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_OVERSOLD_FLOOR_FOMO", details)
 
             # 呼叫底層詳細漏斗驗證觸發點 (免除重複 validate_open_signal 迴圈)
-            filtered = cls.evaluate_entry_filters(m, "SHORT", is_in_cooldown)
+            filtered = cls.evaluate_entry_filters(
+                m,
+                "SHORT",
+                is_in_cooldown,
+                allow_early_base_breakout=allow_early_base_breakout,
+            )
             if not filtered.can_execute:
                 return filtered
 
@@ -2112,7 +2190,9 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 and (m.close_price < m.open_price)
                 and (kc_slope < 0)
             )
-            if cls.is_top_pivot_short(m):
+            if flat_early_base_short_authorized:
+                trigger_hit = "EARLY_BASE_SHORT"
+            elif cls.is_top_pivot_short(m):
                 trigger_hit = "TRIGGER_TOP_PIVOT_CROSS"
             elif cls.is_big_body_breakout(m, "SHORT"):
                 trigger_hit = "TRIGGER_EARLY_BREAKDOWN_CHANNEL"
@@ -2136,6 +2216,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
 
             if not trigger_hit:
                 trigger_hit = cls.priority_channel(m, "SHORT")
+            if not trigger_hit and flat_early_base_short_authorized:
+                trigger_hit = "EARLY_BASE_SHORT"
 
             if not trigger_hit:
                 return GateDecision(False, "HOLD", "WAIT_VALID_SHORT_TRIGGER", details)
@@ -2171,7 +2253,11 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
                 and cls.is_bottom_pivot_long(m)
             )
-            if m.kc_middle <= m.kc_middle_prev and not flat_bottom_pivot_authorized:
+            flat_early_base_long_authorized = (
+                allow_early_base_breakout
+                and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
+            )
+            if m.kc_middle <= m.kc_middle_prev and not (flat_bottom_pivot_authorized or flat_early_base_long_authorized):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_ON_BEARISH_TREND", details)
             if str(m.macro_trend).upper() == "BEARISH":
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_MACRO_TREND_CONFLICT", details)
@@ -2216,6 +2302,7 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 is_in_cooldown,
                 allow_kc_location_override=flat_bottom_pivot_authorized,
                 allow_confirmed_pivot_override=flat_bottom_pivot_authorized,
+                allow_early_base_breakout=flat_early_base_long_authorized,
             )
             if not filtered.can_execute:
                 return filtered
@@ -2240,7 +2327,9 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                     {**details, "trigger": "TRIGGER_KC_UP_MA5_TURN_LONG"},
                 )
             trigger_hit = None
-            if cls.is_bottom_pivot_long(m):
+            if flat_early_base_long_authorized:
+                trigger_hit = "EARLY_BASE_LONG"
+            elif cls.is_bottom_pivot_long(m):
                 trigger_hit = "TRIGGER_BOTTOM_PIVOT_CROSS"
             elif cls.is_early_breakout_long(m):
                 trigger_hit = "TRIGGER_1145_EARLY_BREAKOUT"
@@ -2263,6 +2352,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 trigger_hit = "TRIGGER_ALIGNED_TREND_SLOPES"
             if not trigger_hit:
                 trigger_hit = cls.priority_channel(m, "LONG")
+            if not trigger_hit and flat_early_base_long_authorized:
+                trigger_hit = "EARLY_BASE_LONG"
 
             if not trigger_hit:
                 return GateDecision(False, "HOLD", "WAIT_VALID_LONG_TRIGGER", details)
