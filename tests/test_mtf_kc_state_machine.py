@@ -723,6 +723,7 @@ def test_mtf_reverse_ticket_passes_final_same_bar_entry_guards(
     from core.services.entry_contract import enforce_final_order_wick_gate
     from core.services.entry_firewall import validate_account_entry
 
+    monkeypatch.setattr("core.config.is_entry_disabled", lambda _symbol: False)
     symbol = "1000PEPE/USDT"
     bar_id = int(time.time() // 60 * 60_000)
     close_timestamp = bar_id / 1000 + 0.5

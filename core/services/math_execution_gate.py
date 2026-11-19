@@ -1497,6 +1497,40 @@ def validate_exit_at_execution(
     if str(close_reason or "").strip() == "手動平倉":
         return True, "MANUAL_EXIT_APPROVED", {"exit_type": "MANUAL"}
 
+    normalized_reason = str(close_reason or "").upper()
+    from core.services.mtf_kc_state_machine import (
+        MTF_KC_EXIT_REASON_PREFIX,
+        is_mtf_managed_position,
+        mtf_exit_is_authorized,
+        mtf_exit_reason_allowed,
+    )
+    mtf_managed = is_mtf_managed_position(position, metadata)
+
+    if normalized_reason.startswith("PRIORITY_EXIT_"):
+        from core.services.exits.priority_exit_manager import _valid_authorization
+
+        evidence = _valid_authorization(position, metadata, close_reason, price)
+        if evidence is not None:
+            return True, "PRIORITY_EXIT_APPROVED", evidence
+        if mtf_managed:
+            return False, "BLOCKED_MTF_MIDCYCLE_EXIT", {"exit_type": "BLOCKED"}
+
+    if normalized_reason.startswith(MTF_KC_EXIT_REASON_PREFIX):
+        if mtf_exit_is_authorized(
+            metadata,
+            close_reason,
+            price,
+            str(position.get("side") or "").upper(),
+        ):
+            ticket = metadata.get("mtf_kc_exit_authority")
+            evidence = ticket.get("evidence") if isinstance(ticket, Mapping) else None
+            if isinstance(evidence, Mapping):
+                return True, "MTF_KC_STATE_MACHINE_EXIT_APPROVED", dict(evidence)
+        return False, "BLOCKED_MTF_MIDCYCLE_EXIT", {"exit_type": "BLOCKED"}
+
+    if mtf_managed and not mtf_exit_reason_allowed(close_reason):
+        return False, "BLOCKED_MTF_MIDCYCLE_EXIT", {"exit_type": "BLOCKED"}
+
     from core.services.exits.authorized_position_exit import swing_exit_authorization
 
     allowed, authority = swing_exit_authorization(

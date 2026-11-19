@@ -279,7 +279,10 @@ def test_priority_one_holds_until_ltf_midline_confirms_macro_reversal(
     assert result["hold_reason"] == "VETO_MTF_LTF_MIDLINE_DIRECTION_UNCONFIRMED"
 
 
-def test_priority_two_hard_stop_remains_active_when_ltf_reversal_is_unconfirmed():
+def test_priority_two_hard_stop_remains_active_when_ltf_reversal_is_unconfirmed(monkeypatch):
+    monkeypatch.setattr(
+        "core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True,
+    )
     now = time.time()
     result = evaluate_priority_exit(
         _position("LONG", entry=100.0, atr=1.0),
@@ -294,7 +297,10 @@ def test_priority_two_hard_stop_remains_active_when_ltf_reversal_is_unconfirmed(
     assert result["evidence"]["trigger"] == "ENTRY_ATR_HARD_STOP"
 
 
-def test_priority_two_applies_entry_atr_stop_and_macro_outer_band():
+def test_priority_two_applies_entry_atr_stop_and_macro_outer_band(monkeypatch):
+    monkeypatch.setattr(
+        "core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True,
+    )
     now = time.time()
     stop_result = evaluate_priority_exit(
         _position("LONG", entry=100.0, atr=1.0),

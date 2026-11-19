@@ -510,14 +510,14 @@ def evaluate_priority_exit(
         if htf_state != previous_htf_state:
             state["htf_state"] = htf_state
             state_changed = True
-        if side == "LONG" and htf_state == "DOWNTREND":
-            if ltf_direction == "DOWNTREND":
-                trend_hold_reason = "VETO_MTF_EXIT_UNTIL_TRUE_PEAK"
-            else:
-                trend_hold_reason = "VETO_MTF_LTF_MIDLINE_DIRECTION_UNCONFIRMED"
-        if side == "SHORT" and htf_state == "UPTREND":
-            if ltf_direction == "UPTREND":
-                trend_hold_reason = "VETO_MTF_EXIT_UNTIL_TRUE_VALLEY"
+        reversal_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
+        if htf_state == reversal_direction:
+            if ltf_direction == reversal_direction:
+                trend_hold_reason = (
+                    "VETO_MTF_EXIT_UNTIL_TRUE_PEAK"
+                    if side == "LONG"
+                    else "VETO_MTF_EXIT_UNTIL_TRUE_VALLEY"
+                )
             else:
                 trend_hold_reason = "VETO_MTF_LTF_MIDLINE_DIRECTION_UNCONFIRMED"
 
@@ -585,6 +585,26 @@ def evaluate_priority_exit(
                 "quote": price,
             },
         }
+
+    reversal_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
+    if htf.get("valid") and htf_state == reversal_direction:
+        if ltf_direction == reversal_direction:
+            return {
+                "priority": 1,
+                "reason": "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
+                "state_changed": state_changed,
+                "evidence": {
+                    "trigger": "CONFIRMED_MTF_KC_REVERSAL",
+                    "side": side,
+                    "quote": price,
+                    "htf_state": htf_state,
+                    "htf_closed_trend": htf.get("closed_trend"),
+                    "ltf_midline_direction": ltf_direction,
+                    "normalized_slope": htf.get("normalized_slope"),
+                    "bar_timestamp": htf.get("bar_timestamp"),
+                },
+            }
+        trend_hold_reason = "VETO_MTF_LTF_MIDLINE_DIRECTION_UNCONFIRMED"
 
     if htf.get("valid"):
         flat_key = "flat_exit_armed_side"
