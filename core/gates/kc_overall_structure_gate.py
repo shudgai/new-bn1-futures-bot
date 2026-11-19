@@ -55,9 +55,10 @@ def _live_frame_problem(
         return "BLOCKED_ENTRY_SNAPSHOT_INVALID"
     if snapshot_ms < 1e11:
         snapshot_ms *= 1000.0
+    allowed_age_ms = max(180_000.0, 2.0 * timeframe_ms)
     if (
         not math.isfinite(snapshot_ms)
-        or not 0 <= now_ms - snapshot_ms <= 180_000
+        or not -10_000.0 <= now_ms - snapshot_ms <= allowed_age_ms
     ):
         return "BLOCKED_ENTRY_SNAPSHOT_STALE"
 
@@ -76,12 +77,17 @@ def _live_frame_problem(
     ):
         return "BLOCKED_ENTRY_CANDLE_SEQUENCE_INVALID"
     current_ms = timestamps[-1]
-    if (
-        current_ms != math.floor(now_ms / timeframe_ms) * timeframe_ms
-        or current_ms > snapshot_ms
-        or current_ms + timeframe_ms <= snapshot_ms
-    ):
-        return "BLOCKED_ENTRY_LIVE_CANDLE_INVALID"
+    if timeframe_ms <= 60_000:
+        if (
+            current_ms != math.floor(now_ms / timeframe_ms) * timeframe_ms
+            or current_ms > snapshot_ms + 10_000
+            or current_ms + timeframe_ms <= snapshot_ms - 180_000
+        ):
+            return "BLOCKED_ENTRY_LIVE_CANDLE_INVALID"
+    else:
+        # 大週期（如 15m）：允許包含最近收線或當前盤中的 K 線，容許大週期合理延遲
+        if current_ms > now_ms + 10_000 or current_ms + allowed_age_ms < now_ms:
+            return "BLOCKED_ENTRY_LIVE_CANDLE_INVALID"
     if "is_closed" not in tail:
         return "BLOCKED_ENTRY_CANDLE_FINALITY_INVALID"
     closed = tail["is_closed"].tolist()

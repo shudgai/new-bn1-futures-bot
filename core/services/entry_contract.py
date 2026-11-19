@@ -400,13 +400,22 @@ def automatic_entry_kc_structure_problem(
     }.get(str(side or "").upper())
     long_slope = slopes.get("long_slope") if slopes else None
     short_slope = slopes.get("short_slope") if slopes else None
+    from core.symbol_aliases import is_meme_breakout_symbol
+    is_meme = symbol is not None and is_meme_breakout_symbol(symbol)
+    # 2026-11-19 寬進嚴出鐵律：妖幣（龙虾/USDT 等）只要短期斜率確認轉向（做多 short_slope > 0，做空 short_slope < 0），即視為轉折確立，避免 15 根長期滯後均線阻擋波段開倉
     if str(side or "").upper() == "LONG":
         slopes_aligned = bool(
-            slopes is not None and long_slope > 0 and short_slope > 0
+            slopes is not None and (
+                (long_slope is not None and long_slope > 0 and short_slope is not None and short_slope > 0)
+                or (is_meme and short_slope is not None and short_slope > 0)
+            )
         )
     elif str(side or "").upper() == "SHORT":
         slopes_aligned = bool(
-            slopes is not None and long_slope < 0 and short_slope < 0
+            slopes is not None and (
+                (long_slope is not None and long_slope < 0 and short_slope is not None and short_slope < 0)
+                or (is_meme and short_slope is not None and short_slope < 0)
+            )
         )
     else:
         slopes_aligned = False
