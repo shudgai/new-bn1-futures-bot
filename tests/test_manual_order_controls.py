@@ -209,3 +209,75 @@ main().catch(error => {console.error(error);process.exitCode=1;});
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_paper_account_manual_order_bypasses_central_strategy_gate(tmp_path, monkeypatch):
+    async def _run():
+        from core.paper_account import PaperAccount
+        account = PaperAccount()
+        account.balance = 1000.0
+        account.available_balance = 1000.0
+
+        # 構造一個會被自動策略拒絕的 K 線（如：中軌向下、價格偏離 MA15 超過 1 ATR、或下軌外防追空）
+        frame = pd.DataFrame([
+            {
+                "timestamp": 60_000 * (i + 1),
+                "open": 0.0140, "high": 0.0141, "low": 0.0139, "close": 0.0140,
+                "ma5": 0.0139, "ma15": 0.0142,
+                "kc_middle": 0.0142 - i * 0.00001,  # 向下斜率
+                "kc_upper": 0.0145, "kc_lower": 0.0138,
+                "atr": 0.0002, "volume": 100.0, "is_closed": True,
+            }
+            for i in range(30)
+        ])
+
+        # 1. 測試自動開多（逆勢開多，在中軌下方且中軌向下）：應被 Central Gate 阻擋
+        auto_context = {
+            "frame": frame,
+            "entry_gate_frame": frame,
+            "manual_entry": False,
+            "source": "STRATEGY",
+            "entry_mode": "CHANNEL_SWING",
+        }
+        auto_res = await account.open_position(
+            symbol="龙虾/USDT",
+            side="LONG",
+            price=0.0140,
+            amount_usdt=20.0,
+            sl=0.0135,
+            tp=0.0150,
+            reason="自動策略開多",
+            atr=0.0002,
+            leverage=5,
+            entry_context=auto_context,
+        )
+        assert auto_res is False
+        assert "龙虾/USDT" not in account.positions
+
+        # 2. 測試手動開多（相同惡劣行情，但標記為手動）：應成功放行
+        manual_context = {
+            "frame": frame,
+            "entry_gate_frame": frame,
+            "manual_entry": True,
+            "source": "MANUAL",
+            "entry_mode": "CHANNEL_SWING",
+            "entry_atr": 0.0002,
+        }
+        manual_res = await account.open_position(
+            symbol="龙虾/USDT",
+            side="LONG",
+            price=0.0140,
+            amount_usdt=20.0,
+            sl=0.0135,
+            tp=0.0150,
+            reason="手動開倉_LONG",
+            atr=0.0002,
+            leverage=5,
+            entry_context=manual_context,
+        )
+        assert manual_res is True
+        assert "龙虾/USDT" in account.positions
+        assert account.positions["龙虾/USDT"]["side"] == "LONG"
+
+    asyncio.run(_run())
+

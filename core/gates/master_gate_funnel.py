@@ -2321,7 +2321,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
         check_short = normalized in ("", "SHORT", "OPEN_SHORT")
 
         if check_long and m.close_price > m.ma5_curr and m.ma5_curr > m.ma5_prev:
-            if not header_exempt and (m.kc_middle <= m.kc_middle_prev or str(m.macro_trend).upper() == "BEARISH"):
+            is_strict_sym = is_lobster_symbol(m.symbol) or is_pepe_symbol(m.symbol)
+            if (not header_exempt or is_strict_sym) and (m.kc_middle <= m.kc_middle_prev or str(m.macro_trend).upper() == "BEARISH"):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_ON_BEARISH_TREND", details)
             if already_holding and pos_side in ("LONG", "OPEN_LONG"):
                 return GateDecision(False, "HOLD", "BLOCKED_DUPLICATE_LONG_POSITION_ALREADY_HELD", details)
@@ -2342,7 +2343,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             )
 
         if check_short and m.close_price < m.ma5_curr and m.ma5_curr < m.ma5_prev:
-            if not header_exempt and (m.kc_middle >= m.kc_middle_prev or str(m.macro_trend).upper() == "BULLISH"):
+            is_strict_sym = is_lobster_symbol(m.symbol) or is_pepe_symbol(m.symbol)
+            if (not header_exempt or is_strict_sym) and (m.kc_middle >= m.kc_middle_prev or str(m.macro_trend).upper() == "BULLISH"):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_ON_BULLISH_TREND", details)
             if already_holding and pos_side in ("SHORT", "OPEN_SHORT"):
                 return GateDecision(False, "HOLD", "BLOCKED_DUPLICATE_SHORT_POSITION_ALREADY_HELD", details)

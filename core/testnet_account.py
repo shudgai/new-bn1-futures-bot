@@ -2654,21 +2654,27 @@ class BinanceTestnetAccount:
             return False
 
         # ──【全鏈路審計階段 2：中央 EntryGate 硬性條件審查】──
-        # Manual callers use the same structural gate; the UI flag cannot bypass it.
-        is_ui_force_manual = False
+        eval_frame = entry_context.get("frame")
+        if eval_frame is None:
+            eval_frame = entry_context.get("entry_gate_frame")
+        if eval_frame is None:
+            eval_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
+        if eval_frame is None and hasattr(self, "entry_frame_provider"):
+            provider = getattr(self, "entry_frame_provider", None)
+            if callable(provider):
+                try:
+                    eval_frame = provider(symbol)
+                except Exception:
+                    eval_frame = None
+
+        is_ui_force_manual = bool(
+            entry_context.get("manual_entry") in (True, "true", "TRUE")
+            or entry_context.get("is_manual") in (True, "true", "TRUE")
+            or str(entry_context.get("source") or "").upper() == "MANUAL"
+            or str(reason or "").upper().startswith("手動開倉")
+            or str(reason or "").upper() == "MANUAL"
+        )
         if not is_ui_force_manual:
-            eval_frame = entry_context.get("frame")
-            if eval_frame is None:
-                eval_frame = entry_context.get("entry_gate_frame")
-            if eval_frame is None:
-                eval_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
-            if eval_frame is None and hasattr(self, "entry_frame_provider"):
-                provider = getattr(self, "entry_frame_provider", None)
-                if callable(provider):
-                    try:
-                        eval_frame = provider(symbol)
-                    except Exception:
-                        eval_frame = None
 
             if eval_frame is not None:
                 import pandas as pd
@@ -2732,6 +2738,12 @@ class BinanceTestnetAccount:
                         raise RuntimeError(f"🛑 [DIRECTION_LOCK_BLOCK] {symbol} {gate_res.reason} 嚴禁逆勢開單！")
                     return False
                 entry_context["_central_gate_passed"] = True
+        else:
+            entry_context["_central_gate_passed"] = True
+            self.log(
+                f"⚡ [MANUAL_ORDER] {symbol} {side} 手動開倉指令，直接放行中央策略門禁審查 | signal_id={signal_id}",
+                "INFO",
+            )
 
         is_manual_request = (
             entry_context.get("is_manual") in [True, "true", "TRUE"]
