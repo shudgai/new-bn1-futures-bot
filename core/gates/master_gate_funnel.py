@@ -562,7 +562,10 @@ class MasterGateFunnel:
                 or m.timeframe_ms != 60_000 or not m.is_closed):
             return True, "VETO_INVALID_MARKET_DATA"
         if m.ma_cross_count_8 >= 3:
-            return True, "VETO_MA5_MA15_CHOP_8"
+            from core.symbol_aliases import is_meme_breakout_symbol
+            ma_aligned = (m.ma5_curr > m.ma15_curr and m.ma5_curr > m.ma5_prev) or (m.ma5_curr < m.ma15_curr and m.ma5_curr < m.ma5_prev)
+            if not (is_meme_breakout_symbol(m.symbol) and ma_aligned):
+                return True, "VETO_MA5_MA15_CHOP_8"
         expansion = (
             cls.is_expansion(m, "LONG") or cls.is_expansion(m, "SHORT")
             or cls.is_early_long(m) or cls.is_top_pivot_short(m)
@@ -604,8 +607,9 @@ class MasterGateFunnel:
 
     @staticmethod
     def is_early_long(m: MarketSnapshot) -> bool:
+        from core.symbol_aliases import is_meme_breakout_symbol
         body = m.close_price - m.open_price
-        threshold = 0.40 * m.atr
+        threshold = (0.18 if is_meme_breakout_symbol(m.symbol) else 0.40) * m.atr
         return (
             m.is_closed
             and body > 0
@@ -618,8 +622,9 @@ class MasterGateFunnel:
 
     @staticmethod
     def is_bottom_v_long(m: MarketSnapshot) -> bool:
+        from core.symbol_aliases import is_meme_breakout_symbol
         body = m.close_price - m.open_price
-        threshold = 0.50 * m.atr
+        threshold = (0.22 if is_meme_breakout_symbol(m.symbol) else 0.50) * m.atr
         return (
             MasterGateFunnel.is_early_long(m)
             and (body >= threshold or math.isclose(body, threshold, rel_tol=1e-12, abs_tol=0))
@@ -865,9 +870,10 @@ class MasterGateFunnel:
         """Continuation entry when price remains on the trend side of KC middle/outer rail with body >= 0.30 ATR."""
         if side not in ("LONG", "SHORT") or not math.isfinite(m.atr) or m.atr <= 0:
             return False
+        from core.symbol_aliases import is_meme_breakout_symbol
         sign = 1 if side == "LONG" else -1
         body = sign * (m.close_price - m.open_price)
-        threshold = 0.30 * m.atr
+        threshold = (0.15 if is_meme_breakout_symbol(m.symbol) else 0.30) * m.atr
         return (
             m.is_closed
             and body > 0
@@ -884,9 +890,10 @@ class MasterGateFunnel:
         MA5 > MA15 (or < for short) diverging in direction, and close beyond KC middle/MA15 or outer rail."""
         if side not in ("LONG", "SHORT") or not math.isfinite(m.atr) or m.atr <= 0:
             return False
+        from core.symbol_aliases import is_meme_breakout_symbol
         sign = 1 if side == "LONG" else -1
         body = sign * (m.close_price - m.open_price)
-        threshold = 0.35 * m.atr
+        threshold = (0.18 if is_meme_breakout_symbol(m.symbol) else 0.35) * m.atr
         band = m.kc_upper if side == "LONG" else m.kc_lower
         beyond_mid_or_rail = (
             (sign * (m.close_price - m.kc_middle) > 0 and sign * (m.close_price - m.ma15_curr) > 0)
@@ -1226,20 +1233,24 @@ class MasterGateFunnel:
             and not allow_kc_location_override
         ):
             kc_pos = (m.close_price - m.kc_lower) / kc_width
+            from core.symbol_aliases import is_meme_breakout_symbol as _is_meme_gate_sym
+            _is_meme = _is_meme_gate_sym(m.symbol)
+            upper_room_limit = 0.92 if _is_meme else 0.80
+            lower_room_limit = 0.08 if _is_meme else 0.20
             if (
                 side == "LONG"
                 and m.close_price <= m.kc_upper
                 and m.open_price > m.kc_middle
-                and kc_pos > 0.80
-                and not math.isclose(kc_pos, 0.80, rel_tol=1e-9, abs_tol=0)
+                and kc_pos > upper_room_limit
+                and not math.isclose(kc_pos, upper_room_limit, rel_tol=1e-9, abs_tol=0)
             ):
                 return block("BLOCKED_LONG_INSUFFICIENT_KC_ROOM_ANTI_CHASE")
             if (
                 side == "SHORT"
                 and m.close_price >= m.kc_lower
                 and m.open_price < m.kc_middle
-                and kc_pos < 0.20
-                and not math.isclose(kc_pos, 0.20, rel_tol=1e-9, abs_tol=0)
+                and kc_pos < lower_room_limit
+                and not math.isclose(kc_pos, lower_room_limit, rel_tol=1e-9, abs_tol=0)
             ):
                 return block("BLOCKED_SHORT_INSUFFICIENT_KC_ROOM_ANTI_CHASE")
 
@@ -1256,19 +1267,21 @@ class MasterGateFunnel:
                 if side == "LONG" and m.close_price - m.kc_upper > 0 and not valid_outer_breakout:
                     return block("VETO_LONG_ABOVE_KC_UPPER_ANTI_CHASE")
             if not confirmed_short_continuation:
+                max_ext_mult = 1.8 if is_meme_breakout_symbol(m.symbol) else 1.0
+                effective_distance_atr = max_ext_mult * distance_atr
                 if slope_aligned_breakout and abs(m.quote - m.close_price) <= 0.25 * distance_atr:
                     if (
-                        abs(m.open_price - m.ma15_curr) > distance_atr
+                        abs(m.open_price - m.ma15_curr) > effective_distance_atr
                         and not math.isclose(
-                            abs(m.open_price - m.ma15_curr), distance_atr,
+                            abs(m.open_price - m.ma15_curr), effective_distance_atr,
                             rel_tol=1e-12, abs_tol=0,
                         )
                     ):
                         return block(f"BLOCKED_{side}_MA15_EXTENSION_1_ATR")
                 elif any(
-                    abs(price - m.ma15_curr) > distance_atr
+                    abs(price - m.ma15_curr) > effective_distance_atr
                     and not math.isclose(
-                        abs(price - m.ma15_curr), distance_atr,
+                        abs(price - m.ma15_curr), effective_distance_atr,
                         rel_tol=1e-12, abs_tol=0,
                     )
                     for price in (m.quote, m.close_price)
@@ -2049,9 +2062,12 @@ class MasterOpenGatekeeper(MasterGateFunnel):
         # 註：當根若為剛金叉/死叉或新鮮大實體破軌 (body >= 0.5 ATR)，不因 MA 剛交叉距離為 0 誤殺，保護波段起點開倉。
         kc_width_curr = m.kc_upper - m.kc_lower
         ma_diff = abs(m.ma5_curr - m.ma15_curr)
+        from core.symbol_aliases import is_meme_breakout_symbol as _is_meme_chop_sym
+        _is_meme = _is_meme_chop_sym(m.symbol)
+        ignite_body_ratio = 0.18 if _is_meme else 0.50
         is_fresh_ignition = (
             cls.is_ma_cross_slope_entry(m, normalized)
-            or (math.isfinite(m.atr) and m.atr > 0 and abs(m.close_price - m.open_price) >= 0.5 * m.atr)
+            or (math.isfinite(m.atr) and m.atr > 0 and abs(m.close_price - m.open_price) >= ignite_body_ratio * m.atr)
         )
         curr_bw = extracted.get("bandwidth")
         if curr_bw is not None and math.isfinite(curr_bw) and curr_bw < 0.015:
@@ -2060,7 +2076,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             return GateDecision(False, "HOLD", "BLOCKED_CONSOLIDATION_ADX_LOW", {**details, "adx": m.adx})
         if w_20 is not None and w_20 > 0 and kc_width_curr < 0.80 * w_20:
             return GateDecision(False, "HOLD", "BLOCKED_CONSOLIDATION_KC_SQUEEZE_BOX", {**details, "kc_width_curr": kc_width_curr, "kc_width_20_mean": w_20})
-        if not is_fresh_ignition and math.isfinite(m.atr) and m.atr > 0 and ma_diff < 0.25 * m.atr:
+        ma_diff_min = (0.08 if _is_meme else 0.25) * m.atr
+        if not is_fresh_ignition and math.isfinite(m.atr) and m.atr > 0 and ma_diff < ma_diff_min:
             return GateDecision(False, "HOLD", "BLOCKED_CONSOLIDATION_MA_CHOP_SPREAD", {**details, "ma_diff": ma_diff, "atr": m.atr})
 
         # =========================================================================
@@ -2074,7 +2091,16 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             # 2. 【100% 必須為實體紅 K (陰線, close_price < open_price 且 quote < open_price)】
             #    🚨【綠 K 陽線一票否決】：若當根 K 棒為陽線 (close_price >= open_price 或 quote >= open_price)，
             #    【100% 傳回 False 一票否決】！絕對封鎖在綠 K 暴衝或 V 轉反彈途中逆勢摸頂開空！
-            if m.close_price >= m.open_price or m.quote >= m.open_price:
+            is_flat_doji_short = (
+                _is_meme
+                and math.isfinite(m.atr) and m.atr > 0
+                and abs(m.close_price - m.open_price) <= 0.08 * m.atr
+                and m.quote <= m.open_price
+                and m.ma5_curr < m.ma15_curr
+            )
+            if (m.close_price > m.open_price or m.quote > m.open_price) and not is_flat_doji_short:
+                return GateDecision(False, "HOLD", "BLOCKED_SHORT_DIRECTIONAL_CANDLE", details)
+            if not _is_meme and (m.close_price >= m.open_price or m.quote >= m.open_price):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_DIRECTIONAL_CANDLE", details)
 
             # 3. 【MA5 必須在 MA15 下方 (ma5_curr < ma15_curr) 且向下發散】
@@ -2236,7 +2262,16 @@ class MasterOpenGatekeeper(MasterGateFunnel):
 
             # 2. 【100% 必須為實體綠 K (陽線, close_price > open_price)】
             #    🚨【紅 K 陰線一票否決】：若當根 K 棒為紅 K (陰線, close_price <= open_price)，【100% 嚴禁發送買多 API】！
-            if m.close_price <= m.open_price or m.quote <= m.open_price:
+            is_flat_doji_long = (
+                _is_meme
+                and math.isfinite(m.atr) and m.atr > 0
+                and abs(m.close_price - m.open_price) <= 0.08 * m.atr
+                and m.quote >= m.open_price
+                and m.ma5_curr > m.ma15_curr
+            )
+            if (m.close_price < m.open_price or m.quote < m.open_price) and not is_flat_doji_long:
+                return GateDecision(False, "HOLD", "BLOCKED_LONG_DIRECTIONAL_CANDLE", details)
+            if not _is_meme and (m.close_price <= m.open_price or m.quote <= m.open_price):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_DIRECTIONAL_CANDLE", details)
 
             # 3. 【MA5 必須在 MA15 上方 (ma5_curr > ma15_curr) 且向上拐頭 (ma5_curr > ma5_prev)】

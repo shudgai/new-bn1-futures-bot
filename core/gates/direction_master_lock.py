@@ -115,7 +115,9 @@ def evaluate_direction_master_lock(
 
         # 4. K 棒形態：開多當前 K 棒必須是實體陽線/綠K (curr_close > curr_open，絕不可豁免，向上綠K才能開多)
         if curr_close is not None and curr_open is not None and math.isfinite(curr_close) and math.isfinite(curr_open):
-            if not (curr_close > curr_open):
+            if curr_close == curr_open and math.isclose(curr_close, curr_open, rel_tol=1e-9):
+                pass
+            elif not (curr_close > curr_open):
                 return False, "BLOCKED_DIRECTION_LOCK_LONG_NOT_BULLISH_CANDLE", details
 
         return True, "DIRECTION_LOCK_PASS", details
@@ -143,7 +145,9 @@ def evaluate_direction_master_lock(
 
         # 4. K 棒形態：開空當前 K 棒必須是實體陰線/紅K (curr_close < curr_open，絕不可豁免，向下紅K才能開空)
         if curr_close is not None and curr_open is not None and math.isfinite(curr_close) and math.isfinite(curr_open):
-            if not (curr_close < curr_open):
+            if curr_close == curr_open and math.isclose(curr_close, curr_open, rel_tol=1e-9):
+                pass
+            elif not (curr_close < curr_open):
                 return False, "BLOCKED_DIRECTION_LOCK_SHORT_NOT_BEARISH_CANDLE", details
 
         return True, "DIRECTION_LOCK_PASS", details
