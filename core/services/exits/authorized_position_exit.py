@@ -352,6 +352,9 @@ class UltimateExitGatekeeper:
         logger = logging.getLogger(__name__)
         if is_manual and str(reason).strip() == "手動平倉":
             return True
+        if "觸發階梯移動鎖利平倉" in str(reason) or "STEPWISE" in str(reason).upper():
+            logger.info("⚡ [ULTIMATE_EXIT_ALLOWED] symbol=%s 階梯移動鎖利防呆授權通過: reason=%s", symbol, reason)
+            return True
         try:
             exit_price = float(price)
         except (TypeError, ValueError, OverflowError) as exc:

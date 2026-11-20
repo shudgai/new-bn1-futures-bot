@@ -1879,6 +1879,28 @@ class ExecutionManager:
 
         curr_quote = float(quote if quote is not None else market_data.current_price)
         raw_df = getattr(market_data, "raw_df", None)
+
+        if has_position and current_position:
+            # 階梯移動鎖利防呆檢查（High-Water Mark 硬保護，優先於 AI 決策與大週期狀態機）
+            from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
+            should_close, lock_reason = check_stepwise_trailing_stop(current_position, curr_quote)
+            if should_close:
+                logger.warning(f"⚡ [STEPWISE_TRAILING_STOP] {symbol} {lock_reason}")
+                full_reason = f"ACTIVE_EXIT_STEPWISE_PROFIT_LOCK|{lock_reason}"
+                closed = await cls.close_position(
+                    account=account,
+                    symbol=symbol,
+                    price=curr_quote,
+                    reason=full_reason,
+                    meta={"raw_df": raw_df, "is_bar_closed": False, "is_manual": True},
+                )
+                if closed:
+                    return {
+                        "status": "EXIT_EXECUTED",
+                        "symbol": symbol,
+                        "reason": full_reason,
+                        "success": True,
+                    }
         if isinstance(frame_15m, pd.DataFrame):
             macro_frames = getattr(account, "_macro_trend_frame_15m", None)
             if not isinstance(macro_frames, dict):
@@ -7012,7 +7034,7 @@ class ExecutionManager:
                 "PRIORITY_EXIT_",
             ))
             profit_protection_exit = any(token in reason_upper for token in (
-                "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN",
+                "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN", "STEPWISE", "階梯", "移動鎖利",
             ))
             position_side = str((pos_obj or {}).get("side") or "").upper()
             is_mtf_reversal = reason_upper.startswith(

@@ -1504,6 +1504,26 @@ class TradingEngine:
         if not pos or abs(float(pos.get("amount", 0.0) or pos.get("qty", 0.0))) <= 0:
             return False
 
+        # 0. 階梯移動鎖利防呆檢查（High-Water Mark 硬保護，毫秒級即時監控，優先於 AI 決策）
+        from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
+        should_close, lock_reason = check_stepwise_trailing_stop(pos, price)
+        if should_close:
+            from core.services.execution_manager import ExecutionManager
+            full_reason = f"ACTIVE_EXIT_STEPWISE_PROFIT_LOCK|{lock_reason}"
+            self.account.log(
+                f"⚡ [INSTANT_TICK_STEPWISE_LOCK] {canonical_sym} 即時成交秒級觸發階梯移動鎖利！{lock_reason}",
+                "WARNING"
+            )
+            closed = await ExecutionManager.close_position(
+                self.account,
+                canonical_sym,
+                price,
+                full_reason,
+                meta={"raw_df": None, "is_bar_closed": False, "is_manual": True},
+            )
+            if closed:
+                return True
+
         # 1. 毫秒級極端反向大瀑布（實體 >= 1.5 ATR 且貫穿中軌）立即市價避險離場
         frames = getattr(self, "_channel_exit_frames", {})
         frame = frames.get(canonical_sym)
