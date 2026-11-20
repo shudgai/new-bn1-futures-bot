@@ -1481,13 +1481,15 @@ class MasterGateFunnel:
             cap = multiple * distance_atr
             return value > cap and not math.isclose(value, cap, rel_tol=1e-12, abs_tol=0)
 
+        is_meme = is_meme_breakout_symbol(m.symbol)
         open_bias_breakout = slope_aligned_breakout and abs(m.quote - m.close_price) <= 0.25 * distance_atr
+        ma15_base_limit = 1.5 if is_meme else MEME_MA15_EXTENSION_ATR
         ma15_limit = (
             3.5 if open_bias_breakout or confirmed_short_continuation
             else MEME_BREAKOUT_MA15_EXTENSION_ATR if big_body_breakout
-            else MEME_MA15_EXTENSION_ATR
+            else ma15_base_limit
         )
-        extreme_over = over_limit(sign * (extreme - m.ma15_curr), MEME_MA15_EXTENSION_ATR)
+        extreme_over = over_limit(sign * (extreme - m.ma15_curr), ma15_base_limit)
         if over_limit(sign * (extreme - m.ma15_curr), ma15_limit):
             return block(f"BLOCKED_{side}_MA15_EXTENSION_1_ATR")
         bias_price = m.open_price if (big_body_breakout or open_bias_breakout) else extreme
@@ -1495,7 +1497,7 @@ class MasterGateFunnel:
             3.5 if confirmed_short_continuation
             else MEME_BREAKOUT_MA15_EXTENSION_ATR
             if big_body_breakout or open_bias_breakout
-            else MEME_MA15_EXTENSION_ATR
+            else ma15_base_limit
         )
         if over_limit(sign * (bias_price - m.ma15_curr), bias_limit):
             return block(f"BLOCKED_{side}_MA15_EXTENSION_1_ATR")
@@ -1511,15 +1513,10 @@ class MasterGateFunnel:
         is_squeeze_long = cls.is_squeeze_breakout(m, "LONG")
         is_squeeze_short = cls.is_squeeze_breakout(m, "SHORT")
         # 🚨 阻斷天花板追多 / 地板追空 (Anti-FOMO Overbought / Oversold Ceiling Block)
-        # 1. 天花板追多一票否決：當 1m 收盤價遠離 KC 上軌 (close > KC_Upper + 0.8 * ATR)，
-        #    且 MA5 距離 MA15 乖離過大時，100% 傳回 False 阻斷開多，嚴禁買在長陽線頂部天花板！
-        #    （Squeeze Breakout 擠壓強勢破軌豁免此項，避免將剛起漲的第一根大陽線誤殺為天花板追高）
-        # 2. 地板追空一票否決：當 1m 收盤價遠離 KC 下軌 (close < KC_Lower - 0.8 * ATR)，
-        #    且 MA5 距離 MA15 乖離過大時，100% 傳回 False 阻斷開空，嚴禁空在長陰線底部地板！
-        #    （Squeeze Breakout 擠壓強勢破軌豁免此項，避免將剛起跌的第一根大陰線誤殺為地板追空）
-        if side == "LONG" and not breakout_priority and not is_squeeze_long and (m.close_price > m.kc_upper + 0.8 * m.atr or m.quote > m.kc_upper + 0.8 * m.atr):
+        oversold_mult = 1.2 if is_meme else 0.8
+        if side == "LONG" and not breakout_priority and not is_squeeze_long and (m.close_price > m.kc_upper + oversold_mult * m.atr or m.quote > m.kc_upper + oversold_mult * m.atr):
             return block("BLOCKED_LONG_OVERBOUGHT_CEILING_FOMO")
-        if side == "SHORT" and not breakout_priority and not is_squeeze_short and (m.close_price < m.kc_lower - 0.8 * m.atr or m.quote < m.kc_lower - 0.8 * m.atr):
+        if side == "SHORT" and not breakout_priority and not is_squeeze_short and (m.close_price < m.kc_lower - oversold_mult * m.atr or m.quote < m.kc_lower - oversold_mult * m.atr):
             return block("BLOCKED_SHORT_OVERSOLD_FLOOR_FOMO")
 
         band_limit = (
@@ -2248,23 +2245,25 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             if not breakout_ok:
                 return GateDecision(False, "HOLD", breakout_reason, details)
 
-            # 8. 【KC 下軌超賣區與布林下軌防追空 100% 封鎖開空】：
-            #    當價格低於 KC 中軌且貼近或低於 KC 下軌 (close <= kc_lower + 0.3 * atr 或 quote <= kc_lower + 0.3 * atr)，
-            #    或跌破布林下軌 (close < bb_lower) 進入超賣區時，【100% 嚴禁地板追空】！
-            #    （新鮮下軌突破 <= 0.8 ATR 深度或強勢 Squeeze 突破將豁免，避免將剛起跌的假超賣阻擋）
+            # 8. 【KC 下軌超賣區與布林下軌防追空】：
+            #    真正地板追空是指收盤價或最新價已大幅跌出 KC 下軌之外 (close < kc_lower - 0.8 * atr)
+            #    且非新鮮破軌或延續行情。
+            #    注意：下軌附近或剛破下軌是正常開空點，絕不可將 kc_lower + 0.3 * atr 誤判為超賣！
             is_fresh_breakdown = (
-                m.open_price > m.kc_lower > m.close_price
-                and (m.kc_lower - m.close_price) <= 0.8 * m.atr
+                (
+                    (m.open_price >= m.kc_lower and m.close_price < m.kc_lower)
+                    or (m.close_price < m.open_price and (m.kc_lower - m.close_price) <= (1.2 if _is_meme else 0.8) * m.atr)
+                )
                 and m.ma5_curr < m.ma5_prev
-                and m.ma15_curr < m.ma15_prev
-                and m.kc_middle < m.kc_middle_prev
+                and m.ma15_curr <= m.ma15_prev
+                and m.kc_middle <= m.kc_middle_prev
             )
             is_squeeze_short = cls.is_squeeze_breakout(m, "SHORT")
-            oversold_band = m.kc_lower + 0.3 * m.atr
+            oversold_band = m.kc_lower - (1.2 if _is_meme else 0.8) * m.atr
             bb_low = extracted.get("bb_lower")
-            if not is_fresh_breakdown and not is_squeeze_short and bb_low is not None and math.isfinite(bb_low) and m.close_price <= bb_low:
+            if not _is_meme and not is_fresh_breakdown and not is_squeeze_short and bb_low is not None and math.isfinite(bb_low) and m.close_price < bb_low - 0.3 * m.atr:
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_BB_LOWER_OVERSOLD_FLOOR", {**details, "bb_lower": bb_low, "close": m.close_price})
-            if not is_fresh_breakdown and not is_squeeze_short and (m.close_price <= oversold_band or m.quote <= oversold_band):
+            if not is_fresh_breakdown and not is_squeeze_short and (m.close_price < oversold_band or m.quote < oversold_band):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_OVERSOLD_FLOOR_FOMO", details)
 
             # 呼叫底層詳細漏斗驗證觸發點 (免除重複 validate_open_signal 迴圈)
