@@ -660,9 +660,7 @@
                             <span class="chart-pos-info-item" v-if="getPos(symbol)">
                                 <span class="chart-pos-info-label">保底鎖利:</span>
                                 <span :class="['locked-profit-badge', lockedProfitBump[symbol] ? 'bump' : '', isLockedProfitArmed(getPos(symbol)) ? '' : 'zero']" :title="getLockedProfitStatusTitle(getPos(symbol))">
-                                    {{ getLockedProfitAmount(getPos(symbol)) > 0 ? '+' : '' }}{{ getLockedProfitAmount(getPos(symbol)).toFixed(4) }} USDT
-                                    <span v-if="isLockedProfitArmed(getPos(symbol))" style="font-size: 11px; opacity: 0.95; margin-left: 3px;">🛡️已保本</span>
-                                    <span v-else style="font-size: 11px; opacity: 0.75; margin-left: 3px;">(待啟動)</span>
+                                    {{ getLockedProfitDisplay(getPos(symbol)) }}
                                 </span>
                             </span>
                         </div>
@@ -1541,6 +1539,15 @@
                         return Number(pos.channel_profit_protection.locked_net);
                     }
                     return 0.0;
+                },
+                getLockedProfitDisplay(pos) {
+                    if (!pos) return '0.0000 USDT (待啟動｜門檻 +4.0%)';
+                    const state = pos.staged_profit_lock_state || {};
+                    if (state.display_label) return state.display_label;
+                    if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
+                    const amt = this.getLockedProfitAmount(pos) || 0;
+                    if (amt > 0) return `+${amt.toFixed(4)} USDT 🛡️已保本`;
+                    return '0.0000 USDT (待啟動｜門檻 +4.0%)';
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';

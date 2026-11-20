@@ -2662,8 +2662,20 @@ class ExecutionManager:
                     or "TRAILING_LOCK" in str(gate_reason).upper()
                 ))
                 or (scheme1_action in ("CLOSE_SHORT", "CLOSE_LONG"))
+                or staged_lock_hit
             )
-            if not is_absolute_safety:
+            is_pivot_exit = bool(
+                gate_should_exit
+                and (
+                    gate_reason in ExitGate.PIVOT_EXIT_REASONS
+                    or any(k in str(gate_reason).upper() for k in (
+                        "EARLY_PIVOT", "TRUE_PEAK", "TRUE_VALLEY",
+                        "CLOSE_LONG_AT_TOP", "CLOSE_SHORT_AT_BOTTOM",
+                        "FRACTAL_PEAK", "FRACTAL_VALLEY",
+                    ))
+                )
+            )
+            if not is_absolute_safety and not is_profit_lock and not is_pivot_exit and not dual_trend_exit_candidate:
                 return {
                     "status": "HOLD",
                     "symbol": symbol,
@@ -7111,14 +7123,20 @@ class ExecutionManager:
                         timestamp=time.time(),
                         reason=reason,
                     )
+                    from core.services.exits.staged_profit_lock import reset_profit_lock
                     if hasattr(account, "position_meta") and isinstance(account.position_meta, dict):
                         pos_meta = account.position_meta.get(symbol, {})
                         if isinstance(pos_meta, dict):
+                            reset_profit_lock(pos_meta)
                             pos_meta.pop("three_tier_net_roe_lock_state", None)
                             pos_meta.pop("highest_net_roe", None)
                             pos_meta.pop("peak_net_roe_pct", None)
                             pos_meta.pop("profit_lock_armed", None)
                             pos_meta.pop("peak_roe", None)
+                            pos_meta.pop("staged_profit_lock_state", None)
+                            pos_meta.pop("breakeven_price", None)
+                            pos_meta.pop("stop_price", None)
+                            pos_meta.pop("locked_profit_usdt", None)
                     # 平倉後釋放該標的之同週期鎖定 (trend_cycle_lock) 與已交易 K 棒記錄，確保若趨勢延續能立即於下一根動能棒延續開倉，絕不卡死！
                     cls._last_trade_bar_time.pop(symbol, None)
                     entry_filter_state = getattr(account, "entry_filter_last", None)
@@ -7719,17 +7737,24 @@ class ExecutionManager:
                 )
                 if opened:
                     cls._hourly_entry_records.setdefault(symbol, []).append(time.time())
+                    from core.services.exits.staged_profit_lock import reset_profit_lock
                     if hasattr(account, "position_meta") and isinstance(account.position_meta, dict):
                         pos_meta = account.position_meta.get(symbol, {})
                         if isinstance(pos_meta, dict):
+                            reset_profit_lock(pos_meta)
                             pos_meta.pop("three_tier_net_roe_lock_state", None)
                             pos_meta.pop("highest_net_roe", None)
                             pos_meta.pop("peak_net_roe_pct", None)
                             pos_meta.pop("profit_lock_armed", None)
                             pos_meta.pop("peak_roe", None)
+                            pos_meta.pop("staged_profit_lock_state", None)
+                            pos_meta.pop("breakeven_price", None)
+                            pos_meta.pop("stop_price", None)
+                            pos_meta.pop("locked_profit_usdt", None)
                     if hasattr(account, "positions") and isinstance(account.positions, dict) and symbol in account.positions:
                         pos = account.positions[symbol]
                         if isinstance(pos, dict):
+                            reset_profit_lock(pos)
                             pos.pop("three_tier_net_roe_lock_state", None)
                             pos.pop("highest_net_roe", None)
                             pos.pop("peak_net_roe_pct", None)

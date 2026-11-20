@@ -245,7 +245,16 @@ class ExitGate:
         )
         if (
             priority_result[0]
-            and priority_result[1] in ExitGate.ABSOLUTE_SAFETY_REASONS
+            and (
+                priority_result[1] in ExitGate.ABSOLUTE_SAFETY_REASONS
+                or priority_result[1] in ExitGate.PROFIT_LOCK_EXIT_REASONS
+                or priority_result[1] in ExitGate.PIVOT_EXIT_REASONS
+                or "PROFIT_LOCK" in str(priority_result[1]).upper()
+                or "RATCHET" in str(priority_result[1]).upper()
+                or "TRAILING_LOCK" in str(priority_result[1]).upper()
+                or "STAGE" in str(priority_result[1]).upper()
+                or "PIVOT" in str(priority_result[1]).upper()
+            )
             and not meme_strategy_disaster_disabled(symbol, priority_result[1])
         ):
             return priority_result
@@ -793,6 +802,20 @@ class ExitGate:
             entry_p - quote if side == "LONG" else quote - entry_p
         )
         adverse_pct = adverse_distance / entry_p
+        valid_atr = math.isfinite(atr_val) and atr_val > 0
+        hard_stop_by_atr = valid_atr and adverse_distance >= 3.0 * atr_val
+        hard_stop_by_pct = adverse_pct >= 0.02
+
+        if (side in ("LONG", "SHORT")
+                and adverse_distance > 0 and (hard_stop_by_atr or hard_stop_by_pct)):
+            return True, "CIRCUIT_BREAKER_HARD_SL", {
+                **meta,
+                "adverse_distance": adverse_distance,
+                "adverse_loss_pct": adverse_pct,
+                "hard_stop_atr_triggered": hard_stop_by_atr,
+                "hard_stop_pct_triggered": hard_stop_by_pct,
+                "hard_stop_policy": "3_ATR_OR_2_PERCENT",
+            }
 
         # 極端反向瀑布依 1.5 ATR 且貫穿 KC 中軌判定，優先於一般持倉防洗條件。
         from core.gates.holding_protection_gate import is_same_bar_as_entry
