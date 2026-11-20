@@ -21,6 +21,7 @@
 """
 from dataclasses import dataclass, asdict
 import math
+import os
 from typing import Optional, Tuple, Dict, Any
 
 from core.config import TAKER_FEE_RATE, SLIPPAGE_PCT
@@ -194,6 +195,24 @@ def calculate_staged_net_pnl_and_roe(
     return net_pnl, net_roe_pct, gross_pnl, total_costs
 
 
+def calculate_stage2_revised_floor_roe(peak_roe: float) -> Tuple[int, Optional[float]]:
+    """依據最新修訂版規格計算階梯鎖利階段與保底 ROE：
+    * Stage 0（待啟動）：peak_roi < +4.0% -> (0, None)
+    * Stage 1（保本鎖利啟動）：+4.0% <= peak_roi < +7.0% -> (1, 2.0%)
+    * Stage 2（階梯動態推進）：peak_roi >= +7.0%
+      - 階梯保底基準：從 +7.0% 起算（對應保底 +4.5%），每增 3.0% 上調 3.0%。
+      - 最終保底線：locked_roi = max(階梯保底線, peak_roi - 2.5%) (只升不降)
+    """
+    if peak_roe < 4.0:
+        return 0, None
+    if peak_roe < 7.0:
+        return 1, 2.0
+    step = math.floor((peak_roe - 7.0) / 3.0)
+    ladder_floor = 4.5 + step * 3.0
+    dynamic_floor = peak_roe - 2.5
+    return 2, max(ladder_floor, dynamic_floor)
+
+
 def reset_profit_lock(position: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """無條件清除歷史峰值與鎖利記錄，強制重置為 Stage 0。"""
     state = {
@@ -272,32 +291,59 @@ def update_staged_profit_lock_state(
     # 階段單調遞增（不可降級）
     current_stage = int(state.get("stage", 0))
 
-    # 檢查是否達到階段 2 門檻 (+20%)
-    if (new_highest_roe >= TIER2_START_ROE_PCT) or math.isclose(new_highest_roe, TIER2_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9):
-        current_stage = 2
-    # 檢查是否達到階段 1 門檻 (+10%)
-    elif (new_highest_roe >= TIER1_START_ROE_PCT) or math.isclose(new_highest_roe, TIER1_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9):
-        if current_stage < 1:
-            current_stage = 1
+    # 檢查是否啟用最新修訂版階梯鎖利（+4.0% 啟動、+7.0% 升級）
+    use_revised = bool(
+        position.get("use_revised_tiers")
+        or os.getenv("USE_REVISED_STAGED_LOCK", "false").lower() in ("true", "1")
+    )
+    if use_revised and not position.get("use_legacy_tiers"):
+        rev_stage, rev_floor_roe = calculate_stage2_revised_floor_roe(new_highest_roe)
+        if rev_stage > current_stage:
+            current_stage = rev_stage
+        state["stage"] = current_stage
+        state["armed"] = (current_stage >= 1)
+        position["profit_lock_armed"] = (current_stage >= 1)
 
-    state["stage"] = current_stage
-    state["armed"] = (current_stage >= 1)
-    position["profit_lock_armed"] = (current_stage >= 1)
-
-    # 計算鎖利底線
-    if current_stage == 2:
-        floor_pnl = new_highest_pnl * TIER2_RETAIN_RATIO
-        floor_roe = new_highest_roe * TIER2_RETAIN_RATIO
-        state["lock_floor_net_pnl"] = round(floor_pnl, 6)
-        state["lock_floor_roe_pct"] = round(floor_roe, 6)
-    elif current_stage == 1:
-        floor_pnl = new_highest_pnl * TIER1_RETAIN_RATIO
-        floor_roe = new_highest_roe * TIER1_RETAIN_RATIO
-        state["lock_floor_net_pnl"] = round(floor_pnl, 6)
-        state["lock_floor_roe_pct"] = round(floor_roe, 6)
+        if rev_floor_roe is not None:
+            init_margin = float(state.get("initial_margin") or position.get("margin") or 0.0)
+            if init_margin <= 0:
+                entry_p = float(position.get("entry_price") or 0.0)
+                qty_v = float(position.get("qty") or position.get("quantity") or 0.0)
+                lev_v = float(position.get("leverage") or 5.0)
+                init_margin = (entry_p * qty_v) / max(lev_v, 1.0) if entry_p > 0 and qty_v > 0 else 100.0
+            floor_pnl = init_margin * (rev_floor_roe / 100.0)
+            prev_floor_roe = float(state.get("lock_floor_roe_pct") or 0.0)
+            prev_floor_pnl = float(state.get("lock_floor_net_pnl") or 0.0)
+            state["lock_floor_roe_pct"] = round(max(prev_floor_roe, rev_floor_roe), 6)
+            state["lock_floor_net_pnl"] = round(max(prev_floor_pnl, floor_pnl), 6)
+        else:
+            state["lock_floor_net_pnl"] = None
+            state["lock_floor_roe_pct"] = None
     else:
-        state["lock_floor_net_pnl"] = None
-        state["lock_floor_roe_pct"] = None
+        # 舊版 10% / 20% 階梯
+        if (new_highest_roe >= TIER2_START_ROE_PCT) or math.isclose(new_highest_roe, TIER2_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9):
+            current_stage = 2
+        elif (new_highest_roe >= TIER1_START_ROE_PCT) or math.isclose(new_highest_roe, TIER1_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9):
+            if current_stage < 1:
+                current_stage = 1
+
+        state["stage"] = current_stage
+        state["armed"] = (current_stage >= 1)
+        position["profit_lock_armed"] = (current_stage >= 1)
+
+        if current_stage == 2:
+            floor_pnl = new_highest_pnl * TIER2_RETAIN_RATIO
+            floor_roe = new_highest_roe * TIER2_RETAIN_RATIO
+            state["lock_floor_net_pnl"] = round(floor_pnl, 6)
+            state["lock_floor_roe_pct"] = round(floor_roe, 6)
+        elif current_stage == 1:
+            floor_pnl = new_highest_pnl * TIER1_RETAIN_RATIO
+            floor_roe = new_highest_roe * TIER1_RETAIN_RATIO
+            state["lock_floor_net_pnl"] = round(floor_pnl, 6)
+            state["lock_floor_roe_pct"] = round(floor_roe, 6)
+        else:
+            state["lock_floor_net_pnl"] = None
+            state["lock_floor_roe_pct"] = None
 
     # 產生即時顯示標籤 (相容於前端 profit_lock_status.display_label)
     if current_stage == 2:
