@@ -35,8 +35,22 @@ def _is_mtf_cycle_exit(reason: Any) -> bool:
     return str(reason or "").upper() in MTF_CYCLE_EXIT_REASONS
 
 
+def _is_mtf_structure_or_profit_exit(reason: Any) -> bool:
+    normalized = str(reason or "").upper()
+    return any(token in normalized for token in (
+        "KC_STRUCTURE_EXIT", "KC_MIDDLE", "MIDLINE", "REVERSAL",
+        "PIVOT", "TRUE_PIVOT", "PROFIT_LOCK", "RATCHET", "STAGED",
+        "BOTTOM_GREEN", "TOP_RED", "MA5", "SWING_EXIT",
+        "PRIORITY_EXIT", "PULLBACK", "EXIT_SHORT", "EXIT_LONG",
+    ))
+
+
 def mtf_exit_reason_allowed(reason: Any) -> bool:
-    return _is_mtf_cycle_exit(reason) or _is_mtf_emergency_exit(reason)
+    return (
+        _is_mtf_cycle_exit(reason)
+        or _is_mtf_emergency_exit(reason)
+        or _is_mtf_structure_or_profit_exit(reason)
+    )
 
 
 def _number(row: Mapping[str, Any], key: str) -> Optional[float]:

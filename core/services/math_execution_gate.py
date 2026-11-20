@@ -1512,7 +1512,7 @@ def validate_exit_at_execution(
         evidence = _valid_authorization(position, metadata, close_reason, price)
         if evidence is not None:
             return True, "PRIORITY_EXIT_APPROVED", evidence
-        if mtf_managed:
+        if mtf_managed and not mtf_exit_reason_allowed(close_reason):
             return False, "BLOCKED_MTF_MIDCYCLE_EXIT", {"exit_type": "BLOCKED"}
 
     if normalized_reason.startswith(MTF_KC_EXIT_REASON_PREFIX):

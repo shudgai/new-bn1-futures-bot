@@ -212,7 +212,20 @@ def positions_with_triggers():
         if "channel_profit_protection" in meta:
             merged["channel_profit_protection"] = meta["channel_profit_protection"]
         
-        staged_state = merged.get("staged_profit_lock_state") or meta.get("staged_profit_lock_state") or {}
+        entry = float(merged.get("entry_price") or 0.0)
+        qty = float(merged.get("qty") or 0.0)
+        current_price = _position_current_price(symbol, merged, tickers)
+        gross_pnl, net_pnl = _position_pnl(merged, current_price)
+        merged["pnl_price"] = current_price
+        merged["unrealized_pnl"] = gross_pnl
+        merged["estimated_net_unrealized_pnl"] = net_pnl
+
+        # ★ 即時計算並更新階梯鎖利狀態 (Staged Profit Lock)
+        from core.services.exits.staged_profit_lock import update_staged_profit_lock_state
+        staged_state = update_staged_profit_lock_state(pos, current_price)
+        pos["staged_profit_lock_state"] = staged_state
+        meta["staged_profit_lock_state"] = staged_state
+        merged["staged_profit_lock_state"] = staged_state
         staged_armed = bool(staged_state.get("armed"))
         staged_lock_net = float(staged_state.get("lock_floor_net_pnl") or 0.0)
 
@@ -221,14 +234,6 @@ def positions_with_triggers():
             or merged.get("profit_floor_armed") is True
             or meta.get("profit_floor_armed") is True
         )
-            
-        entry = float(merged.get("entry_price") or 0.0)
-        qty = float(merged.get("qty") or 0.0)
-        current_price = _position_current_price(symbol, merged, tickers)
-        gross_pnl, net_pnl = _position_pnl(merged, current_price)
-        merged["pnl_price"] = current_price
-        merged["unrealized_pnl"] = gross_pnl
-        merged["estimated_net_unrealized_pnl"] = net_pnl
 
         # --- 開倉原因 ---
         meta = getattr(engine.account, "position_meta", {}).get(symbol, {})
@@ -348,6 +353,42 @@ def positions_with_triggers():
                     "phase": stage_num,
                     "lock_floor_roe_pct": staged_state.get("lock_floor_roe_pct"),
                 }
+                pos["breakeven_price"] = staged_floor_price
+                pos["stop_price"] = staged_floor_price
+                pos["locked_profit_usdt"] = round(staged_lock_net, 4)
+                pos["channel_profit_protection"] = merged["channel_profit_protection"]
+                meta["channel_profit_protection"] = merged["channel_profit_protection"]
+                meta["breakeven_price"] = staged_floor_price
+            elif (float(merged.get("peak_roe") or merged.get("highest_net_roe") or 0.0) >= 0.05 or max_profit_atr >= 0.5) and entry > 0 and qty > 0:
+                side = merged.get("side", "")
+                fee_rate = TAKER_FEE_RATE
+                slippage = SLIPPAGE_PCT
+                if side == "LONG":
+                    denom = qty * (1.0 - fee_rate - slippage)
+                    be_floor = (entry * qty * (1.0 + fee_rate)) / denom if denom > 0 else entry
+                else:
+                    denom = qty * (1.0 + fee_rate + slippage)
+                    be_floor = (entry * qty * (1.0 - fee_rate)) / denom if denom > 0 else entry
+                be_floor = round(max(0.0, be_floor), 8)
+                merged["ratchet_floor"] = be_floor
+                merged["phase_info"] = "保本"
+                merged["locked_profit_usdt"] = 0.0
+                merged["locked_phase"] = 0
+                merged["stop_price"] = be_floor
+                merged["breakeven_price"] = be_floor
+                merged["channel_profit_protection"] = {
+                    "locked_net": 0.0,
+                    "breakeven_price": be_floor,
+                    "armed": True,
+                    "status": "ARMED",
+                    "phase": 0,
+                    "peak_profit_atr": round(max_profit_atr, 2),
+                }
+                pos["breakeven_price"] = be_floor
+                pos["stop_price"] = be_floor
+                pos["channel_profit_protection"] = merged["channel_profit_protection"]
+                meta["channel_profit_protection"] = merged["channel_profit_protection"]
+                meta["breakeven_price"] = be_floor
             else:
                 merged["ratchet_floor"]      = None
                 merged["phase_info"]         = None

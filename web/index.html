@@ -1161,8 +1161,9 @@
                         const tp = parseFloat(pos.tp || 0);
                         const sl = parseFloat(pos.sl || 0);
                         const stopPrice = tp > 0 ? tp : (sl > 0 ? sl : (parseFloat(pos.stop_price) || null));
-                        
-                        if (stopPrice) {
+                        const bePrice = parseFloat(pos.breakeven_price || (pos.channel_profit_protection && pos.channel_profit_protection.breakeven_price) || 0);
+
+                        if (stopPrice && (!bePrice || Math.abs(stopPrice - bePrice) > 1e-7)) {
                             if (!ctx.stopPriceLine) {
                                 ctx.stopPriceLine = ctx.candlestickSeries.createPriceLine({
                                     price: stopPrice,
@@ -1181,8 +1182,9 @@
                         }
 
                         // ★ 鎖利保本線 (綠色虛線，顯示確切保本價位)
-                        const bePrice = parseFloat(pos.breakeven_price || (pos.channel_profit_protection && pos.channel_profit_protection.breakeven_price) || 0);
                         if (bePrice > 0) {
+                            const lockedAmt = parseFloat(pos.locked_profit_usdt || (pos.channel_profit_protection && pos.channel_profit_protection.locked_net) || 0);
+                            const titleStr = lockedAmt > 0 ? `🔒 鎖利防線 (+${lockedAmt.toFixed(2)}U)` : '🔒 成本保本線';
                             if (!ctx.lockedProfitLine) {
                                 ctx.lockedProfitLine = ctx.candlestickSeries.createPriceLine({
                                     price: bePrice,
@@ -1190,10 +1192,10 @@
                                     lineWidth: 2,
                                     lineStyle: LightweightCharts.LineStyle.Dashed,
                                     axisLabelVisible: true,
-                                    title: '🔒 鎖利保本線',
+                                    title: titleStr,
                                 });
                             } else {
-                                ctx.lockedProfitLine.applyOptions({ price: bePrice, title: '🔒 鎖利保本線' });
+                                ctx.lockedProfitLine.applyOptions({ price: bePrice, title: titleStr });
                             }
                         } else if (ctx.lockedProfitLine) {
                             ctx.candlestickSeries.removePriceLine(ctx.lockedProfitLine);
