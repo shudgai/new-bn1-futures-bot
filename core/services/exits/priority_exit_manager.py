@@ -567,37 +567,49 @@ def evaluate_priority_exit(
     )
     state_changed = state_changed or ma5_state_changed
 
-    # 🚨 2026-11-20 最高優先級持倉防洗鐵律（MA5 / MA15 均線排列防洗）：
-    # 空單持倉 (HOLDING_SHORT)：
-    #   只要 紅線 (MA5) 仍壓在棕線 (MA15) 下方 (ma5 <= ma15)，且價格未能站穩 KC 中軌上方 (price <= c_kc_mid)，
-    #   無論底部出現多少根綠 K 橫盤喘息、無論 MA5 盤中如何微幅抖動，一律輸出 HOLD 死抱空單！
-    #   平空必須同時滿足：實體綠 K 強勢向上突破並收在 MA15 上方 (close > ma15 且 close > open) 且 MA5 向上金叉穿越 MA15 (ma5 > ma15)！
-    # 多單持倉 (HOLDING_LONG)：
-    #   只要 紅線 (MA5) 仍維持在棕線 (MA15) 上方 (ma5 >= ma15)，無論中途出現多少根紅 K 回踩，一律輸出 HOLD 死抱多單！
-    #   平多必須同時滿足：實體紅 K 強勢向下跌破並收在 MA15 下方 (close < ma15 且 close < open) 且 MA5 向下死叉穿越 MA15 (ma5 < ma15)！
+    # 🚨 2026-11-20 最高優先級妖幣持倉平倉鐵律（MA5 反向 + 連續 2 根實體反向共振）：
+    # 空單持倉中 (HOLDING_SHORT)：
+    #   立即平空條件：紅線 (MA5) 已經勾頭向上 (ma5 > prev_ma5)，且當前與前一根（連續 2 根）皆為綠色實體陽線 (GREEN)！
+    #   未出現共振前，一律 HOLD (VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED) 死抱空單！
+    # 多單持倉中 (HOLDING_LONG)：
+    #   立即平多條件：紅線 (MA5) 已經彎頭向下 (ma5 < prev_ma5)，且當前與前一根（連續 2 根）皆為紅色實體陰線 (RED)！
+    #   未出現共振前，一律 HOLD (VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED) 死抱多單！
+    symbol = position.get("symbol")
+    from core.symbol_aliases import is_meme_breakout_symbol
+    _is_meme = is_meme_breakout_symbol(symbol) if symbol else False
+
     ma_alignment_hold = False
+    two_bar_reversal_exit = False
     from core.services.candle_data import closed_entry_candles
     closed_1m = closed_entry_candles(frame_1m)
-    if closed_1m is not None and len(closed_1m) >= 2:
+    if _is_meme and closed_1m is not None and len(closed_1m) >= 2:
         last_closed = closed_1m.iloc[-1]
+        prev_closed = closed_1m.iloc[-2]
         c_open = float(last_closed.get("open") or 0.0)
         c_close = float(last_closed.get("close") or 0.0)
+        p_open = float(prev_closed.get("open") or 0.0)
+        p_close = float(prev_closed.get("close") or 0.0)
         c_ma5 = float(last_closed.get("ma5") or 0.0)
-        c_ma15 = float(last_closed.get("ma15") or 0.0)
-        c_kc_mid = float(last_closed.get("kc_middle") or 0.0)
-        if c_ma5 > 0 and c_ma15 > 0:
-            if side == "SHORT":
-                exit_short_confirmed = (c_close > c_open) and (c_close > c_ma15) and (c_ma5 > c_ma15)
-                if not exit_short_confirmed and (c_ma5 <= c_ma15 and (c_kc_mid <= 0 or price <= c_kc_mid)):
-                    ma_alignment_hold = True
-            elif side == "LONG":
-                exit_long_confirmed = (c_close < c_open) and (c_close < c_ma15) and (c_ma5 < c_ma15)
-                if not exit_long_confirmed and (c_ma5 >= c_ma15):
-                    ma_alignment_hold = True
+        p_ma5 = float(prev_closed.get("ma5") or 0.0)
+
+        if side == "SHORT":
+            is_two_green = (c_close > c_open) and (p_close > p_open)
+            ma5_slope_up = c_ma5 > p_ma5
+            if is_two_green and ma5_slope_up:
+                two_bar_reversal_exit = True
+            else:
+                ma_alignment_hold = True
+        elif side == "LONG":
+            is_two_red = (c_close < c_open) and (p_close < p_open)
+            ma5_slope_down = c_ma5 < p_ma5
+            if is_two_red and ma5_slope_down:
+                two_bar_reversal_exit = True
+            else:
+                ma_alignment_hold = True
 
     if ma5_turn_evidence is not None:
-        if ma_alignment_hold:
-            trend_hold_reason = "VETO_HOLD_MA5_MA15_ALIGNMENT"
+        if _is_meme and not two_bar_reversal_exit and ma_alignment_hold:
+            trend_hold_reason = "VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED"
         else:
             kc_held = False
             if closed_1m is not None and len(closed_1m) >= 2:
@@ -628,8 +640,8 @@ def evaluate_priority_exit(
                 }
 
     if pivot_confirmed:
-        if ma_alignment_hold:
-            trend_hold_reason = "VETO_HOLD_MA5_MA15_ALIGNMENT"
+        if _is_meme and not two_bar_reversal_exit and ma_alignment_hold:
+            trend_hold_reason = "VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED"
         else:
             kc_mid_protective_hold = False
             if closed_1m is not None and len(closed_1m) >= 2:

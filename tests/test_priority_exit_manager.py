@@ -723,6 +723,7 @@ def test_ma5_turn_exit_vetoed_when_ma5_below_ma15_and_under_kc_mid(monkeypatch):
     )
     now = time.time()
     position = _position("SHORT")
+    position["symbol"] = "龙虾/USDT"
     metadata = {}
     quotes = (99.9, 99.8, 100.0, 100.1)
     results = []
@@ -740,7 +741,7 @@ def test_ma5_turn_exit_vetoed_when_ma5_below_ma15_and_under_kc_mid(monkeypatch):
         results.append(evaluate_priority_exit(position, live_frame, None, quote, metadata, now=now))
 
     assert results[-1]["priority"] is None
-    assert results[-1]["hold_reason"] == "VETO_HOLD_MA5_MA15_ALIGNMENT"
+    assert results[-1]["hold_reason"] == "VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED"
 
 
 
