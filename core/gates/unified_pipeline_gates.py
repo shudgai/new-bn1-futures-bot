@@ -221,6 +221,8 @@ class ExitGate:
         account: Optional[Any] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """Hold through pullbacks until a profitable confirmed pivot or emergency."""
+        if not pos or not market_data:
+            return False, "VETO_HOLD: 無有效持倉或市場數據", {}
         from core.services.exits.authorized_position_exit import strategy_exit_bar_block_reason
         symbol = pos.get("symbol") or (
             market_data.symbol if isinstance(market_data, MarketDataSnapshot)
@@ -932,18 +934,40 @@ class ExitGate:
                 break_ma15_l = float(c_curr["close"]) < ma_slow_t
                 trend_broken_l = break_ma15_l and (m3_slope_val < 0 or macro_trend != "BULLISH")
                 if trend_broken_l:
+                    # 🔴 核心防洗盤鐵律：若 KC 中軌未明確向下轉空 (slope >= -0.000005) 或價格仍在 KC 中軌支撐區之上，
+                    # 判定為上升/走平途中的良性回踩測試，100% 一票否決平多，堅決死抱主升浪，防止砍在回踩中軌支撐地板！
+                    if slope >= -0.000005 or float(c_curr["close"]) >= (kc_mid - 0.1 * atr_val):
+                        return False, "VETO_HOLD", {
+                            **meta,
+                            "kc_middle_slope_shield": True,
+                            "cause": (
+                                f"守穩中軌大趨勢保護傘 (防回踩中軌地板洗盤): 雖然收盤跌破MA15 (close={float(c_curr['close']):.6f} < ma15={ma_slow_t:.6f})，"
+                                f"但KC中軌未明確向下拐頭轉空 (slope={slope:.6f} >= 0) 且守在中軌附近，判定為良性回踩測試，100% 一票否決平多，死抱主升浪到底！"
+                            ),
+                        }
                     return True, "EXIT_BY_TREND_BROKEN", {
                         **meta,
-                        "cause": f"多頭線型破位: 收盤跌破棕色MA15防線 (close={float(c_curr['close']):.6f} < ma15={ma_slow_t:.6f}) 且動能轉弱 (macro={macro_trend})，波段結束平多！",
+                        "cause": f"多頭線型破位: 收盤跌破棕色MA15防線 (close={float(c_curr['close']):.6f} < ma15={ma_slow_t:.6f}) 且中軌轉空 (slope={slope:.6f})，波段結束平多！",
                     }
             elif side == "SHORT":
                 # 空單線型破位：實體收盤價站上 MA15 且 (MA3 斜率轉正 或 大週期非 BEARISH)
                 break_ma15_s = float(c_curr["close"]) > ma_slow_t
                 trend_broken_s = break_ma15_s and (m3_slope_val > 0 or macro_trend != "BEARISH")
                 if trend_broken_s:
+                    # 🔴 核心防洗盤鐵律：若 KC 中軌未明確向上轉多 (slope <= 0.000005) 或價格仍在 KC 中軌壓制區之下，
+                    # 判定為下降/走平途中的良性反抽測試，100% 一票否決平空，堅決死抱主跌浪，防止砍在反抽中軌壓力天花板！
+                    if slope <= 0.000005 or float(c_curr["close"]) <= (kc_mid + 0.1 * atr_val):
+                        return False, "VETO_HOLD", {
+                            **meta,
+                            "kc_middle_slope_shield": True,
+                            "cause": (
+                                f"守穩中軌大趨勢保護傘 (防反彈中軌天花板洗盤): 雖然收盤站上MA15 (close={float(c_curr['close']):.6f} > ma15={ma_slow_t:.6f})，"
+                                f"但KC中軌未明確向上拐頭轉多 (slope={slope:.6f} <= 0) 且壓制在中軌附近，判定為良性反抽測試，100% 一票否決平空，死抱主跌浪到底！"
+                            ),
+                        }
                     return True, "EXIT_BY_TREND_BROKEN", {
                         **meta,
-                        "cause": f"空頭線型破位: 收盤站上棕色MA15防線 (close={float(c_curr['close']):.6f} > ma15={ma_slow_t:.6f}) 且動能轉強 (macro={macro_trend})，波段結束平空！",
+                        "cause": f"空頭線型破位: 收盤站上棕色MA15防線 (close={float(c_curr['close']):.6f} > ma15={ma_slow_t:.6f}) 且中軌轉多 (slope={slope:.6f})，波段結束平空！",
                     }
 
         if has_candle_history and c_curr is not None:
@@ -952,6 +976,12 @@ class ExitGate:
                 deep_mid_break_l = c_close_val < (kc_mid - 0.2 * atr_val)
                 # 實體跌破中軌且大週期非 BULLISH，或跌破進場成本，及時落袋或止損，絕不受盲目續抱拖累
                 if deep_mid_break_l and (macro_trend != "BULLISH" or c_close_val < entry_p):
+                    if slope > 0.00001:
+                        return False, "VETO_HOLD", {
+                            **meta,
+                            "kc_middle_slope_shield": True,
+                            "cause": f"守穩中軌大趨勢保護傘 (防插針中軌洗盤): KC中軌仍明確向上 (slope={slope:.6f} > 0)，價格短暫刺破中軌，一票否決平多！",
+                        }
                     return True, "EXIT_BY_KC_MID_STRUCTURE_BROKEN", {
                         **meta,
                         "cause": f"多頭中軌結構破位: 收盤實質跌破KC中軌 (close={c_close_val:.6f} < mid={kc_mid:.6f}-0.2*ATR)，大週期衰竭 (macro={macro_trend})，波段結構破壞及時退出落袋！",
@@ -959,6 +989,12 @@ class ExitGate:
             elif side == "SHORT":
                 deep_mid_break_s = c_close_val > (kc_mid + 0.2 * atr_val)
                 if deep_mid_break_s and (macro_trend != "BEARISH" or c_close_val > entry_p):
+                    if slope < -0.00001:
+                        return False, "VETO_HOLD", {
+                            **meta,
+                            "kc_middle_slope_shield": True,
+                            "cause": f"守穩中軌大趨勢保護傘 (防插針中軌洗盤): KC中軌仍明確向下 (slope={slope:.6f} < 0)，價格短暫刺破中軌，一票否決平空！",
+                        }
                     return True, "EXIT_BY_KC_MID_STRUCTURE_BROKEN", {
                         **meta,
                         "cause": f"空頭中軌結構破位: 收盤實質突破KC中軌 (close={c_close_val:.6f} > mid={kc_mid:.6f}+0.2*ATR)，大週期衰竭 (macro={macro_trend})，波段結構破壞及時退出落袋！",
@@ -1032,6 +1068,7 @@ class ExitGate:
                 # ── 觸發器 0-A：標準已收線「三點峰頂樞紐 (Three-Point Peak Pivot)」──
                 pivot_peak_found = False
                 pivot_peak_meta = {}
+                peak_move = max(0.0, peak_price_move * entry_p)
 
                 # 1. 最新 3 根樞紐判定：中間棒衝頂累積利潤，第三棒收黑跌破中點，且具備動能
                 is_3bar_pivot = (c_prev["high"] > c_prev2["high"]) and (c_prev["high"] >= c_curr["high"]) and ((c_prev["close"] > c_prev["open"]) or (c_prev["high"] >= kc_up))
