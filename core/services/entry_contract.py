@@ -427,7 +427,7 @@ def automatic_entry_kc_structure_problem(
         long_slope,
         short_slope,
     )
-    if structure == expected and slopes_aligned:
+    if (structure == expected and slopes_aligned) or (is_meme and slopes_aligned):
         dual_timeframe_problem = dual_timeframe_entry_problem(
             side, account, symbol, context, fallback_frame=frame,
             reason=reason,

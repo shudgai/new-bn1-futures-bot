@@ -182,3 +182,74 @@ def test_execution_manager_rejects_box_before_submitting_order():
     assert ExecutionManager._last_open_error["LOBSTER/USDT"] == (
         "BLOCKED_KC_OVERALL_STRUCTURE:CHOP_BOX"
     )
+
+
+def test_evaluate_entry_signal_allows_short_when_kc_upper_expands():
+    from core.gates.kc_overall_structure_gate import evaluate_entry_signal
+    import time
+    now_ms = 1_732_000_500_000.0
+    now_s = now_ms / 1000.0
+    rows = []
+    # 20 bars of downward trend
+    for idx in range(20):
+        t = now_ms - (19 - idx) * 60_000
+        # middle is falling
+        mid = 0.01450 - idx * 0.00001
+        atr = 0.00002 + idx * 0.000001  # ATR is expanding!
+        # upper = mid + 2*atr. With expanding ATR, upper is expanding upwards!
+        upper = mid + 2.0 * atr
+        lower = mid - 2.0 * atr
+        close = mid - 0.000005
+        open_ = close + 0.000003
+        rows.append({
+            "timestamp": t,
+            "open": open_,
+            "high": open_ + 0.000002,
+            "low": close - 0.000002,
+            "close": close,
+            "kc_middle": mid,
+            "kc_upper": upper,
+            "kc_lower": lower,
+            "atr": atr,
+            "ma5": mid - 0.000004,
+            "ma15": mid + 0.000002,
+            "is_closed": True if idx < 19 else False,
+        })
+    df_1m = pd.DataFrame(rows)
+    df_1m.attrs["timeframe_ms"] = 60_000
+    df_1m.attrs["snapshot_ms"] = now_ms
+
+    # HTF 15m frame
+    htf_rows = []
+    for hidx in range(10):
+        ht = now_ms - (9 - hidx) * 900_000
+        hmid = 0.01460 - hidx * 0.00002
+        htf_rows.append({
+            "timestamp": ht,
+            "open": hmid + 0.00001,
+            "high": hmid + 0.00002,
+            "low": hmid - 0.00002,
+            "close": hmid - 0.00001,
+            "kc_middle": hmid,
+            "kc_upper": hmid + 0.00004,
+            "kc_lower": hmid - 0.00004,
+            "atr": 0.00002,
+            "is_closed": True if hidx < 9 else False,
+        })
+    df_15m = pd.DataFrame(htf_rows)
+    df_15m.attrs["timeframe_ms"] = 900_000
+    df_15m.attrs["snapshot_ms"] = now_ms
+
+    curr_quote = rows[-1]["close"] - 0.000001
+    res = evaluate_entry_signal(
+        "SHORT",
+        df_1m,
+        df_15m,
+        curr_quote,
+        symbol="龙虾/USDT",
+        now=now_s,
+    )
+    # Must NOT be blocked by BLOCKED_ENTRY_KC_BANDS_NOT_FALLING
+    assert res.get("reason") != "BLOCKED_ENTRY_KC_BANDS_NOT_FALLING"
+    assert res.get("allowed") is True
+

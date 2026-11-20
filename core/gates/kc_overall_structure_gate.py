@@ -245,9 +245,14 @@ def evaluate_entry_signal(
         (side == "LONG" and breaks_recent_high)
         or (side == "SHORT" and breaks_recent_low)
     ) and abs(quote - values["open"]) >= 0.25 * values["ltf_atr"]
+
+    from core.symbol_aliases import is_meme_breakout_symbol
+    is_meme = symbol is not None and is_meme_breakout_symbol(symbol)
+    fast_track = early_impulse or is_meme
+
     if (
         abs(ltf_short_norm) < LTF_SHORT_SLOPE_MIN
-        or (not early_impulse and abs(ltf_long_norm) < LTF_LONG_SLOPE_MIN)
+        or (not fast_track and abs(ltf_long_norm) < LTF_LONG_SLOPE_MIN)
     ):
         _logger.warning(
             "[攔截開單 | 1m 中軌走平] short=%.3f, long=%.3f",
@@ -259,9 +264,9 @@ def evaluate_entry_signal(
         }
 
     if (
-        htf_norm_slope * expected_sign < -(0.25 if early_impulse else HTF_SLOPE_THRESHOLD)
+        htf_norm_slope * expected_sign < -(0.25 if fast_track else HTF_SLOPE_THRESHOLD)
         or ltf_short_norm * expected_sign < LTF_SHORT_SLOPE_MIN
-        or (not early_impulse and ltf_long_norm * expected_sign < LTF_LONG_SLOPE_MIN)
+        or (not fast_track and ltf_long_norm * expected_sign < LTF_LONG_SLOPE_MIN)
     ):
         return {
             "allowed": False, "reason": "BLOCKED_ENTRY_TREND_SLOPE_MISMATCH",
@@ -271,15 +276,15 @@ def evaluate_entry_signal(
     if side == "LONG":
         if not (
             values["ma5_current"] > values["ma5_previous"]
-            and (early_impulse or values["ma5_current"] > values["ma15"])
+            and (fast_track or values["ma5_current"] > values["ma15"])
         ):
             return {
                 "allowed": False, "reason": "BLOCKED_ENTRY_MA_ALIGNMENT",
                 "evidence": evidence,
             }
-        if not early_impulse and not (
+        if not fast_track and not (
             values["ltf_upper"] > values["upper_previous_2"]
-            and values["ltf_lower"] > values["lower_previous_2"]
+            or values["ltf_middle"] > values["short_middle"]
         ):
             return {
                 "allowed": False, "reason": "BLOCKED_ENTRY_KC_BANDS_NOT_RISING",
@@ -302,15 +307,15 @@ def evaluate_entry_signal(
     else:
         if not (
             values["ma5_current"] < values["ma5_previous"]
-            and (early_impulse or values["ma5_current"] < values["ma15"])
+            and (fast_track or values["ma5_current"] < values["ma15"])
         ):
             return {
                 "allowed": False, "reason": "BLOCKED_ENTRY_MA_ALIGNMENT",
                 "evidence": evidence,
             }
-        if not early_impulse and not (
-            values["ltf_upper"] < values["upper_previous_2"]
-            and values["ltf_lower"] < values["lower_previous_2"]
+        if not fast_track and not (
+            values["ltf_lower"] < values["lower_previous_2"]
+            or values["ltf_middle"] < values["short_middle"]
         ):
             return {
                 "allowed": False, "reason": "BLOCKED_ENTRY_KC_BANDS_NOT_FALLING",
