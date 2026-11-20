@@ -383,8 +383,8 @@ _bot_control_lock = asyncio.Lock()
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="web-static")
 
 # 圖表資料只供顯示，不能讓瀏覽器每秒的請求與交易循環爭用 Binance 額度。
-# 成功資料短暫快取；外部行情暫時失敗時則回傳最後一份資料，讓介面保持可用。
-KLINE_CACHE_TTL_SECONDS = 5.0
+# 成功資料短暫快取（1.0 秒保證即時圖表絲滑同步）；外部行情暫時失敗時則回傳最後一份資料，讓介面保持可用。
+KLINE_CACHE_TTL_SECONDS = 1.0
 _kline_cache = {}
 _kline_inflight = {}
 

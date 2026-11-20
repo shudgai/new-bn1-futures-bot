@@ -603,9 +603,11 @@ def evaluate_priority_exit(
             }
 
     if pivot_confirmed:
-        # 🚨 使用者最新授權核心鐵律：「中軌沒往下不要平倉」
-        # 多單：KC 中軌未明確走平或向下拐頭時（中軌斜率持續向上 kc_mid > prev_mid 且價格守在中軌之上），嚴禁平多，續抱主升浪！
-        # 空單：KC 中軌未明確走平或向上拐頭時（中軌斜率持續向下 kc_mid < prev_mid 且價格壓在中軌之下），嚴禁平空，續抱主跌浪！
+        # 🚨 使用者最新授權核心鐵律：「中軌沒往下不要平倉，若是盤整不要平倉」
+        # 多單：KC 中軌未明確走平或向下拐頭時（中軌斜率持續向上 last_mid > prev_mid 且非 DOWNTREND），
+        #       即使價格在盤整期間暫時落在中軌下方，只要未破反側下軌，嚴禁平多，死抱主升浪！
+        # 空單：KC 中軌未明確走平或向上拐頭時（中軌斜率持續向下 last_mid < prev_mid 且非 UPTREND），
+        #       即使價格在盤整期間暫時落在中軌上方，只要未破反側上軌，嚴禁平空，死抱主跌浪！
         from core.services.candle_data import closed_entry_candles
         closed_1m = closed_entry_candles(frame_1m)
         kc_mid_protective_hold = False
@@ -613,12 +615,18 @@ def evaluate_priority_exit(
             last_closed = closed_1m.iloc[-1]
             last_mid = float(last_closed.get("kc_middle") or 0.0)
             prev_mid = float(closed_1m.iloc[-2].get("kc_middle") or 0.0)
+            last_lower = float(last_closed.get("kc_lower") or 0.0)
+            last_upper = float(last_closed.get("kc_upper") or 0.0)
             if last_mid > 0 and prev_mid > 0 and math.isfinite(last_mid) and math.isfinite(prev_mid):
                 if side == "LONG":
-                    if last_mid > prev_mid and (price >= last_mid or math.isclose(price, last_mid, rel_tol=1e-9)):
+                    kc_mid_trending_up = last_mid > prev_mid and ltf_direction != "DOWNTREND"
+                    not_breached_opposite = last_lower <= 0 or price >= last_lower
+                    if kc_mid_trending_up and not_breached_opposite:
                         kc_mid_protective_hold = True
                 elif side == "SHORT":
-                    if last_mid < prev_mid and (price <= last_mid or math.isclose(price, last_mid, rel_tol=1e-9)):
+                    kc_mid_trending_down = last_mid < prev_mid and ltf_direction != "UPTREND"
+                    not_breached_opposite = last_upper <= 0 or price <= last_upper
+                    if kc_mid_trending_down and not_breached_opposite:
                         kc_mid_protective_hold = True
 
         if kc_mid_protective_hold:

@@ -669,3 +669,43 @@ def test_ma5_reversal_vetoed_when_kc_middle_structure_held(side, closed_middles,
     assert [result["priority"] for result in results] == [None, None, None, None]
     assert results[-1]["hold_reason"] == "VETO_HOLD_KC_MIDDLE_STRUCTURE"
 
+
+def test_pivot_exit_vetoed_when_kc_middle_trending_and_price_in_pullback(monkeypatch):
+    """
+    回歸測試：多單持倉，KC 中軌向上（100.1 > 100.0），雖然出現局部真峰頂，
+    且價格在盤整中稍微穿破中軌下方（quote=99.9 < mid=100.1），
+    只要中軌未轉向向下且未破反側外軌，嚴禁平多，強制一票否決 VETO_HOLD_KC_MIDDLE_UPTREND。
+    """
+    from core.gates import holding_protection_gate
+
+    monkeypatch.setattr(
+        holding_protection_gate,
+        "has_confirmed_true_pivot",
+        lambda *_args: (True, "TRUE_PEAK_CONFIRMED", {}),
+    )
+    now = time.time()
+    position = _position("LONG")
+    metadata = {}
+
+    # closed_middles 向上遞增：99.9, 100.0, 100.1
+    # quote=99.9 (回踩在中軌 100.1 下方)
+    live_frame = _ltf(
+        now, current_open=100.0, quote=99.9, closed_close=100.0,
+        closed_middles=(99.9, 100.0, 100.1),
+    )
+    earlier_closed = live_frame.iloc[0].copy()
+    earlier_closed["timestamp"] = float(earlier_closed["timestamp"]) - 60_000
+    live_frame = pd.concat(
+        [earlier_closed.to_frame().T, live_frame], ignore_index=True,
+    )
+    live_frame.attrs.update(
+        timeframe_ms=60_000.0, snapshot_ms=now * 1000.0,
+    )
+    result = evaluate_priority_exit(
+        position, live_frame, None, 99.9, metadata, now=now,
+    )
+
+    assert result["priority"] is None
+    assert result["hold_reason"] == "VETO_HOLD_KC_MIDDLE_UPTREND"
+
+

@@ -1596,6 +1596,24 @@
                         if (data.market_modes) this.bot.market_modes = data.market_modes;
                         if (data.tickers) {
                             this.bot.tickers = data.tickers;
+                            // 🚀 0.5s 現價即時驅動 K 線圖跳動，徹底解決「K 線反應太慢無法同步」問題
+                            if (this.chartModal.symbols && this.chartModal.symbols.length > 0) {
+                                this.chartModal.symbols.forEach(sym => {
+                                    const rawPrice = data.tickers[sym];
+                                    if (rawPrice !== undefined && rawPrice !== null) {
+                                        const p = parseFloat(rawPrice);
+                                        const ctx = (this._charts || {})[sym];
+                                        if (ctx && ctx.candlestickSeries && ctx.lastCandle && Number.isFinite(p) && p > 0) {
+                                            const updatedCandle = { ...ctx.lastCandle };
+                                            updatedCandle.close = p;
+                                            if (p > updatedCandle.high) updatedCandle.high = p;
+                                            if (p < updatedCandle.low) updatedCandle.low = p;
+                                            ctx.lastCandle = updatedCandle;
+                                            ctx.candlestickSeries.update(updatedCandle);
+                                        }
+                                    }
+                                });
+                            }
                         }
                         if (data.positions) {
                             // 偵測 locked_phase 升級 → 觸發閃爍動畫
@@ -1762,7 +1780,7 @@
                 setInterval(this.fetchPrices, 500);   // 現價與持倉每 0.5 秒，提升即時反應感
                 setInterval(() => {
                     this.chartModal.symbols.forEach(symbol => this.fetchChartData(symbol));
-                }, 5000); // 後端 K 線快取為 5 秒；現價仍由 0.5 秒輪詢增量更新
+                }, 1500); // 縮短至 1.5 秒輪詢完整指標與新棒；現價由 0.5 秒即時跳動
             }
         }).mount('#app');
     </script>
