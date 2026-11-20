@@ -853,33 +853,8 @@ class ExitGate:
                     }
 
         # ══════════════════════════════════════════════════════════════════
-        # 🟢 【核心鐵律：強勢主升段陽線保護鎖 / 主跌段陰線保護鎖】
-        # 1. 多單持倉中：若當前 K 棒為實體陽線 (close > open，大綠 K 暴漲中)，
-        #    絕對禁止平多！無視短線目標價或微幅獲利回吐，強制鎖定 HOLD，吃滿主升段！
-        # 2. 空單持倉中：若當前 K 棒為實體陰線 (close < open，大紅 K 暴跌中)，
-        #    絕對禁止平空！強制鎖定 HOLD，吃滿主跌段！
-        # ══════════════════════════════════════════════════════════════════
-        if has_candle_history and c_curr is not None:
-            c_open_v = float(c_curr["open"])
-            c_close_v = float(c_curr["close"])
-            if side == "LONG" and c_close_v > c_open_v:
-                return False, "VETO_HOLD", {
-                    **meta,
-                    "green_bar_protection": True,
-                    "cause": f"🚀 強勢陽線 (大綠K) 暴漲拉升中 (close={c_close_v:.6f} > open={c_open_v:.6f})，100% 強制鎖定 HOLD，絕不平倉以吃滿主升段！",
-                }
-            elif side == "SHORT" and c_close_v < c_open_v:
-                return False, "VETO_HOLD", {
-                    **meta,
-                    "red_bar_protection": True,
-                    "cause": f"🔻 強勢陰線 (大紅K) 暴跌下殺中 (close={c_close_v:.6f} < open={c_open_v:.6f})，100% 強制鎖定 HOLD，絕不平空以吃滿主跌段！",
-                }
-
-        # ══════════════════════════════════════════════════════════════════
-        # 第二級：淨 ROE 階梯鎖利（獲利了結出口，不受一般趨勢續抱 VETO 阻擋）
-        # 首次達 +10% 啟動鎖利 (Tier 1: 鎖 70%)，達 +20% 升級 (Tier 2: 鎖 85%)，不可降級
-        # 🎯 方案 1 結合 MA3/MA15 趨勢濾網：縱使浮盈回吐，若 MA3 仍未反轉，一票否決鎖利強制續抱！
-        # 多單 LONG 與空單 SHORT 統一規則
+        # 第二級：階梯式保底鎖利（優先級最高，突破一切顏色與趨勢保護傘）
+        # Stage 1: +4.0% 門檻啟動鎖利 (保底 +2.0%)；Stage 2: +7.0% 階梯動態推進 (最大 2.5% 回撤)
         # ══════════════════════════════════════════════════════════════════
         from core.services.exits.staged_profit_lock import (
             evaluate_staged_profit_lock,
@@ -907,6 +882,36 @@ class ExitGate:
                 **meta,
                 **lock_meta,
             }
+
+        # ══════════════════════════════════════════════════════════════════
+        # 🟢 【核心鐵律：強勢主升段陽線保護鎖 / 主跌段陰線保護鎖 / 十字星平盤防卡死】
+        # 1. 多單持倉中：若當前 K 棒為實體陽線 (close > open，綠 K 順勢反彈中)，
+        #    絕對禁止平多！強制鎖定 HOLD，吃滿主升段！
+        # 2. 空單持倉中：若當前 K 棒為實體陰線 (close < open，紅 K 空方抵抗/中繼盤整中)，
+        #    絕對禁止平空！強制鎖定 HOLD，吃滿主跌段！
+        # 3. 平盤十字星 (close == open)：視為多空觀望停頓，嚴禁因常規均線或斜率平倉！
+        # ══════════════════════════════════════════════════════════════════
+        if has_candle_history and c_curr is not None:
+            c_open_v = float(c_curr["open"])
+            c_close_v = float(c_curr["close"])
+            if math.isclose(c_close_v, c_open_v, abs_tol=1e-8):
+                return False, "VETO_HOLD", {
+                    **meta,
+                    "flat_candle_protection": True,
+                    "cause": "平盤十字星 (FLAT): 多空停頓觀望，嚴禁因常規均線條件平倉！",
+                }
+            if side == "LONG" and c_close_v > c_open_v:
+                return False, "VETO_HOLD", {
+                    **meta,
+                    "green_bar_protection": True,
+                    "cause": f"🚀 強勢陽線 (大綠K) 順勢拉升中 (close={c_close_v:.6f} > open={c_open_v:.6f})，100% 強制鎖定 HOLD，絕不平倉以吃滿主升段！",
+                }
+            elif side == "SHORT" and c_close_v < c_open_v:
+                return False, "VETO_HOLD", {
+                    **meta,
+                    "red_bar_protection": True,
+                    "cause": f"🔻 空方抵抗/中繼陰線 (大紅K) 下殺盤整中 (close={c_close_v:.6f} < open={c_open_v:.6f})，100% 強制鎖定 HOLD，絕不平空！",
+                }
 
         # ══════════════════════════════════════════════════════════════════
         # 第三級：重大趨勢與線型結構破壞出口（落實 2026-10-31 最新平倉硬性條件）
