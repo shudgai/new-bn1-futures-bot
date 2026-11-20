@@ -7234,12 +7234,14 @@ class ExecutionManager:
                     evaluate_closed_15m_kc_trend,
                     evaluate_htf_kc_state,
                     mtf_entry_midline_problem,
+                    check_1m_volume_breakout_or_rebound,
                 )
 
                 raw_frame_1m = (meta or {}).get("raw_df")
+                quote_price = float((meta or {}).get("current_price") or 0.0)
                 if isinstance(raw_frame_1m, pd.DataFrame):
                     midline_problem = mtf_entry_midline_problem(
-                        raw_frame_1m, frame_15m, str(side).upper(),
+                        raw_frame_1m, frame_15m, str(side).upper(), quote_price,
                     )
                     if midline_problem is not None:
                         cls._last_open_error[symbol] = midline_problem
@@ -7259,24 +7261,30 @@ class ExecutionManager:
                     and isinstance((meta or {}).get("raw_df"), pd.DataFrame)
                 ):
                     ltf_data = _valid_live_frame((meta or {}).get("raw_df"), 60_000.0)
-                    ltf_turn = (
-                        _detect_ltf_outer_band_turn_state(ltf_data[0])
-                        if ltf_data is not None
-                        else None
+                    is_mode_exempt, _ = check_1m_volume_breakout_or_rebound(
+                        raw_frame_1m, frame_15m, normalized_side, quote_price
                     )
-                    if ltf_turn == expected_entry_trend:
+                    if is_mode_exempt:
                         trend_direction = expected_entry_trend
-                    elif trend_direction == "FLAT":
-                        htf_live = evaluate_htf_kc_state(frame_15m)
-                        if (
-                            htf_live.get("valid")
-                            and htf_live.get("state") == expected_entry_trend
-                            and ltf_data is not None
-                            and _has_ltf_outer_band_valley_or_peak_turn(
-                                ltf_data[0], expected_entry_trend,
-                            )
-                        ):
+                    else:
+                        ltf_turn = (
+                            _detect_ltf_outer_band_turn_state(ltf_data[0])
+                            if ltf_data is not None
+                            else None
+                        )
+                        if ltf_turn == expected_entry_trend:
                             trend_direction = expected_entry_trend
+                        elif trend_direction == "FLAT":
+                            htf_live = evaluate_htf_kc_state(frame_15m)
+                            if (
+                                htf_live.get("valid")
+                                and htf_live.get("state") == expected_entry_trend
+                                and ltf_data is not None
+                                and _has_ltf_outer_band_valley_or_peak_turn(
+                                    ltf_data[0], expected_entry_trend,
+                                )
+                            ):
+                                trend_direction = expected_entry_trend
                 if (
                     normalized_side not in ("LONG", "SHORT")
                     or not trend.get("valid")

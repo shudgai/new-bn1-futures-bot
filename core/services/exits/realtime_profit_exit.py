@@ -476,6 +476,30 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
         decision = profitable_true_pivot_exit(position, frame, meta, quote=price)
         if decision is None:
             return False
+
+        # 🚨【波段守護與即時同向 K 否決】：下單前再次確認盤中即時 K 線未走回順向 K 線（波段還沒結束嚴禁平倉）
+        if frame is not None and isinstance(frame, pd.DataFrame) and len(frame) >= 1:
+            last_raw_candle = frame.iloc[-1]
+            try:
+                last_open = float(last_raw_candle.get("open") or 0.0)
+                side_str = str(position.get("side") or "").upper()
+                if last_open > 0:
+                    if side_str == "SHORT" and price <= last_open:
+                        account.log(
+                            f'REALTIME_EXIT_VETO symbol={symbol} side={side_str} '
+                            f'reason=VETO_HOLD_SHORT_ON_LIVE_RED_CANDLE quote={price} open={last_open}',
+                            'INFO',
+                        )
+                        return False
+                    elif side_str == "LONG" and price >= last_open:
+                        account.log(
+                            f'REALTIME_EXIT_VETO symbol={symbol} side={side_str} '
+                            f'reason=VETO_HOLD_LONG_ON_LIVE_GREEN_CANDLE quote={price} open={last_open}',
+                            'INFO',
+                        )
+                        return False
+            except (ValueError, TypeError):
+                pass
         account.log(
             f'TREND_LOCK_EXIT symbol={symbol} side={position.get("side")} '
             f'qty={position.get("qty")} reason={decision[0]} '

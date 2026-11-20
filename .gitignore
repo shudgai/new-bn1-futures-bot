@@ -29,6 +29,8 @@ nohup.out
 # Local artifacts & scratch
 scratch/
 *.zip
+*.db
+data/*.db
 data/*.tmp
 data/golden_dataset*
 reports/RUN_*

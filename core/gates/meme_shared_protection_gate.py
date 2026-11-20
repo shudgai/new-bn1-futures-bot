@@ -12,7 +12,7 @@ from core.gates.strict_entry_and_immunity_gate import resolve_kc_trend
 logger = logging.getLogger(__name__)
 
 NORMAL_MAX_BIAS_ATR = 1.5
-STRONG_TREND_MAX_BIAS_ATR = 2.8
+STRONG_TREND_MAX_BIAS_ATR = 3.6
 CLIMAX_VOLUME_MULTIPLE = 2.5
 CLIMAX_WICK_RATIO = 0.50
 

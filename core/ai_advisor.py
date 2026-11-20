@@ -1,13 +1,64 @@
 import asyncio
 import json
 import math
+import os
 import time
 import urllib.error
 import urllib.request
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 MARKET_REGIME_MAX_AGE_SECONDS = 180
+
+
+def compute_market_metrics_for_qwen(
+    frame_1m: Any,
+    last_closed_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute volume_ratio, bars_since_last_close, and cooldown_active for Qwen prompt input."""
+    volume_ratio = 1.0
+    bars_since_last_close = 999
+    cooldown_active = False
+
+    if hasattr(frame_1m, "empty") and not frame_1m.empty:
+        last_row = frame_1m.iloc[-1]
+        c_vol = float(last_row.get("volume") or 0.0)
+        v_ma20 = float(last_row.get("vol_ma_20") or 0.0)
+        if v_ma20 > 0:
+            volume_ratio = round(c_vol / v_ma20, 2)
+
+        if last_closed_ts is not None and last_closed_ts > 0:
+            closed_ts_ms = last_closed_ts * 1000.0 if last_closed_ts < 1e11 else last_closed_ts
+            if "timestamp" in frame_1m.columns:
+                bars_since_last_close = int((frame_1m["timestamp"] > closed_ts_ms).sum())
+            else:
+                elapsed = max(0.0, time.time() - (closed_ts_ms / 1000.0))
+                bars_since_last_close = int(elapsed // 60)
+            cooldown_active = bool(bars_since_last_close < 3)
+
+    return {
+        "volume_ratio": volume_ratio,
+        "bars_since_last_close": bars_since_last_close,
+        "cooldown_active": cooldown_active,
+    }
+
+
+def get_qwen_trading_engine_prompt() -> str:
+    """Load latest full prompt from prompts/qwen_trading_engine.md if available."""
+    prompt_file = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "prompts",
+        "qwen_trading_engine.md",
+    )
+    if os.path.exists(prompt_file):
+        try:
+            with open(prompt_file, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+                if content:
+                    return content
+        except Exception:
+            pass
+    return ""
 
 
 class LocalAIAdvisor:
@@ -215,17 +266,41 @@ class LocalAIAdvisor:
         current_ma15: float,
         timeframe: str = "15m",
         ma3_slope: float = 0.0,
+        volume_ratio: float = 1.0,
+        bars_since_last_close: Optional[int] = None,
+        cooldown_active: Optional[bool] = None,
+        frame_1m: Any = None,
+        last_closed_at: Optional[float] = None,
+        use_engine_prompt: Optional[bool] = None,
     ) -> dict:
         """AI 決策引擎：依據 MSB 結構破位、強勢通道續抱與三重一票否決發出極速決策指令"""
         status_label = "大週期牛市 (順勢做多)" if str(macro_trend).upper() in ("BULLISH", "BULL", "LONG", "UP") else "大週期熊市 (順勢做空)"
         is_bull = "牛市" in status_label or str(macro_trend).upper() in ("BULLISH", "BULL", "LONG", "UP")
         is_bear = not is_bull
 
+        if frame_1m is not None or last_closed_at is not None:
+            metrics = compute_market_metrics_for_qwen(frame_1m, last_closed_at)
+            if volume_ratio == 1.0 and metrics["volume_ratio"] != 1.0:
+                volume_ratio = metrics["volume_ratio"]
+            if bars_since_last_close is None and metrics["bars_since_last_close"] != 999:
+                bars_since_last_close = metrics["bars_since_last_close"]
+            if cooldown_active is None:
+                cooldown_active = metrics["cooldown_active"]
+
+        if cooldown_active is None:
+            if bars_since_last_close is not None:
+                cooldown_active = bool(bars_since_last_close < 3)
+            else:
+                cooldown_active = False
+
         if not self.enabled:
             action = "HOLD"
             reason = "保持觀望與強勢通道續抱"
 
-            if position_status == "LONG":
+            if cooldown_active and position_status in ("NONE", "FLAT"):
+                action = "HOLD"
+                reason = f"平倉冷卻中 (距離上次平倉已過 {bars_since_last_close if bars_since_last_close is not None else 0} 根 1M K 線 < 3 根)，嚴禁開新倉！"
+            elif position_status == "LONG":
                 # 唯一平倉標準：單根收盤價跌破 MA15 且 MA3 斜率明確轉負
                 if current_price < current_ma15 and ma3_slope < 0:
                     action = "CLOSE_LONG"
@@ -268,12 +343,11 @@ class LocalAIAdvisor:
                 "reason": reason,
             }
 
-        payload = {
-            "model": "local",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
+        engine_prompt = get_qwen_trading_engine_prompt() if (
+            use_engine_prompt is True
+            or (use_engine_prompt is None and os.getenv("USE_QWEN_ENGINE_PROMPT", "false").lower() in ("true", "1"))
+        ) else ""
+        system_content = engine_prompt if engine_prompt else (
                         "# Role & Purpose\n"
                         "你是一個專精於加密貨幣極短線（1m / 3m）量化交易策略的 AI 極速決策引擎。\n"
                         "你的核心任務是：透過「MSB 結構破位極速切換標籤」，實施「大週期順勢一票否決」，結合「強勢通道續抱（廢除中軌與峰頂/谷底平倉）」與「雙向動態斜率/偏離過大否決」，徹底杜絕「阿呆谷追空/接飛刀」、「標籤滯後追高殺低」以及「頻繁平倉閹割利潤」的漏洞。\n\n"
@@ -331,7 +405,13 @@ class LocalAIAdvisor:
                         '  "reason": "1. 當前處於大週期牛市。 2. 價格與 MA3 穩定運行於 KC 上半通道，觸發強勢續抱條款。 3. 嚴禁在 KC 上軌附近預測峰頂平倉，強制保持持倉 (HOLD) 讓利潤奔跑。"\n'
                         "}\n"
                         "```"
-                    ),
+        )
+        payload = {
+            "model": "local",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": system_content,
                 },
                 {
                     "role": "user",
@@ -348,6 +428,9 @@ class LocalAIAdvisor:
                             "current_ma3": current_ma3,
                             "current_ma15": current_ma15,
                             "ma3_slope": ma3_slope,
+                            "volume_ratio": round(float(volume_ratio), 2),
+                            "bars_since_last_close": bars_since_last_close,
+                            "cooldown_active": bool(cooldown_active),
                         },
                         ensure_ascii=False,
                     ),

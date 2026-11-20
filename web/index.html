@@ -1117,14 +1117,25 @@
                         ctx.kcLowerSeries.setData(kcLower);
                         ctx.historySignature = historySignature;
                     } else {
-                        ctx.candlestickSeries.update(candles[candles.length - 1]);
-                        [
-                            [ctx.ma5Series, ma5], [ctx.ma15Series, ma15],
-                            [ctx.kcUpperSeries, kcUpper],
-                            [ctx.kcMiddleSeries, kcMiddle], [ctx.kcLowerSeries, kcLower],
-                        ].forEach(([series, values]) => {
-                            if (values.length > 0) series.update(values[values.length - 1]);
-                        });
+                        try {
+                            ctx.candlestickSeries.update(candles[candles.length - 1]);
+                            [
+                                [ctx.ma5Series, ma5], [ctx.ma15Series, ma15],
+                                [ctx.kcUpperSeries, kcUpper],
+                                [ctx.kcMiddleSeries, kcMiddle], [ctx.kcLowerSeries, kcLower],
+                            ].forEach(([series, values]) => {
+                                if (values.length > 0) series.update(values[values.length - 1]);
+                            });
+                        } catch (updateErr) {
+                            // 🚀 關鍵防護：若因本地時鐘與伺服器時間戳微幅偏差導致 Cannot update oldest data，立即安全退回全量覆寫
+                            ctx.candlestickSeries.setData(candles);
+                            ctx.ma5Series.setData(ma5);
+                            ctx.ma15Series.setData(ma15);
+                            ctx.kcUpperSeries.setData(kcUpper);
+                            ctx.kcMiddleSeries.setData(kcMiddle);
+                            ctx.kcLowerSeries.setData(kcLower);
+                            ctx.historySignature = historySignature;
+                        }
                     }
                     if (candles.length > 0) ctx.lastCandle = candles[candles.length - 1];
                     const chartMarkers = tradeMarkers.sort((a, b) => a.time - b.time);
@@ -1156,33 +1167,50 @@
                             }
                         }
                         
+                        // 1. 取得階梯鎖利與保本價位 (優先使用 staged_profit_lock_state.trigger_price)
+                        const stagedState = pos.staged_profit_lock_state || {};
+                        const stagedTrigPrice = parseFloat(stagedState.trigger_price || 0);
+                        const bePrice = stagedTrigPrice > 0 
+                            ? stagedTrigPrice 
+                            : parseFloat(pos.breakeven_price || (pos.channel_profit_protection && pos.channel_profit_protection.breakeven_price) || 0);
+
+                        // 2. 止損防線 (SL / 初始止損防線，嚴格與鎖利防線區隔)
                         const tp = parseFloat(pos.tp || 0);
                         const sl = parseFloat(pos.sl || 0);
-                        const stopPrice = tp > 0 ? tp : (sl > 0 ? sl : (parseFloat(pos.stop_price) || null));
-                        const bePrice = parseFloat(pos.breakeven_price || (pos.channel_profit_protection && pos.channel_profit_protection.breakeven_price) || 0);
+                        let stopLossPrice = tp > 0 ? tp : (sl > 0 ? sl : null);
+                        // 若止損價位與鎖利保本線重疊或在獲利側，由鎖利防線獨立接管，避免重疊混淆
+                        if (stopLossPrice && bePrice > 0 && Math.abs(stopLossPrice - bePrice) < 1e-7) {
+                            stopLossPrice = null;
+                        }
 
-                        if (stopPrice && (!bePrice || Math.abs(stopPrice - bePrice) > 1e-7)) {
+                        if (stopLossPrice && stopLossPrice > 0) {
+                            const isActuallyLoss = (pos.side === 'LONG' && stopLossPrice < entryPrice) || (pos.side === 'SHORT' && stopLossPrice > entryPrice);
+                            const slTitle = isActuallyLoss ? '🛑 止損防線' : '初始防守線';
+                            const slColor = isActuallyLoss ? '#ef4444' : '#f59e0b';
                             if (!ctx.stopPriceLine) {
                                 ctx.stopPriceLine = ctx.candlestickSeries.createPriceLine({
-                                    price: stopPrice,
-                                    color: '#f59e0b',
+                                    price: stopLossPrice,
+                                    color: slColor,
                                     lineWidth: 2,
                                     lineStyle: LightweightCharts.LineStyle.Dotted,
                                     axisLabelVisible: true,
-                                    title: pos.entry_mode === 'CHANNEL_SWING' ? '初始止損防線' : '鎖利防線',
+                                    title: slTitle,
                                 });
                             } else {
-                                ctx.stopPriceLine.applyOptions({ price: stopPrice, title: pos.entry_mode === 'CHANNEL_SWING' ? '初始止損防線' : '鎖利防線' });
+                                ctx.stopPriceLine.applyOptions({ price: stopLossPrice, color: slColor, title: slTitle });
                             }
                         } else if (ctx.stopPriceLine) {
                             ctx.candlestickSeries.removePriceLine(ctx.stopPriceLine);
                             ctx.stopPriceLine = null;
                         }
 
-                        // ★ 鎖利保本線 (綠色虛線，顯示確切保本價位)
+                        // 3. ★ 鎖利保本線 (綠色虛線，顯示確切鎖利/保本觸發價位)
                         if (bePrice > 0) {
-                            const lockedAmt = parseFloat(pos.locked_profit_usdt || (pos.channel_profit_protection && pos.channel_profit_protection.locked_net) || 0);
-                            const titleStr = lockedAmt > 0 ? `🔒 鎖利防線 (+${lockedAmt.toFixed(2)}U)` : '🔒 成本保本線';
+                            const lockedAmt = parseFloat(pos.locked_profit_usdt || stagedState.lock_floor_net_pnl || (pos.channel_profit_protection && pos.channel_profit_protection.locked_net) || 0);
+                            const isProfitable = (pos.side === 'LONG' && bePrice > entryPrice) || (pos.side === 'SHORT' && bePrice < entryPrice);
+                            const titleStr = (isProfitable && lockedAmt > 0) 
+                                ? `🔒 鎖利防線 (+${lockedAmt.toFixed(2)}U)` 
+                                : '🛡️ 成本保本線';
                             if (!ctx.lockedProfitLine) {
                                 ctx.lockedProfitLine = ctx.candlestickSeries.createPriceLine({
                                     price: bePrice,
@@ -1291,6 +1319,7 @@
                     state.loading = false;
                 } catch (e) {
                     if (this.chartModal.symbols.includes(symbol)) {
+                        ctx.historySignature = null; // 發生異常時重設簽名，確保下次輪詢強制全量覆寫恢復正常
                         state.entryBlock = null;
                         state.ckTrend = 'wait';
                         ctx.failureCount = (ctx.failureCount || 0) + 1;
@@ -1541,13 +1570,13 @@
                     return 0.0;
                 },
                 getLockedProfitDisplay(pos) {
-                    if (!pos) return '0.0000 USDT (待啟動｜門檻 +4.0%)';
+                    if (!pos) return '0.00 USDT (待啟動｜門檻 +4.0%)';
                     const state = pos.staged_profit_lock_state || {};
                     if (state.display_label) return state.display_label;
                     if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const amt = this.getLockedProfitAmount(pos) || 0;
-                    if (amt > 0) return `+${amt.toFixed(4)} USDT 🛡️已保本`;
-                    return '0.0000 USDT (待啟動｜門檻 +4.0%)';
+                    if (amt > 0) return `+${amt.toFixed(2)} USDT 🛡️已保本`;
+                    return '0.00 USDT (待啟動｜門檻 +4.0%)';
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';
@@ -1555,7 +1584,7 @@
                     const cpp = pos.channel_profit_protection || {};
                     if (amt > 0 || cpp.armed) {
                         const be = pos.breakeven_price || cpp.breakeven_price || pos.sl;
-                        return `已啟動保本鎖利！保底鎖定: +${amt.toFixed(4)} USDT，防線價位: ${be ? this.formatPrice(be) : '-'}`;
+                        return `已啟動保本鎖利！保底鎖定: +${amt.toFixed(2)} USDT，防線價位: ${be ? this.formatPrice(be) : '-'}`;
                     }
                     return '';
                 },
@@ -1613,12 +1642,16 @@
                                         const p = parseFloat(rawPrice);
                                         const ctx = (this._charts || {})[sym];
                                         if (ctx && ctx.candlestickSeries && ctx.lastCandle && Number.isFinite(p) && p > 0) {
-                                            const updatedCandle = { ...ctx.lastCandle };
-                                            updatedCandle.close = p;
-                                            if (p > updatedCandle.high) updatedCandle.high = p;
-                                            if (p < updatedCandle.low) updatedCandle.low = p;
-                                            ctx.lastCandle = updatedCandle;
-                                            ctx.candlestickSeries.update(updatedCandle);
+                                            try {
+                                                const updatedCandle = { ...ctx.lastCandle };
+                                                updatedCandle.close = p;
+                                                if (p > updatedCandle.high) updatedCandle.high = p;
+                                                if (p < updatedCandle.low) updatedCandle.low = p;
+                                                ctx.lastCandle = updatedCandle;
+                                                ctx.candlestickSeries.update(updatedCandle);
+                                            } catch (err) {
+                                                // 忽略現價即時微幅跳動異常，由 fetchChartData 自動同步
+                                            }
                                         }
                                     }
                                 });
@@ -1785,11 +1818,11 @@
                     });
                 });
                 this.fetchStatus();
-                setInterval(this.fetchStatus, 3000);  // 完整狀態（logs/trades）每 3 秒
-                setInterval(this.fetchPrices, 500);   // 現價與持倉每 0.5 秒，提升即時反應感
+                setInterval(this.fetchStatus, 2500);  // 完整狀態（logs/trades）每 2.5 秒
+                setInterval(this.fetchPrices, 300);   // 🚀 現價與持倉每 300ms (0.3s) 即時跳動，比照幣安專業盤口極速反應
                 setInterval(() => {
                     this.chartModal.symbols.forEach(symbol => this.fetchChartData(symbol));
-                }, 1500); // 縮短至 1.5 秒輪詢完整指標與新棒；現價由 0.5 秒即時跳動
+                }, 1000); // 🚀 縮短至 1.0 秒輪詢完整指標與新棒；現價由 0.3 秒即時驅動 K 線跳動
             }
         }).mount('#app');
     </script>

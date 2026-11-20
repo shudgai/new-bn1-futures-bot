@@ -98,6 +98,31 @@ class TrendHoldingAndExitManager:
 
         qty = float(position.get('qty', 0.0))
 
+        # ★ 優先對齊統一階梯鎖利引擎 (Staged Profit Lock Engine)
+        staged_state = position.get("staged_profit_lock_state") or {}
+        if staged_state.get("armed") and staged_state.get("trigger_price"):
+            st_trig = float(staged_state["trigger_price"])
+            st_usdt = float(position.get("locked_profit_usdt") or staged_state.get("lock_floor_net_pnl") or 0.0)
+            if st_trig > 0:
+                position['active_stop_price'] = st_trig
+                position['breakeven_price'] = st_trig
+                position['locked_profit_usdt'] = round(st_usdt, 2)
+                position['locked_phase'] = int(staged_state.get("stage", 1))
+                position['channel_profit_protection'] = {
+                    'locked_net': round(st_usdt, 2),
+                    'breakeven_price': st_trig,
+                    'armed': True,
+                    'status': 'ARMED_STAGED_PROFIT_LOCK',
+                    'phase': int(staged_state.get("stage", 1)),
+                }
+                if (side == 'LONG' and p <= st_trig) or (side == 'SHORT' and p >= st_trig):
+                    return True, "EXIT_BY_STAGED_PROFIT_LOCK", {
+                        'tier': f"STAGE_{staged_state.get('stage', 1)}",
+                        'lock_price': st_trig,
+                        'trigger_price': p,
+                        'locked_usdt': st_usdt,
+                    }
+
         if has_tier2_ratchet:
             max_allowed_giveback = 0.25
             floor_profit_atr = peak_profit_atr * (1.0 - max_allowed_giveback)

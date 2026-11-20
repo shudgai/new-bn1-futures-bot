@@ -36,7 +36,7 @@ class HighPositionChaseAndDefenseFilter:
         max_bias_pct: float = 0.05,      # 距 KC 中軌百分比上限 (超過 5.0% 禁追)
         wick_exhaustion_ratio: float = 0.50, # 保留舊建構參數相容性，不單獨以影線判定耗竭
         normal_trend_bias_atr: float = 1.5,
-        strong_trend_bias_atr: float = 2.8,
+        strong_trend_bias_atr: float = 3.6,
     ):
         self.cooldown_bars = cooldown_bars
         self.max_bias_atr = max_bias_atr
@@ -143,8 +143,8 @@ class HighPositionChaseAndDefenseFilter:
             details['bias_atr'] = round(bias_atr, 2)
             details['bias_pct'] = round(bias_pct, 4)
 
-            # 絕對安全閥值：即使帶有延續標記，若價格遠離中軌超過 2.5 ATR 或 3.5%，一律一票否決禁止天花板追多！
-            if bias_atr > 2.5 or bias_pct > 0.035:
+            # 絕對安全閥值：即使帶有延續標記，若價格遠離中軌超過 3.8 ATR 或 5.0%，一律一票否決禁止天花板追多！
+            if bias_atr > 3.8 or bias_pct > 0.05:
                 reason = (f"VETO: OVEREXTENDED_BIAS_TOO_HIGH "
                           f"(Price: {p:.6g} is {bias_atr:.2f} ATR / {bias_pct:.2%} above KC Mid - Extreme Overbought Ceiling, chase prohibited)")
                 return False, reason, details
@@ -301,8 +301,8 @@ class HighPositionChaseAndDefenseFilter:
             details['bias_atr'] = round(bias_atr, 2)
             details['bias_pct'] = round(bias_pct, 4)
 
-            # 絕對安全閥值：即使帶有延續標記，若價格遠離中軌超過 2.5 ATR 或 3.5%，一律一票否決禁止地板冒險追空！
-            if bias_atr > 2.5 or bias_pct > 0.035:
+            # 絕對安全閥值：即使帶有延續標記，若價格遠離中軌超過 3.8 ATR 或 5.0%，一律一票否決禁止地板冒險追空！
+            if bias_atr > 3.8 or bias_pct > 0.05:
                 reason = (f"VETO: OVEREXTENDED_NEGATIVE_BIAS_TOO_HIGH "
                           f"(Price: {p:.6g} is {bias_atr:.2f} ATR / {bias_pct:.2%} below KC Mid - Extreme Oversold Floor, short chase prohibited)")
                 return False, reason, details

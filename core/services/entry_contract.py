@@ -3836,7 +3836,13 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             return reject('BLOCKED_SHORT_ON_BULLISH_TREND')
         # ──【若已在漲勢末端就不要再開倉 / 跌勢末端同理】──
         from core.gates.meme_shared_protection_gate import MemeSharedProtectionGate
-        exh_ok, exh_reason = MemeSharedProtectionGate.validate_trend_exhaustion(frame, side, quote)
+        exh_ok, exh_reason = MemeSharedProtectionGate.validate_trend_exhaustion(
+            frame,
+            side,
+            quote,
+            strong_bullish_trend=(market_trend == 'BULLISH'),
+            strong_bearish_trend=(market_trend == 'BEARISH'),
+        )
         if not exh_ok:
             return reject(exh_reason)
         room_ok, room_reason = MemeSharedProtectionGate.validate_profit_room(frame, side, quote)

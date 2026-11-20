@@ -311,6 +311,7 @@ def update_staged_profit_lock_state(
                 qty_v = float(position.get("qty") or position.get("quantity") or 0.0)
                 lev_v = float(position.get("leverage") or 5.0)
                 init_margin = (entry_p * qty_v) / max(lev_v, 1.0) if entry_p > 0 and qty_v > 0 else 100.0
+            state["initial_margin"] = init_margin
             floor_pnl = init_margin * (rev_floor_roe / 100.0)
             prev_floor_roe = float(state.get("lock_floor_roe_pct") or 0.0)
             prev_floor_pnl = float(state.get("lock_floor_net_pnl") or 0.0)
@@ -331,6 +332,14 @@ def update_staged_profit_lock_state(
         state["armed"] = (current_stage >= 1)
         position["profit_lock_armed"] = (current_stage >= 1)
 
+        init_margin = float(state.get("initial_margin") or position.get("margin") or 0.0)
+        if init_margin <= 0:
+            entry_p = float(position.get("entry_price") or 0.0)
+            qty_v = float(position.get("qty") or position.get("quantity") or 0.0)
+            lev_v = float(position.get("leverage") or 5.0)
+            init_margin = (entry_p * qty_v) / max(lev_v, 1.0) if entry_p > 0 and qty_v > 0 else 100.0
+        state["initial_margin"] = init_margin
+
         if current_stage == 2:
             floor_pnl = new_highest_pnl * TIER2_RETAIN_RATIO
             floor_roe = new_highest_roe * TIER2_RETAIN_RATIO
@@ -345,22 +354,38 @@ def update_staged_profit_lock_state(
             state["lock_floor_net_pnl"] = None
             state["lock_floor_roe_pct"] = None
 
+    # 計算 trigger_price (保本鎖利觸發價)
+    floor_pnl = float(state.get("lock_floor_net_pnl") or 0.0)
+    floor_roe = float(state.get("lock_floor_roe_pct") or 0.0)
+    if current_stage >= 1 and floor_roe > 0 and entry_p > 0:
+        lev_v = float(position.get("leverage") or 5.0)
+        fee_rate = TAKER_FEE_RATE
+        slippage = SLIPPAGE_PCT
+        roe_dec = floor_roe / (100.0 * lev_v)
+        if pos_side == "LONG":
+            denom = 1.0 - fee_rate - slippage
+            trig_p = entry_p * (1.0 + fee_rate + roe_dec) / denom if denom > 0 else entry_p
+        else:
+            denom = 1.0 + fee_rate + slippage
+            trig_p = entry_p * (1.0 - fee_rate - roe_dec) / denom if denom > 0 else entry_p
+        trig_p = round(trig_p, 8)
+        state["trigger_price"] = trig_p
+        position["breakeven_price"] = trig_p
+        position["stop_price"] = trig_p
+        position["locked_profit_usdt"] = round(floor_pnl, 2)
+
     # 產生即時顯示標籤 (相容於前端 profit_lock_status.display_label)
     if current_stage == 2:
-        floor_pnl = float(state.get("lock_floor_net_pnl") or 0.0)
-        floor_roe = float(state.get("lock_floor_roe_pct") or 0.0)
-        display_label = f"+{floor_pnl:.4f} USDT（階段 2 動態鎖利｜保底 +{floor_roe:.1f}%｜峰值 +{new_highest_roe:.1f}%）"
+        display_label = f"+{floor_pnl:.2f} USDT（階段 2 動態鎖利｜保底 +{floor_roe:.1f}%｜峰值 +{new_highest_roe:.1f}%）"
     elif current_stage == 1:
-        floor_pnl = float(state.get("lock_floor_net_pnl") or 0.0)
-        floor_roe = float(state.get("lock_floor_roe_pct") or 0.0)
-        display_label = f"+{floor_pnl:.4f} USDT（階段 1 保底 +{floor_roe:.1f}%｜峰值 +{new_highest_roe:.1f}%）"
+        display_label = f"+{floor_pnl:.2f} USDT（階段 1 保底 +{floor_roe:.1f}%｜峰值 +{new_highest_roe:.1f}%）"
     else:
-        display_label = "0.0000 USDT（待啟動｜門檻 +4.0%）"
+        display_label = "0.00 USDT（待啟動｜門檻 +4.0%）"
 
     state["display_label"] = display_label
     state["is_active"] = (current_stage >= 1)
     state["peak_roi_pct"] = round(new_highest_roe, 2)
-    state["locked_roi_pct"] = round(float(state.get("lock_floor_roe_pct") or 0.0), 2)
+    state["locked_roi_pct"] = round(floor_roe, 2)
     position["profit_lock_display_label"] = display_label
 
     return state

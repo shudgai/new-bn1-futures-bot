@@ -264,6 +264,30 @@ def profitable_true_pivot_exit(
         side, _, entry, _ = identity
         left, pivot, confirm = bars
         midpoint = (pivot["open"] + pivot["close"]) / 2.0
+
+        # 🚨【同向 K 盤中即時鎖：波段還沒結束，嚴禁在順向 K 線中平倉】
+        # 若當前傳入即時最新報價 quote，且當前盤中即時走成同向 K（空單 quote <= live_open；多單 quote >= live_open），
+        # 判定為波段主趨勢仍在加速延續，波段尚未結束，一票否決平倉！
+        if quote is not None and isinstance(frame, pd.DataFrame) and len(frame) > 0:
+            last_raw = frame.iloc[-1]
+            try:
+                live_open = float(last_raw.get("open") or 0.0)
+                if live_open > 0:
+                    if side == "SHORT" and quote <= live_open:
+                        return None
+                    elif side == "LONG" and quote >= live_open:
+                        return None
+            except (ValueError, TypeError):
+                pass
+
+        # 🚨【反轉確認棒實體過濾：排除微弱十字星/小碎步假反轉】
+        confirm_body = abs(confirm["close"] - confirm["open"])
+        confirm_rng = confirm["high"] - confirm["low"]
+        if confirm_rng > 0 and (confirm_body / confirm_rng) < 0.50:
+            return None
+        if confirm.get("atr") and confirm_body < 0.20 * float(confirm["atr"]):
+            return None
+
         if side == "LONG":
             valid = (
                 pivot["high"] > left["high"] and pivot["high"] > confirm["high"]

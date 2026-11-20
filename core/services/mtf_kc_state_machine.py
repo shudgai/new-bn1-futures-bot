@@ -281,6 +281,35 @@ def _detect_ltf_outer_band_turn_state(closed: pd.DataFrame) -> Optional[str]:
         and _ltf_kc_wave_trend_conflict(closed, "LONG") is None
     ):
         return "UPTREND"
+
+    # 檢查是否滿足 Mode B 帶量突破 / 強反轉特例
+    c1 = closed.iloc[-1]
+    c2 = closed.iloc[-2]
+    c1_open = _number(c1, "open")
+    c1_close = _number(c1, "close")
+    c2_open = _number(c2, "open")
+    c2_close = _number(c2, "close")
+    atr_val = _number(c1, "atr") or 0.0
+    if atr_val <= 0:
+        atr_val = max(abs(c1_close - c1_open), 0.0001) if c1_open and c1_close else 0.0001
+    c1_body = abs(c1_close - c1_open) if c1_open and c1_close else 0.0
+    c2_body = abs(c2_close - c2_open) if c2_open and c2_close else 0.0
+    kc_mid_v = _number(c1, "kc_middle") or 0.0
+    ma5_v = _number(c1, "ma5") or 0.0
+    ma15_v = _number(c1, "ma15") or 0.0
+    c1_vol = _number(c1, "volume") or 0.0
+    vol_ma20 = _number(c1, "vol_ma_20") or _number(c1, "volume_ma20") or 0.0
+    if vol_ma20 <= 0 and "volume" in closed.columns:
+        vol_ma20 = float(closed["volume"].astype(float).rolling(20, min_periods=1).mean().iloc[-1] or 0.0)
+    vol_expanded = (vol_ma20 <= 0) or (c1_vol >= 1.3 * vol_ma20)
+    body_ok = (0.2 * atr_val <= c1_body <= 1.2 * atr_val) and (c2_body <= 1.2 * atr_val)
+
+    if (c1_open and c1_close and c2_open and c2_close and c1_close > c1_open and c2_close > c2_open
+        and body_ok and vol_expanded and c1_close > max(kc_mid_v, ma5_v, ma15_v)):
+        return "UPTREND"
+    if (c1_open and c1_close and c2_open and c2_close and c1_close < c1_open and c2_close < c2_open
+        and body_ok and vol_expanded and c1_close < min(kc_mid_v, ma5_v, ma15_v)):
+        return "DOWNTREND"
     recent = closed.tail(25).reset_index(drop=True)
     last_lower_idx = None
     last_upper_idx = None
@@ -530,9 +559,17 @@ def evaluate_closed_15m_kc_trend(frame_15m: Any) -> dict[str, Any]:
 
 def _kc_midline_entry_problem(frame: Any, timeframe_ms: float, side: str, prefix: str):
     data = _valid_live_frame(frame, timeframe_ms)
-    if data is None:
+    if data is not None:
+        closed, _ = data
+    elif isinstance(frame, pd.DataFrame) and len(frame) >= 3:
+        if "is_closed" in frame.columns:
+            closed = frame[frame["is_closed"] == True]
+            if len(closed) < 3:
+                closed = frame.iloc[:-1]
+        else:
+            closed = frame.iloc[:-1]
+    else:
         return f"BLOCKED_{prefix}_KC_MIDLINE_DATA_INVALID"
-    closed, _ = data
     if len(closed) < 3:
         return f"BLOCKED_{prefix}_KC_MIDLINE_HISTORY_INVALID"
 
@@ -569,11 +606,127 @@ def _kc_midline_entry_problem(frame: Any, timeframe_ms: float, side: str, prefix
     return None
 
 
-def mtf_entry_midline_problem(frame_1m: Any, frame_15m: Any, side: str):
-    return (
-        _kc_midline_entry_problem(frame_1m, 60_000.0, side, "LTF")
-        or _kc_midline_entry_problem(frame_15m, 900_000.0, side, "HTF")
-    )
+def check_1m_volume_breakout_or_rebound(
+    frame_1m: Any,
+    frame_15m: Any,
+    side: str,
+    quote: Optional[float] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    檢查 1M 是否滿足「帶量突破特例豁免 (Mode B)」或「順勢回踩站穩 (Mode A)」：
+    回傳: (is_exempt: bool, reason: Optional[str])
+    
+    Mode B (帶量突破 / 強反轉特例)：
+    1. 1M 出現連續 2 根同向 K 線：
+       - 做多：最近 2 根已收線皆為綠 K (close > open)
+       - 做空：最近 2 根已收線皆為紅 K (close < open)
+    2. 實體飽滿且非過度暴衝：
+       - abs(close - open) <= 1.2 * atr 且 abs(close - open) >= 0.2 * atr
+    3. 成交量放大：
+       - volume >= 1.3 * vol_ma20 (20 週期均量)
+    4. 站穩 1M KC 中軌/MA5/MA15：
+       - 做多：close > max(kc_middle, ma5, ma15) 且 (quote is None or quote > max(kc_middle, ma5, ma15))
+       - 做空：close < min(kc_middle, ma5, ma15) 且 (quote is None or quote < min(kc_middle, ma5, ma15))
+    => 允許豁免 15M 中軌下行阻斷！
+    
+    Mode A (順勢回踩站穩)：
+    1. 15M 已非下行 (evaluate_closed_15m_kc_trend 判定非 DOWNTREND，或中軌未向下)
+    2. 1M 回踩站穩收綠 K：
+       - 做多：最近已收線 close > open 且 close >= max(kc_middle, ma15)
+    => 允許自動開多！
+    """
+    side_upper = str(side or "").upper()
+    if side_upper not in ("LONG", "SHORT"):
+        return False, None
+
+    data_1m = _valid_live_frame(frame_1m, 60_000.0)
+    if data_1m is not None:
+        closed_1m, live_1m = data_1m
+    elif isinstance(frame_1m, pd.DataFrame) and len(frame_1m) >= 3:
+        if "is_closed" in frame_1m.columns:
+            closed_1m = frame_1m[frame_1m["is_closed"] == True]
+            if len(closed_1m) < 2:
+                closed_1m = frame_1m.iloc[:-1]
+        else:
+            closed_1m = frame_1m.iloc[:-1]
+    else:
+        return False, None
+    if len(closed_1m) < 2:
+        return False, None
+
+    c1 = closed_1m.iloc[-1]
+    c2 = closed_1m.iloc[-2]
+    c1_open = _number(c1, "open")
+    c1_close = _number(c1, "close")
+    c2_open = _number(c2, "open")
+    c2_close = _number(c2, "close")
+    if None in (c1_open, c1_close, c2_open, c2_close):
+        return False, None
+
+    atr_val = _number(c1, "atr") or _number(c2, "atr") or 0.0
+    if atr_val <= 0:
+        atr_val = max(abs(c1_close - c1_open), 0.0001)
+
+    c1_body = abs(c1_close - c1_open)
+    c2_body = abs(c2_close - c2_open)
+
+    # 均線與通道
+    kc_mid = _number(c1, "kc_middle") or 0.0
+    ma5_val = _number(c1, "ma5") or 0.0
+    ma15_val = _number(c1, "ma15") or 0.0
+
+    # 成交量
+    c1_vol = _number(c1, "volume") or 0.0
+    vol_ma20 = _number(c1, "vol_ma_20") or _number(c1, "volume_ma20") or 0.0
+    if vol_ma20 <= 0 and "volume" in closed_1m.columns:
+        vol_ma20 = float(closed_1m["volume"].astype(float).rolling(20, min_periods=1).mean().iloc[-1] or 0.0)
+
+    vol_expanded = (vol_ma20 <= 0) or (c1_vol >= 1.3 * vol_ma20)
+    body_ok = (0.2 * atr_val <= c1_body <= 1.2 * atr_val) and (c2_body <= 1.2 * atr_val)
+
+    # --- Mode B: 帶量突破豁免 15M 阻斷 ---
+    if side_upper == "LONG":
+        is_consecutive_2bars = (c1_close > c1_open) and (c2_close > c2_open)
+        support_level = max(kc_mid, ma5_val, ma15_val)
+        stands_firm = (c1_close > support_level) and (quote is None or quote > support_level)
+        if is_consecutive_2bars and body_ok and vol_expanded and stands_firm:
+            return True, "EXEMPT_15M_BLOCK_BY_1M_VOLUME_BREAKOUT_LONG"
+    else:  # SHORT
+        is_consecutive_2bars = (c1_close < c1_open) and (c2_close < c2_open)
+        resistance_level = min(kc_mid, ma5_val, ma15_val)
+        stands_firm = (c1_close < resistance_level) and (quote is None or quote < resistance_level)
+        if is_consecutive_2bars and body_ok and vol_expanded and stands_firm:
+            return True, "EXEMPT_15M_BLOCK_BY_1M_VOLUME_BREAKDOWN_SHORT"
+
+    # --- Mode A: 順勢回踩站穩 (做多) ---
+    if side_upper == "LONG" and frame_15m is not None:
+        htf_state = evaluate_closed_15m_kc_trend(frame_15m)
+        if htf_state.get("valid"):
+            is_htf_not_downtrend = (htf_state.get("direction") != "DOWNTREND")
+        elif isinstance(frame_15m, pd.DataFrame) and len(frame_15m) >= 2:
+            c1_15m = frame_15m.iloc[-1]
+            c2_15m = frame_15m.iloc[-2]
+            mid1 = _number(c1_15m, "kc_middle") or _number(c1_15m, "close") or 0.0
+            mid2 = _number(c2_15m, "kc_middle") or _number(c2_15m, "close") or 0.0
+            is_htf_not_downtrend = (mid1 >= mid2)
+        else:
+            is_htf_not_downtrend = True
+        rebound_green = (c1_close > c1_open) and (c1_close >= max(kc_mid, ma15_val))
+        if is_htf_not_downtrend and rebound_green and (quote is None or quote >= max(kc_mid, ma15_val)):
+            return True, "ALLOW_LONG_BY_15M_NON_DOWNTREND_PULLBACK_REBOUND"
+
+    return False, None
+
+
+def mtf_entry_midline_problem(frame_1m: Any, frame_15m: Any, side: str, *args, **kwargs):
+    quote = kwargs.get("quote") or (args[0] if args else None)
+    ltf_prob = _kc_midline_entry_problem(frame_1m, 60_000.0, side, "LTF")
+    if ltf_prob is not None:
+        return ltf_prob
+    is_exempt, _ = check_1m_volume_breakout_or_rebound(frame_1m, frame_15m, side, quote)
+    if is_exempt:
+        return None
+    return _kc_midline_entry_problem(frame_15m, 900_000.0, side, "HTF")
 
 
 def close_in_current_live_1m_bar(frame: Any, closed_at: Any) -> Optional[bool]:
@@ -993,7 +1146,20 @@ def evaluate_mtf_entry(
         _detect_ltf_outer_band_turn_state(data[0]) if data is not None else None
     )
     ltf_turn_override = False
-    if ltf_turn_state in ("UPTREND", "DOWNTREND"):
+    # 檢查 Mode B (帶量突破) 或 Mode A (順勢回踩站穩) 豁免
+    is_mode_exempt, exempt_mode = check_1m_volume_breakout_or_rebound(
+        frame_1m, frame_15m, side or "LONG", quote
+    )
+    if is_mode_exempt:
+        if side is None or str(side).upper() == "LONG":
+            closed_trend = "UPTREND"
+            htf = {**htf, "state": "UPTREND", "closed_trend": "UPTREND"}
+            ltf_turn_override = True
+        elif str(side).upper() == "SHORT":
+            closed_trend = "DOWNTREND"
+            htf = {**htf, "state": "DOWNTREND", "closed_trend": "DOWNTREND"}
+            ltf_turn_override = True
+    elif ltf_turn_state in ("UPTREND", "DOWNTREND"):
         closed_trend = ltf_turn_state
         htf = {**htf, "state": ltf_turn_state, "closed_trend": ltf_turn_state}
         ltf_turn_override = True
@@ -1245,7 +1411,7 @@ def evaluate_mtf_entry(
 
         location_allowed = -1.0 < ratio < (
             1.5 if (colorless_reverse and has_ltf_kc_bands)
-            else 1.05 if has_ltf_kc_bands
+            else 1.30 if has_ltf_kc_bands
             else MAX_ENTRY_BAND_RATIO
         )
 

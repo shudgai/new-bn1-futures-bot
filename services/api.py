@@ -255,110 +255,113 @@ def positions_with_triggers():
 
 
         # --- 動態利潤分層護航 (三段式與保本鎖利) 對接 UI ---
-        active_stop_price = (
-            merged.get("active_stop_price")
-            or meta.get("active_stop_price")
-            or merged.get("breakeven_price")
-            or meta.get("breakeven_price")
-        )
-        max_profit_atr = float(
-            merged.get("max_profit_atr")
-            or merged.get("peak_profit_atr")
-            or meta.get("max_profit_atr")
-            or 0.0
-        )
-        
-        # 兼容舊版 v10_phase_trailing 邏輯，若新版已啟動，直接蓋過
-        phase_state = (
-            merged.get("v10_phase_trailing")
-            or meta.get("v10_phase_trailing")
-            or {}
-        )
-        
-        if active_stop_price:
-            phase_stop_price = active_stop_price
-            if max_profit_atr >= 2.0:
-                current_phase = 3
-            elif max_profit_atr >= 1.0:
-                current_phase = 2
-            elif max_profit_atr >= 0.8:
-                current_phase = 1
-            else:
-                current_phase = 1
-        else:
-            phase_stop_price = phase_state.get("stop_price")
-            current_phase    = phase_state.get("phase", 0)
-
-        if phase_stop_price and float(phase_stop_price) > 0 and current_phase > 0:
-            stop_p = float(phase_stop_price)
-            merged["ratchet_floor"] = round(stop_p, 8)
-            merged["phase_info"]    = f"P{current_phase}"
-
-            # ── 計算保底獲利（USDT）──────────────────────────────────
-            # locked_profit = (stop_price - entry) × qty - 雙邊手續費 - 滑點
+        # ★ 優先處理新版階梯鎖利 (Staged Profit Lock)
+        if staged_armed and staged_lock_net > 0 and entry > 0 and qty > 0:
             side = merged.get("side", "")
+            stage_num = int(staged_state.get("stage") or 1)
+            margin = float(merged.get("margin") or pos.get("margin") or 0.0)
+            if margin <= 0:
+                margin = (entry * qty) / max(float(merged.get("leverage") or 5.0), 1.0)
+            
+            locked_roi_pct = float(staged_state.get("lock_floor_roe_pct") or 0.0)
+            locked_usdt = round(margin * (locked_roi_pct / 100.0), 2)
+            
+            lev = max(float(merged.get("leverage") or pos.get("leverage") or 5.0), 1.0)
+            fee_rate = TAKER_FEE_RATE
+            slippage = SLIPPAGE_PCT
+            roe_dec = locked_roi_pct / (100.0 * lev)
             if side == "LONG":
-                locked_gross = (stop_p - entry) * qty
-            elif side == "SHORT":
-                locked_gross = (entry - stop_p) * qty
+                denom = 1.0 - fee_rate - slippage
+                staged_floor_price = entry * (1.0 + fee_rate + roe_dec) / denom if denom > 0 else entry
             else:
-                locked_gross = 0.0
-            fee_cost = (entry + stop_p) * qty * TAKER_FEE_RATE + stop_p * qty * SLIPPAGE_PCT
-            locked_net = locked_gross - fee_cost
-            merged["locked_profit_usdt"] = round(max(0.0, locked_net), 4)
-            merged["locked_phase"]       = current_phase
-            merged["stop_price"]         = stop_p
-            merged["breakeven_price"]     = stop_p
-            merged["swing_extreme"]      = phase_state.get("swing_extreme")
+                denom = 1.0 + fee_rate + slippage
+                staged_floor_price = entry * (1.0 - fee_rate - roe_dec) / denom if denom > 0 else entry
+            
+            staged_floor_price = round(max(0.0, staged_floor_price), 8)
+            merged["ratchet_floor"] = staged_floor_price
+            merged["phase_info"] = f"Stage{stage_num}"
+            merged["locked_profit_usdt"] = locked_usdt
+            merged["locked_phase"] = stage_num
+            merged["stop_price"] = staged_floor_price
+            merged["breakeven_price"] = staged_floor_price
             merged["channel_profit_protection"] = {
-                "locked_net": round(max(0.0, locked_net), 4),
-                "breakeven_price": stop_p,
+                "locked_net": locked_usdt,
+                "breakeven_price": staged_floor_price,
                 "armed": True,
                 "status": "ARMED",
-                "phase": current_phase,
+                "phase": stage_num,
+                "lock_floor_roe_pct": locked_roi_pct,
             }
+            pos["breakeven_price"] = staged_floor_price
+            pos["stop_price"] = staged_floor_price
+            pos["locked_profit_usdt"] = locked_usdt
+            pos["channel_profit_protection"] = merged["channel_profit_protection"]
+            meta["channel_profit_protection"] = merged["channel_profit_protection"]
+            meta["breakeven_price"] = staged_floor_price
+            meta["active_stop_price"] = staged_floor_price
         else:
-            # 檢查新版階梯鎖利 (staged_profit_lock) 是否已啟動
-            if staged_armed and staged_lock_net > 0 and entry > 0 and qty > 0:
-                side = merged.get("side", "")
-                stage_num = int(staged_state.get("stage") or 1)
-                # 從 locked net pnl 反推鎖利底線價格:
-                # LONG: net_pnl = (P - Entry)*Qty - (Entry + P)*Qty*Fee - P*Qty*Slippage
-                # net_pnl = P*Qty*(1 - Fee - Slippage) - Entry*Qty*(1 + Fee)
-                # P = (net_pnl + Entry*Qty*(1 + Fee)) / (Qty*(1 - Fee - Slippage))
-                # SHORT: net_pnl = (Entry - P)*Qty - (Entry + P)*Qty*Fee - P*Qty*Slippage
-                # net_pnl = Entry*Qty*(1 - Fee) - P*Qty*(1 + Fee + Slippage)
-                # P = (Entry*Qty*(1 - Fee) - net_pnl) / (Qty*(1 + Fee + Slippage))
-                fee_rate = TAKER_FEE_RATE
-                slippage = SLIPPAGE_PCT
-                if side == "LONG":
-                    denom = qty * (1.0 - fee_rate - slippage)
-                    staged_floor_price = (staged_lock_net + entry * qty * (1.0 + fee_rate)) / denom if denom > 0 else entry
+            active_stop_price = (
+                merged.get("active_stop_price")
+                or meta.get("active_stop_price")
+                or merged.get("breakeven_price")
+                or meta.get("breakeven_price")
+            )
+            max_profit_atr = float(
+                merged.get("max_profit_atr")
+                or merged.get("peak_profit_atr")
+                or meta.get("max_profit_atr")
+                or 0.0
+            )
+            
+            # 兼容舊版 v10_phase_trailing 邏輯，若新版已啟動，直接蓋過
+            phase_state = (
+                merged.get("v10_phase_trailing")
+                or meta.get("v10_phase_trailing")
+                or {}
+            )
+            
+            if active_stop_price:
+                phase_stop_price = active_stop_price
+                if max_profit_atr >= 2.0:
+                    current_phase = 3
+                elif max_profit_atr >= 1.0:
+                    current_phase = 2
+                elif max_profit_atr >= 0.8:
+                    current_phase = 1
                 else:
-                    denom = qty * (1.0 + fee_rate + slippage)
-                    staged_floor_price = (entry * qty * (1.0 - fee_rate) - staged_lock_net) / denom if denom > 0 else entry
-                
-                staged_floor_price = round(max(0.0, staged_floor_price), 8)
-                merged["ratchet_floor"] = staged_floor_price
-                merged["phase_info"] = f"Stage{stage_num}"
-                merged["locked_profit_usdt"] = round(staged_lock_net, 4)
-                merged["locked_phase"] = stage_num
-                merged["stop_price"] = staged_floor_price
-                merged["breakeven_price"] = staged_floor_price
+                    current_phase = 1
+            else:
+                phase_stop_price = phase_state.get("stop_price")
+                current_phase    = phase_state.get("phase", 0)
+
+            if phase_stop_price and float(phase_stop_price) > 0 and current_phase > 0:
+                stop_p = float(phase_stop_price)
+                merged["ratchet_floor"] = round(stop_p, 8)
+                merged["phase_info"]    = f"P{current_phase}"
+
+                # ── 計算保底獲利（USDT）──────────────────────────────────
+                # locked_profit = (stop_price - entry) × qty - 雙邊手續費 - 滑點
+                side = merged.get("side", "")
+                if side == "LONG":
+                    locked_gross = (stop_p - entry) * qty
+                elif side == "SHORT":
+                    locked_gross = (entry - stop_p) * qty
+                else:
+                    locked_gross = 0.0
+                fee_cost = (entry + stop_p) * qty * TAKER_FEE_RATE + stop_p * qty * SLIPPAGE_PCT
+                locked_net = locked_gross - fee_cost
+                merged["locked_profit_usdt"] = round(max(0.0, locked_net), 2)
+                merged["locked_phase"]       = current_phase
+                merged["stop_price"]         = stop_p
+                merged["breakeven_price"]     = stop_p
+                merged["swing_extreme"]      = phase_state.get("swing_extreme")
                 merged["channel_profit_protection"] = {
-                    "locked_net": round(staged_lock_net, 4),
-                    "breakeven_price": staged_floor_price,
+                    "locked_net": round(max(0.0, locked_net), 2),
+                    "breakeven_price": stop_p,
                     "armed": True,
                     "status": "ARMED",
-                    "phase": stage_num,
-                    "lock_floor_roe_pct": staged_state.get("lock_floor_roe_pct"),
+                    "phase": current_phase,
                 }
-                pos["breakeven_price"] = staged_floor_price
-                pos["stop_price"] = staged_floor_price
-                pos["locked_profit_usdt"] = round(staged_lock_net, 4)
-                pos["channel_profit_protection"] = merged["channel_profit_protection"]
-                meta["channel_profit_protection"] = merged["channel_profit_protection"]
-                meta["breakeven_price"] = staged_floor_price
             elif (float(merged.get("peak_roe") or merged.get("highest_net_roe") or 0.0) >= 0.05 or max_profit_atr >= 0.5) and entry > 0 and qty > 0:
                 side = merged.get("side", "")
                 fee_rate = TAKER_FEE_RATE
@@ -425,7 +428,7 @@ app.mount("/static", StaticFiles(directory=WEB_DIR), name="web-static")
 
 # 圖表資料只供顯示，不能讓瀏覽器每秒的請求與交易循環爭用 Binance 額度。
 # 成功資料短暫快取（1.0 秒保證即時圖表絲滑同步）；外部行情暫時失敗時則回傳最後一份資料，讓介面保持可用。
-KLINE_CACHE_TTL_SECONDS = 1.0
+KLINE_CACHE_TTL_SECONDS = 0.5
 _kline_cache = {}
 _kline_inflight = {}
 
@@ -1037,7 +1040,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 engine.exchange, symbol, timeframe=timeframe, limit=limit,
                 keep_live=include_live, max_retries=1,
             ),
-            timeout=6.0,
+            timeout=4.0,
         )
         if df.empty:
             raise HTTPException(status_code=400, detail="無法獲取 K 線資料")
