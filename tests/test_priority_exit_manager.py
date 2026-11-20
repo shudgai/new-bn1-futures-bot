@@ -709,3 +709,38 @@ def test_pivot_exit_vetoed_when_kc_middle_trending_and_price_in_pullback(monkeyp
     assert result["hold_reason"] == "VETO_HOLD_KC_MIDDLE_UPTREND"
 
 
+def test_ma5_turn_exit_vetoed_when_ma5_below_ma15_and_under_kc_mid(monkeypatch):
+    """
+    回歸測試：空單持倉，MA5 < MA15 且價格在 KC 中軌下方，
+    即使 MA5 盤中微幅向上抖動達到反向次數，一票否決平空（VETO_HOLD_MA5_MA15_ALIGNMENT），
+    堅決死抱空單，直到 MA5 向上金叉 MA15！
+    """
+    from core.gates import holding_protection_gate
+    monkeypatch.setattr(
+        holding_protection_gate,
+        "has_confirmed_true_pivot",
+        lambda *_args: (False, "TRUE_VALLEY_CONFIRMED", {}),
+    )
+    now = time.time()
+    position = _position("SHORT")
+    metadata = {}
+    quotes = (99.9, 99.8, 100.0, 100.1)
+    results = []
+    for quote in quotes:
+        live_frame = _ltf(
+            now, current_open=99.0, quote=quote, closed_close=99.0,
+            closed_middles=(101.0, 101.0, 101.0),
+        )
+        live_frame["ma5"] = 99.0
+        live_frame["ma15"] = 100.0
+        earlier_closed = live_frame.iloc[0].copy()
+        earlier_closed["timestamp"] = float(earlier_closed["timestamp"]) - 60_000
+        live_frame = pd.concat([earlier_closed.to_frame().T, live_frame], ignore_index=True)
+        live_frame.attrs.update(timeframe_ms=60_000.0, snapshot_ms=now * 1000.0)
+        results.append(evaluate_priority_exit(position, live_frame, None, quote, metadata, now=now))
+
+    assert results[-1]["priority"] is None
+    assert results[-1]["hold_reason"] == "VETO_HOLD_MA5_MA15_ALIGNMENT"
+
+
+
