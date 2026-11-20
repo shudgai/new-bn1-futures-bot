@@ -427,7 +427,20 @@ def automatic_entry_kc_structure_problem(
         long_slope,
         short_slope,
     )
-    if (structure == expected and slopes_aligned) or (is_meme and slopes_aligned):
+    # 2026-11-20 核心升級：KC 中軌具有滯後性，當波谷反轉向上/峰頂反轉向下時，KC 中軌往往尚在走平！
+    # 只要 MA5 與 MA15 已經明確同向轉折發散，豁免 KC 中軌走平/箱體阻斷，搶占波段起漲/起跌先機！
+    ma_aligned = False
+    if frame is not None and hasattr(frame, "columns") and "ma5" in frame.columns and "ma15" in frame.columns and len(frame) >= 2:
+        c_ma5 = float(frame.iloc[-1].get("ma5") or 0.0)
+        p_ma5 = float(frame.iloc[-2].get("ma5") or 0.0)
+        c_ma15 = float(frame.iloc[-1].get("ma15") or 0.0)
+        p_ma15 = float(frame.iloc[-2].get("ma15") or 0.0)
+        if str(side or "").upper() == "LONG":
+            ma_aligned = bool(c_ma5 > c_ma15 and c_ma5 > p_ma5)
+        elif str(side or "").upper() == "SHORT":
+            ma_aligned = bool(c_ma5 < c_ma15 and c_ma5 < p_ma5)
+
+    if (structure == expected and slopes_aligned) or (is_meme and slopes_aligned) or ma_aligned:
         dual_timeframe_problem = dual_timeframe_entry_problem(
             side, account, symbol, context, fallback_frame=frame,
             reason=reason,

@@ -248,9 +248,16 @@ def evaluate_entry_signal(
 
     from core.symbol_aliases import is_meme_breakout_symbol
     is_meme = symbol is not None and is_meme_breakout_symbol(symbol)
-    fast_track = early_impulse or is_meme
 
-    if (
+    # 2026-11-20 核心升級：KC 中軌具有滯後性，當波谷反轉向上/峰頂反轉向下時，KC 中軌往往尚在走平！
+    # 只有當 KC 中軌走平 且 (MA5 與 MA15 尚未同向發散) 時才在程式端直接擋掉；只要 MA5 與 MA15 已經同向轉折發散，放行進場！
+    ma_diverged = (
+        (side == "LONG" and values["ma5_current"] > values["ma15"] and values["ma5_current"] > values["ma5_previous"])
+        or (side == "SHORT" and values["ma5_current"] < values["ma15"] and values["ma5_current"] < values["ma5_previous"])
+    )
+    fast_track = early_impulse or is_meme or ma_diverged
+
+    if not ma_diverged and (
         abs(ltf_short_norm) < LTF_SHORT_SLOPE_MIN
         or (not fast_track and abs(ltf_long_norm) < LTF_LONG_SLOPE_MIN)
     ):
@@ -265,7 +272,7 @@ def evaluate_entry_signal(
 
     if (
         htf_norm_slope * expected_sign < -(0.25 if fast_track else HTF_SLOPE_THRESHOLD)
-        or ltf_short_norm * expected_sign < LTF_SHORT_SLOPE_MIN
+        or (not ma_diverged and ltf_short_norm * expected_sign < LTF_SHORT_SLOPE_MIN)
         or (not fast_track and ltf_long_norm * expected_sign < LTF_LONG_SLOPE_MIN)
     ):
         return {
@@ -295,7 +302,9 @@ def evaluate_entry_signal(
                 "allowed": False, "reason": "BLOCKED_ENTRY_PRICE_NOT_ABOVE_MIDDLE",
                 "evidence": evidence,
             }
-        max_distance = MAX_ENTRY_BAND_RATIO * (
+        from core.symbol_aliases import is_meme_breakout_symbol
+        max_ratio = 1.45 if is_meme_breakout_symbol(symbol) else MAX_ENTRY_BAND_RATIO
+        max_distance = max_ratio * (
             values["ltf_middle"] - values["ltf_lower"]
         )
         if quote - values["ltf_middle"] > max_distance:
@@ -326,7 +335,9 @@ def evaluate_entry_signal(
                 "allowed": False, "reason": "BLOCKED_ENTRY_PRICE_NOT_BELOW_MIDDLE",
                 "evidence": evidence,
             }
-        max_distance = MAX_ENTRY_BAND_RATIO * (
+        from core.symbol_aliases import is_meme_breakout_symbol
+        max_ratio = 1.45 if is_meme_breakout_symbol(symbol) else MAX_ENTRY_BAND_RATIO
+        max_distance = max_ratio * (
             values["ltf_middle"] - values["ltf_lower"]
         )
         if values["ltf_middle"] - quote > max_distance:

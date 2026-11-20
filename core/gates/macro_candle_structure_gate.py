@@ -165,6 +165,17 @@ class MacroCandleStructureGate:
                     else (upper_wick > body and close < high)
                 )
                 if wick_exhausted:
+                    # 💡 谷底轉多/中軌翻多保護：若收盤站穩 MA15 且 MA15/KC 中軌向上，影線未超過 75% 且小於 0.6 ATR 時豁免衰竭判定
+                    cur_ma15 = float(indicators.get("ma15", 0.0) or 0.0)
+                    prev_ma15 = float(indicators.get("ma15_previous", indicators.get("prev_ma15", 0.0)) or 0.0)
+                    cur_mid = float(indicators.get("kc_middle", 0.0) or 0.0)
+                    prev_mid = float(indicators.get("kc_middle_previous", indicators.get("prev_kc_middle", 0.0)) or 0.0)
+                    if relaxed and cur_ma15 > 0 and close >= cur_ma15:
+                        if (cur_ma15 >= prev_ma15 or cur_mid >= prev_mid) and (
+                            upper_wick <= 0.75 * candle_range or (atr > 0 and upper_wick < 0.60 * atr)
+                        ):
+                            wick_exhausted = False
+                if wick_exhausted:
                     return False, (
                         "VETO_MTF_MIDLINE_HOLD_LONG: upper-wick exhaustion"
                     )
@@ -182,6 +193,17 @@ class MacroCandleStructureGate:
                     if relaxed
                     else (lower_wick > body and close > low)
                 )
+                if wick_exhausted:
+                    # 💡 頂部轉空/中軌翻空保護：若收盤壓制 MA15 且 MA15/KC 中軌向下，影線未超過 75% 且小於 0.6 ATR 時豁免衰竭判定
+                    cur_ma15 = float(indicators.get("ma15", 0.0) or 0.0)
+                    prev_ma15 = float(indicators.get("ma15_previous", indicators.get("prev_ma15", 0.0)) or 0.0)
+                    cur_mid = float(indicators.get("kc_middle", 0.0) or 0.0)
+                    prev_mid = float(indicators.get("kc_middle_previous", indicators.get("prev_kc_middle", 0.0)) or 0.0)
+                    if relaxed and cur_ma15 > 0 and close <= cur_ma15:
+                        if (cur_ma15 <= prev_ma15 or cur_mid <= prev_mid) and (
+                            lower_wick <= 0.75 * candle_range or (atr > 0 and lower_wick < 0.60 * atr)
+                        ):
+                            wick_exhausted = False
                 if wick_exhausted:
                     return False, (
                         "VETO_MTF_MIDLINE_HOLD_SHORT: lower-wick exhaustion"
@@ -561,6 +583,16 @@ class MacroCandleStructureGate:
             )
             if relaxed_outer:
                 long_wick_blocked = is_exhausted_wick(upper_wick, body, candle_range)
+                if long_wick_blocked:
+                    cur_ma15 = float(indicators.get("ma15", 0.0) or 0.0)
+                    prev_ma15 = float(indicators.get("ma15_previous", indicators.get("prev_ma15", 0.0)) or 0.0)
+                    cur_mid = float(indicators.get("kc_middle", 0.0) or 0.0)
+                    prev_mid = float(indicators.get("kc_middle_previous", indicators.get("prev_kc_middle", 0.0)) or 0.0)
+                    if cur_ma15 > 0 and close >= cur_ma15:
+                        if (cur_ma15 >= prev_ma15 or cur_mid >= prev_mid) and (
+                            upper_wick <= 0.75 * candle_range or (atr > 0 and upper_wick < 0.60 * atr)
+                        ):
+                            long_wick_blocked = False
             if long_wick_blocked:
                 return False, "VETO_LONG: K 棒受阻留長上影線，禁止開多"
             if (
@@ -624,7 +656,16 @@ class MacroCandleStructureGate:
             if close < open_price and candle_range > 0:
                 wick_ratio = lower_wick / candle_range
                 if relaxed_outer and is_exhausted_wick(lower_wick, body, candle_range):
-                    return False, "VETO_SHORT: 陰線下影線結構力竭，禁止追空"
+                    cur_ma15 = float(indicators.get("ma15", 0.0) or 0.0)
+                    prev_ma15 = float(indicators.get("ma15_previous", indicators.get("prev_ma15", 0.0)) or 0.0)
+                    cur_mid = float(indicators.get("kc_middle", 0.0) or 0.0)
+                    prev_mid = float(indicators.get("kc_middle_previous", indicators.get("prev_kc_middle", 0.0)) or 0.0)
+                    exempt = (
+                        cur_ma15 > 0 and close <= cur_ma15 and (cur_ma15 <= prev_ma15 or cur_mid <= prev_mid)
+                        and (lower_wick <= 0.75 * candle_range or (atr > 0 and lower_wick < 0.60 * atr))
+                    )
+                    if not exempt:
+                        return False, "VETO_SHORT: 陰線下影線結構力竭，禁止追空"
                 if outer_pivot_ma_cross and wick_ratio > 0.65:
                     return False, (
                         "VETO_CROSSOVER_SHORT: 峰谷交叉下影線超過 K 棒區間 65%"

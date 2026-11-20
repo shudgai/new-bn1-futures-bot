@@ -34,7 +34,7 @@ def compute_market_metrics_for_qwen(
             else:
                 elapsed = max(0.0, time.time() - (closed_ts_ms / 1000.0))
                 bars_since_last_close = int(elapsed // 60)
-            cooldown_active = bool(bars_since_last_close < 3)
+            cooldown_active = bool(bars_since_last_close < 2)
 
     return {
         "volume_ratio": volume_ratio,
@@ -289,7 +289,7 @@ class LocalAIAdvisor:
 
         if cooldown_active is None:
             if bars_since_last_close is not None:
-                cooldown_active = bool(bars_since_last_close < 3)
+                cooldown_active = bool(bars_since_last_close < 2)
             else:
                 cooldown_active = False
 
@@ -456,6 +456,8 @@ class LocalAIAdvisor:
                 "position_state": str(parsed.get("position_state", position_status)),
                 "ma3_slope": float(parsed.get("ma3_slope", ma3_slope)),
                 "action": str(parsed.get("action", "HOLD")),
+                "entry_type": str(parsed.get("entry_type", "NONE")),
+                "confidence": int(parsed.get("confidence", 0) if str(parsed.get("confidence", "")).isdigit() else 0),
                 "reason": str(parsed.get("reason", ""))[:300],
             }
         except Exception as exc:
