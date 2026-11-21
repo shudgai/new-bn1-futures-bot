@@ -609,6 +609,8 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     if not reason or reason in ("NONE", "PASSED", "FILLED"):
         return "", ""
     r = str(reason)
+    if "PRIORITY_EXIT_P0_PROFIT_LOCK" in r or "STAGED_PROFIT_LOCK" in r:
+        return "階梯鎖利平倉", "浮盈跌破階梯保底鎖利線，P0最高優先級立即市價平倉鎖利"
     if "BLOCKED_SAME_CANDLE_ANTI_CHOP" in r:
         return "同K棒防刷單", "同一根 1m K 棒平倉後防反覆秒開刷單保護"
     if "BLOCKED_REQUIRES_NEW_LOW_BELOW_LAST_EXIT" in r:

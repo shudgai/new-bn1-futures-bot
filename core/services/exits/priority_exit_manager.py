@@ -113,6 +113,185 @@ def _confirmed_true_pivot(
     return True, {"true_pivot_type": pivot_type, **dict(evidence or {})}
 
 
+def _post_entry_closed_bars(position: Mapping[str, Any], frame: Any) -> pd.DataFrame:
+    from core.services.candle_data import closed_entry_candles
+
+    closed = closed_entry_candles(frame)
+    if closed.empty:
+        return closed
+    opened = _timestamp_ms(
+        position.get("open_timestamp") or position.get("entry_timestamp")
+    )
+    if opened is None or "timestamp" not in closed.columns:
+        return closed.iloc[:0].copy()
+    stamps = pd.to_numeric(closed["timestamp"], errors="coerce")
+    if stamps.isna().any():
+        return closed.iloc[:0].copy()
+    stamps_ms = stamps.where(stamps >= 1e11, stamps * 1000.0)
+    first_full_bar = math.ceil(opened / _TIMEFRAME_MS) * _TIMEFRAME_MS
+    return closed.loc[stamps_ms >= first_full_bar].copy()
+
+
+_TIMEFRAME_MS = 60_000.0
+_DOUBLE_TEST_TOLERANCE_ATR = 0.25
+_FLAT_MA5_ATR = 0.02
+
+
+def _midline_reversal_evidence(
+    position: Mapping[str, Any], frame: Any,
+) -> dict[str, Any] | None:
+    side = str(position.get("side") or "").upper()
+    if side not in ("LONG", "SHORT"):
+        return None
+    closed = _post_entry_closed_bars(position, frame)
+    if len(closed) < 3:
+        return None
+    rows = closed.iloc[-3:]
+    try:
+        opens = [float(value) for value in rows["open"]]
+        closes = [float(value) for value in rows["close"]]
+        middles = [float(value) for value in rows["kc_middle"]]
+        stamps = [float(value) for value in rows["timestamp"]]
+        if not all(math.isfinite(value) and value > 0
+                   for value in (*opens, *closes, *middles, *stamps)):
+            return None
+        if side == "SHORT":
+            reversed_slope = middles[0] > middles[1] < middles[2]
+            two_closes = all(
+                closes[index] > opens[index]
+                and closes[index] > middles[index]
+                for index in (1, 2)
+            )
+        else:
+            reversed_slope = middles[0] < middles[1] > middles[2]
+            two_closes = all(
+                closes[index] < opens[index]
+                and closes[index] < middles[index]
+                for index in (1, 2)
+            )
+        if not (reversed_slope and two_closes):
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return {
+        "trigger": "TWO_CLOSED_COUNTERTREND_BODIES_AND_KC_MIDLINE_REVERSAL",
+        "side": side,
+        "bar_timestamps": stamps,
+        "closed_middles": middles,
+        "closed_closes": closes,
+    }
+
+
+def _wave_end_evidence(
+    position: Mapping[str, Any], frame: Any,
+) -> dict[str, Any] | None:
+    side = str(position.get("side") or "").upper()
+    if side not in ("LONG", "SHORT"):
+        return None
+    closed = _post_entry_closed_bars(position, frame)
+    if len(closed) < 5:
+        return None
+    try:
+        atr = float(closed.iloc[-1]["atr"])
+        if not math.isfinite(atr) or atr <= 0:
+            return None
+        previous, current = closed.iloc[-2], closed.iloc[-1]
+        prev_open, prev_close = float(previous["open"]), float(previous["close"])
+        curr_open, curr_close = float(current["open"]), float(current["close"])
+        curr_ma5 = float(current["ma5"])
+        prev_ma5 = float(previous["ma5"])
+        curr_high, curr_low = float(current["high"]), float(current["low"])
+        if not all(math.isfinite(value) and value > 0 for value in (
+            prev_open, prev_close, curr_open, curr_close, curr_ma5, prev_ma5,
+            curr_high, curr_low,
+        )):
+            return None
+        prior_body = abs(prev_close - prev_open)
+        current_body = abs(curr_close - curr_open)
+        if side == "SHORT":
+            engulfing = (
+                prev_close < prev_open and curr_close > curr_open
+                and curr_open <= prev_close and curr_close >= prev_open
+                and current_body >= prior_body
+                and curr_close > curr_ma5
+                and curr_ma5 - prev_ma5 >= -_FLAT_MA5_ATR * atr
+            )
+            pivot_key, band_key = "low", "kc_lower"
+            is_pivot = lambda before, center, after: (
+                center < before and center < after
+            )
+        else:
+            engulfing = (
+                prev_close > prev_open and curr_close < curr_open
+                and curr_open >= prev_close and curr_close <= prev_open
+                and current_body >= prior_body
+                and curr_close < curr_ma5
+                and curr_ma5 - prev_ma5 <= _FLAT_MA5_ATR * atr
+            )
+            pivot_key, band_key = "high", "kc_upper"
+            is_pivot = lambda before, center, after: (
+                center > before and center > after
+            )
+        if not engulfing:
+            return None
+
+        pivots: list[tuple[int, float]] = []
+        for index in range(1, len(closed) - 1):
+            before = float(closed.iloc[index - 1][pivot_key])
+            center = float(closed.iloc[index][pivot_key])
+            after = float(closed.iloc[index + 1][pivot_key])
+            if not all(math.isfinite(value) and value > 0
+                       for value in (before, center, after)):
+                return None
+            if is_pivot(before, center, after):
+                pivots.append((index, center))
+        if len(pivots) < 2:
+            return None
+        first_index, first_extreme = pivots[-2]
+        second_index, second_extreme = pivots[-1]
+        if second_index >= len(closed) - 2 or second_index - first_index > 10:
+            return None
+        if side == "SHORT":
+            double_test = (
+                second_extreme >= first_extreme - _DOUBLE_TEST_TOLERANCE_ATR * atr
+                and min(float(value) for value in closed.iloc[second_index:]["low"])
+                    >= second_extreme - _DOUBLE_TEST_TOLERANCE_ATR * atr
+            )
+        else:
+            double_test = (
+                second_extreme <= first_extreme + _DOUBLE_TEST_TOLERANCE_ATR * atr
+                and max(float(value) for value in closed.iloc[second_index:]["high"])
+                    <= second_extreme + _DOUBLE_TEST_TOLERANCE_ATR * atr
+            )
+        if not double_test:
+            return None
+        if side == "SHORT":
+            touched_outer_rail = any(
+                float(row["low"]) <= float(row[band_key])
+                for _, row in closed.iloc[:second_index + 1].iterrows()
+            )
+        else:
+            touched_outer_rail = any(
+                float(row["high"]) >= float(row[band_key])
+                for _, row in closed.iloc[:second_index + 1].iterrows()
+            )
+        if not touched_outer_rail:
+            return None
+        return {
+            "trigger": "OUTER_RAIL_WAVE_END_DOUBLE_TEST_ENGULFING",
+            "side": side,
+            "atr": atr,
+            "first_test": first_extreme,
+            "second_test": second_extreme,
+            "test_tolerance_atr": _DOUBLE_TEST_TOLERANCE_ATR,
+            "confirmation_bar_timestamp": current.get("timestamp"),
+            "confirmation_close": curr_close,
+            "ma5_slope": curr_ma5 - prev_ma5,
+        }
+    except (KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return None
+
+
 def _abnormal_adverse_candle(
     side: str,
     candle: Mapping[str, Any] | pd.Series,
@@ -355,6 +534,35 @@ def evaluate_priority_exit(
         metadata[_STATE_KEY] = state
     state_changed = False
 
+    # ═════════════════════════════════════════════════════════════════════
+    # 【最高優先級 P0：階梯動態鎖利底線（Staged Profit Lock Floor）秒級強制觸發】
+    # 當持倉利潤曾達標（Stage 1 或 Stage 2）並啟動保底鎖利線後：
+    # 一旦即時報價/淨利跌破鎖利底線（如跌破 28.59U / 觸發價），不等收線、不等反轉，
+    # 立即以最高優先級 P0 市價平倉鎖利落袋，絕不坐過山車吐回利潤！
+    # ═════════════════════════════════════════════════════════════════════
+    try:
+        from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
+        should_lock_exit, lock_reason, lock_meta = evaluate_staged_profit_lock(
+            position=dict(position),
+            current_price=price,
+            side=side,
+        )
+        if should_lock_exit and lock_reason:
+            return {
+                "priority": 0,
+                "reason": "PRIORITY_EXIT_P0_PROFIT_LOCK",
+                "state_changed": state_changed,
+                "evidence": {
+                    "trigger": "STAGED_PROFIT_LOCK_FLOOR_BREACH",
+                    "side": side,
+                    "quote": price,
+                    "original_reason": lock_reason,
+                    **lock_meta,
+                },
+            }
+    except Exception as exc:
+        logging.getLogger(__name__).warning("PRIORITY_STAGED_PROFIT_LOCK_EVAL_ERROR error=%s", exc)
+
     live_pair = _live_ltf_pair(frame_1m, current_time)
     live, previous = live_pair if live_pair is not None else (None, None)
     entry = _number(position, "entry_price")
@@ -367,6 +575,30 @@ def evaluate_priority_exit(
     live_atr = _number(live, "atr") if live is not None else None
     if live_atr is None and previous is not None:
         live_atr = _number(previous, "atr")
+    symbol = position.get("symbol")
+    from core.symbol_aliases import is_meme_breakout_symbol
+    is_wave_symbol = bool(symbol and is_meme_breakout_symbol(symbol))
+
+    if is_wave_symbol and live is not None and previous is not None:
+        reference_atr = _number(previous, "atr")
+        opening = _number(live, "open")
+        if reference_atr is not None and reference_atr > 0 and opening is not None:
+            adverse_body = opening - price if side == "LONG" else price - opening
+            if adverse_body >= 2.0 * reference_atr:
+                return {
+                    "priority": 0,
+                    "reason": "PRIORITY_EXIT_P0_EXTREME_ADVERSE_BODY",
+                    "state_changed": state_changed,
+                    "evidence": {
+                        "trigger": "SINGLE_REVERSE_BODY_AT_LEAST_2_ATR",
+                        "side": side,
+                        "quote": price,
+                        "candle_open": opening,
+                        "adverse_body": adverse_body,
+                        "atr": reference_atr,
+                        "bar_timestamp": live.get("timestamp"),
+                    },
+                }
 
     htf: dict[str, Any] = {"valid": False}
     if frame_15m is not None:
@@ -562,6 +794,34 @@ def evaluate_priority_exit(
                 },
             }
 
+    if is_wave_symbol:
+        wave_end = _wave_end_evidence(position, frame_1m)
+        if wave_end is not None:
+            return {
+                "priority": 1,
+                "reason": "PRIORITY_EXIT_P1_WAVE_END",
+                "state_changed": state_changed,
+                "evidence": wave_end,
+            }
+        midline_reversal = _midline_reversal_evidence(position, frame_1m)
+        if midline_reversal is not None:
+            return {
+                "priority": 1,
+                "reason": "PRIORITY_EXIT_P1_KC_MIDLINE_REVERSAL",
+                "state_changed": state_changed,
+                "evidence": midline_reversal,
+            }
+        return {
+            "priority": None,
+            "reason": None,
+            "state_changed": state_changed,
+            "htf_valid": bool(htf.get("valid")),
+            "htf_reason": htf.get("reason"),
+            "hold_reason": trend_hold_reason or abnormal_hold_reason
+            or "HOLD_WAVE_STRUCTURE_UNCONFIRMED",
+            "evidence": {"htf_state": htf_state or None},
+        }
+
     ma5_turn_evidence, ma5_state_changed = _update_ma5_turn_state(
         position, frame_1m, price, state,
     )
@@ -574,9 +834,7 @@ def evaluate_priority_exit(
     # 多單持倉中 (HOLDING_LONG)：
     #   立即平多條件：紅線 (MA5) 已經彎頭向下 (ma5 < prev_ma5)，且當前與前一根（連續 2 根）皆為紅色實體陰線 (RED)！
     #   未出現共振前，一律 HOLD (VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED) 死抱多單！
-    symbol = position.get("symbol")
-    from core.symbol_aliases import is_meme_breakout_symbol
-    _is_meme = is_meme_breakout_symbol(symbol) if symbol else False
+    _is_meme = is_wave_symbol
 
     ma_alignment_hold = False
     two_bar_reversal_exit = False
@@ -759,8 +1017,10 @@ async def evaluate_and_execute_exit(
         metadata = {}
         metadata_map[symbol] = metadata
 
+    position_context = dict(position)
+    position_context.setdefault("symbol", symbol)
     decision = evaluate_priority_exit(
-        position, frame_1m, frame_15m, quote, metadata, now=current_time,
+        position_context, frame_1m, frame_15m, quote, metadata, now=current_time,
     )
     if decision.get("priority") == 1 and metadata.pop(
         "mtf_pending_closed_bar_exit", None,

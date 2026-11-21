@@ -7,6 +7,8 @@ import logging
 import time
 from typing import Any, Mapping
 
+import numpy as np
+
 
 def swing_exit_authorization(
     account: Any,
@@ -72,6 +74,12 @@ def swing_exit_authorization(
                 )
                 expected = "TRUE_PEAK" if side == "LONG" else "TRUE_VALLEY"
                 if confirmed and str(pivot_type or "").upper().startswith(expected):
+                    if _requires_live_kc_midline_confirmation(reason):
+                        block_reason = live_kc_midline_exit_block_reason(
+                            position, frame, quote,
+                        )
+                        if block_reason is not None:
+                            return False, block_reason
                     return True, "VERIFIED_TRUE_SWING_END"
             except Exception:
                 pass
@@ -84,6 +92,12 @@ def swing_exit_authorization(
                 )
                 expected_exit = "CLOSE_LONG_AT_TOP" if side == "LONG" else "CLOSE_SHORT_AT_BOTTOM"
                 if exits and exit_reason == expected_exit:
+                    if _requires_live_kc_midline_confirmation(reason):
+                        block_reason = live_kc_midline_exit_block_reason(
+                            position, frame, quote,
+                        )
+                        if block_reason is not None:
+                            return False, block_reason
                     return True, "VERIFIED_FIRST_SWING_REVERSAL"
             except Exception:
                 pass
@@ -151,6 +165,120 @@ def strategy_exit_bar_block_reason(
         )
         return "VETO_HOLD_ENTRY_CANDLE"
     return None
+
+
+def live_kc_midline_exit_block_reason(
+    position: Mapping[str, Any],
+    frame: Any,
+    quote: float,
+    *,
+    now_ms: float | None = None,
+) -> str | None:
+    """Require a fresh live 1m EMA20 reversal and quote beyond its midline."""
+    import pandas as pd
+
+    side = str(position.get("side") or "").upper()
+    if side not in ("LONG", "SHORT") or not isinstance(frame, pd.DataFrame):
+        return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+
+    attrs = getattr(frame, "attrs", {})
+    try:
+        interval_ms = float(attrs["timeframe_ms"])
+        snapshot_ms = float(attrs["snapshot_ms"])
+        quote_value = float(quote)
+        current_ms = time.time() * 1000.0 if now_ms is None else float(now_ms)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+    if snapshot_ms < 1e11:
+        snapshot_ms *= 1000.0
+    if (
+        interval_ms != 60_000
+        or not all(math.isfinite(value) for value in (snapshot_ms, quote_value, current_ms))
+        or snapshot_ms <= 0
+        or quote_value <= 0
+        or not 0 <= current_ms - snapshot_ms <= 180_000
+    ):
+        return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+
+    from core.services.candle_data import closed_entry_candles
+
+    closed = closed_entry_candles(frame)
+    if closed.empty or not {"timestamp", "close", "kc_middle"}.issubset(closed.columns):
+        return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+    try:
+        latest = closed.iloc[-1]
+        latest_stamp = float(latest["timestamp"])
+        previous_close = float(latest["close"])
+        previous_middle = float(latest["kc_middle"])
+        if latest_stamp < 1e11:
+            latest_stamp *= 1000.0
+        latest_close_ms = latest_stamp + interval_ms
+        live_bar_ms = math.floor(snapshot_ms / interval_ms) * interval_ms
+    except (TypeError, ValueError, OverflowError):
+        return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+
+    if (
+        not all(math.isfinite(value) for value in (
+            latest_stamp, latest_close_ms, live_bar_ms, previous_close, previous_middle,
+        ))
+        or previous_close <= 0
+        or previous_middle <= 0
+        or latest_close_ms > snapshot_ms
+        or not math.isclose(latest_close_ms, live_bar_ms, rel_tol=0, abs_tol=1)
+        or math.floor(current_ms / interval_ms) * interval_ms != live_bar_ms
+    ):
+        return "VETO_EXIT_KC_MIDLINE_DATA_STALE"
+
+    if "is_closed" in frame.columns:
+        finality = frame.iloc[-1].get("is_closed")
+        if not isinstance(finality, (bool, np.bool_)):
+            return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+        if not bool(finality):
+            try:
+                live_stamp = float(frame.iloc[-1]["timestamp"])
+                if live_stamp < 1e11:
+                    live_stamp *= 1000.0
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+            if not math.isclose(live_stamp, live_bar_ms, rel_tol=0, abs_tol=1):
+                return "VETO_EXIT_KC_MIDLINE_DATA_STALE"
+
+    # The current live basis is one EMA20 update from the last closed basis.
+    live_middle = previous_middle + (2.0 / 21.0) * (quote_value - previous_close)
+    if not math.isfinite(live_middle) or live_middle <= 0:
+        return "VETO_EXIT_KC_MIDLINE_DATA_UNAVAILABLE"
+
+    if side == "SHORT":
+        if live_middle <= previous_middle:
+            return "VETO_EXIT_KC_MIDLINE_NOT_RISING"
+        if quote_value <= live_middle:
+            return "VETO_EXIT_PRICE_NOT_ABOVE_KC_MIDLINE"
+    else:
+        if live_middle >= previous_middle:
+            return "VETO_EXIT_KC_MIDLINE_NOT_FALLING"
+        if quote_value >= live_middle:
+            return "VETO_EXIT_PRICE_NOT_BELOW_KC_MIDLINE"
+    return None
+
+
+def _requires_live_kc_midline_confirmation(reason: str) -> bool:
+    normalized = str(reason or "").upper().replace(" ", "_")
+    if any(token in normalized for token in (
+        "STEPWISE", "PROFIT_LOCK", "PROFIT_FLOOR", "RATCHET",
+        "TRAILING_LOCK", "TRAILING_PROFIT", "TAKE_PROFIT", "BREAKEVEN",
+        "NET_ROE", "GIVEBACK",
+    )):
+        return False
+    if normalized.startswith("PRIORITY_EXIT_"):
+        return any(token in normalized for token in (
+            "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
+            "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
+            "PRIORITY_EXIT_P3_MA5_DIRECTION_REVERSAL",
+        ))
+
+    from core.services.math_execution_gate import is_emergency_exit
+
+    return not is_emergency_exit(reason)
 
 
 def is_dual_trend_emergency_exit(reason: str) -> bool:
@@ -352,9 +480,24 @@ class UltimateExitGatekeeper:
         logger = logging.getLogger(__name__)
         if is_manual and str(reason).strip() == "手動平倉":
             return True
-        if "觸發階梯移動鎖利平倉" in str(reason) or "STEPWISE" in str(reason).upper():
+        normalized_reason = str(reason or "").upper()
+        if "觸發階梯移動鎖利平倉" in str(reason) or "STEPWISE" in normalized_reason:
             logger.info("⚡ [ULTIMATE_EXIT_ALLOWED] symbol=%s 階梯移動鎖利防呆授權通過: reason=%s", symbol, reason)
             return True
+
+        from core.symbol_aliases import is_meme_breakout_symbol
+        is_wave_symbol = is_meme_breakout_symbol(symbol)
+        is_profit_lock_reason = any(token in normalized_reason for token in (
+            "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN",
+            "階梯", "移動鎖利",
+        ))
+        if is_wave_symbol and is_profit_lock_reason:
+            logger.info(
+                "[VETO_WAVE_EXIT] profit lock disabled by wave-hold policy "
+                "symbol=%s reason=%s",
+                symbol, reason,
+            )
+            return False
         try:
             exit_price = float(price)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -365,6 +508,28 @@ class UltimateExitGatekeeper:
             return False
 
         normalized_reason = str(reason or "").upper()
+        if is_wave_symbol and normalized_reason.startswith("PRIORITY_EXIT_"):
+            allowed_priority_reasons = {
+                "PRIORITY_EXIT_P0_PROFIT_LOCK",
+                "PRIORITY_EXIT_P0_CIRCUIT_BREAKER",
+                "PRIORITY_EXIT_P0_EXTREME_ADVERSE_BODY",
+                "PRIORITY_EXIT_P1_WAVE_END",
+                "PRIORITY_EXIT_P1_KC_MIDLINE_REVERSAL",
+                "PRIORITY_EXIT_P2_ENTRY_HARD_STOP",
+                "PRIORITY_EXIT_P2_OPPOSITE_HTF_KC_BAND",
+            }
+            if normalized_reason not in allowed_priority_reasons:
+                return False
+        if _requires_live_kc_midline_confirmation(reason):
+            block_reason = live_kc_midline_exit_block_reason(
+                position, frame, exit_price,
+            )
+            if block_reason is not None:
+                logger.info(
+                    "[VETO_HOLD_%s] %s symbol=%s reason=%s",
+                    position.get("side"), block_reason, symbol, reason,
+                )
+                return False
         if normalized_reason.startswith("PRIORITY_EXIT_"):
             from core.services.exits.priority_exit_manager import _valid_authorization
 
@@ -376,6 +541,8 @@ class UltimateExitGatekeeper:
             mtf_exit_is_authorized,
         )
         if normalized_reason.startswith(MTF_KC_EXIT_REASON_PREFIX):
+            if is_wave_symbol:
+                return False
             return mtf_exit_is_authorized(
                 metadata,
                 reason,
@@ -387,6 +554,8 @@ class UltimateExitGatekeeper:
             PROFIT_PIVOT_REASONS, profitable_true_pivot_exit,
         )
         if normalized_reason in PROFIT_PIVOT_REASONS:
+            if is_wave_symbol:
+                return False
             if is_bar_closed is not None and is_bar_closed is not True:
                 return False
             if meme_strategy_disaster_disabled(symbol, reason):
@@ -402,6 +571,8 @@ class UltimateExitGatekeeper:
             return pivot is not None and pivot[0] == normalized_reason
 
         if not is_dual_trend_emergency_exit(reason):
+            if is_wave_symbol:
+                return False
             trend_block = dual_trend_exit_block_reason(position, frame, metadata)
             if trend_block is not None:
                 logger.info(
