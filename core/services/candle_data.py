@@ -135,7 +135,7 @@ def closed_ma_cross_count(frame: Optional[pd.DataFrame], lookback: int = 10) -> 
 
 
 CONSOLIDATION_LOOKBACK = 12
-CONSOLIDATION_MAX_MA_GAP_RATIO = 0.0012
+CONSOLIDATION_MA_GAP_CHANNEL_FRACTION = 0.25
 CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS = 0.20
 CONSOLIDATION_MA5_WAVE_MIN_TURNS = 3
 CONSOLIDATION_MA5_WAVE_MAX_NET_EFFICIENCY = 0.25
@@ -183,6 +183,8 @@ def closed_consolidation_evidence(
         if cross_count is None:
             return None
         gap_ratio = abs(float(ma5[-1] - ma15[-1])) / float(ma15[-1])
+        kc_width_ratio = float(upper[-1] - lower[-1]) / float(middle[-1])
+        min_ma_gap_ratio = kc_width_ratio * CONSOLIDATION_MA_GAP_CHANNEL_FRACTION
 
         kc_five = rows[-5:]
         upper_delta = float(kc_five[-1, 2] - kc_five[0, 2])
@@ -222,13 +224,7 @@ def closed_consolidation_evidence(
             "VETO_MA5_MA15_CHOP" if cross_count >= 2 else
             "VETO_MA5_REGULAR_WAVE_CHOP" if ma5_regular_wave else
             "VETO_MA5_MA15_TIGHT_GAP"
-            if (
-                gap_ratio <= CONSOLIDATION_MAX_MA_GAP_RATIO
-                or math.isclose(
-                    gap_ratio, CONSOLIDATION_MAX_MA_GAP_RATIO,
-                    rel_tol=1e-12, abs_tol=0.0,
-                )
-            ) else
+            if gap_ratio <= min_ma_gap_ratio else
             "VETO_KC_CONTRACTING_FLAT"
             if kc_contracting_flat else None
         )
@@ -237,6 +233,7 @@ def closed_consolidation_evidence(
             "reason": reason,
             "cross_count_12": cross_count,
             "ma_gap_ratio": gap_ratio,
+            "min_ma_gap_ratio": min_ma_gap_ratio,
             "ma5_wave_turns": ma5_wave_turns,
             "ma5_wave_net_efficiency": ma5_wave_net_efficiency,
             "ma5_wave_range_atr": ma5_wave_range_atr,

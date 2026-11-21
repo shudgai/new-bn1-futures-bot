@@ -12,7 +12,7 @@ import pandas as pd
 
 from core.services.entry_methods import MEME_SHORT_CONTINUATION_TRIGGERS
 from core.services.candle_data import (
-    CONSOLIDATION_MAX_MA_GAP_RATIO,
+    CONSOLIDATION_MA_GAP_CHANNEL_FRACTION,
     closed_consolidation_evidence,
     closed_entry_candles,
 )
@@ -445,14 +445,15 @@ class MasterGateFunnel:
             else m.ma_cross_count_8
         )
         ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
+        ma_gap_min_ratio = (
+            max(0.0, kc_width) / m.kc_middle
+            * CONSOLIDATION_MA_GAP_CHANNEL_FRACTION
+            if m.kc_middle > 0 else math.inf
+        )
         is_chop_consolidation = (
             bool(m.consolidation_reason)
             or cross_count >= 2
-            or ma_gap_ratio <= CONSOLIDATION_MAX_MA_GAP_RATIO
-            or math.isclose(
-                ma_gap_ratio, CONSOLIDATION_MAX_MA_GAP_RATIO,
-                rel_tol=1e-12, abs_tol=0.0,
-            )
+            or ma_gap_ratio <= ma_gap_min_ratio
         )
         in_outer_reversal_zone = (
             kc_position <= 0.35
@@ -618,13 +619,12 @@ class MasterGateFunnel:
         if cross_count >= 2:
             return True, "VETO_MA5_MA15_CHOP"
         ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
-        if (
-            ma_gap_ratio <= CONSOLIDATION_MAX_MA_GAP_RATIO
-            or math.isclose(
-                ma_gap_ratio, CONSOLIDATION_MAX_MA_GAP_RATIO,
-                rel_tol=1e-12, abs_tol=0.0,
-            )
-        ):
+        ma_gap_min_ratio = (
+            max(0.0, m.kc_upper - m.kc_lower) / m.kc_middle
+            * CONSOLIDATION_MA_GAP_CHANNEL_FRACTION
+            if m.kc_middle > 0 else math.inf
+        )
+        if ma_gap_ratio <= ma_gap_min_ratio:
             return True, "VETO_MA5_MA15_TIGHT_GAP"
         expansion = (
             cls.is_expansion(m, "LONG") or cls.is_expansion(m, "SHORT")

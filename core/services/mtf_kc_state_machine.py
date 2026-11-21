@@ -591,18 +591,10 @@ def _kc_midline_entry_problem(frame: Any, timeframe_ms: float, side: str, prefix
     ):
         return f"BLOCKED_{prefix}_KC_MIDLINE_NOT_DIRECTIONAL"
 
-    slope_atr = abs(delta) / float(atr)
-    slope_pct = abs(float(middle[2]) - float(middle[0])) / abs(float(middle[2]))
-    min_slope_atr = 0.015 if prefix == "HTF" else 0.05
-    min_slope_pct = 0.0001 if prefix == "HTF" else 0.0003
-    if (
-        slope_atr < min_slope_atr
-        and not math.isclose(slope_atr, min_slope_atr, rel_tol=1e-9, abs_tol=0.0)
-    ) or (
-        slope_pct < min_slope_pct
-        and not math.isclose(slope_pct, min_slope_pct, rel_tol=1e-9, abs_tol=0.0)
-    ):
-        return f"BLOCKED_{prefix}_KC_MIDLINE_FLAT"
+    # KC direction is defined by the strict change between the latest two
+    # closed middle values. Volatility-scaled slope floors duplicated the
+    # direction check and classified valid, gently sloping trends as flat.
+    # Consolidation is screened independently by the market chop filters.
     return None
 
 
