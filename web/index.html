@@ -610,7 +610,7 @@
                     📈 {{ chartModal.symbols.length > 1 ? '雙 K 線圖' : formatSymbol(chartModal.symbol) + ' K線圖' }}
                 </div>
                 <div class="chart-header-actions">
-                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA5、MA15 與 Keltner Channel；持倉防洗規則由策略 gate 獨立執行">1M K 線｜MA5/MA15 與 KC 通道</span>
+                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA3(黃)、MA5(紅)、MA15(棕) 與 Keltner Channel；持倉防洗規則由策略 gate 獨立執行">1M K 線｜MA3(黃)/MA5(紅)/MA15(棕) 與 KC 通道</span>
                     <span class="badge" :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }" title="Binance API 1分鐘使用權重 (限制2400)">API Weight: {{ bot.api_weight_1m || 0 }}</span>
                     <button class="chart-modal-close" @click="closeChartModal" aria-label="關閉 K 線圖">×</button>
                 </div>
@@ -623,8 +623,8 @@
                             <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="比較最近兩根已收線 KC 中軌：向上只評估多單，向下只評估空單；仍須通過進場及帳戶風控">
                                 {{ { bull: 'KC 向上 (只評估多單)', bear: 'KC 向下 (只評估空單)', range: 'KC 持平 (不開新倉)', wait: 'KC 資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
                             </span>
-                            <span v-if="!getPos(symbol) && (chartModal.states[symbol] || {}).entryBlock" style="font-size: 16px; margin-left: 6px; cursor: default; vertical-align: middle;">
-                                🚫
+                            <span v-if="!getPos(symbol) && (chartModal.states[symbol] || {}).entryBlock" :title="((chartModal.states[symbol] || {}).entryBlock.detail || (chartModal.states[symbol] || {}).entryBlock.reason || '進場攔截')" style="font-size: 13px; margin-left: 6px; cursor: help; vertical-align: middle; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 2px 6px; color: #ef4444; font-weight: 500;">
+                                🚫 {{ (chartModal.states[symbol] || {}).entryBlock.short_reason || '進場攔截' }}
                             </span>
                         </span>
                         <!-- 持倉開倉資訊欄 (獨立行，幣種下方) -->
@@ -970,6 +970,7 @@
                     wickUpColor: '#10b981', wickDownColor: '#ef4444',
                     lastValueVisible: true, priceLineVisible: true
                 });
+                ctx.ma3Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
                 ctx.ma5Series = chart.addLineSeries({ color: '#FF0000', lineWidth: 2, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
                 ctx.ma5Series.applyOptions({
                     lastValueVisible: false,
@@ -1020,6 +1021,7 @@
                     state.entryBlock = (json.cache || {}).source === 'stale' ? null : (json.entry_block || null);
                     state.ckTrend = (json.cache || {}).source === 'stale' ? 'wait' : this.getChartCkTrend(json.data);
                     const candles = [];
+                    const ma3 = [];
                     const ma5 = [];
                     const ma15 = [];
 
@@ -1030,6 +1032,7 @@
                     
                     json.data.forEach(d => {
                         candles.push({ time: d.time, open: d.open, high: d.high, low: d.low, close: d.close });
+                        if (d.ma3 !== null && d.ma3 !== undefined) ma3.push({ time: d.time, value: d.ma3 });
                         if (d.ma5 !== null && d.ma5 !== undefined) ma5.push({ time: d.time, value: d.ma5 });
                         if (d.ma15 !== null) ma15.push({ time: d.time, value: d.ma15 });
 
@@ -1068,19 +1071,19 @@
                                 }
                             });
 
-                        // 處理攔截標記 (block_markers，直接標示在 K 棒上，僅顯示 🚫 圖樣，不顯示文字字樣)
+                        // 處理攔截標記 (block_markers，標示於 K 棒上)
                         [...(d.block_markers || [])].forEach(block => {
                             const side = String(block.side || '').toUpperCase();
                             const pos = side === 'SHORT' ? 'aboveBar' : side === 'LONG' ? 'belowBar' : 'aboveBar';
-                            const text = '🚫';
+                            const blockText = block.short_reason ? `🚫 ${block.short_reason}` : '🚫';
                             const color = '#ef4444';
                             const shape = 'circle';
                             if (positionGroups[pos]) {
                                 if (!positionGroups[pos].text.includes('🚫')) {
-                                    positionGroups[pos].text += ' 🚫';
+                                    positionGroups[pos].text += ` ${blockText}`;
                                 }
                             } else {
-                                positionGroups[pos] = { position: pos, color, shape, text };
+                                positionGroups[pos] = { position: pos, color, shape, text: blockText };
                             }
                         });
                         
@@ -1095,20 +1098,22 @@
                     const referencePrice = Number((candles[candles.length - 1] || {}).close || 0);
                     const precision = referencePrice < 0.01 ? 8 : referencePrice < 1 ? 6 : referencePrice < 100 ? 4 : 2;
                     const priceFormat = { type: 'price', precision, minMove: 10 ** -precision };
-                    [ctx.candlestickSeries, ctx.ma5Series, ctx.ma15Series,
+                    [ctx.candlestickSeries, ctx.ma3Series, ctx.ma5Series, ctx.ma15Series,
                      ctx.kcUpperSeries, ctx.kcMiddleSeries, ctx.kcLowerSeries]
+                        .filter(Boolean)
                         .forEach(series => series.applyOptions({ priceFormat }));
 
                     // 只有歷史 K 棒真的前進時才整批重畫；同一根即時 K 棒只做
                     // update，避免每次輪詢造成整張圖閃爍與視窗位置跳動。
                     const previousBarTime = candles.length > 1 ? candles[candles.length - 2].time : 0;
                     const historySignature = JSON.stringify([
-                        symbol, candles.slice(0, -1), ma5.slice(0, -1), ma15.slice(0, -1),
+                        symbol, candles.slice(0, -1), ma3.slice(0, -1), ma5.slice(0, -1), ma15.slice(0, -1),
                         kcUpper.slice(0, -1), kcMiddle.slice(0, -1), kcLower.slice(0, -1)
                     ]);
                     const fullRefresh = ctx.historySignature !== historySignature;
                     if (fullRefresh) {
                         ctx.candlestickSeries.setData(candles);
+                        if (ctx.ma3Series) ctx.ma3Series.setData(ma3);
                         ctx.ma5Series.setData(ma5);
                         ctx.ma15Series.setData(ma15);
 
@@ -1120,15 +1125,16 @@
                         try {
                             ctx.candlestickSeries.update(candles[candles.length - 1]);
                             [
-                                [ctx.ma5Series, ma5], [ctx.ma15Series, ma15],
+                                [ctx.ma3Series, ma3], [ctx.ma5Series, ma5], [ctx.ma15Series, ma15],
                                 [ctx.kcUpperSeries, kcUpper],
                                 [ctx.kcMiddleSeries, kcMiddle], [ctx.kcLowerSeries, kcLower],
                             ].forEach(([series, values]) => {
-                                if (values.length > 0) series.update(values[values.length - 1]);
+                                if (series && values.length > 0) series.update(values[values.length - 1]);
                             });
                         } catch (updateErr) {
                             // 🚀 關鍵防護：若因本地時鐘與伺服器時間戳微幅偏差導致 Cannot update oldest data，立即安全退回全量覆寫
                             ctx.candlestickSeries.setData(candles);
+                            if (ctx.ma3Series) ctx.ma3Series.setData(ma3);
                             ctx.ma5Series.setData(ma5);
                             ctx.ma15Series.setData(ma15);
                             ctx.kcUpperSeries.setData(kcUpper);

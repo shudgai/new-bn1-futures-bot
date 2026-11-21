@@ -176,25 +176,31 @@ def _position_current_price(symbol: str, position: dict, tickers: dict) -> float
 
 def current_unrealized_pnl() -> float:
     tickers = visible_tickers()
-    return sum(
+    pnl = sum(
         _position_pnl(
             position,
             _position_current_price(symbol, position, tickers),
         )[0]
         for symbol, position in engine.account.positions.items()
     )
+    if not engine.account.positions:
+        pnl += sum(p.get("unrealized_pnl", 0.0) for p in positions_with_triggers())
+    return pnl
 
 
 def estimated_net_unrealized_pnl() -> float:
     """估算持倉按最新牌面價格平倉後，扣雙邊手續費與平倉滑價的淨利。"""
     tickers = visible_tickers()
-    return sum(
+    pnl = sum(
         _position_pnl(
             position,
             _position_current_price(symbol, position, tickers),
         )[1]
         for symbol, position in engine.account.positions.items()
     )
+    if not engine.account.positions:
+        pnl += sum(p.get("estimated_net_unrealized_pnl", 0.0) for p in positions_with_triggers())
+    return pnl
 
 
 def positions_with_triggers():
@@ -408,6 +414,39 @@ def positions_with_triggers():
                 merged["locked_phase"]       = 0
 
         result.append(merged)
+
+    # 橋接新架構倉位狀態機 (Step 4+ KCMaOiMemeStrategy)
+    if not result:
+        step4_sms = getattr(engine, "_step4_state_machines", {})
+        if isinstance(step4_sms, dict):
+            for symbol, sm in step4_sms.items():
+                if getattr(sm, "is_active", False) and getattr(sm, "current_position", None):
+                    pos = sm.current_position
+                    current_price = _position_current_price(symbol, {"entry_price": pos.entry_price}, tickers)
+                    side_str = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
+                    diff = (current_price - pos.entry_price) if side_str == "LONG" else (pos.entry_price - current_price)
+                    gross_pnl = diff * pos.qty
+                    lev = max(float(getattr(pos, "leverage", 5.0) or 5.0), 1.0)
+                    margin = round((pos.entry_price * pos.qty) / lev, 2)
+                    roe_pct = (diff / pos.entry_price * lev * 100.0) if pos.entry_price > 0 else 0.0
+                    result.append({
+                        "symbol": symbol,
+                        "side": side_str,
+                        "entry_price": pos.entry_price,
+                        "qty": pos.qty,
+                        "leverage": lev,
+                        "margin": margin,
+                        "sl": getattr(pos, "stop_loss_price", 0.0),
+                        "tp": getattr(pos, "take_profit_price", 0.0),
+                        "unrealized_pnl": round(gross_pnl, 4),
+                        "estimated_net_unrealized_pnl": round(gross_pnl * 0.998, 4),
+                        "roe_pct": round(roe_pct, 2),
+                        "pnl_price": current_price,
+                        "entry_reason": "KCMaOiMemeStrategy 順勢突破開多",
+                        "status": sm.status.value,
+                        "trigger": {"active": False, "reasons": []},
+                    })
+
     return result
 
 def active_leverage_by_score():
@@ -616,6 +655,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "天花板追多攔截", "全視角K線審查：價格處於結構天花板高位，防追高一票否決"
     if "FLOOR_CHASE" in r or "MACRO_CANDLE_STRUCTURE_FLOOR_CHASE" in r:
         return "地板追空攔截", "全視角K線審查：價格處於結構地板低位，防追低一票否決"
+    if "EXHAUSTION_WICK" in r or "LATE_CHASE_LONG_EXHAUSTION_WICK" in r or "LATE_CHASE_SHORT_EXHAUSTION_WICK" in r:
+        return "長影線衰竭防追", "長影線佔比過高且大於實體，動能進入強弩之末防追單一票否決"
+    if "STALE_BARS" in r or "STALE_CONTINUATION" in r:
+        return "軌外過久防追", "同側軌外連續收線過久，動能衰減防追單一票否決"
+    if "LATE_CHASE_LONG_BIAS" in r or "LATE_CHASE_SHORT_BIAS" in r or "BAND_EXTENSION" in r or "MA5_DISTANCE" in r:
+        return "乖離過大防追", "價格偏離均線或軌道過遠，防暴拉/暴跌末端追單一票否決"
     if "VETO_HOLDING_UNTIL_TRUE_PIVOT" in r:
         return "未達真峰谷抱牢", "尚未形成並收線確認三點真峰谷樞紐，持倉防洗一票否決平倉"
     if "VETO_HOLDING_HEALTHY_PULLBACK" in r:
@@ -728,6 +773,18 @@ async def get_status(response: Response):
     }
     await engine.account.update_positions(engine.tickers)
     unrealized = current_unrealized_pnl()
+    active_pos_list = positions_with_triggers()
+    tracker = getattr(engine, "_paper_tracker", None)
+    if tracker is not None:
+        balance_val = round(tracker.current_balance, 2)
+        total_margin = sum(float(p.get("margin", 0.0) or 0.0) for p in active_pos_list)
+        available_bal = round(max(0.0, tracker.current_balance - total_margin), 2)
+        realized_val = round(tracker.total_realized_pnl, 4)
+    else:
+        balance_val = round(engine.account.balance + sum(p.get("margin", 0.0) for p in engine.account.positions.values()), 2)
+        available_bal = round(engine.account.available_balance, 2)
+        realized_val = round(engine.account.realized_pnl, 2)
+
     payload = numpy_safe({
         "is_running": engine.is_running,
         "api_weight_1m": getattr(engine, 'api_weight_1m', 0),
@@ -742,10 +799,10 @@ async def get_status(response: Response):
         "paper_trading": PAPER_TRADING,
         "entry_submission_enabled": ENTRY_SUBMISSION_ENABLED,
         "reset_account_supported": callable(getattr(engine.account, "reset_state", None)),
-        "available_balance": round(engine.account.available_balance, 2),
+        "available_balance": available_bal,
         "port": PORT,
-        "balance": round(engine.account.balance + sum(p.get("margin", 0.0) for p in engine.account.positions.values()), 2),
-        "realized_pnl": round(engine.account.realized_pnl, 2),
+        "balance": balance_val,
+        "realized_pnl": realized_val,
         "unrealized_pnl": round(unrealized, 2),
         "estimated_net_unrealized_pnl": round(estimated_net_unrealized_pnl(), 2),
         "leverage": LEVERAGE,
@@ -1053,6 +1110,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             raise HTTPException(status_code=503, detail="K 線行情已過期，正在重試")
             
         # 計算 MA
+        df['MA3'] = df['close'].rolling(window=3).mean()
         df['MA5'] = df['close'].rolling(window=5).mean()
         df['MA15'] = df['close'].rolling(window=15).mean()
         df['MA99'] = df['close'].rolling(window=99).mean()
@@ -1208,8 +1266,9 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 short_r, full_r = parse_intercept_info(latest_reason)
                 entry_block = {
                     "message": "🚫",
-                    "detail": "",
+                    "detail": full_r,
                     "reason": latest_reason,
+                    "short_reason": short_r,
                     "side": latest_side,
                 }
                 if len(df) > 0:
@@ -1233,6 +1292,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "high": row['high'],
                 "low": row['low'],
                 "close": row['close'],
+                "ma3": None if pd.isna(row['MA3']) else row['MA3'],
                 "ma5": None if pd.isna(row['MA5']) else row['MA5'],
                 "ma15": None if pd.isna(row['MA15']) else row['MA15'],
                 "ma99": None if pd.isna(row['MA99']) else row['MA99'],
