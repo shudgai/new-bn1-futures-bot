@@ -207,7 +207,7 @@ def test_chart_reports_closed_kc_and_never_mutates_trading_state(chart_api, monk
     assert ExecutionManager._symbol_macro_trend == original
 
 
-def test_ui_uses_two_closed_kc_values_not_live_price_or_backend_macro():
+def test_ui_uses_12_closed_kc_values_not_live_price_or_backend_macro():
     root = Path(__file__).resolve().parents[1]
     script, = re.findall(r"<script>(.*?)</script>", (root / "web/index.html").read_text(), re.DOTALL)
     harness = r"""
@@ -219,21 +219,27 @@ vm.runInNewContext(SOURCE, {
     localStorage: {getItem() {return null;}},
 });
 const trend = config.methods.getChartCkTrend;
-const data = [
-    {time:60, kc_middle:100, close:50, is_live:false},
-    {time:120, kc_middle:101, close:49, is_live:false},
-    {time:180, kc_middle:1, close:1, is_live:true},
-];
+const buildBars = direction => Array.from({length:12}, (_, index) => {
+    const middle = direction === 'up' ? 100 + index : 200 - index;
+    return {
+        time:(index + 1) * 60, open:middle, close:middle, is_live:false,
+        ma5:middle + 5, ma15:middle, kc_upper:middle + 10,
+        kc_middle:middle, kc_lower:middle - 10, atr:1,
+    };
+});
+const data = buildBars('up');
+data.push({
+    time:780, kc_middle:1, close:1, is_live:true,
+    ma5:1, ma15:1, kc_upper:2, kc_lower:0.5, atr:0.1,
+});
 assert.equal(trend(data, 'bear'), 'bull');
-data[1].kc_middle = 99;
-assert.equal(trend(data, 'bull'), 'bear');
-data[1].kc_middle = 100;
-assert.equal(trend(data, 'bull'), 'range');
-data[1].kc_middle = null;
-assert.equal(trend(data, 'bull'), 'wait');
-data[1].kc_middle = 101;
-data[1].time = 180;
-assert.equal(trend(data), 'wait');
+assert.equal(trend(buildBars('down'), 'bull'), 'bear');
+const invalid = buildBars('up');
+invalid[10].kc_middle = null;
+assert.equal(trend(invalid), 'wait');
+const gap = buildBars('up');
+gap[5].time += 1;
+assert.equal(trend(gap), 'wait');
 assert.equal(trend([{kc_middle:100}, {kc_middle:101}], 'bull'), 'wait');
 """
     result = subprocess.run(

@@ -1,3 +1,4 @@
+import pandas as pd
 import pytest
 
 import core.gates.holding_protection_gate as holding_gate
@@ -24,7 +25,28 @@ def test_channel_swing_rejects_non_pivot_non_lock_exit_labels(reason):
     )
 
     assert not allowed
-    assert veto == "VETO_HOLDING_UNTIL_TRUE_PIVOT"
+    assert veto == "VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED"
+
+
+def _kc_reversal_frame():
+    frame = pd.DataFrame([
+        {
+            "timestamp": 60_000,
+            "is_closed": True,
+            "open": 102.0,
+            "close": 101.0,
+            "kc_middle": 101.0,
+        },
+        {
+            "timestamp": 120_000,
+            "is_closed": True,
+            "open": 100.0,
+            "close": 99.0,
+            "kc_middle": 100.0,
+        },
+    ])
+    frame.attrs["timeframe_ms"] = 60_000
+    return frame
 
 
 def test_channel_swing_allows_exit_when_true_pivot_is_confirmed(monkeypatch):
@@ -40,7 +62,7 @@ def test_channel_swing_allows_exit_when_true_pivot_is_confirmed(monkeypatch):
     }
 
     allowed, reason, _ = HoldingProtectionExitGate.validate_exit(
-        position, frame=None, quote=101.0,
+        position, frame=_kc_reversal_frame(), quote=99.0,
         candidate_reason="EXIT_BY_MEME_CLIMAX_TOP",
     )
 
@@ -48,13 +70,13 @@ def test_channel_swing_allows_exit_when_true_pivot_is_confirmed(monkeypatch):
     assert reason == "EXIT_BY_MEME_CLIMAX_TOP"
 
 
-def test_channel_swing_allows_only_verified_profit_lock(monkeypatch):
+def test_kc_reversal_releases_verified_profit_lock_exit(monkeypatch):
     monkeypatch.setattr(
         holding_gate, "_verified_profit_lock_details",
         lambda *_args, **_kwargs: {
             "lock_type": "NET_ROE",
             "floor_net_roe_pct": 5.0,
-            "current_net_roe_pct": 4.9,
+            "current_net_roe_pct": 5.1,
         },
     )
     position = {
@@ -70,18 +92,14 @@ def test_channel_swing_allows_only_verified_profit_lock(monkeypatch):
     )
 
     assert not allowed_without_pivot
-    assert reason_without_pivot == "VETO_HOLDING_UNTIL_TRUE_PIVOT"
+    assert reason_without_pivot == "VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED"
 
-    monkeypatch.setattr(
-        holding_gate, "has_confirmed_true_pivot",
-        lambda *_args, **_kwargs: (True, "TRUE_PEAK", {"pivot_bar": 123}),
-    )
     allowed, reason, _ = HoldingProtectionExitGate.validate_exit(
-        position, frame=None, quote=101.0,
+        position, frame=_kc_reversal_frame(), quote=99.0,
         candidate_reason="EXIT_BY_RATCHET_PROFIT_LOCK",
     )
     assert allowed
-    assert reason == "EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT"
+    assert reason == "EXIT_BY_RATCHET_PROFIT_LOCK"
 
 
 @pytest.mark.parametrize("reason", [

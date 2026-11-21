@@ -1,18 +1,8 @@
-"""Holding Protection Exit Gate: Protects active positions from premature pullback exits.
+"""Authorize exits while protecting positions from ordinary pullbacks.
 
-Enforces an explicit exit whitelist:
-1. EXIT_BY_EXTREME_WATERFALL: An adverse body >= 1.5*ATR that crosses KC middle.
-2. EXIT_BY_CIRCUIT_BREAKER_HARD_SL: Hard Stop Loss or market circuit breaker.
-3. EXIT_BY_RATCHET_PROFIT_LOCK: net ROE activates at 10%, advances every 1 point,
-   and locks the reached step 2 points below its peak threshold.
-4. Fractal pullback exits require peak gain >3*ATR, or >2*ATR while
-   the established favorable extreme still qualifies as a strong trend.
-5. INTRABAR_SPIKE_REBOUND_EXIT closes on a live extreme-KC spike and rebound.
-6. Independent buying/selling-pressure exits are rejected. Pressure evidence
-   may still corroborate a ratchet profit lock.
-
-All normal breathing / pullbacks (MA touch, upper/lower wick breathing, minor momentum turns)
-are strictly REJECTED.
+Non-safety exits remain held while a verified closed candle stays on the
+position side of KC middle and the KC middle slope has not reversed. Wicks do
+not count as a close across the middle line.
 """
 import math
 from typing import Tuple, Optional, Dict, Any
@@ -22,9 +12,23 @@ from core.services.exits.net_roe_profit_lock import (
     has_reached_net_roe_floor,
     tiered_net_roe_floor,
 )
+from core.services.candle_data import kc_midline_exit_hold_evidence
 
 TRUE_PIVOT_MIN_CONFIRM_BODY_ATR = 0.35
 TRUE_PIVOT_MIN_REVERSAL_ATR = 0.45
+_EXIT_SAFETY_MARKERS = (
+    'HARD_STOP', 'CIRCUIT_BREAKER', 'HARD_SL', 'ACCOUNT_HARD_STOP',
+    'EMERGENCY', 'WATERFALL', 'CATASTROPHIC', 'LIQUIDATION',
+    'FLASH_CRASH', 'OPPOSITE_KC_BAND_BREACH',
+    'EXIT_LONG_ON_KC_LOWER_BREACH', 'EXIT_SHORT_ON_KC_UPPER_BREACH',
+    'MEME_ADVERSE_STOP', 'TWO_CLOSED_ADVERSE_ABNORMAL', '閃崩', '瀑布',
+)
+
+
+def is_safety_exit_reason(reason: str) -> bool:
+    """Identify exits that must not be delayed by ordinary holding protection."""
+    reason_upper = str(reason or '').upper()
+    return any(marker in reason_upper for marker in _EXIT_SAFETY_MARKERS)
 
 
 def _fractal_pullback_exit_authorized(position, frame, side, quote, atr, favorable_move):
@@ -1815,6 +1819,15 @@ class HoldingProtectionExitGate:
         ))
         if clean_reason in _ENTRY_ONLY_CHOP_REASONS:
             return _reject(reason=HOLDING_THROUGH_CHOP_REJECT)
+
+        is_safety_exit = is_safety_exit_reason(clean_reason)
+        if not is_safety_exit and 'MANUAL' not in clean_reason.upper():
+            kc_hold = kc_midline_exit_hold_evidence(frame, side)
+            details.update(kc_midline_hold_evidence=kc_hold)
+            if kc_hold['hold']:
+                return _reject(
+                    reason='VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED',
+                )
         is_profit_lock = (
             _is_profit_lock_reason(clean_reason)
             or bool((position or {}).get('profit_lock_active'))
@@ -1980,15 +1993,6 @@ class HoldingProtectionExitGate:
                 return _reject(reason='VETO_PROFIT_LOCK_NOT_REACHED')
             details.update(verified_profit_lock)
             return _auth('EXIT_BY_RATCHET_PROFIT_LOCK')
-
-        is_safety_exit = any(s in clean_reason.upper() for s in (
-            'HARD_STOP', 'CIRCUIT_BREAKER', 'HARD_SL', 'ACCOUNT_HARD_STOP',
-            'EMERGENCY_STOP', 'EMERGENCY_DUMP', 'EMERGENCY_EXTREME_ADVERSE',
-            'EXTREME_WATERFALL', 'CATASTROPHIC_DUMP',
-            'CATASTROPHIC_PUMP', 'OPPOSITE_KC_BAND_BREACH',
-            'EXIT_LONG_ON_KC_LOWER_BREACH', 'EXIT_SHORT_ON_KC_UPPER_BREACH',
-            'MEME_ADVERSE_STOP',
-        ))
 
         # In a directional KC trend, a single completed counter-trend candle
         # cannot authorize an ordinary exit. Confirm two closes across KC mid;

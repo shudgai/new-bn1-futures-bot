@@ -1,3 +1,5 @@
+import asyncio
+
 import pandas as pd
 import pytest
 
@@ -6,6 +8,9 @@ from core.gates.holding_protection_gate import (
     confirmed_midline_reversal_evidence,
 )
 from core.gates.pipeline import entry_market_structure_problem
+from core.services.candle_data import kc_midline_exit_hold_evidence
+from core.services.execution_manager import ExecutionManager
+from core.services import symbol_runner
 from core.services.strategies.outer_strategy import resolve_kc_direction
 
 
@@ -191,3 +196,249 @@ def test_ma_or_pivot_exit_is_rejected_while_closed_price_holds_midline(
     )
 
     assert not allowed
+
+
+def _holding_frame(side, close, previous_middle=100.0, middle=100.0):
+    opening = close + 0.1 if side == "LONG" else close - 0.1
+    rows = [
+        {
+            "timestamp": timestamp,
+            "is_closed": is_closed,
+            "open": opening,
+            "high": max(opening, close) + (
+                10.0 if not is_closed and side == "SHORT" else 1.0
+            ),
+            "low": min(opening, close) - (
+                10.0 if not is_closed and side == "LONG" else 1.0
+            ),
+            "close": close,
+            "kc_middle": kc_middle,
+        }
+        for timestamp, is_closed, kc_middle in (
+            (60_000, True, previous_middle),
+            (120_000, True, middle),
+            (180_000, False, middle),
+        )
+    ]
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = 60_000
+    return frame
+
+
+@pytest.mark.parametrize(
+    "side,close",
+    [("LONG", 105.0), ("SHORT", 95.0)],
+)
+def test_live_wick_across_midline_does_not_release_holding_guard(side, close):
+    frame = _holding_frame(side, close)
+
+    evidence = kc_midline_exit_hold_evidence(frame, side)
+
+    assert evidence["valid"] is True
+    assert evidence["hold"] is True
+    assert evidence["kc_direction_unchanged"] is True
+
+
+@pytest.mark.parametrize(
+    "side,reason,close",
+    [
+        ("LONG", "EXIT_BY_VERIFIED_FRACTAL_PEAK", 105.0),
+        ("LONG", "RATCHET_BREAKEVEN_LOCK", 105.0),
+        ("SHORT", "EXIT_BY_VERIFIED_FRACTAL_VALLEY", 95.0),
+        ("SHORT", "RATCHET_BREAKEVEN_LOCK", 95.0),
+    ],
+)
+def test_ordinary_exit_is_vetoed_when_close_and_kc_direction_hold(
+    side, reason, close,
+):
+    frame = _holding_frame(side, close)
+    position = {"side": side, "entry_price": 100.0, "open_timestamp": 1.0}
+
+    allowed, veto_reason, details = HoldingProtectionExitGate.validate_exit(
+        position, frame, close, reason,
+    )
+
+    assert allowed is False
+    assert veto_reason == "VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED"
+    assert details["kc_midline_hold_evidence"]["hold"] is True
+
+
+@pytest.mark.parametrize(
+    "side,close,previous_middle,middle",
+    [
+        ("LONG", 99.0, 100.0, 100.0),
+        ("LONG", 101.0, 100.0, 99.0),
+        ("SHORT", 101.0, 100.0, 100.0),
+        ("SHORT", 99.0, 100.0, 101.0),
+    ],
+)
+def test_midline_cross_or_kc_direction_change_releases_only_new_hold_veto(
+    side, close, previous_middle, middle,
+):
+    evidence = kc_midline_exit_hold_evidence(
+        _holding_frame(side, close, previous_middle, middle), side,
+    )
+
+    assert evidence["valid"] is True
+    assert evidence["hold"] is False
+
+
+def test_hard_stop_remains_authorized_while_kc_trend_and_close_hold():
+    frame = _holding_frame("LONG", 105.0)
+    position = {"side": "LONG", "entry_price": 100.0, "open_timestamp": 1.0}
+
+    allowed, reason, _ = HoldingProtectionExitGate.validate_exit(
+        position, frame, 105.0, "EXIT_BY_CIRCUIT_BREAKER_HARD_SL",
+    )
+
+    assert allowed is True
+    assert reason == "EXIT_BY_CIRCUIT_BREAKER_HARD_SL"
+
+
+def test_execution_manager_does_not_dispatch_ordinary_exit_during_holding_state():
+    class Account:
+        def __init__(self):
+            self.positions = {
+                "BTC/USDT": {
+                    "side": "LONG",
+                    "entry_price": 100.0,
+                    "qty": 1.0,
+                },
+            }
+            self.position_meta = {}
+            self.closing_lock = set()
+            self.close_called = False
+
+        async def close_position(self, **_kwargs):
+            self.close_called = True
+            return True
+
+    account = Account()
+    result = asyncio.run(
+        ExecutionManager.close_position(
+            account,
+            "BTC/USDT",
+            105.0,
+            "EXIT_BY_PULLBACK",
+            {"raw_df": _holding_frame("LONG", 105.0)},
+        )
+    )
+
+    assert result is False
+    assert account.close_called is False
+
+
+def test_dual_tf_runner_does_not_bypass_kc_holding_guard(monkeypatch):
+    class Account:
+        def __init__(self):
+            self.positions = {
+                "BTC/USDT": {
+                    "side": "LONG",
+                    "entry_price": 100.0,
+                    "amount": 1.0,
+                },
+            }
+            self.position_meta = {"BTC/USDT": {}}
+            self.trades = []
+            self.last_closed_at = {}
+            self.last_closed_side = {}
+            self.last_closed_price = {}
+            self.close_called = False
+
+        async def close_position(self, *_args, **_kwargs):
+            self.close_called = True
+            return True
+
+        def log(self, *_args, **_kwargs):
+            pass
+
+    class Engine:
+        def __init__(self):
+            self.account = Account()
+            self.tickers = {"BTC/USDT": 105.0}
+
+        async def fetch_klines(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(
+        symbol_runner.TrendHoldingAndExitManager,
+        "evaluate_exit",
+        staticmethod(lambda **_kwargs: (True, "EXIT_BY_PULLBACK", {})),
+    )
+    engine = Engine()
+    frame = _holding_frame("LONG", 105.0)
+
+    asyncio.run(
+        symbol_runner.process_single_symbol_runner(
+            engine,
+            "BTC/USDT",
+            1,
+            None,
+            False,
+            exit_frame=frame,
+            exit_quote=105.0,
+        )
+    )
+
+    assert engine.account.close_called is False
+    assert "BTC/USDT" in engine.account.positions
+
+
+def test_realtime_pivot_path_holds_while_close_and_kc_direction_are_unchanged(
+    monkeypatch,
+):
+    from core.services.exits import realtime_profit_exit, strict_true_pivot
+
+    class Account:
+        def __init__(self, position):
+            self.positions = {"LOBSTER/USDT": position}
+            self.position_meta = {}
+            self.close_called = False
+
+        def log(self, *_args):
+            pass
+
+        def save_state(self):
+            pass
+
+        async def close_position(self, *_args, **_kwargs):
+            self.close_called = True
+            return True
+
+    class Engine:
+        is_running = True
+
+    now_ms = 1_800_000_000_000
+    position = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 1.0,
+        "open_timestamp": (now_ms - 60_000) / 1_000,
+        "entry_mode": "CHANNEL_SWING",
+    }
+    account = Account(position)
+    engine = Engine()
+    engine.account = account
+    engine._channel_exit_frames = {
+        "LOBSTER/USDT": _holding_frame("LONG", 105.0),
+    }
+    monkeypatch.setattr(
+        realtime_profit_exit,
+        "enforce_hard_stop",
+        lambda *_args: asyncio.sleep(0, result=False),
+    )
+    monkeypatch.setattr(
+        strict_true_pivot,
+        "profitable_true_pivot_exit",
+        lambda *_args, **_kwargs: ("EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT", {}),
+    )
+    monkeypatch.setattr(realtime_profit_exit.time, "time", lambda: now_ms / 1_000)
+
+    result = asyncio.run(
+        realtime_profit_exit.enforce_realtime_profit_exit(
+            engine, "LOBSTER/USDT", 105.0, now_ms,
+        )
+    )
+
+    assert result is False
+    assert account.close_called is False

@@ -3,7 +3,7 @@
 import math
 import re
 import sys
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -271,6 +271,49 @@ def confirmed_kc_midline_slope(frame: Optional[pd.DataFrame]) -> Optional[float]
     if delta not in (interval, interval / 1000):
         return None
     return float(values[1, 1] - values[0, 1])
+
+
+def kc_midline_exit_hold_evidence(
+    frame: Optional[pd.DataFrame],
+    side: str,
+) -> Dict[str, Any]:
+    """Hold ordinary exits while a closed candle and KC direction both hold trend."""
+    normalized_side = str(side).upper()
+    if normalized_side not in ("LONG", "SHORT"):
+        return {"valid": False, "hold": True, "reason": "INVALID_SIDE"}
+
+    closed = closed_entry_candles(frame)
+    if len(closed) < 2 or not {"close", "kc_middle"}.issubset(closed.columns):
+        return {"valid": False, "hold": True, "reason": "CLOSED_KC_DATA_UNAVAILABLE"}
+
+    try:
+        latest = closed.iloc[-1]
+        close = float(latest["close"])
+        middle = float(latest["kc_middle"])
+        slope = confirmed_kc_midline_slope(frame)
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return {"valid": False, "hold": True, "reason": "CLOSED_KC_DATA_INVALID"}
+
+    if (slope is None or not np.isfinite([close, middle, slope]).all()
+            or close <= 0 or middle <= 0):
+        return {"valid": False, "hold": True, "reason": "CLOSED_KC_DATA_INVALID"}
+
+    close_still_holds_side = (
+        close >= middle if normalized_side == "LONG" else close <= middle
+    )
+    kc_direction_unchanged = (
+        slope >= 0 if normalized_side == "LONG" else slope <= 0
+    )
+    return {
+        "valid": True,
+        "hold": close_still_holds_side and kc_direction_unchanged,
+        "side": normalized_side,
+        "closed_close": close,
+        "closed_kc_middle": middle,
+        "kc_middle_slope": slope,
+        "close_still_holds_side": close_still_holds_side,
+        "kc_direction_unchanged": kc_direction_unchanged,
+    }
 
 
 def missed_breakout_trend_problem(frame: Optional[pd.DataFrame], side: str) -> Optional[str]:

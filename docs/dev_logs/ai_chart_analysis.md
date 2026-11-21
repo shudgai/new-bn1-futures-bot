@@ -1,5 +1,12 @@
 # AI Chart Analysis
 
+### [2026-11-21 23:57:37 UTC+8] - Modification Phase: Restore KC chart trend classification
+- **Author**: shudgai999 / Copilot SDK
+- **Target Files & Lines**: `services/api.py` (`_load_klines` ATR payload); `tests/test_chart_kline_freshness.py`; `tests/test_kc_entry_direction.py` (`getChartCkTrend` fixture).
+- **Modification Description**: Expose the computed ATR in each chart candle. The chart's 12-closed-bar classifier requires ATR for its KC compression check, so the omitted response field forced the status to remain `KC 資料不足 (等待更新)` even when current KC values were available. Updated focused tests to cover valid ATR data and the current 12-bar classifier.
+- **Trigger Reason & Requirement**: User reported that price had broken the KC band while the chart continued to show insufficient KC data.
+- **Verification & Test Status**: 12 focused chart/API and UI tests passed. After authorized paper-service restart, `/api/status` and `/api/klines` returned HTTP 200, the latest 12 closed bars had contiguous valid indicators including ATR, and the actual UI classifier returned `bull`. A broader KC-entry run still had 12 failures in unrelated master-funnel/pipeline cases; they were not changed. No commit or push.
+
 ### [2026-11-03] - Actual-fill chart markers and price labels
 - **Scope**: Chart display only; no strategy, account state, order or WAIT changes.
 - **Evidence**: The paper record has PEPE `CLOSE_SHORT` at 11:45:00 local,

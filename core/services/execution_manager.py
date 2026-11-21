@@ -7131,6 +7131,29 @@ class ExecutionManager:
                 "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN", "STEPWISE", "階梯", "移動鎖利",
             ))
             position_side = str((pos_obj or {}).get("side") or "").upper()
+            raw_df = (meta or {}).get("raw_df")
+            if (
+                position_side in ("LONG", "SHORT")
+                and not manual_exit
+            ):
+                from core.gates.holding_protection_gate import (
+                    is_safety_exit_reason,
+                )
+                from core.services.candle_data import (
+                    kc_midline_exit_hold_evidence,
+                )
+
+                if not is_safety_exit_reason(reason):
+                    kc_hold = kc_midline_exit_hold_evidence(
+                        raw_df, position_side,
+                    )
+                    if kc_hold["hold"]:
+                        logger.info(
+                            "POSITION_EXIT_VETO_KC_HOLD symbol=%s side=%s "
+                            "reason=%s evidence=%s",
+                            symbol, position_side, reason, kc_hold,
+                        )
+                        return False
             is_mtf_reversal = reason_upper.startswith(
                 "MTF_KC_STATE_MACHINE_"
             ) and "REVERSAL_EXIT" in reason_upper
@@ -7188,7 +7211,6 @@ class ExecutionManager:
                 if isinstance(positions_dict, dict) and symbol in positions_dict:
                     closed_side = positions_dict[symbol].get("side")
 
-                raw_df = (meta or {}).get("raw_df")
                 if raw_df is not None:
                     if not hasattr(account, "_channel_exit_frames"):
                         account._channel_exit_frames = {}

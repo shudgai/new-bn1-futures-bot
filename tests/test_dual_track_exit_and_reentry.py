@@ -230,7 +230,7 @@ def test_holding_protection_veto_by_ma5_slope_shield():
         position, frame, quote=0.0429, candidate_reason='EXIT_LONG_ON_SELLING_PRESSURE',
     )
     assert is_allowed is False
-    assert reason == "VETO_MA5_SLOPE_SHIELD_ACTIVE"
+    assert reason == "VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED"
 
 
 def test_fresh_death_cross_gap_exemption():

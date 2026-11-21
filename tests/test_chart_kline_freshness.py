@@ -53,6 +53,10 @@ def test_chart_reads_fresh_public_data_not_trading_cache(chart_api, monkeypatch,
     result = asyncio.run(api.get_klines(Response(), symbol, "1m", 200, True))
     assert result["data"][-1]["time"] == frame.iloc[-1]["timestamp"] // 1000
     assert result["data"][-1]["is_live"]
+    assert all(
+        candle["atr"] is not None and candle["atr"] > 0
+        for candle in result["data"][-13:-1]
+    )
     assert result["cache"]["source"] == "live"
     fetch.assert_awaited_once_with(
         api.engine.exchange, symbol, timeframe="1m", limit=200,

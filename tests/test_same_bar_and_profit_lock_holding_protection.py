@@ -10,7 +10,6 @@ import numpy as np
 from core.gates.holding_protection_gate import (
     HoldingProtectionExitGate,
     is_same_bar_as_entry,
-    has_confirmed_true_pivot,
 )
 
 
@@ -34,6 +33,7 @@ class TestSameBarAndProfitLockProtection:
             {'open': 10.5, 'close': 10.4, 'high': 10.7, 'low': 10.3, 'timestamp': live_ts,
              'ma5': 10.45, 'ma15': 10.0, 'kc_upper': 10.6, 'kc_lower': 9.8, 'kc_middle': 10.2, 'atr': 0.2},
         ])
+        df['is_closed'] = [True, True, False]
 
         # 持倉在同一根 K 棒內進場 (live_ts + 5000ms)
         position = {
@@ -51,10 +51,10 @@ class TestSameBarAndProfitLockProtection:
             position, df, quote=10.4, candidate_reason='EXIT_BY_PULLBACK'
         )
         assert can_exit is False
-        assert veto_reason == 'VETO_SAME_BAR_EXIT_UNLESS_PIVOT_OR_PROFIT_LOCK'
+        assert veto_reason == 'VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED'
 
-    def test_same_bar_allow_true_pivot_exit(self):
-        """當根 K 棒內若剛好成型真峰谷，允許平倉"""
+    def test_same_bar_true_pivot_is_held_without_kc_or_close_reversal(self):
+        """A true-pivot label cannot bypass an intact closed-bar KC trend."""
         live_ts = 1791941640000.0
         # 構造前棒高點 11.0，當前棒未創新高 (high 10.6)，且已跌破前棒實體中點 (mid 10.7) 且自峰頂回落達標
         df = make_frame([
@@ -65,6 +65,7 @@ class TestSameBarAndProfitLockProtection:
             {'open': 10.8, 'close': 10.5, 'high': 10.8, 'low': 10.4, 'timestamp': live_ts,
              'ma5': 10.6, 'ma15': 10.1, 'kc_upper': 10.9, 'kc_lower': 9.9, 'kc_middle': 10.4, 'atr': 0.3},
         ])
+        df['is_closed'] = [True, True, False]
 
         position = {
             'symbol': '龙虾/USDT',
@@ -76,16 +77,13 @@ class TestSameBarAndProfitLockProtection:
 
         assert is_same_bar_as_entry(position, df) is True
 
-        # 檢驗真峰頂成型
-        has_pivot, p_type, _ = has_confirmed_true_pivot(position, df, quote=10.5)
-        assert has_pivot is True
-
-        # 授權真峰頂出場
+        # A true-pivot candidate remains held because the last closed close
+        # holds above KC middle and the KC middle slope is still rising.
         can_exit, reason, _ = HoldingProtectionExitGate.validate_exit(
             position, df, quote=10.5, candidate_reason='EXIT_BY_CONFIRMED_TRUE_PEAK'
         )
-        assert can_exit is True
-        assert reason == 'EXIT_BY_CONFIRMED_TRUE_PEAK'
+        assert can_exit is False
+        assert reason == 'VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED'
 
     def test_same_bar_profit_lock_waits_for_true_pivot(self):
         """當根 K 棒觸及普通鎖利仍須等待真峰谷確認"""
@@ -98,6 +96,7 @@ class TestSameBarAndProfitLockProtection:
             {'open': 10.5, 'close': 10.9, 'high': 11.2, 'low': 10.5, 'timestamp': live_ts,
              'ma5': 10.7, 'ma15': 10.1, 'kc_upper': 10.8, 'kc_lower': 9.8, 'kc_middle': 10.3, 'atr': 0.2},
         ])
+        df['is_closed'] = [True, True, False]
 
         position = {
             'symbol': '1000PEPE/USDT',
@@ -112,7 +111,7 @@ class TestSameBarAndProfitLockProtection:
             position, df, quote=10.9, candidate_reason='RATCHET_BREAKEVEN_LOCK'
         )
         assert can_exit is False
-        assert reason == 'VETO_HOLDING_UNTIL_TRUE_PIVOT'
+        assert reason == 'VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED'
 
     def test_cross_bar_profit_lock_waits_for_true_pivot(self):
         """跨根後普通回調與鎖利都要等真峰谷"""
@@ -125,6 +124,7 @@ class TestSameBarAndProfitLockProtection:
             {'open': 10.5, 'close': 10.6, 'high': 10.7, 'low': 10.4, 'timestamp': live_ts,
              'ma5': 10.5, 'ma15': 10.1, 'kc_upper': 10.8, 'kc_lower': 9.8, 'kc_middle': 10.3, 'atr': 0.2},
         ])
+        df['is_closed'] = [True, True, False]
 
         # 持倉在兩根前進場
         position = {
@@ -149,7 +149,7 @@ class TestSameBarAndProfitLockProtection:
             position, df, quote=10.5, candidate_reason='RATCHET_BREAKEVEN_LOCK'
         )
         assert can_exit is False
-        assert reason == 'VETO_HOLDING_UNTIL_TRUE_PIVOT'
+        assert reason == 'VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED'
 
     def test_pivot_cycle_profit_lock_is_vetoed_until_true_pivot(self):
         live_ts = 1791941640000.0
@@ -161,6 +161,7 @@ class TestSameBarAndProfitLockProtection:
             {'open': 10.5, 'close': 10.6, 'high': 10.7, 'low': 10.4, 'timestamp': live_ts,
              'ma5': 10.5, 'ma15': 10.1, 'kc_upper': 10.8, 'kc_lower': 9.8, 'kc_middle': 10.3, 'atr': 0.2},
         ])
+        df['is_closed'] = [True, True, False]
         position = {
             'symbol': '龙虾/USDT',
             'side': 'LONG',
@@ -176,4 +177,4 @@ class TestSameBarAndProfitLockProtection:
         )
 
         assert can_exit is False
-        assert reason == 'VETO_PIVOT_CYCLE_UNTIL_TRUE_PIVOT'
+        assert reason == 'VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED'

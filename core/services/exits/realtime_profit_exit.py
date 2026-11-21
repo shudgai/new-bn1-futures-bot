@@ -472,6 +472,18 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
 
         # Live quotes execute only a completed profitable pivot or its saved retry.
         frame = getattr(engine, '_channel_exit_frames', {}).get(symbol)
+        from core.services.candle_data import kc_midline_exit_hold_evidence
+        kc_hold = kc_midline_exit_hold_evidence(
+            frame, str(position.get('side') or ''),
+        )
+        if kc_hold['hold']:
+            account.log(
+                f'REALTIME_EXIT_VETO symbol={symbol} '
+                f'reason=VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED '
+                f'evidence={kc_hold}',
+                'INFO',
+            )
+            return False
         from core.services.exits.strict_true_pivot import profitable_true_pivot_exit
         decision = profitable_true_pivot_exit(position, frame, meta, quote=price)
         if decision is None:

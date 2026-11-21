@@ -1304,6 +1304,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "ma5": None if pd.isna(row['MA5']) else row['MA5'],
                 "ma15": None if pd.isna(row['MA15']) else row['MA15'],
                 "ma99": None if pd.isna(row['MA99']) else row['MA99'],
+                "atr": None if pd.isna(indicators.loc[index, 'atr']) else indicators.loc[index, 'atr'],
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],

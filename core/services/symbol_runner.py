@@ -1838,10 +1838,24 @@ async def process_single_symbol_runner(engine, symbol, now_time, btc_1m_turn, da
         print(exit_log, flush=True)
         is_limit = bool((exit_details or {}).get('is_limit', False))
         limit_price = (exit_details or {}).get('limit_price', quote)
+        close_reason = f"DualTF {exit_reason}"
+        from core.gates.holding_protection_gate import is_safety_exit_reason
+        from core.services.candle_data import kc_midline_exit_hold_evidence
+        if not is_safety_exit_reason(close_reason):
+            kc_hold = kc_midline_exit_hold_evidence(
+                frame, str(position.get("side") or ""),
+            )
+            if kc_hold["hold"]:
+                logger.info(
+                    "POSITION_EXIT_VETO_KC_HOLD symbol=%s side=%s "
+                    "reason=%s evidence=%s",
+                    symbol, position.get("side"), exit_reason, kc_hold,
+                )
+                return [], []
         from core.services.exits.authorized_position_exit import automated_position_exit_allowed
         if not automated_position_exit_allowed(
             symbol, position, engine.account.position_meta.get(symbol, {}),
-            f"DualTF {exit_reason}", quote, is_manual=True,
+            close_reason, quote, is_manual=True,
         ):
             logger.warning(
                 "POSITION_EXIT_BLOCK symbol=%s side=%s reason=%s authority=STRICT_SHORT_EXIT_GATE",
@@ -1852,7 +1866,7 @@ async def process_single_symbol_runner(engine, symbol, now_time, btc_1m_turn, da
         closed_ok = await engine.account.close_position(
             symbol,
             quote,
-            f"DualTF {exit_reason}",
+            close_reason,
             is_manual=True,
             is_limit=is_limit,
             limit_price=limit_price,
