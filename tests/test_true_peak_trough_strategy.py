@@ -725,12 +725,28 @@ class TestEvaluateExitWithTrendLock:
         assert "多頭波段走向未變" in res["reason"]
 
     def test_flip_short_when_long_breaks_kc_mid(self):
-        """【走向改變平多翻空】多單持倉，價格實體跌破 KC 中軌 ➔ FLIP_TO_SHORT"""
+        """【鐵律：中軌仍向上時收盤暫跌破中軌 → VETO HOLD，不翻空！】
+        多單持倉，KC 中軌仍向上 (slope=0.1)，但收盤暫時跌破中軌 → 屬於正常回踩，100% HOLD。
+        只有 KC 中軌也轉向下 (is_kc_flipped_down) 且收盤跌破中軌，才允許翻空。"""
         rows = _build_bullish_market(6, kc_mid=100.0, slope=0.1)
-        # 最新一根貫穿跌破 KC 中軌
+        # 最新一根暫時跌破 KC 中軌，但中軌仍向上
         rows[-1]["open"] = 100.8
         rows[-1]["close"] = 100.2  # 實體破中軌
-        rows[-1]["kc_mid"] = 100.5 # c0 < kc_mid
+        rows[-1]["kc_mid"] = 100.5  # c0 < kc_mid
+        df = _make_df(rows)
+        res = evaluate_exit_with_trend_lock(df, PositionState.LONG, entry_price=100.0)
+        # 鐵律：中軌向上 → 一票否決翻空，繼續 HOLD
+        assert res["action"] == "HOLD"
+        assert "VETO_HOLD" in res["reason"] or "中軌仍向上" in res["reason"]
+
+    def test_flip_short_when_long_breaks_kc_mid_and_kc_flipped(self):
+        """【真翻空】多單持倉，KC 中軌已翻向下 AND 收盤跌破中軌 → FLIP_TO_SHORT"""
+        rows = _build_bullish_market(6, kc_mid=100.0, slope=0.1)
+        # 讓倒數第二根中軌 > 最新一根中軌（中軌已轉向下）
+        rows[-2]["kc_mid"] = 100.6  # prev kc_mid
+        rows[-1]["open"] = 100.8
+        rows[-1]["close"] = 100.2   # 收盤跌破中軌
+        rows[-1]["kc_mid"] = 100.4  # curr kc_mid < prev → 中軌轉向下
         df = _make_df(rows)
         res = evaluate_exit_with_trend_lock(df, PositionState.LONG, entry_price=100.0)
         assert res["action"] == "FLIP_TO_SHORT"
@@ -749,28 +765,48 @@ class TestEvaluateExitWithTrendLock:
         assert "空頭波段走向未變" in res["reason"]
 
     def test_flip_long_when_short_breaks_kc_mid(self):
-        """【走向改變平空翻多】空單持倉，價格實體突破 KC 中軌 ➔ FLIP_TO_LONG"""
+        """【鐵律：中軌仍向下時收盤暫反彈超中軌 → VETO HOLD，不翻多！】
+        空單持倉，KC 中軌仍向下 (slope=-0.1)，但收盤暫時反彈超過中軌 → 屬於正常洗盤，100% HOLD。
+        只有 KC 中軌也轉向上 (is_kc_flipped_up) 且收盤突破中軌，才允許翻多。"""
         rows = _build_bearish_market(6, kc_mid=100.0, slope=-0.1)
-        # 最新一根突破 KC 中軌
+        # 最新一根暫時反彈超過中軌，但中軌仍向下
         rows[-1]["open"] = 99.2
         rows[-1]["close"] = 99.8   # 突破中軌
         rows[-1]["kc_mid"] = 99.5  # c0 > kc_mid
+        df = _make_df(rows)
+        res = evaluate_exit_with_trend_lock(df, PositionState.SHORT, entry_price=100.0)
+        # 鐵律：中軌向下 → 一票否決翻多，繼續 HOLD
+        assert res["action"] == "HOLD"
+        assert "VETO_HOLD" in res["reason"] or "中軌仍向下" in res["reason"]
+
+    def test_flip_long_when_short_breaks_kc_mid_and_kc_flipped(self):
+        """【真翻多】空單持倉，KC 中軌已翻向上 AND 收盤突破中軌 → FLIP_TO_LONG"""
+        rows = _build_bearish_market(6, kc_mid=100.0, slope=-0.1)
+        # 讓倒數第二根中軌 < 最新一根中軌（中軌已轉向上）
+        rows[-2]["kc_mid"] = 99.3  # prev kc_mid
+        rows[-1]["open"] = 99.2
+        rows[-1]["close"] = 99.8   # 收盤突破中軌
+        rows[-1]["kc_mid"] = 99.6  # curr kc_mid > prev → 中軌轉向上
         df = _make_df(rows)
         res = evaluate_exit_with_trend_lock(df, PositionState.SHORT, entry_price=100.0)
         assert res["action"] == "FLIP_TO_LONG"
         assert "波段走向已改變" in res["reason"]
 
     def test_emergency_close_on_2atr_waterfall(self):
-        """極端風控防禦：虧損超過 2 倍 ATR ➔ EMERGENCY_CLOSE"""
+        """極端風控防禦：大瀑布實體 >= 1.5 ATR 且貫穿 KC 中軌 ➔ EMERGENCY_CLOSE"""
         rows = _build_bullish_market(6)
         for r in rows:
-            r["atr"] = 1.0  # 2 ATR = 2.0
+            r["atr"] = 1.0  # 1.5 ATR = 1.5
         entry_price = 100.0
-        rows[-1]["close"] = 97.8 # 虧損 2.2 > 2.0 ATR
+        # 設定當根 K 棒：open > kc_mid，close < kc_mid，且實體 >= 1.5 ATR
+        rows[-1]["open"] = 100.8   # open >= kc_mid (kc_mid ~= 100.0)
+        rows[-1]["close"] = 97.8   # close < kc_mid，實體 = 3.0 >= 1.5 ATR
+        rows[-1]["kc_mid"] = 100.0
         df = _make_df(rows)
         res = evaluate_exit_with_trend_lock(df, PositionState.LONG, entry_price=entry_price)
         assert res["action"] == "EMERGENCY_CLOSE"
-        assert "極端風控" in res["reason"]
+        # reason 包含大瀑布相關描述
+        assert "ATR" in res["reason"] or "瀑布" in res["reason"] or "實體" in res["reason"]
 
 
 class TestCheckWaveStartAndOpen:

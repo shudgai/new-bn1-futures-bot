@@ -1433,44 +1433,55 @@ def evaluate_exit_with_trend_lock(
     # 🟢 持有「多單」時的離場邏輯
     # =========================================================
     if current_position == PositionState.LONG:
-        # 判斷波段走向是否真的改變：
-        # 條件 1: KC 中軌轉向向下
-        # 條件 2: 價格收盤價實體跌破 KC 中軌 (代表主升段結束)
-        is_trend_broken = is_main_trend_down or (c0 < kc_mid)
+        # 🛡️ 鐵律：中軌方向未翻向，不視為趨勢改變！
+        # 必須「KC 中軌已轉向向下」AND「收盤跌破 KC 中軌」雙重確認，才算波段真正結束。
+        # 單純收盤稍微跌破中軌（但中軌還在向上）屬於正常回踩，100% VETO 平倉。
+        is_kc_flipped_down = is_main_trend_down  # 中軌已明確反轉向下
+        is_close_below_mid = c0 < kc_mid         # 收盤跌破中軌
+        is_trend_broken = is_kc_flipped_down and is_close_below_mid  # AND：雙重確認
 
         if is_trend_broken:
-            # 確認真峰頂或破位，才執行平多 / 翻空
+            # 確認 KC 中軌已翻向下 + 收盤跌破中軌，才執行平多
             return {
                 "action": "FLIP_TO_SHORT",
-                "reason": "波段走向已改變 (跌破 KC 中軌或中軌下行)，平多並翻空",
+                "reason": f"波段走向已改變 (KC中軌轉向下且收盤{c0:.6f} < 中軌{kc_mid:.6f})，平多並翻空",
             }
         else:
-            # 🔴 【核心修正】：只要 KC 中軌依然向上且未跌破中軌，中間任何拉回小陰線一律不平倉！
-            return {
-                "action": "HOLD",
-                "reason": "多頭波段走向未變 (中軌支撐有效)，無視短線拉回，繼續持多",
-            }
+            # 🛡️ 中軌方向未翻向（或中軌向上但收盤暫時跌破）→ 一票否決平多！
+            if is_main_trend_up and is_close_below_mid:
+                reason = f"中軌仍向上 (curr={kc_mid:.6f}>prev={kc_mid_prev:.6f})，收盤{c0:.6f}暫跌破中軌屬正常回踩，VETO_HOLD"
+            elif is_main_trend_down and not is_close_below_mid:
+                reason = f"中軌開始轉下但收盤{c0:.6f}>中軌{kc_mid:.6f}，尚未確認破位，VETO_HOLD"
+            else:
+                reason = "多頭波段走向未變 (中軌支撐有效)，無視短線拉回，繼續持多"
+            return {"action": "HOLD", "reason": reason}
 
     # =========================================================
     # 🔴 持有「空單」時的離場邏輯
     # =========================================================
     elif current_position == PositionState.SHORT:
-        # 判斷波段走向是否真的改變：
-        # 條件 1: KC 中軌轉向向上
-        # 條件 2: 價格收盤價實體突破 KC 中軌 (代表主跌段結束)
-        is_trend_broken = is_main_trend_up or (c0 > kc_mid)
+        # 🛡️ 鐵律：中軌方向未翻向，不視為趨勢改變！
+        # 必須「KC 中軌已轉向向上」AND「收盤突破 KC 中軌」雙重確認，才算波段真正結束。
+        # 單純收盤稍微反彈超過中軌（但中軌還在向下）屬於正常反彈，100% VETO 平倉。
+        is_kc_flipped_up = is_main_trend_up      # 中軌已明確反轉向上
+        is_close_above_mid = c0 > kc_mid         # 收盤突破中軌
+        is_trend_broken = is_kc_flipped_up and is_close_above_mid  # AND：雙重確認
 
         if is_trend_broken:
+            # 確認 KC 中軌已翻向上 + 收盤突破中軌，才執行平空
             return {
                 "action": "FLIP_TO_LONG",
-                "reason": "波段走向已改變 (突破 KC 中軌或中軌上行)，平空並翻多",
+                "reason": f"波段走向已改變 (KC中軌轉向上且收盤{c0:.6f} > 中軌{kc_mid:.6f})，平空並翻多",
             }
         else:
-            # 🔴 【核心修正】：只要 KC 中軌依然向下且未突破中軌，中間任何反彈小陽線一律不平倉！
-            return {
-                "action": "HOLD",
-                "reason": "空頭波段走向未變 (中軌壓力有效)，無視短線反彈，繼續持空",
-            }
+            # 🛡️ 中軌方向未翻向（或中軌向下但收盤暫時反彈超過中軌）→ 一票否決平空！
+            if is_main_trend_down and is_close_above_mid:
+                reason = f"中軌仍向下 (curr={kc_mid:.6f}<prev={kc_mid_prev:.6f})，收盤{c0:.6f}暫反彈超中軌屬正常洗盤，VETO_HOLD"
+            elif is_kc_flipped_up and not is_close_above_mid:
+                reason = f"中軌開始轉上但收盤{c0:.6f}<中軌{kc_mid:.6f}，尚未確認突破，VETO_HOLD"
+            else:
+                reason = "空頭波段走向未變 (中軌壓力有效)，無視短線反彈，繼續持空"
+            return {"action": "HOLD", "reason": reason}
 
     return {"action": "HOLD", "reason": "無動作"}
 
