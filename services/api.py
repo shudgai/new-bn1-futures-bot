@@ -673,6 +673,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "每日虧損保護", "已達到當日虧損保護上限，自動熔斷"
     if "already filled" in r or "重複開倉" in r:
         return "重複開倉攔截", "該確認棒已有部位或委託，避免重複下單"
+    if "COOLDOWN_ACTIVE" in r:
+        return "震盪連虧冷卻", "15根K線內連虧2筆進入防洗盤冷卻期，暫停開倉5根K線"
+    if "BLOCKED_WEAK_BODY" in r or "WEAK_BODY" in r:
+        return "K線實體過弱", "當前K線實體未達0.35 ATR或未拉開與中軌距離，排除小碎步盤整"
+    if "BLOCKED_MA_TANGLE" in r or "MA_TANGLE" in r:
+        return "均線糾纏纏繞", "MA5與MA15未發散拉開，均線糾結橫盤防呆攔截"
     if "OPPOSITE_CLOSED_BODY" in r:
         return "收線方向不符", "前一根已收線方向不符；即時破軌尚未收線確認"
     

@@ -5,6 +5,8 @@ import time
 import logging
 import hashlib
 import json
+import os
+from typing import Any, Optional, Dict
 from core.services.strategies.strict_state_machine import StrictStateMachineStrategy, PositionState
 from core.gates.meme_shared_protection_gate import MemeSharedProtectionGate
 from core.gates.trend_holding_immunity_and_exit_gate import TrendHoldingAndExitManager
@@ -472,6 +474,243 @@ async def _submit_claimed_authority(
     return False
 
 
+async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: float) -> None:
+    """Step 4 Dry-Run: Feed real-time data to KCMaOiMemeStrategy and update PositionStateMachine."""
+    if frame is None or getattr(frame, "empty", True) or len(frame) < 20:
+        return
+
+    from core.models.trading_types import (
+        PositionStateMachine, PositionStatus, Side, IntentType,
+    )
+    from core.gateway.order_gateway import OrderGateway
+    from core.strategies.kc_ma_oi_meme_strategy import KCMaOiMemeStrategy, StrategyInput
+
+    # 1. 取得或初始化該幣種專屬的狀態機與網關實例 (避免跨幣種污染，支援重啟持久化)
+    persist_enabled = getattr(engine, "persist_state", True)
+    state_machines = getattr(engine, "_step4_state_machines", None)
+    if state_machines is None:
+        state_machines = engine._step4_state_machines = {}
+    if symbol not in state_machines:
+        safe_sym = symbol.replace("/", "_").replace(":", "_")
+        state_file = os.path.join("data", f"state_machine_{safe_sym}.json")
+        loaded_sm = PositionStateMachine.load_from_file(state_file, symbol=symbol) if persist_enabled else None
+        if loaded_sm is not None:
+            state_machines[symbol] = loaded_sm
+            logger.info("🔄 [STEP4_STATE_RESTORED] symbol=%s status=%s pos=%s", symbol, loaded_sm.status.value, loaded_sm.current_position is not None)
+        else:
+            state_machines[symbol] = PositionStateMachine(symbol=symbol, cooldown_bars_config=2)
+    sm = state_machines[symbol]
+
+    gateway = getattr(engine, "_step4_order_gateway", None)
+    if gateway is None:
+        exchange_inst = getattr(engine, "execution_exchange", None) or getattr(engine, "exchange", None)
+        gateway = engine._step4_order_gateway = OrderGateway(exchange=exchange_inst)
+
+    strategy = getattr(engine, "_step4_kc_strategy", None)
+    if strategy is None:
+        strategy = engine._step4_kc_strategy = KCMaOiMemeStrategy()
+
+    paper_tracker = getattr(engine, "_paper_tracker", None)
+    if paper_tracker is None:
+        from core.models.paper_account_tracker import PaperAccountTracker
+        paper_tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+
+    # 1b. 狀態對帳 (Reconciliation): 同步外部平倉或交易所 STOP_MARKET 觸發
+    try:
+        rec_res = await gateway.reconcile_position(symbol=symbol, state_machine=sm, current_quote=quote)
+        if rec_res and rec_res.get("reconciled"):
+            paper_tracker.on_realized_pnl(
+                symbol=symbol,
+                side=rec_res.get("side", ""),
+                entry_price=rec_res.get("entry_price", 0.0),
+                exit_price=rec_res.get("exit_price", 0.0),
+                qty=rec_res.get("qty", 0.0),
+                realized_pnl=rec_res.get("realized_pnl", 0.0),
+                reason=rec_res.get("event", "RECONCILED"),
+                extra={"source": "RECONCILIATION"},
+            )
+            if persist_enabled:
+                sm.save()
+    except Exception as rec_err:
+        logger.error(f"[STEP4_RECONCILIATION_ERROR] {symbol} error={rec_err}", exc_info=True)
+
+    # 2. 收線推進冷卻計時器
+    if hasattr(frame, "iloc") and len(frame) > 0 and "timestamp" in frame.columns:
+        last_closed_row = frame.iloc[-2] if not bool(frame.iloc[-1].get("is_closed", False)) else frame.iloc[-1]
+        last_closed_bar_id = float(last_closed_row["timestamp"])
+        last_seen = getattr(sm, "_last_seen_bar_id", 0.0)
+        if last_closed_bar_id > last_seen:
+            sm.on_bar_closed()
+            sm._last_seen_bar_id = last_closed_bar_id
+            if persist_enabled:
+                sm.save()
+            logger.debug(
+                "⏱️ [STEP4_DRY_RUN] %s bar_advanced id=%s cooldown_left=%d status=%s",
+                symbol, last_closed_bar_id, sm.cooldown_remaining_bars, sm.status.value,
+            )
+
+    # 3. 提取 OI 變化率與資金費率 (優先透過 MarketDerivativeService 串接真實即時數據)
+    oi_chg = 0.0
+    fr = 0.0
+    exchange_for_data = getattr(engine, "exchange", None) or getattr(engine, "execution_exchange", None)
+    if exchange_for_data:
+        from core.services.market_derivative_service import derivative_service
+        fr, oi_chg, curr_oi = await derivative_service.get_metrics(exchange=exchange_for_data, symbol=symbol)
+        if not hasattr(engine, "funding_rates") or not isinstance(engine.funding_rates, dict):
+            engine.funding_rates = {}
+        engine.funding_rates[symbol] = {"fundingRate": fr, "timestamp": int(time.time() * 1000)}
+        if not hasattr(engine, "open_interest_changes") or not isinstance(engine.open_interest_changes, dict):
+            engine.open_interest_changes = {}
+        engine.open_interest_changes[symbol] = oi_chg
+    else:
+        if hasattr(frame, "attrs"):
+            oi_chg = float(frame.attrs.get("oi_change_pct") or frame.attrs.get("oi_change_rate") or 0.0)
+            fr = float(frame.attrs.get("funding_rate") or 0.0)
+        if oi_chg == 0.0 and hasattr(engine, "open_interest_changes"):
+            oi_dict = getattr(engine, "open_interest_changes", {})
+            if isinstance(oi_dict, dict):
+                oi_chg = float(oi_dict.get(symbol, 0.0))
+        if fr == 0.0 and hasattr(engine, "funding_rates"):
+            fr_dict = getattr(engine, "funding_rates", {})
+            if isinstance(fr_dict, dict):
+                info = fr_dict.get(symbol, {})
+                fr = float(info.get("fundingRate", 0.0) if isinstance(info, dict) else (info or 0.0))
+
+    curr_row = frame.iloc[-1]
+    prev_row = frame.iloc[-2] if len(frame) >= 2 else curr_row
+
+    dynamic_notional = paper_tracker.calculate_order_notional()
+
+    inp = StrategyInput(
+        symbol=symbol,
+        df=frame,
+        close=quote or float(curr_row.get("close", 0.0)),
+        high=float(curr_row.get("high", 0.0)),
+        low=float(curr_row.get("low", 0.0)),
+        open=float(curr_row.get("open", 0.0)),
+        ema20=float(curr_row.get("kc_middle", 0.0)),
+        atr=float(curr_row.get("atr", 0.0)),
+        ma5=float(curr_row.get("ma5", 0.0)),
+        ma15=float(curr_row.get("ma15", 0.0)),
+        prev_ma5=float(prev_row.get("ma5", 0.0)),
+        prev_ma15=float(prev_row.get("ma15", 0.0)),
+        oi_change_pct=oi_chg,
+        funding_rate=fr,
+        consecutive_losses=getattr(sm, "consecutive_losses", 0),
+        cooldown_remaining_bars=getattr(sm, "cooldown_remaining_bars", 0),
+        current_position=sm.current_position,
+        amount_usdt=dynamic_notional,
+    )
+
+    # 4. 產生決策意圖 TradeIntent
+    intent = strategy.evaluate(strategy_input=inp)
+
+    # 4b. 週期性結構化觀測日誌 (每 15 秒輸出一次即時策略狀態)
+    now_ts = time.time()
+    last_log_ts = getattr(sm, "_last_eval_log_ts", 0.0)
+    if (now_ts - last_log_ts) >= 15.0:
+        sm._last_eval_log_ts = now_ts
+        logger.info(
+            "🔭 [STEP4_DRY_RUN_EVAL] symbol=%s quote=%.6f ema20=%.6f atr=%.6f ma5=%.6f ma15=%.6f oi_chg=%.2f%% fr=%.4f%% bal=%.2f notional=%.2f intent=%s status=%s",
+            symbol, inp.close, inp.ema20, inp.atr, inp.ma5, inp.ma15, inp.oi_change_pct, inp.funding_rate * 100,
+            paper_tracker.current_balance, dynamic_notional, intent.intent_type.value, sm.status.value,
+        )
+
+    # 5. 透過網關乾跑執行並同步狀態機
+    if intent.intent_type != IntentType.NONE:
+        if intent.is_open:
+            allowed, block_reason = sm.can_open(intent.side)
+            if not allowed:
+                logger.info(
+                    "🛡️ [STEP4_DRY_RUN_BLOCKED] symbol=%s side=%s reason=%s block=%s",
+                    symbol, intent.side.value if intent.side else "", intent.reason, block_reason,
+                )
+                return
+
+            result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
+            if result.success:
+                sl_order_id = result.raw_response.get("stop_loss_order_id")
+                extra = {"stop_loss_order_id": sl_order_id} if sl_order_id else {}
+                sm.on_entry(
+                    side=intent.side,
+                    entry_price=intent.price,
+                    qty=result.qty,
+                    leverage=5.0,
+                    stop_loss_price=intent.suggested_sl_price,
+                    take_profit_price=intent.suggested_tp_price,
+                    extra=extra,
+                )
+                if persist_enabled:
+                    sm.save()
+                logger.info(
+                    "⚡ [STEP4_DRY_RUN_OPEN] symbol=%s side=%s price=%.6f sl=%.6f tp=%.6f notional=%.2f bal=%.2f reason=%s status=%s sl_order_id=%s",
+                    symbol, intent.side.value if intent.side else "", intent.price,
+                    intent.suggested_sl_price, intent.suggested_tp_price, dynamic_notional, paper_tracker.current_balance,
+                    intent.reason, sm.status.value, sl_order_id or "NONE",
+                )
+
+        elif intent.is_close:
+            result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
+            if result.success:
+                if intent.intent_type == IntentType.CLOSE_PARTIAL:
+                    if sm.current_position:
+                        diff = (
+                            (intent.price - sm.current_position.entry_price)
+                            if sm.current_position.side == Side.LONG
+                            else (sm.current_position.entry_price - intent.price)
+                        )
+                        close_qty = sm.current_position.qty * intent.close_ratio
+                        partial_pnl = diff * close_qty
+                        paper_tracker.on_realized_pnl(
+                            symbol=symbol,
+                            side=sm.current_position.side.value,
+                            entry_price=sm.current_position.entry_price,
+                            exit_price=intent.price,
+                            qty=close_qty,
+                            realized_pnl=partial_pnl,
+                            reason=intent.reason,
+                            extra={"action": "CLOSE_PARTIAL", "close_ratio": intent.close_ratio},
+                        )
+                        sm.current_position.qty *= (1.0 - intent.close_ratio)
+                        sm.current_position.extra["outer_tp_hit"] = True
+                        if result.raw_response.get("adjusted_stop_loss_order_id"):
+                            sm.current_position.extra["stop_loss_order_id"] = result.raw_response["adjusted_stop_loss_order_id"]
+                    if persist_enabled:
+                        sm.save()
+                    logger.info(
+                        "⚡ [STEP4_DRY_RUN_PARTIAL_CLOSE] symbol=%s ratio=%.2f price=%.6f reason=%s remaining_qty=%.4f bal=%.2f",
+                        symbol, intent.close_ratio, intent.price, intent.reason,
+                        sm.current_position.qty if sm.current_position else 0.0, paper_tracker.current_balance,
+                    )
+                elif intent.intent_type == IntentType.CLOSE_ALL:
+                    realized_pnl = 0.0
+                    if sm.current_position:
+                        diff = (
+                            (intent.price - sm.current_position.entry_price)
+                            if sm.current_position.side == Side.LONG
+                            else (sm.current_position.entry_price - intent.price)
+                        )
+                        realized_pnl = diff * sm.current_position.qty
+                        paper_tracker.on_realized_pnl(
+                            symbol=symbol,
+                            side=sm.current_position.side.value,
+                            entry_price=sm.current_position.entry_price,
+                            exit_price=intent.price,
+                            qty=sm.current_position.qty,
+                            realized_pnl=realized_pnl,
+                            reason=intent.reason,
+                            extra={"action": "CLOSE_ALL"},
+                        )
+                    sm.on_close_completed(realized_pnl=realized_pnl)
+                    if persist_enabled:
+                        sm.save()
+                    logger.info(
+                        "⚡ [STEP4_DRY_RUN_CLOSE_ALL] symbol=%s price=%.6f realized_pnl=%.4f bal=%.2f peak=%.2f max_dd=%.2f%% reason=%s status=%s cooldown_left=%d",
+                        symbol, intent.price, realized_pnl, paper_tracker.current_balance, paper_tracker.peak_balance,
+                        paper_tracker.max_drawdown_pct * 100, intent.reason, sm.status.value, sm.cooldown_remaining_bars,
+                    )
+
+
 async def _process_wild_swing_symbol(
     engine, symbol, frame, quote, daily_halt, exit_only,
 ):
@@ -498,6 +737,10 @@ async def _process_wild_swing_symbol(
     if not hasattr(engine, "_channel_exit_frames"):
         engine._channel_exit_frames = {}
     engine._channel_exit_frames[symbol] = frame.copy()
+    if hasattr(engine, "account"):
+        if not hasattr(engine.account, "_channel_exit_frames"):
+            engine.account._channel_exit_frames = {}
+        engine.account._channel_exit_frames[symbol] = frame.copy()
 
     # ══════════════════════════════════════════════════════════════════════
     # 【三層流水線唯一通道】：數據層 -> 裁決層 (ExitGate/EntryGate) -> 執行層 (ExecutionManager)
@@ -510,6 +753,13 @@ async def _process_wild_swing_symbol(
             frame_15m = await engine.fetch_klines(symbol, timeframe="15m", limit=50, keep_live=True)
             if frame_15m is not None and not frame_15m.empty:
                 frame_15m = engine.strategy.compute_indicators(frame_15m.copy())
+                if hasattr(engine, "account"):
+                    if not hasattr(engine.account, "_macro_trend_frame_15m"):
+                        engine.account._macro_trend_frame_15m = {}
+                    engine.account._macro_trend_frame_15m[symbol] = frame_15m.copy()
+                if not hasattr(engine, "_macro_trend_frame_15m"):
+                    engine._macro_trend_frame_15m = {}
+                engine._macro_trend_frame_15m[symbol] = frame_15m.copy()
         except Exception as e:
             logger.debug(f"[{symbol}] fetch 15m klines exception: {e}")
         try:
@@ -528,6 +778,13 @@ async def _process_wild_swing_symbol(
         frame_15m=frame_15m,
         frame_5m=frame_5m,
     )
+
+    # ── 【第四步】：新世代 KC+MA+OI 策略與強型別狀態機乾跑觀測管線 ──
+    try:
+        await _run_step4_dry_run_pipeline(engine, symbol, frame, quote)
+    except Exception as exc:
+        logger.error(f"[STEP4_DRY_RUN_ERROR] {symbol} error={exc}", exc_info=True)
+
     # 依使用者重構指示：三層流水線為唯一通道，嚴禁任何舊規則 (WildSwingStrategy / MemePeakHunter) 介入或掉落舊分支偷平倉！
     return [], []
 
@@ -754,6 +1011,17 @@ async def _process_wild_swing_symbol(
                 live_bar.get("kc_middle"),
                 exit_decision.get("entry_mode"),
             )
+            from core.config import TRADING_ENABLED
+            if not TRADING_ENABLED:
+                logger.info(
+                    "🔭 [OBSERVE_SIGNAL_EXIT] symbol=%s side=%s reason=%s quote=%s (TRADING_DISABLED)",
+                    symbol,
+                    exit_decision.get("side"),
+                    exit_decision.get("reason"),
+                    quote,
+                )
+                return [], []
+
             closed_ok = await engine.account.close_position(
                 symbol,
                 quote,
@@ -1141,6 +1409,18 @@ async def _process_wild_swing_symbol(
             print(f"[{symbol}] [進場攔截 VETO] 防禦門禁一票否決: {gate_reason}", flush=True)
             return [], []
 
+    from core.config import TRADING_ENABLED
+    if not TRADING_ENABLED:
+        logger.info(
+            "🔭 [OBSERVE_SIGNAL_ENTRY] symbol=%s side=%s pattern=%s reason=%s quote=%s (TRADING_DISABLED)",
+            symbol,
+            signal["side"],
+            signal.get("entry_pattern"),
+            signal.get("reason"),
+            quote,
+        )
+        return [], []
+
     # ── EMA 交叉先平再反手機制 (Rule 1) ──
     if signal.get("needs_flip") is True and symbol in engine.account.positions:
         cur_pos = engine.account.positions.get(symbol, {})
@@ -1239,6 +1519,10 @@ async def process_single_symbol_runner(engine, symbol, now_time, btc_1m_turn, da
     if not hasattr(engine, '_channel_exit_frames'):
         engine._channel_exit_frames = {}
     engine._channel_exit_frames[symbol] = frame.copy()
+    if hasattr(engine, 'account'):
+        if not hasattr(engine.account, '_channel_exit_frames'):
+            engine.account._channel_exit_frames = {}
+        engine.account._channel_exit_frames[symbol] = frame.copy()
 
     quote = float(exit_quote if exit_quote is not None else
                   (getattr(engine, 'tickers', {}).get(symbol) or frame.iloc[-1]['close']))

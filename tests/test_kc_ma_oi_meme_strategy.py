@@ -269,3 +269,85 @@ def test_strategy_holds_full_position_at_outer_rail():
     # Rule 1: Deleted 2.5 ATR 50% partial exit! It must HOLD to eat the full wave!
     assert intent.intent_type == IntentType.NONE
     assert intent.reason.startswith("HOLD_LONG")
+
+
+def test_strategy_blocked_by_weak_candle_body():
+    """Verify that a breakout candle with body < 0.35 ATR is blocked (Filter 1: anti-chop small steps)."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+    df = strategy.calculate_indicators(df)
+    last_idx = df.index[-1]
+    atr = float(df.loc[last_idx, "atr"])
+    # Set candle body to very small (0.10 * ATR < 0.35 * ATR)
+    df.loc[last_idx, "open"] = 100.30
+    df.loc[last_idx, "close"] = 100.30 + 0.10 * atr
+    df.loc[last_idx, "high"] = df.loc[last_idx, "close"] + 0.01
+    df.loc[last_idx, "low"] = df.loc[last_idx, "open"] - 0.01
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+
+
+def test_strategy_blocked_by_insufficient_kc_separation():
+    """Verify that a breakout candle too close to KC middle (< 0.12 ATR) is blocked (Filter 1)."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+    df = strategy.calculate_indicators(df)
+    last_idx = df.index[-1]
+    kc_mid = float(df.loc[last_idx, "kc_middle"])
+    atr = float(df.loc[last_idx, "atr"])
+    # Price is above KC middle, but only by 0.05 ATR (< 0.12 ATR)
+    df.loc[last_idx, "close"] = kc_mid + 0.05 * atr
+    df.loc[last_idx, "open"] = kc_mid - 0.40 * atr  # Large body, but close is too close to KC middle
+    df.loc[last_idx, "high"] = df.loc[last_idx, "close"] + 0.01
+    df.loc[last_idx, "low"] = df.loc[last_idx, "open"] - 0.01
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+
+
+def test_strategy_blocked_by_ma_tangle_not_diverging():
+    """Verify that entry is blocked if MA5 and MA15 gap is shrinking (Filter 2: anti-chop tangle)."""
+    strategy = KCMaOIStrategy(StrategyConfig(require_ma_diverging=True))
+    # Create custom df where close prices cause MA5/MA15 gap to shrink
+    df = _generate_synthetic_df(50, trend="UP")
+    # Tweak last two rows to make MA gap shrink
+    last_idx = df.index[-1]
+    prev_idx = df.index[-2]
+
+    # Calculate indicators first
+    df = strategy.calculate_indicators(df)
+
+    # Now pass df with manual columns or let calculate_indicators run, but override:
+    # Instead of overriding after calculate_indicators inside test, evaluate calls calculate_indicators.
+    # So we shape the close prices:
+    # If close prices stall or pullback slightly, MA5 starts decelerating while MA15 still rises -> gap shrinks
+    # To test pure gap check cleanly, pass StrategyInput:
+    curr_row = df.iloc[-1]
+    prev_row = df.iloc[-2]
+    from core.strategies.kc_ma_oi_meme_strategy import StrategyInput
+    inp = StrategyInput(
+        symbol="龙虾/USDT",
+        df=df,
+        close=float(curr_row["close"]),
+        high=float(curr_row["high"]),
+        low=float(curr_row["low"]),
+        open=float(curr_row["open"]),
+        ema20=float(curr_row["kc_middle"]),
+        atr=float(curr_row["atr"]),
+        ma5=100.90,
+        ma15=100.80,       # curr gap = 0.10
+        prev_ma5=100.80,
+        prev_ma15=100.30,  # prev gap = 0.50 -> curr gap (0.10) < prev gap (0.50) => tangled!
+    )
+    # When evaluate() is called with StrategyInput, df is re-calculated by calculate_indicators(df).
+    # To test strategy's evaluate logic with exact ma values, we can patch df's close or mock calculate_indicators:
+    strategy.calculate_indicators = lambda d: d
+    df.loc[prev_idx, "ma5"] = 100.80
+    df.loc[prev_idx, "ma15"] = 100.30
+    df.loc[last_idx, "ma5"] = 100.90
+    df.loc[last_idx, "ma15"] = 100.80
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+

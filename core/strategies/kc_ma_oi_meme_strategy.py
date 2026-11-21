@@ -21,6 +21,11 @@ class StrategyConfig:
     atr_period: int = 14
     ma_fast_period: int = 5
     ma_slow_period: int = 15
+    min_candle_body_atr_ratio: float = 0.35  # 【濾網1】K 線實體力度門檻 >= 0.35 ATR
+    kc_separation_atr_ratio: float = 0.12    # 【濾網1】與 KC 中軌拉開距離 >= 0.12 ATR
+    require_ma_diverging: bool = True        # 【濾網2】均線糾結防呆：要求 abs(MA5 - MA15) 正在擴大
+    chop_max_consecutive_losses: int = 2     # 【濾網3】連虧 2 筆進入防洗冷卻
+    chop_cooldown_bars: int = 5              # 【濾網3】防洗冷卻暫停 5 根 K 線
     max_wick_to_body_ratio: float = 0.60   # 反轉長影線大於實體 60% 否決
     max_bias_atr: float = 3.0              # 極端乖離偏離 MA15 超過 3.0 ATR 否決
     extreme_stop_loss_atr: float = 2.0     # 極端反向插針熔斷 2.0 ATR
@@ -47,6 +52,8 @@ class StrategyInput:
     prev_ma15: float = 0.0
     oi_change_pct: float = 0.0
     funding_rate: float = 0.0
+    consecutive_losses: int = 0
+    cooldown_remaining_bars: int = 0
     current_position: Optional[PositionSnapshot] = None
     amount_usdt: Optional[float] = None
 
@@ -455,12 +462,10 @@ class KCMaOIStrategy:
         # 【情境 B：空手狀態評估進場 —— 精簡敏捷開倉漏斗】
         # ═════════════════════════════════════════════════════════════════════
 
-        # 【修改一：第一層大方向過濾（Filter）—— 解除滞後限制】
-        # 1. 刪除 KC 中軌斜率開倉限制（不檢查 kc_mid_slope，1M 週期中軌反應慢）
-        # 2. 刪除 ΔOI、資金費率、MA3 與中軌比較
-        # 3. 必要條件：
-        #    做多：最新價格 > KC Middle（且近 3 根 K 線內曾處於中軌下方或剛完成突破），且 MA5 >= MA15
-        #    做空：最新價格 < KC Middle（且近 3 根 K 線內曾處於中軌上方或剛完成跌破），且 MA5 <= MA15
+        # 【第一層大方向過濾（Filter）—— 解除滯後限制，補上精準防盤整濾網】
+        # 必要條件：
+        #    做多：最新價格 > KC Middle（且近 4 根 K 線內曾處於中軌下方或剛完成突破），且 MA5 >= MA15
+        #    做空：最新價格 < KC Middle（且近 4 根 K 線內曾處於中軌上方或剛完成跌破），且 MA5 <= MA15
         recent_bars = df.iloc[-4:] if len(df) >= 4 else df
         was_below_or_at_kc_long = any(
             float(r.get("low", float("inf"))) <= (float(r.get("kc_middle", 0.0)) + 0.15 * atr)
@@ -468,28 +473,59 @@ class KCMaOIStrategy:
             or float(r.get("close", float("inf"))) <= float(r.get("kc_middle", 0.0))
             for _, r in recent_bars.iterrows()
         )
-        long_filter = (price > kc_mid) and was_below_or_at_kc_long and (ma5 >= ma15)
-
         was_above_or_at_kc_short = any(
             float(r.get("high", float("-inf"))) >= (float(r.get("kc_middle", 0.0)) - 0.15 * atr)
             or float(r.get("open", float("-inf"))) >= float(r.get("kc_middle", 0.0))
             or float(r.get("close", float("-inf"))) >= float(r.get("kc_middle", 0.0))
             for _, r in recent_bars.iterrows()
         )
-        short_filter = (price < kc_mid) and was_above_or_at_kc_short and (ma5 <= ma15)
 
-        # 【修改二：第二層動能進場觸發（Trigger）—— 破中軌即刻進場，不等上下軌】
+        # ═══ 【3 道防盤整濾網】 ═══
+
+        # 【濾網1】K 線實體力度過濾：擋掉盤整小碎步穿線
+        #   - 當前 K 線實體 >= 0.35 * ATR（有動能，非盤整小蠟燭）
+        #   - 收盤與中軌距離 >= 0.12 * ATR（已明確脫離中軌，非剛好在中軌邊緣）
+        min_body = self.config.min_candle_body_atr_ratio * atr  # 0.35 * ATR
+        kc_sep = self.config.kc_separation_atr_ratio * atr       # 0.12 * ATR
+        body_ok_long = (candle_body >= min_body) and (price >= kc_mid + kc_sep)
+        body_ok_short = (candle_body >= min_body) and (price <= kc_mid - kc_sep)
+
+        # 【濾網2】均線糾結防呆：abs(MA5 - MA15) 必須正在擴大（均線剛開始發散，非纏繞盤整）
+        prev_ma15_safe = float(prev["ma15"]) if "ma15" in prev.index and not math.isnan(prev["ma15"]) else ma15
+        ma_gap_curr = abs(ma5 - ma15)
+        ma_gap_prev = abs(prev_ma5 - prev_ma15_safe)
+        ma_diverging = (ma_gap_curr > ma_gap_prev) if self.config.require_ma_diverging else True
+
+        # 【濾網3】同向連虧防洗冷卻：由 PositionStateMachine.can_open() 在 symbol_runner 層攔截，
+        #   strategy 層不需重複判斷（已從 state machine 返回 COOLDOWN_ACTIVE 阻斷）
+
+        # ─── 整合所有條件 ───
+        long_filter = (
+            (price > kc_mid)
+            and was_below_or_at_kc_long
+            and (ma5 >= ma15)
+            and body_ok_long
+            and ma_diverging
+        )
+        short_filter = (
+            (price < kc_mid)
+            and was_above_or_at_kc_short
+            and (ma5 <= ma15)
+            and body_ok_short
+            and ma_diverging
+        )
+
+        # 【第二層動能進場觸發（Trigger）—— 破中軌即刻進場，不等上下軌】
         # 做多觸發：1. MA5 向上拐頭 (ma5 > prev_ma5) 2. 即時價格 >= MA5 3. 綠K陽線 (price > open_price)
         long_trigger = (ma5 > prev_ma5) and (price >= ma5) and (price > open_price)
         # 做空觸發：1. MA5 向下拐頭 (ma5 < prev_ma5) 2. 即時價格 <= MA5 3. 紅K陰線 (price < open_price)
         short_trigger = (ma5 < prev_ma5) and (price <= ma5) and (price < open_price)
 
-        # 【修改三：第三層防追高追低 VETO —— 僅保留 2 項極端防呆】
-        # 1. 刪除 Stale Bars 否決
-        # 2. 反轉長影線攔截：開多時上影線 > 實體 60% 否決；開空時下影線 > 實體 60% 否決
+        # 【第三層防追高追低 VETO —— 僅保留 2 項極端防呆】
+        # 1. 反轉長影線攔截：開多時上影線 > 實體 60% 否決；開空時下影線 > 實體 60% 否決
         long_wick_veto = (candle_body > 0 and upper_wick > self.config.max_wick_to_body_ratio * candle_body)
         short_wick_veto = (candle_body > 0 and lower_wick > self.config.max_wick_to_body_ratio * candle_body)
-        # 3. 極端乖離攔截：價格偏離 MA15 超過 3.0 * ATR 否決
+        # 2. 極端乖離攔截：價格偏離 MA15 超過 3.0 * ATR 否決
         bias_veto = bias_atr > self.config.max_bias_atr
 
         indicator_meta.update({
@@ -500,6 +536,13 @@ class KCMaOIStrategy:
             "long_wick_veto": long_wick_veto,
             "short_wick_veto": short_wick_veto,
             "bias_veto": bias_veto,
+            "body_ok_long": body_ok_long,
+            "body_ok_short": body_ok_short,
+            "ma_diverging": ma_diverging,
+            "ma_gap_curr": ma_gap_curr,
+            "ma_gap_prev": ma_gap_prev,
+            "min_body": min_body,
+            "kc_sep": kc_sep,
         })
 
         # ── 做多開倉判定 (OPEN_LONG) ──
@@ -514,7 +557,7 @@ class KCMaOIStrategy:
                 amount_usdt=trade_amount,
                 suggested_sl_price=sl_price,
                 suggested_tp_price=tp_price,
-                reason="妖幣波段啟動開多 (突破KC中軌+MA5拐頭向上+綠K實體)",
+                reason="妖幣波段啟動開多 (突破KC中軌+實體力度+均線發散+MA5拐頭+綠K)",
                 indicators=indicator_meta,
             )
 
@@ -530,7 +573,7 @@ class KCMaOIStrategy:
                 amount_usdt=trade_amount,
                 suggested_sl_price=sl_price,
                 suggested_tp_price=tp_price,
-                reason="妖幣波段啟動開空 (跌破KC中軌+MA5拐頭向下+紅K實體)",
+                reason="妖幣波段啟動開空 (跌破KC中軌+實體力度+均線發散+MA5拐頭+紅K)",
                 indicators=indicator_meta,
             )
 
