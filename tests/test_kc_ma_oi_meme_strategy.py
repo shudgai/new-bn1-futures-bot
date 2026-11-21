@@ -1,0 +1,271 @@
+"""Unit tests for Binance Futures Bot 2.0 Streamlined Meme Strategy."""
+
+import pandas as pd
+import pytest
+from core.models.trading_types import IntentType, PositionSnapshot, Side
+from core.strategies.kc_ma_oi_meme_strategy import KCMaOIStrategy, StrategyConfig
+
+
+def _generate_synthetic_df(n: int = 50, trend: str = "UP") -> pd.DataFrame:
+    rows = []
+    base_price = 100.0
+    for i in range(n):
+        if i < n - 3:
+            # Consolidation base around 100.0
+            c = base_price + (i % 3) * 0.05
+            o = c - 0.02
+            h = c + 0.05
+            l = c - 0.05
+        else:
+            # Fresh breakout right around KC midline (within 1-3 bars)
+            step = (i - (n - 3)) * 0.12
+            if trend == "UP":
+                # Bar n-3 starts near base_price and breaks above
+                o = base_price - 0.02 + step
+                c = o + 0.10
+                h = c + 0.02
+                l = o - 0.02
+            elif trend == "DOWN":
+                # Bar n-3 starts near base_price and breaks below
+                o = base_price + 0.02 - step
+                c = o - 0.10
+                h = o + 0.02
+                l = c - 0.02
+            else:
+                c = base_price
+                o = c
+                h = c + 0.1
+                l = c - 0.1
+        rows.append({
+            "timestamp": 1700000000000 + i * 60000,
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": 1000.0,
+        })
+    return pd.DataFrame(rows)
+
+
+def test_strategy_long_signal_on_streamlined_criteria():
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+
+    # Positive KC trend + Price > kc_mid + MA5 up + Green bar
+    intent = strategy.evaluate(
+        symbol="龙虾/USDT",
+        df=df,
+        current_position=None,
+        amount_usdt=25.0,
+    )
+    assert intent.intent_type == IntentType.OPEN_LONG
+    assert intent.side == Side.LONG
+    assert intent.amount_usdt == 25.0
+    assert intent.suggested_sl_price > 0.0
+    assert intent.suggested_tp_price > intent.price
+
+
+def test_strategy_short_signal_on_streamlined_criteria():
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="DOWN")
+
+    intent = strategy.evaluate(
+        symbol="龙虾/USDT",
+        df=df,
+        current_position=None,
+        amount_usdt=25.0,
+    )
+    assert intent.intent_type == IntentType.OPEN_SHORT
+    assert intent.side == Side.SHORT
+    assert intent.suggested_sl_price > intent.price
+    assert intent.suggested_tp_price < intent.price
+
+
+def test_strategy_not_blocked_by_extreme_funding_or_oi():
+    """Verify that OI plunges and extreme funding rates do NOT block entry anymore."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+
+    intent = strategy.evaluate(
+        symbol="龙虾/USDT",
+        df=df,
+        current_position=None,
+        oi_change_rate=-0.10,
+        funding_rate=0.0015,
+    )
+    assert intent.intent_type == IntentType.OPEN_LONG
+    assert intent.side == Side.LONG
+
+
+def test_strategy_hard_gate_requires_green_candle_for_long():
+    """Verify that Long entry is strictly rejected if current candle is red (price < open)."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+
+    last_idx = df.index[-1]
+    df.loc[last_idx, "open"] = 100.50
+    df.loc[last_idx, "close"] = 100.30  # Red bar
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+
+
+def test_strategy_hard_gate_requires_red_candle_for_short():
+    """Verify that Short entry is strictly rejected if current candle is green (price > open)."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="DOWN")
+
+    last_idx = df.index[-1]
+    df.loc[last_idx, "open"] = 99.50
+    df.loc[last_idx, "close"] = 99.70  # Green bar
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+
+
+def test_strategy_veto_on_reversal_wick_60pct():
+    """Verify that an upper wick > 60% of candle body vetoes Long entry."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+
+    last_idx = df.index[-1]
+    df.loc[last_idx, "open"] = 100.20
+    df.loc[last_idx, "close"] = 100.30  # body = 0.10
+    df.loc[last_idx, "high"] = 100.40   # upper wick = 0.10 > 0.06 (60% of body)
+    df.loc[last_idx, "low"] = 100.18
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+
+
+def test_strategy_veto_on_extreme_bias_3_0_atr():
+    """Verify that price bias from MA15 exceeding 3.0 ATR strictly vetoes entry."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+    df = strategy.calculate_indicators(df)
+
+    last_idx = df.index[-1]
+    ma15 = float(df.loc[last_idx, "ma15"])
+    atr = float(df.loc[last_idx, "atr"])
+    # Force price to be 3.5 ATR above MA15
+    df.loc[last_idx, "close"] = ma15 + 3.5 * atr
+    df.loc[last_idx, "open"] = df.loc[last_idx, "close"] - 0.1
+    df.loc[last_idx, "high"] = df.loc[last_idx, "close"] + 0.02
+    df.loc[last_idx, "low"] = df.loc[last_idx, "open"] - 0.02
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+
+
+def test_strategy_holding_resilient_to_pullback():
+    """Verify that during a trend, normal pullbacks do NOT trigger premature exit."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+
+    pos = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=10.0,
+        margin=20.0,
+        bars_held=5,  # Within the 10-bar initial protection period
+    )
+
+    # Price has a mild pullback bar, but KC slope is still positive
+    last_idx = df.index[-1]
+    df.loc[last_idx, "open"] = 100.30
+    df.loc[last_idx, "close"] = 100.28
+    df.loc[last_idx, "high"] = 100.35
+    df.loc[last_idx, "low"] = 100.25
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=pos)
+    assert intent.intent_type == IntentType.NONE
+    assert intent.reason == "HOLD_LONG_INITIAL_PROTECTION"
+
+
+def test_strategy_exit_on_kc_slope_reversal_after_protection():
+    """Verify that when KC midline slope actually reverses downward after protection period, long exits."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="DOWN")
+
+    # Make the last candle a small neutral candle so it doesn't trigger engulfing
+    last_idx = df.index[-1]
+    df.loc[last_idx, "open"] = 99.80
+    df.loc[last_idx, "close"] = 99.81
+    df.loc[last_idx, "high"] = 99.85
+    df.loc[last_idx, "low"] = 99.78
+
+    pos = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=99.80,
+        qty=10.0,
+        margin=20.0,
+        bars_held=15,  # Exceeded the 10-bar protection period
+    )
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=pos)
+    assert intent.intent_type == IntentType.CLOSE_ALL
+    assert "KC中軌斜率實質反轉" in intent.reason or "連續2根反向實體" in intent.reason
+
+
+def test_strategy_exit_on_bearish_engulf_breaking_ma5():
+    """Verify that a large bearish engulfing bar breaking MA5 triggers full exit."""
+    strategy = KCMaOIStrategy()
+    rows = []
+    base_price = 100.0
+    for i in range(50):
+        c = base_price + i * 0.05
+        rows.append({"timestamp": 1700000000000 + i * 60000, "open": c - 0.02, "high": c + 0.03, "low": c - 0.03, "close": c, "volume": 1000.0})
+    df = pd.DataFrame(rows)
+
+    pos = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=101.50,
+        qty=10.0,
+        margin=20.0,
+        bars_held=12,
+        extra={"touched_kc_outer": True},  # Completed main wave
+    )
+
+    last_idx = df.index[-1]
+    prev_idx = df.index[-2]
+
+    # Previous bar: modest green bar
+    df.loc[prev_idx, "open"] = 102.35
+    df.loc[prev_idx, "close"] = 102.45
+    # Current bar: red engulfing bar closing below prev open and below MA5
+    df.loc[last_idx, "open"] = 102.48
+    df.loc[last_idx, "close"] = 102.15
+    df.loc[last_idx, "high"] = 102.50
+    df.loc[last_idx, "low"] = 102.10
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=pos)
+    assert intent.intent_type == IntentType.CLOSE_ALL
+    assert intent.close_ratio == 1.0
+    assert "波段力竭反轉平倉" in intent.reason or "破位平多" in intent.reason
+
+
+def test_strategy_holds_full_position_at_outer_rail():
+    """Verify that hitting the 2.5 ATR outer rail does NOT partially close 50%, but holds full position."""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+    df = strategy.calculate_indicators(df)
+
+    pos = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=10.0,
+        margin=20.0,
+        bars_held=3,
+    )
+
+    curr_kc_outer = float(df.iloc[-1]["kc_upper_outer"])
+    df.loc[df.index[-1], "close"] = curr_kc_outer + 0.1
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=pos)
+    # Rule 1: Deleted 2.5 ATR 50% partial exit! It must HOLD to eat the full wave!
+    assert intent.intent_type == IntentType.NONE
+    assert intent.reason.startswith("HOLD_LONG")
