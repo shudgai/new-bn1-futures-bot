@@ -11,7 +11,11 @@ from typing import Dict, Any, Optional, Tuple, NamedTuple
 import pandas as pd
 
 from core.services.entry_methods import MEME_SHORT_CONTINUATION_TRIGGERS
-from core.services.candle_data import closed_entry_candles
+from core.services.candle_data import (
+    CONSOLIDATION_MAX_MA_GAP_RATIO,
+    closed_consolidation_evidence,
+    closed_entry_candles,
+)
 from core.services.market_consolidation_filter import (
     check_entry_signal,
     evaluate_market_blacklist,
@@ -155,6 +159,12 @@ class MarketSnapshot(NamedTuple):
     has_position: bool = False                  # 是否已有持倉 (防重複加碼/半山腰追高硬鎖)
     position_side: Optional[str] = None         # 當前持倉方向 ("LONG" / "SHORT")
     position_size: float = 0.0                  # 當前持倉數量 (position > 0 嚴禁二次開倉)
+    ma_cross_count_10: Optional[int] = None
+    ma_cross_age_long: Optional[int] = None
+    ma_cross_age_short: Optional[int] = None
+    ma_cross_count_12: Optional[int] = None
+    consolidation_reason: Optional[str] = None
+    consolidation_data_valid: Optional[bool] = None
 
 
 # Owner 2026-11-03: use the latest completed KC middle slope for entry direction.
@@ -207,8 +217,8 @@ def market_snapshot_from_frame(frame, symbol, quote, macro_trend=None) -> Market
     if not isinstance(frame, pd.DataFrame):
         raise ValueError("MEME_GATE_CLOSED_FRAME_REQUIRED")
     closed = closed_entry_candles(frame)
-    if len(closed) < 8 or float(frame.attrs.get("timeframe_ms", 0)) != 60_000:
-        raise ValueError("MEME_GATE_EIGHT_CLOSED_1M_BARS_REQUIRED")
+    if len(closed) < 10 or float(frame.attrs.get("timeframe_ms", 0)) != 60_000:
+        raise ValueError("TEN_CLOSED_1M_BARS_REQUIRED")
     snapshot_ms = float(frame.attrs.get("snapshot_ms", 0))
     if not 0 <= time.time() * 1000 - snapshot_ms <= 180_000 or not _closed_snapshot_fresh(frame, closed):
         raise ValueError("MEME_GATE_STALE_SNAPSHOT")
@@ -268,10 +278,29 @@ def market_snapshot_from_frame(frame, symbol, quote, macro_trend=None) -> Market
         if macro in ("BULLISH", "BEARISH"):
             raise ValueError("MEME_GATE_MACRO_EVIDENCE_CONFLICT")
         macro = calculated_macro
+    from core.services.candle_data import closed_ma_cross_count
+    cross_count_10 = closed_ma_cross_count(frame, 10)
+    if cross_count_10 is None:
+        raise ValueError("MEME_GATE_INVALID_MA_CROSS_HISTORY")
+    consolidation = closed_consolidation_evidence(frame, 12)
+    if consolidation is None:
+        raise ValueError("MEME_GATE_INVALID_CONSOLIDATION_HISTORY")
+    cross_ages = {"LONG": None, "SHORT": None}
+    spreads = (
+        closed.tail(10)["ma5"].astype(float)
+        - closed.tail(10)["ma15"].astype(float)
+    ).to_numpy()
+    for index in range(1, len(spreads)):
+        if spreads[index - 1] <= 0 < spreads[index]:
+            cross_ages["LONG"] = len(spreads) - 1 - index
+        elif spreads[index - 1] >= 0 > spreads[index]:
+            cross_ages["SHORT"] = len(spreads) - 1 - index
     return MarketSnapshot(
         symbol=symbol, quote=float(quote), open_price=float(current["open"]),
         close_price=float(current["close"]), high_price=float(current["high"]),
-        low_price=float(current["low"]), ma3_curr=0, ma3_prev=0,
+        low_price=float(current["low"]),
+        ma3_curr=float(current["ma3"]) if "ma3" in current.index else float(current["ma5"]),
+        ma3_prev=float(previous["ma3"]) if "ma3" in previous.index else float(previous["ma5"]),
         ma5_curr=float(current["ma5"]), ma5_prev=float(previous["ma5"]),
         ma15_curr=float(current["ma15"]), ma15_prev=float(previous["ma15"]),
         kc_upper=float(current["kc_upper"]), kc_middle=float(current["kc_middle"]),
@@ -281,6 +310,14 @@ def market_snapshot_from_frame(frame, symbol, quote, macro_trend=None) -> Market
         kc_middle_prev2=float(values["kc_middle"].iloc[-3]),
         kc_middle_prev3=float(values["kc_middle"].iloc[-4]),
         adx=float(current["adx"]) if "adx" in current.index else None,
+        ma_cross_count_10=cross_count_10,
+        ma_cross_count_12=consolidation["cross_count_12"],
+        consolidation_reason=consolidation["reason"],
+        consolidation_data_valid=True,
+        ma_cross_age_long=cross_ages["LONG"],
+        ma_cross_age_short=cross_ages["SHORT"],
+        kc_lower_prev=float(previous["kc_lower"]),
+        kc_upper_prev=float(previous["kc_upper"]),
     )
 
 
@@ -400,12 +437,23 @@ class MasterGateFunnel:
         else:
             squeezed = (kc_width / m.quote < 0.010) if m.quote > 0 else False
 
-        is_flat_mid = (
-            atr > 0
-            and not _slope_reaches_threshold(abs(kc_slope), slope_floor)
-            and not _slope_reaches_threshold(abs(ma15_slope), slope_floor)
+        cross_count = (
+            m.ma_cross_count_12
+            if m.ma_cross_count_12 is not None
+            else m.ma_cross_count_10
+            if m.ma_cross_count_10 is not None
+            else m.ma_cross_count_8
         )
-        is_chop_crosses = m.ma_cross_count_8 >= 3
+        ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
+        is_chop_consolidation = (
+            bool(m.consolidation_reason)
+            or cross_count >= 2
+            or ma_gap_ratio <= CONSOLIDATION_MAX_MA_GAP_RATIO
+            or math.isclose(
+                ma_gap_ratio, CONSOLIDATION_MAX_MA_GAP_RATIO,
+                rel_tol=1e-12, abs_tol=0.0,
+            )
+        )
         in_outer_reversal_zone = (
             kc_position <= 0.35
             or kc_position >= 0.65
@@ -417,26 +465,25 @@ class MasterGateFunnel:
             "kc_width": kc_width,
             "kc_slope": kc_slope,
             "ma15_slope": ma15_slope,
-            "ma_cross_count_8": m.ma_cross_count_8,
+            "ma_cross_count_12": cross_count,
+            "ma_gap_ratio": ma_gap_ratio,
+            "consolidation_reason": m.consolidation_reason,
             "squeezed": squeezed,
-            "is_flat_mid": is_flat_mid,
             "kc_position": kc_position,
             "adx": m.adx,
         }
 
-        if is_chop_crosses:
+        if is_chop_consolidation:
             return "CHOP_CONSOLIDATION", meta
         if squeezed:
             return "SQUEEZE_PREPARATION", meta
-        if is_flat_mid and not in_outer_reversal_zone:
-            return "CHOP_CONSOLIDATION", meta
         if in_outer_reversal_zone and (cls.is_bottom_pivot_long(m) or cls.is_top_pivot_short(m)):
             return "REVERSAL_ZONE", meta
         if kc_slope > 0 or str(m.macro_trend).upper() == "BULLISH":
             return "TREND_BULLISH", meta
         if kc_slope < 0 or str(m.macro_trend).upper() == "BEARISH":
             return "TREND_BEARISH", meta
-        return "CHOP_CONSOLIDATION", meta
+        return "NEUTRAL", meta
 
     # ─────────────────────────────────────────────────────────────
     # 🎯 Layer B: 雙模態進場引擎 (Mode A 極值反轉 vs Mode B 趨勢延續)
@@ -561,11 +608,24 @@ class MasterGateFunnel:
                 or m.low_price > min(m.open_price, m.close_price)
                 or m.timeframe_ms != 60_000 or not m.is_closed):
             return True, "VETO_INVALID_MARKET_DATA"
-        if m.ma_cross_count_8 >= 3:
-            from core.symbol_aliases import is_meme_breakout_symbol
-            ma_aligned = (m.ma5_curr > m.ma15_curr and m.ma5_curr > m.ma5_prev) or (m.ma5_curr < m.ma15_curr and m.ma5_curr < m.ma5_prev)
-            if not (is_meme_breakout_symbol(m.symbol) and ma_aligned):
-                return True, "VETO_MA5_MA15_CHOP_8"
+        if m.consolidation_data_valid is False:
+            return True, "VETO_INVALID_CONSOLIDATION_HISTORY"
+        if m.consolidation_reason:
+            return True, m.consolidation_reason
+        cross_count = m.ma_cross_count_12
+        if cross_count is None:
+            cross_count = m.ma_cross_count_10 if m.ma_cross_count_10 is not None else m.ma_cross_count_8
+        if cross_count >= 2:
+            return True, "VETO_MA5_MA15_CHOP"
+        ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
+        if (
+            ma_gap_ratio <= CONSOLIDATION_MAX_MA_GAP_RATIO
+            or math.isclose(
+                ma_gap_ratio, CONSOLIDATION_MAX_MA_GAP_RATIO,
+                rel_tol=1e-12, abs_tol=0.0,
+            )
+        ):
+            return True, "VETO_MA5_MA15_TIGHT_GAP"
         expansion = (
             cls.is_expansion(m, "LONG") or cls.is_expansion(m, "SHORT")
             or cls.is_early_long(m) or cls.is_top_pivot_short(m)
@@ -575,23 +635,6 @@ class MasterGateFunnel:
             or cls.is_continuation_entry(m, "LONG") or cls.is_continuation_entry(m, "SHORT")
             or cls.is_express_trend_entry(m, "LONG") or cls.is_express_trend_entry(m, "SHORT")
         )
-        kc_width = m.kc_upper - m.kc_lower
-        if math.isfinite(m.kc_width_max_20) and m.kc_width_max_20 > 0:
-            limit = MEME_SQUEEZE_RELATIVE_RATIO * m.kc_width_max_20
-            squeezed = kc_width < limit or math.isclose(kc_width, limit, rel_tol=1e-9)
-        else:
-            squeezed = kc_width / m.quote < 0.010
-        if squeezed and not expansion:
-            return True, "VETO_NARROW_SQUEEZE_RANGE"
-        kc_slope = m.kc_middle - m.kc_middle_prev
-        ma15_slope = m.ma15_curr - m.ma15_prev
-        slope_floor = MEME_MIN_KC_MIDDLE_SLOPE_ATR * m.atr
-        if (
-            not _slope_reaches_threshold(abs(kc_slope), slope_floor)
-            and not _slope_reaches_threshold(abs(ma15_slope), slope_floor)
-            and not expansion
-        ):
-            return True, "VETO_FLAT_KC_MIDLINE_CHOP"
         return False, "PASS_MARKET_HEALTHY"
 
     @staticmethod
@@ -972,26 +1015,16 @@ class MasterGateFunnel:
 
     @staticmethod
     def is_ma_cross_slope_entry(m: MarketSnapshot, side: str) -> bool:
-        """A fresh cross is priority only when KC, MA5, and MA15 slopes are established."""
-        if side not in ("LONG", "SHORT") or not math.isfinite(m.atr) or m.atr <= 0:
+        """A recent MA5/MA15 cross aligns with a directional closed KC midline and candle."""
+        if side not in ("LONG", "SHORT") or not m.is_closed:
             return False
+        age = m.ma_cross_age_long if side == "LONG" else m.ma_cross_age_short
         sign = 1 if side == "LONG" else -1
-        slope_floor = MEME_MIN_KC_MIDDLE_SLOPE_ATR * m.atr
-        touch_breakout_cross = (
-            math.isclose(m.ma5_curr, m.ma15_curr, rel_tol=1e-9, abs_tol=1e-12)
-            and sign * (m.ma5_prev - m.ma15_prev) < 0
-            and MasterGateFunnel.is_big_body_breakout(m, side)
-            and sign * (m.open_price - m.ma15_curr) < 0
-        )
-        crossed = (
-            sign * (m.ma5_prev - m.ma15_prev) <= 0
-            and (sign * (m.ma5_curr - m.ma15_curr) > 0 or touch_breakout_cross)
-        )
         return (
-            crossed
-            and _slope_reaches_threshold(sign * (m.kc_middle - m.kc_middle_prev), slope_floor)
-            and _slope_reaches_threshold(sign * (m.ma5_curr - m.ma5_prev), slope_floor)
-            and _slope_reaches_threshold(sign * (m.ma15_curr - m.ma15_prev), slope_floor)
+            age is not None and 0 <= age <= 4
+            and sign * (m.kc_middle - m.kc_middle_prev) > 0
+            and sign * (m.close_price - m.open_price) > 0
+            and sign * (m.ma5_curr - m.ma15_curr) > 0
         )
 
     @staticmethod
@@ -1033,6 +1066,8 @@ class MasterGateFunnel:
     @classmethod
     def priority_channel(cls, m: MarketSnapshot, side: str) -> Optional[str]:
         """Priority triggers that may bypass the post-exit cooldown."""
+        if cls.is_ma_cross_slope_entry(m, side):
+            return "TRIGGER_B_MA_CROSS"
         if cls.is_reverse_after_structure_exit(m, side):
             return REVERSE_TRIGGER
         if side == "SHORT":
@@ -1057,8 +1092,6 @@ class MasterGateFunnel:
                 return "TRIGGER_OUTER_RAIL_CONTINUATION_LONG"
             if cls.is_slope_aligned_trend_entry(m, "LONG"):
                 return "TRIGGER_ALIGNED_TREND_SLOPES"
-        if cls.is_ma_cross_slope_entry(m, side):
-            return MA_CROSS_SLOPE_TRIGGER
         return None
 
     @staticmethod
@@ -1071,11 +1104,7 @@ class MasterGateFunnel:
         allow_confirmed_pivot_override: bool = False,
         allow_confirmed_early_base_override: bool = False,
     ) -> Optional[str]:
-        """Reject flat KC direction and MA5 clustering around its middle for every entry.
-
-        Fresh breakout/pivot authorities are treated as authorized by structure, so they bypass the
-        lagging KC flatness guard without bypassing the shared market-data and anti-chase filters.
-        """
+        """Require directional KC movement without treating a small slope as consolidation."""
         sign = 1 if side == "LONG" else -1
         if not math.isfinite(m.atr) or m.atr <= 0:
             return "VETO_INVALID_MARKET_DATA"
@@ -1099,6 +1128,7 @@ class MasterGateFunnel:
             "TRIGGER_TOP_PIVOT_CROSS", "TRIGGER_BOTTOM_PIVOT_CROSS",
             "SWING_PIVOT_SHORT", "SWING_PIVOT_LONG", "TRIGGER_MODE_A_VALLEY_REVERSAL_LONG",
             "TRIGGER_MODE_A_PEAK_REVERSAL_SHORT",
+            "TRIGGER_MA3_KC_RAIL_TURN_LONG", "TRIGGER_MA3_KC_RAIL_TURN_SHORT",
         }
         kc_flat = is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
         macro_direction = str(m.macro_trend).upper()
@@ -1128,29 +1158,14 @@ class MasterGateFunnel:
             or flat_pivot_authorized
             or flat_early_base_authorized
         )
-        if kc_flat and pivot_turn and not flat_structure_authorized:
-            return f"BLOCKED_{side}_KC_MIDDLE_TOO_FLAT"
         if (
             sign * (m.kc_middle - m.kc_middle_prev) <= 0
+            and not pivot_turn
             and not flat_pivot_authorized
             and not flat_breakout_authorized
             and not flat_early_base_authorized
         ):
             return f"BLOCKED_{side}_KC_DIRECTION"
-        if not pivot_turn and not breakout_priority and not flat_structure_authorized:
-            slope_limit = MEME_MIN_KC_MIDDLE_SLOPE_ATR * m.atr
-            kc_slope = sign * (m.kc_middle - m.kc_middle_prev)
-            if abs(kc_slope) < slope_limit and not math.isclose(
-                abs(kc_slope), slope_limit, rel_tol=1e-9, abs_tol=0,
-            ):
-                return f"BLOCKED_{side}_KC_MIDDLE_TOO_FLAT"
-        if not pivot_turn and not breakout_priority and not flat_structure_authorized:
-            ma5_middle_distance = abs(m.ma5_curr - m.kc_middle)
-            distance_limit = MEME_MIN_MA5_MIDDLE_DISTANCE_ATR * m.atr
-            if ma5_middle_distance < distance_limit and not math.isclose(
-                ma5_middle_distance, distance_limit, rel_tol=1e-9, abs_tol=0,
-            ):
-                return f"BLOCKED_{side}_MA5_TOO_CLOSE_TO_KC_MIDDLE"
         return None
 
     @classmethod
@@ -1267,6 +1282,7 @@ class MasterGateFunnel:
             "SWING_PIVOT_SHORT", "SWING_PIVOT_LONG", "TRIGGER_MODE_A_VALLEY_REVERSAL_LONG",
             "TRIGGER_MODE_A_PEAK_REVERSAL_SHORT",
         }
+        ma_cross_entry = priority == "TRIGGER_B_MA_CROSS"
         from core.symbol_aliases import is_meme_breakout_symbol
         big_body_breakout = cls.is_big_body_breakout(m, side)
         slope_floor = MEME_MIN_KC_MIDDLE_SLOPE_ATR * m.atr
@@ -1295,6 +1311,7 @@ class MasterGateFunnel:
         kc_width = m.kc_upper - m.kc_lower
         if (
             math.isfinite(kc_width) and kc_width > 0 and not pivot_reversal
+            and not ma_cross_entry
             and not allow_kc_location_override
         ):
             kc_pos = (m.close_price - m.kc_lower) / kc_width
@@ -1405,6 +1422,18 @@ class MasterGateFunnel:
                 or side == "SHORT" and lower_wick > body
             ):
                 return block(f"VETO_{side}_PIVOT_EXHAUSTION_WICK")
+        if ma_cross_entry:
+            rail_distance = 0.15 * m.atr
+            if (
+                side == "LONG"
+                and max(m.quote, m.close_price) >= m.kc_upper - rail_distance
+            ):
+                return block("BLOCKED_LONG_KC_UPPER_ANTI_CHASE_015_ATR")
+            if (
+                side == "SHORT"
+                and min(m.quote, m.close_price) <= m.kc_lower + rail_distance
+            ):
+                return block("BLOCKED_SHORT_KC_LOWER_ANTI_CHASE_015_ATR")
         if macro == ("BEARISH" if side == "LONG" else "BULLISH"):
             return block(f"BLOCKED_{side}_MACRO_TREND_CONFLICT")
         squeeze_breakout_long = side == "LONG" and cls.is_squeeze_breakout_long(m)
@@ -1421,7 +1450,7 @@ class MasterGateFunnel:
             return block(trend_block)
         required_levels = (
             ()
-            if bearish_pullback_override or confirmed_pivot_authorized
+            if bearish_pullback_override or confirmed_pivot_authorized or ma_cross_entry
             else (m.kc_middle, m.ma15_curr)
         )
         if any(sign * (price - level) <= 0
@@ -1436,7 +1465,10 @@ class MasterGateFunnel:
             and sign * (m.open_price - m.ma15_curr) < 0
             and cls.is_ma_cross_slope_entry(m, side)
         )
-        if sign * (m.ma5_curr - m.ma5_prev) <= 0 or (
+        if ma_cross_entry:
+            if sign * (m.ma5_curr - m.ma15_curr) <= 0:
+                return block(f"BLOCKED_{side}_MA5_MA15_CROSS_NOT_ACTIVE")
+        elif sign * (m.ma5_curr - m.ma5_prev) <= 0 or (
             sign * (m.ma5_curr - m.ma15_curr) <= 0 and not touch_breakout_cross
         ):
             return block(f"BLOCKED_{side}_MA5_DIRECTION_OR_ALIGNMENT")
@@ -1574,7 +1606,9 @@ class MasterGateFunnel:
             return filtered
         details = filtered.details
         trigger_hit = None
-        if flat_early_base_authorized:
+        if cls.is_ma_cross_slope_entry(m, "LONG"):
+            trigger_hit = "TRIGGER_B_MA_CROSS"
+        elif flat_early_base_authorized:
             trigger_hit = "EARLY_BASE_LONG"
         elif cls.is_bottom_pivot_long(m):
             trigger_hit = "TRIGGER_BOTTOM_PIVOT_CROSS"
@@ -1651,43 +1685,46 @@ class MasterGateFunnel:
         details = filtered.details
         kc_slope = m.kc_middle - m.kc_middle_prev
         trigger_hit = None
+        if cls.is_ma_cross_slope_entry(m, "SHORT"):
+            trigger_hit = "TRIGGER_B_MA_CROSS"
         is_top_reversal = (
             ((m.ma5_prev >= m.kc_middle_prev and m.ma5_curr < m.kc_middle)
              or (m.ma5_prev >= m.ma15_prev and m.ma5_curr < m.ma15_curr))
             and (m.close_price < m.open_price)
             and (kc_slope < 0)
         )
-        if flat_early_base_authorized:
-            trigger_hit = "EARLY_BASE_SHORT"
-        elif cls.is_top_pivot_short(m):
-            trigger_hit = "TRIGGER_TOP_PIVOT_CROSS"
-        elif cls.is_big_body_breakout(m, "SHORT"):
-            trigger_hit = "TRIGGER_EARLY_BREAKDOWN_CHANNEL"
-        elif cls.is_expansion(m, "SHORT"):
-            trigger_hit = "TRIGGER_A_EARLY_BODY_BREAKDOWN"
-        elif is_top_reversal:
-            trigger_hit = "TRIGGER_B_TOP_REVERSAL_CROSS"
-        elif (
-            m.close_price < m.kc_lower
-            and m.quote < m.kc_lower
-            and m.close_price < m.open_price
-            and (m.kc_middle - m.kc_middle_prev) < 0
-            and m.ma15_curr < m.ma15_prev
-            and m.ma5_curr < m.ma5_prev
-        ):
-            trigger_hit = "TRIGGER_B_BREAKDOWN_LOWER_RAIL"
-        elif (
-            m.close_price < m.kc_lower
-            and m.quote < m.kc_lower
-            and m.close_price < m.open_price
-            and (m.kc_middle - m.kc_middle_prev) < 0
-            and m.ma15_curr < m.ma15_prev
-        ):
-            trigger_hit = "TRIGGER_C_BREAKDOWN_LOWER_RAIL"
-        elif cls.is_slope_aligned_trend_entry(m, "SHORT"):
-            trigger_hit = "TRIGGER_ALIGNED_TREND_SLOPES"
-        elif cls.is_outer_rail_continuation(m, "SHORT"):
-            trigger_hit = "TRIGGER_OUTER_RAIL_CONTINUATION_SHORT"
+        if trigger_hit is None:
+            if flat_early_base_authorized:
+                trigger_hit = "EARLY_BASE_SHORT"
+            elif cls.is_top_pivot_short(m):
+                trigger_hit = "TRIGGER_TOP_PIVOT_CROSS"
+            elif cls.is_big_body_breakout(m, "SHORT"):
+                trigger_hit = "TRIGGER_EARLY_BREAKDOWN_CHANNEL"
+            elif cls.is_expansion(m, "SHORT"):
+                trigger_hit = "TRIGGER_A_EARLY_BODY_BREAKDOWN"
+            elif is_top_reversal:
+                trigger_hit = "TRIGGER_B_TOP_REVERSAL_CROSS"
+            elif (
+                m.close_price < m.kc_lower
+                and m.quote < m.kc_lower
+                and m.close_price < m.open_price
+                and (m.kc_middle - m.kc_middle_prev) < 0
+                and m.ma15_curr < m.ma15_prev
+                and m.ma5_curr < m.ma5_prev
+            ):
+                trigger_hit = "TRIGGER_B_BREAKDOWN_LOWER_RAIL"
+            elif (
+                m.close_price < m.kc_lower
+                and m.quote < m.kc_lower
+                and m.close_price < m.open_price
+                and (m.kc_middle - m.kc_middle_prev) < 0
+                and m.ma15_curr < m.ma15_prev
+            ):
+                trigger_hit = "TRIGGER_C_BREAKDOWN_LOWER_RAIL"
+            elif cls.is_slope_aligned_trend_entry(m, "SHORT"):
+                trigger_hit = "TRIGGER_ALIGNED_TREND_SLOPES"
+            elif cls.is_outer_rail_continuation(m, "SHORT"):
+                trigger_hit = "TRIGGER_OUTER_RAIL_CONTINUATION_SHORT"
 
         if not trigger_hit:
             trigger_hit = cls.priority_channel(m, "SHORT")
@@ -1778,6 +1815,17 @@ class MasterGateFunnel:
         )
         if is_early_confirmed_pivot:
             return GateDecision(True, "CLOSE_POSITION", candidate_exit_reason, details)
+        if candidate_exit_reason == "EXIT_BY_MA3_KC_RAIL_TURN":
+            from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+            turn = ma3_kc_rail_turn(frame, {
+                "side": p.side,
+                "open_timestamp": p.open_timestamp_ms,
+            })
+            if turn is not None:
+                return GateDecision(True, "CLOSE_POSITION", candidate_exit_reason, {
+                    **details, **turn,
+                })
+            return hold("VETO_MA3_KC_RAIL_TURN_EVIDENCE_INVALID")
         if sign * (m.close_price - m.kc_middle) >= -0.50 * m.atr:
             return hold(f"VETO_HOLD_{p.side}_050_ATR_BUFFER")
         if sign * (m.close_price - m.open_price) >= 0:
@@ -2121,30 +2169,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             else (w_ma5 if w_ma5 is not None else w_prev)
         )
         # =========================================================================
-        # ⚠️ 三、 數學過濾震盪區與死水箱體 (Consolidation Gate)
-        # =========================================================================
-        # 若 ADX(14) < 20、或布林帶幅 (Bandwidth) < 1.5%、或 KC 通道寬度 < 過去 20 根平均的 80%、或 abs(MA5 - MA15) < 0.25 * ATR(14)，
-        # 【100% 傳回 False 阻斷開倉】！
-        # 註：當根若為剛金叉/死叉或新鮮大實體破軌 (body >= 0.5 ATR)，不因 MA 剛交叉距離為 0 誤殺，保護波段起點開倉。
+        # Shared 12-bar MA/KC consolidation evidence precedes directional entries.
         kc_width_curr = m.kc_upper - m.kc_lower
-        ma_diff = abs(m.ma5_curr - m.ma15_curr)
-        from core.symbol_aliases import is_meme_breakout_symbol as _is_meme_chop_sym
-        _is_meme = _is_meme_chop_sym(m.symbol)
-        ignite_body_ratio = 0.18 if _is_meme else 0.50
-        is_fresh_ignition = (
-            cls.is_ma_cross_slope_entry(m, normalized)
-            or (math.isfinite(m.atr) and m.atr > 0 and abs(m.close_price - m.open_price) >= ignite_body_ratio * m.atr)
-        )
-        curr_bw = extracted.get("bandwidth")
-        if curr_bw is not None and math.isfinite(curr_bw) and curr_bw < 0.015:
-            return GateDecision(False, "HOLD", f"BLOCKED_CONSOLIDATION_BANDWIDTH_LOW: BBW={curr_bw:.3%}", {**details, "bandwidth": curr_bw})
-        if m.adx is not None and math.isfinite(m.adx) and m.adx < 20.0:
-            return GateDecision(False, "HOLD", "BLOCKED_CONSOLIDATION_ADX_LOW", {**details, "adx": m.adx})
-        if w_20 is not None and w_20 > 0 and kc_width_curr < 0.80 * w_20:
-            return GateDecision(False, "HOLD", "BLOCKED_CONSOLIDATION_KC_SQUEEZE_BOX", {**details, "kc_width_curr": kc_width_curr, "kc_width_20_mean": w_20})
-        ma_diff_min = (0.08 if _is_meme else 0.25) * m.atr
-        if not is_fresh_ignition and math.isfinite(m.atr) and m.atr > 0 and ma_diff < ma_diff_min:
-            return GateDecision(False, "HOLD", "BLOCKED_CONSOLIDATION_MA_CHOP_SPREAD", {**details, "ma_diff": ma_diff, "atr": m.atr})
 
         # =========================================================================
         # 🛡️ 一、 做空開倉 (OPEN_SHORT) 100% 一票否決鐵律 (Red Candle & MA Alignment Lock)

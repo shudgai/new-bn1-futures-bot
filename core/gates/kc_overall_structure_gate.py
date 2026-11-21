@@ -11,9 +11,10 @@ import pandas as pd
 from core.services.candle_data import closed_entry_candles
 
 
-HTF_SLOPE_THRESHOLD = 0.02
-LTF_SHORT_SLOPE_MIN = 0.15
-LTF_LONG_SLOPE_MIN = 0.35
+# 2026-11-21 最新授權：放寬過高的中軌斜率閾值，只要開始傾斜即視為有效趨勢，解除走平誤攔截
+HTF_SLOPE_THRESHOLD = 0.001
+LTF_SHORT_SLOPE_MIN = 0.001
+LTF_LONG_SLOPE_MIN = 0.001
 # 2026-11-19: 允許在整條 KC 通道內及剛破軌（<= 0.5 ATR，即半通道 2.0 ATR * 1.25 = 2.5 ATR）順勢開倉，避免 0.65 誤殺主升浪順勢單與破軌單
 MAX_ENTRY_BAND_RATIO = 1.25
 KC_OVERALL_UP_ALIGNED = "UP_ALIGNED"
@@ -266,9 +267,9 @@ def evaluate_entry_signal(
     )
     fast_track = early_impulse or is_meme or ma_diverged
 
-    if not ma_diverged and (
+    if not ma_diverged and not fast_track and (
         abs(ltf_short_norm) < LTF_SHORT_SLOPE_MIN
-        or (not fast_track and abs(ltf_long_norm) < LTF_LONG_SLOPE_MIN)
+        or abs(ltf_long_norm) < LTF_LONG_SLOPE_MIN
     ):
         _logger.warning(
             "[攔截開單 | 1m 中軌走平] short=%.3f, long=%.3f",

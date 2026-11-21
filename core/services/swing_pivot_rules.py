@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import pandas as pd
 
-from core.services.candle_data import closed_entry_candles
+from core.services.candle_data import (
+    closed_consolidation_evidence,
+    closed_entry_candles,
+)
 
 
 def _num(row: Any, key: str) -> float:
@@ -15,6 +19,40 @@ def _num(row: Any, key: str) -> float:
     if not math.isfinite(value):
         raise ValueError(key)
     return value
+
+
+def is_pivot_cycle_position(position: Any) -> bool:
+    """Identify positions whose only ordinary exit authority is a confirmed pivot."""
+    if not isinstance(position, Mapping):
+        return False
+    entry_type = str(position.get("entry_type") or "").upper()
+    return (
+        entry_type == "SWING_PIVOT"
+        or entry_type.startswith((
+            "PIVOT_", "PEAK_VALLEY_INFLECTION_", "PEAK_VALLEY_FLIP_",
+        ))
+        or position.get("is_swing_pivot") is True
+        or position.get("is_peak_valley_inflection") is True
+        or position.get("is_pv_flip") is True
+        or position.get("pivot_cycle") is True
+    )
+
+
+def is_pivot_cycle_safety_exit(reason: Any) -> bool:
+    """Keep hard stops and independently authorized emergency exits active."""
+    normalized = str(reason or "").upper()
+    return any(marker in normalized for marker in (
+        "HARD_STOP",
+        "HARD_SL",
+        "CIRCUIT_BREAKER",
+        "EMERGENCY",
+        "WATERFALL",
+        "FLASH_DUMP",
+        "SPIKE_REVERSAL",
+        "EXTREME_DUMP",
+        "TWO_CLOSED_ADVERSE_ABNORMAL",
+        "OPPOSITE_KC_BAND_BREACH",
+    ))
 
 
 def evaluate_swing_pivot_entry(frame: Any) -> dict[str, Any] | None:
@@ -28,6 +66,9 @@ def evaluate_swing_pivot_entry(frame: Any) -> dict[str, Any] | None:
         return None
     closed = closed_entry_candles(frame)
     if len(closed) < 3:
+        return None
+    consolidation = closed_consolidation_evidence(closed)
+    if consolidation and consolidation["is_consolidation"]:
         return None
     left, pivot, current = closed.iloc[-3], closed.iloc[-2], closed.iloc[-1]
     try:

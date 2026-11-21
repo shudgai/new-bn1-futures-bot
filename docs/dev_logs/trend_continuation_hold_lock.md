@@ -17,6 +17,14 @@ reverts or an opposite position is opened. No strategy-entry gate is bypassed.
 The policy below records the earlier behavior and is superseded where it conflicts
 with this override.
 
+### [2026-11-21 20:25:00 UTC+8] - Modification Phase: Repair trend-lock test fixtures
+
+- **Author**: shudgai999 / Copilot
+- **Target Files & Lines**: `tests/test_true_peak_trough_strategy.py` (`TestEvaluateExitWithTrendLock`); `docs/dev_logs/trend_continuation_hold_lock.md`
+- **Modification Description**: Populate the preceding `kc_mid` alias value in two fixtures so the KC slope assertion uses valid data; retain the HOLD reason assertions. No production strategy logic changed.
+- **Trigger Reason & Requirement**: The fixtures created a partially populated `kc_mid` column, making the previous value NaN and weakening the regression assertions instead of testing an unchanged KC trend.
+- **Verification & Test Status**: Seven focused trend-lock/emergency cases passed. The full module had 49 passed and 2 failures in existing hard-stop tests.
+
 ### [2026-11-14 11:10:30 UTC+8] - Modification Phase: Preserve confirmed reversals through layered HOLD
 
 - **Author**: shudgai999 / Copilot

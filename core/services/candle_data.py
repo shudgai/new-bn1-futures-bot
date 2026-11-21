@@ -111,6 +111,146 @@ def closed_entry_candles(frame: Optional[pd.DataFrame]) -> pd.DataFrame:
     return result
 
 
+def closed_ma_cross_count(frame: Optional[pd.DataFrame], lookback: int = 10) -> Optional[int]:
+    """Count strict MA5/MA15 crosses in contiguous, explicitly closed candles."""
+    if not isinstance(frame, pd.DataFrame) or lookback < 2:
+        return None
+    closed = closed_entry_candles(frame)
+    if len(closed) < lookback or not {"timestamp", "ma5", "ma15"}.issubset(closed.columns):
+        return None
+    try:
+        recent = closed.tail(lookback)
+        values = recent[["timestamp", "ma5", "ma15"]].to_numpy(dtype=float)
+        timeframe_ms = float(frame.attrs.get("timeframe_ms", 60_000))
+        if (not math.isfinite(timeframe_ms) or timeframe_ms != 60_000
+                or not np.isfinite(values).all() or (values <= 0).any()):
+            return None
+        if not np.all(np.diff(values[:, 0]) == timeframe_ms):
+            return None
+        signs = np.sign(values[:, 1] - values[:, 2])
+        nonzero_signs = signs[signs != 0]
+        return int(np.count_nonzero(nonzero_signs[1:] != nonzero_signs[:-1]))
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+CONSOLIDATION_LOOKBACK = 12
+CONSOLIDATION_MAX_MA_GAP_RATIO = 0.0012
+CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS = 0.20
+CONSOLIDATION_MA5_WAVE_MIN_TURNS = 3
+CONSOLIDATION_MA5_WAVE_MAX_NET_EFFICIENCY = 0.25
+CONSOLIDATION_MA5_WAVE_MAX_RANGE_ATR = 1.25
+CONSOLIDATION_MA5_WAVE_MIN_PATH_ATR = 0.35
+
+
+def closed_consolidation_evidence(
+    frame: Optional[pd.DataFrame],
+    lookback: int = CONSOLIDATION_LOOKBACK,
+) -> Optional[dict]:
+    """Classify closed 1m consolidation from MA crossings, MA gap, or KC squeeze."""
+    if not isinstance(frame, pd.DataFrame) or lookback < 5:
+        return None
+    closed = closed_entry_candles(frame)
+    required = {
+        "timestamp", "ma5", "ma15", "kc_upper", "kc_middle", "kc_lower", "atr",
+    }
+    if len(closed) < lookback or not required.issubset(closed.columns):
+        return None
+    try:
+        recent = closed.tail(lookback)
+        values = recent[list(required)].apply(pd.to_numeric, errors="coerce")
+        array = values.to_numpy(dtype=float)
+        if not np.isfinite(array).all() or (array <= 0).any():
+            return None
+        rows = recent[["ma5", "ma15", "kc_upper", "kc_middle", "kc_lower", "atr"]].to_numpy(dtype=float)
+        ma5, ma15, upper, middle, lower, atr = rows.T
+        if (
+            (upper <= lower).any()
+            or (middle <= lower).any()
+            or (middle >= upper).any()
+        ):
+            return None
+        timeframe_ms = float(frame.attrs.get("timeframe_ms", 60_000))
+        stamps = recent["timestamp"].to_numpy(dtype=float)
+        if (
+            not math.isfinite(timeframe_ms)
+            or timeframe_ms != 60_000
+            or not np.all(np.diff(stamps) == timeframe_ms)
+        ):
+            return None
+
+        cross_count = closed_ma_cross_count(frame, lookback)
+        if cross_count is None:
+            return None
+        gap_ratio = abs(float(ma5[-1] - ma15[-1])) / float(ma15[-1])
+
+        kc_five = rows[-5:]
+        upper_delta = float(kc_five[-1, 2] - kc_five[0, 2])
+        middle_delta = float(kc_five[-1, 3] - kc_five[0, 3])
+        lower_delta = float(kc_five[-1, 4] - kc_five[0, 4])
+        start_width = float(kc_five[0, 2] - kc_five[0, 4])
+        end_width = float(kc_five[-1, 2] - kc_five[-1, 4])
+        kc_contracting_flat = (
+            upper_delta <= 0
+            and lower_delta >= 0
+            and end_width <= start_width
+            and abs(middle_delta)
+            <= CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS * float(atr[-1])
+        )
+        ma5_deltas = np.diff(ma5)
+        atr_scale = float(np.median(atr))
+        ma5_deadband = max(1e-12, atr_scale * 0.02)
+        ma5_signs = np.sign(np.where(np.abs(ma5_deltas) <= ma5_deadband, 0, ma5_deltas))
+        nonzero_ma5_signs = ma5_signs[ma5_signs != 0]
+        ma5_wave_turns = int(
+            np.count_nonzero(nonzero_ma5_signs[1:] != nonzero_ma5_signs[:-1])
+        )
+        ma5_path = float(np.abs(ma5_deltas).sum())
+        ma5_wave_net_efficiency = (
+            abs(float(ma5[-1] - ma5[0])) / ma5_path if ma5_path > 0 else 0.0
+        )
+        ma5_wave_range_atr = float(np.ptp(ma5)) / atr_scale
+        ma5_wave_path_atr = ma5_path / atr_scale
+        ma5_regular_wave = bool(
+            ma5_wave_turns >= CONSOLIDATION_MA5_WAVE_MIN_TURNS
+            and ma5_wave_net_efficiency <= CONSOLIDATION_MA5_WAVE_MAX_NET_EFFICIENCY
+            and ma5_wave_range_atr <= CONSOLIDATION_MA5_WAVE_MAX_RANGE_ATR
+            and ma5_wave_path_atr >= CONSOLIDATION_MA5_WAVE_MIN_PATH_ATR
+        )
+
+        reason = (
+            "VETO_MA5_MA15_CHOP" if cross_count >= 2 else
+            "VETO_MA5_REGULAR_WAVE_CHOP" if ma5_regular_wave else
+            "VETO_MA5_MA15_TIGHT_GAP"
+            if (
+                gap_ratio <= CONSOLIDATION_MAX_MA_GAP_RATIO
+                or math.isclose(
+                    gap_ratio, CONSOLIDATION_MAX_MA_GAP_RATIO,
+                    rel_tol=1e-12, abs_tol=0.0,
+                )
+            ) else
+            "VETO_KC_CONTRACTING_FLAT"
+            if kc_contracting_flat else None
+        )
+        return {
+            "is_consolidation": reason is not None,
+            "reason": reason,
+            "cross_count_12": cross_count,
+            "ma_gap_ratio": gap_ratio,
+            "ma5_wave_turns": ma5_wave_turns,
+            "ma5_wave_net_efficiency": ma5_wave_net_efficiency,
+            "ma5_wave_range_atr": ma5_wave_range_atr,
+            "ma5_wave_path_atr": ma5_wave_path_atr,
+            "ma5_regular_wave": ma5_regular_wave,
+            "kc_contracting_flat": kc_contracting_flat,
+            "kc_upper_delta_5": upper_delta,
+            "kc_middle_delta_5": middle_delta,
+            "kc_lower_delta_5": lower_delta,
+        }
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def confirmed_kc_midline_slope(frame: Optional[pd.DataFrame]) -> Optional[float]:
     """Compare only the latest two explicitly completed KC basis values."""
     if not isinstance(frame, pd.DataFrame):

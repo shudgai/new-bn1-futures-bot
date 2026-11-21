@@ -196,6 +196,7 @@
         .market-mode-bull { background:#dcfce7; color:#15803d; }
         .market-mode-bear { background:#fee2e2; color:#b91c1c; }
         .market-mode-range { background:#fef3c7; color:#92400e; }
+        .market-mode-chop { background:#fee2e2; color:#991b1b; border:1px solid #ef4444; }
         .market-mode-trend { background:#dbeafe; color:#1d4ed8; }
         .market-mode-wait { background:#e2e8f0; color:#475569; }
         .chart-modal-close { cursor: pointer; font-size: 20px; color: var(--muted); background: none; border: none; }
@@ -620,8 +621,8 @@
                     <div class="chart-pane-header">
                         <span class="chart-symbol-trend">
                             <span>{{ formatSymbol(symbol) }}</span>
-                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="比較最近兩根已收線 KC 中軌：向上只評估多單，向下只評估空單；仍須通過進場及帳戶風控">
-                                {{ { bull: 'KC 向上 (只評估多單)', bear: 'KC 向下 (只評估空單)', range: 'KC 持平 (不開新倉)', wait: 'KC 資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
+                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="盤整判定優先使用最近12根已收線 MA5/MA15 交叉、均線乖離及 KC 收口證據">
+                                {{ { chop: '盤整中 (嚴禁開倉)', bull: 'KC 向上 (只評估多單)', bear: 'KC 向下 (只評估空單)', range: 'KC 持平 (不開新倉)', wait: 'KC 資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
                             </span>
                             <span v-if="!getPos(symbol) && (chartModal.states[symbol] || {}).entryBlock" :title="((chartModal.states[symbol] || {}).entryBlock.detail || (chartModal.states[symbol] || {}).entryBlock.reason || '進場攔截')" style="font-size: 13px; margin-left: 6px; cursor: help; vertical-align: middle; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 2px 6px; color: #ef4444; font-weight: 500;">
                                 🚫 {{ (chartModal.states[symbol] || {}).entryBlock.short_reason || '進場攔截' }}
@@ -1353,7 +1354,46 @@
                         return Number.isFinite(parsed) ? parsed : null;
                     };
                     const bars = data.filter(bar => bar.is_live === false);
-                    if (bars.length < 2) return 'wait';
+                    if (bars.length < 12) return 'wait';
+                    const recent = bars.slice(-12);
+                    for (let index = 1; index < recent.length; index += 1) {
+                        const previousTime = number(recent[index - 1].time);
+                        const currentTime = number(recent[index].time);
+                        if (previousTime === null || currentTime === null
+                                || currentTime - previousTime !== 60) return 'wait';
+                    }
+                    const ma5Values = recent.map(bar => number(bar.ma5));
+                    const ma15Values = recent.map(bar => number(bar.ma15));
+                    const upperValues = recent.map(bar => number(bar.kc_upper));
+                    const middleValues = recent.map(bar => number(bar.kc_middle));
+                    const lowerValues = recent.map(bar => number(bar.kc_lower));
+                    const atrValues = recent.map(bar => number(bar.atr));
+                    if ([...ma5Values, ...ma15Values, ...upperValues, ...middleValues,
+                            ...lowerValues, ...atrValues].some(value => value === null || value <= 0)) {
+                        return 'wait';
+                    }
+                    const signs = ma5Values.map((value, index) => {
+                        const difference = value - ma15Values[index];
+                        return difference > 0 ? 1 : difference < 0 ? -1 : 0;
+                    }).filter(value => value !== 0);
+                    let crossCount = 0;
+                    for (let index = 1; index < signs.length; index += 1) {
+                        if (signs[index] !== signs[index - 1]) crossCount += 1;
+                    }
+                    const last = recent.length - 1;
+                    const gapRatio = Math.abs(ma5Values[last] - ma15Values[last]) / ma15Values[last];
+                    const fiveStart = recent.length - 5;
+                    const upperDelta = upperValues[last] - upperValues[fiveStart];
+                    const middleDelta = middleValues[last] - middleValues[fiveStart];
+                    const lowerDelta = lowerValues[last] - lowerValues[fiveStart];
+                    const startWidth = upperValues[fiveStart] - lowerValues[fiveStart];
+                    const endWidth = upperValues[last] - lowerValues[last];
+                    const kcContractingFlat = upperDelta <= 0 && lowerDelta >= 0
+                        && endWidth <= startWidth
+                        && Math.abs(middleDelta) <= 0.20 * atrValues[last];
+                    const tightGap = gapRatio <= 0.0012
+                        || Math.abs(gapRatio - 0.0012) <= 1.2e-15;
+                    if (crossCount >= 2 || tightGap || kcContractingFlat) return 'chop';
                     const previous = bars[bars.length - 2];
                     const current = bars[bars.length - 1];
                     const currMid = number(current.kc_middle);
@@ -1363,9 +1403,7 @@
                     if (currMid === null || prevMid === null || currMid <= 0 || prevMid <= 0
                             || prevTime === null || currTime === null || currTime - prevTime !== 60) return 'wait';
                     const atr = number(current.atr) || (currMid * 0.005);
-                    const slopeAtr = Math.abs(currMid - prevMid) / atr;
-                    const slopePct = Math.abs(currMid - prevMid) / prevMid;
-                    if (slopeAtr < 0.05 && slopePct < 0.0003) return 'range';
+                    // 2026-11-21 最新授權：解除過高斜率閾值誤判為 KC 持平，只要中軌開始傾斜即標記方向
                     if (currMid > prevMid) return 'bull';
                     if (currMid < prevMid) return 'bear';
                     return 'range';

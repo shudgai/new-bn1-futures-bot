@@ -8,6 +8,7 @@ from core.services.market_consolidation_filter import (
     evaluate_market_blacklist,
     is_market_in_consolidation,
 )
+from core.services.candle_data import closed_consolidation_evidence
 from core.gates.central_entry_gate import CentralEntryGate
 
 
@@ -57,14 +58,56 @@ def _low_volume_directional_frame(side, body_atr=0.512):
 
 def test_mock_fast_ma5_midline_traversals_are_blocked():
     frame = _base_frame()
-    # Three low-amplitude closed-bar traversals within the 10-bar window.
-    offsets = np.array([0.10, -0.10, 0.10, -0.10, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60])
-    frame.loc[14:, "ma5"] = frame.loc[14:, "kc_middle"].to_numpy() + offsets
+    offsets = np.array([0.20, 0.20, -0.20, -0.20, 0.20, 0.20,
+                        0.20, 0.20, 0.20, 0.20, 0.20, 0.20])
+    frame.loc[12:, "ma5"] = frame.loc[12:, "ma15"].to_numpy() + offsets
     blocked, reason, details = evaluate_market_blacklist(frame, -1)
     assert blocked is True
-    assert reason == "VETO_MA5_KC_MIDLINE_CHOP"
-    assert details["ma5_midline_crossings"] >= 3
+    assert reason == "VETO_MA5_MA15_CHOP"
+    assert details["cross_count_12"] >= 2
     assert is_market_in_consolidation(frame, -1) is True
+
+
+def test_shared_consolidation_gate_blocks_tight_ma_gap_and_flat_contracting_kc():
+    frame = _base_frame()
+    frame.loc[frame.index[-1], "ma5"] = frame.iloc[-1]["ma15"] * 1.0005
+    evidence = closed_consolidation_evidence(frame)
+    assert evidence["is_consolidation"] is True
+    assert evidence["reason"] == "VETO_MA5_MA15_TIGHT_GAP"
+
+    frame = _base_frame()
+    middle = float(frame.iloc[-1]["kc_middle"])
+    frame.loc[frame.index[-5:], "kc_middle"] = middle
+    frame.loc[frame.index[-5:], "kc_upper"] = middle + np.array(
+        [2.5, 2.4, 2.3, 2.2, 2.1]
+    )
+    frame.loc[frame.index[-5:], "kc_lower"] = middle - np.array(
+        [2.5, 2.4, 2.3, 2.2, 2.1]
+    )
+    evidence = closed_consolidation_evidence(frame)
+    assert evidence["is_consolidation"] is True
+    assert evidence["reason"] == "VETO_KC_CONTRACTING_FLAT"
+
+
+def test_directional_ma_and_expanding_kc_are_not_consolidation():
+    evidence = closed_consolidation_evidence(_base_frame())
+    assert evidence is not None
+    assert evidence["is_consolidation"] is False
+
+
+def test_regular_ma5_wave_is_consolidation_even_without_ma_crosses():
+    frame = _base_frame()
+    start = frame.index[-12]
+    offsets = 2.0 + 0.2 * np.sin(np.arange(12) * np.pi / 2)
+    frame.loc[start:, "ma15"] = 100.0
+    frame.loc[start:, "ma5"] = 100.0 + offsets
+
+    evidence = closed_consolidation_evidence(frame)
+
+    assert evidence is not None
+    assert evidence["cross_count_12"] == 0
+    assert evidence["ma5_regular_wave"] is True
+    assert evidence["reason"] == "VETO_MA5_REGULAR_WAVE_CHOP"
 
 
 def test_mock_kc_big_mouth_expansion_is_blocked():
@@ -93,7 +136,7 @@ def test_central_entry_gate_runs_blacklist_before_signal_checks():
         klines_or_snapshot=frame, source="MOCK_MA_CROSS",
     )
     assert result.passed is False
-    assert result.reason == "VETO_MA5_KC_MIDLINE_CHOP"
+    assert result.reason == "VETO_MA5_MA15_CHOP"
 
 
 def test_volume_contraction_macro_conflict_and_cooldown_are_vetoes():
@@ -165,7 +208,7 @@ def test_meme_policy_bypasses_only_low_trend_donchian_veto(side):
     assert reason == "VETO_DONCHIAN_RANGE_LOW_TREND"
 
 
-def test_strict_regime_blocks_flat_kc_midline_even_for_breakout_authority():
+def test_flat_kc_midline_alone_does_not_classify_consolidation():
     frame = _base_frame()
     flat_middle = float(frame.iloc[-11]["kc_middle"])
     frame.loc[frame.index[-10:], "kc_middle"] = flat_middle
@@ -182,12 +225,12 @@ def test_strict_regime_blocks_flat_kc_midline_even_for_breakout_authority():
         strict_consolidation=True,
     )
 
-    assert blocked is True
-    assert reason == "VETO_KC_MIDLINE_FLAT"
-    assert checks["strict_consolidation"] is True
+    assert blocked is False
+    assert reason == "PASS_MARKET_BLACKLIST"
+    assert checks["kc_middle_net_slope_pct"] == 0.0
 
 
-def test_strict_regime_blocks_flat_latest_kc_slope_after_a_recent_rise():
+def test_single_flat_kc_slope_alone_does_not_classify_consolidation():
     frame = _base_frame()
     frame.loc[frame.index[-1], "kc_middle"] = frame.iloc[-2]["kc_middle"]
 
@@ -199,8 +242,8 @@ def test_strict_regime_blocks_flat_latest_kc_slope_after_a_recent_rise():
         strict_consolidation=True,
     )
 
-    assert blocked is True
-    assert reason == "VETO_KC_MIDLINE_FLAT"
+    assert blocked is False
+    assert reason == "PASS_MARKET_BLACKLIST"
     assert checks["kc_middle_net_slope_pct"] > SLOPE_FLAT_PCT
     assert checks["kc_middle_slope_atr"] == 0.0
 
@@ -246,7 +289,7 @@ def test_strict_regime_blocks_two_ma_crosses_even_during_breakout():
 
     assert blocked is True
     assert reason == "VETO_MA5_MA15_CHOP"
-    assert checks["ma5_ma15_recent_crossings"] == 2
+    assert checks["cross_count_12"] == 2
 
 
 @pytest.mark.parametrize(
@@ -486,18 +529,18 @@ def test_zero_trust_entry_gate_rules_a_to_h_and_check_entry_signal():
     flat_df.loc[flat_df.index[-10:], "ma3"] = 102.0
     res_a = check_entry_signal(flat_df, -1, side="LONG")
     assert res_a["action"] == "PASS"
-    assert res_a["reason"] == "VETO_FLAT_MA5_OR_KC_MIDLINE"
+    assert res_a["reason"] == "WAIT_NO_VALID_CROSS_OR_BREAKOUT"
 
-    # Rule B: Wave Entanglement (MA3 / MA15 >= 2 crosses in last 8 bars) -> ACTION: PASS
+    # Rule B: MA5 / MA15 crosses at least twice in the shared 12-bar window.
     wave_df = valid_df.copy()
     wave_offsets = np.array([0.20, -0.20, 0.25, -0.25, 0.30, 0.35, 0.40, 0.50])
-    wave_df.loc[wave_df.index[-8:], "ma3"] = (
+    wave_df.loc[wave_df.index[-8:], "ma5"] = (
         wave_df.loc[wave_df.index[-8:], "ma15"].to_numpy() + wave_offsets
     )
     res_b = check_entry_signal(wave_df, -1, side="LONG")
     assert res_b["action"] == "PASS"
     assert res_b["reason"] == "VETO_MA5_MA15_CHOP"
-    assert res_b["details"]["ma3_ma15_recent_crossings"] >= 2
+    assert res_b["details"]["cross_count_12"] >= 2
 
     # Rule C: KC Big Mouth (Bandwidth >= 2.0x average bandwidth) -> ACTION: PASS
     horn_df = valid_df.copy()
@@ -553,7 +596,7 @@ def test_meme_dead_chop_still_blocks_midline_and_ma_crossings():
     """妖幣豁免低趨勢 Donchian 規則，但均線糾纏仍須攔截。"""
     df = _base_frame()
     df["adx"] = 13.38
-    # 1. 中軌穿刺 >= 3 次 + ADX < 15 -> 必須觸發 VETO_MA5_KC_MIDLINE_CHOP（含 breakout/meme 通道）
+    # 1. 盤整以 MA5/MA15 交叉作為共同黑名單，含 breakout/meme 通道。
     mid_chop = df.copy()
     mid_offsets = np.array([0.05, -0.05, 0.05, -0.05, 0.05, -0.05, 0.05, 0.08, 0.10, 0.12])
     mid_chop.loc[mid_chop.index[-10:], "ma5"] = (
@@ -563,13 +606,12 @@ def test_meme_dead_chop_still_blocks_midline_and_ma_crossings():
         mid_chop, -1, side="LONG", meme_policy=True, is_breakout=True, meme_structural_entry=True,
     )
     assert blocked_mid is True
-    assert reason_mid == "VETO_MA5_KC_MIDLINE_CHOP"
+    assert reason_mid == "VETO_MA5_MA15_CHOP"
 
-    # 2. 近 8 根均線交錯 >= 2 次且 ADX < 15（或 20 根累計 >= 5 次）-> 必須觸發 VETO_MA5_MA15_CHOP
+    # 2. MA5/MA15 crosses >= 2 in the shared 12-bar window.
     ma_chop = df.copy()
-    ma_chop["ma3"] = ma_chop["ma5"]
     wave_offsets = np.array([0.12, -0.12, 0.12, -0.12, 0.12, 0.14, 0.16, 0.18])
-    ma_chop.loc[ma_chop.index[-8:], "ma3"] = (
+    ma_chop.loc[ma_chop.index[-8:], "ma5"] = (
         ma_chop.loc[ma_chop.index[-8:], "ma15"].to_numpy() + wave_offsets
     )
     blocked_ma, reason_ma, _ = evaluate_market_blacklist(

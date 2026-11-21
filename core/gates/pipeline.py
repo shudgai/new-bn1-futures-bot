@@ -3,7 +3,10 @@ import math
 from typing import Optional, Dict, Any, Callable
 import pandas as pd
 
-from core.services.candle_data import closed_entry_candles
+from core.services.candle_data import (
+    closed_consolidation_evidence,
+    closed_entry_candles,
+)
 from core.intelligence.spatial_brain import SpatialBrain
 from core.gates.chop_filter_gate import ChopFilterGate
 from core.gates.candle_solidity_gate import CandleSolidityGate
@@ -15,6 +18,7 @@ from core.services.strategies.outer_strategy import (
 )
 from core.symbol_aliases import (  # noqa: F401 - re-exported for callers
     MEME_BREAKOUT_SYMBOLS,
+    is_chop_filter_symbol,
     is_meme_breakout_symbol,
 )
 from core.gates.swing_origin_entry_gate import SWING_ORIGIN_CODES, OUTER_PIVOT_CODES
@@ -23,8 +27,8 @@ MAX_MA15_ENTRY_BIAS_ATR = 1.8
 CHOP_KC_SLOPE_EPSILON_ATR = 0.10
 CHOP_MA_TANGLE_ATR = 0.25
 CHOP_MIN_CHANNEL_BODY_ATR = 0.40
-MA_CROSS_CHOP_LOOKBACK = 6
-MA_CROSS_CHOP_MIN_CROSSES = 1
+MA_CROSS_CHOP_LOOKBACK = 12
+MA_CROSS_CHOP_MIN_CROSSES = 2
 MA_CROSS_CHOP_RECOVERY_GAP_PCT = 0.0015
 MA_GAP_CHOP_MIN_PCT = 0.0012
 MIN_KC_BANDWIDTH_PCT = 0.006
@@ -213,168 +217,33 @@ def ma5_ma15_cross_chop_problem(
     side: Optional[str] = None,
     allow_flat_ma15: bool = False,
 ) -> Optional[str]:
-    """Block entries during MA entanglement, post-cross compression, or flat slopes."""
-    cross_count = None
-    gap_pct = None
-    ma5_slope_pct = None
-    ma15_slope_pct = None
-    status = 'BLOCKED'
-    try:
-        if frame is None or frame.empty or side not in (None, 'LONG', 'SHORT'):
-            raise ValueError('missing frame')
-        live = frame.iloc[-1]
-        live_closed = live.get('is_closed', False)
-        has_live = not (
-            live_closed is True
-            or (type(live_closed).__name__ == 'bool_' and bool(live_closed))
-        )
-        closed = closed_entry_candles(frame)
-        required = {'ma5', 'ma15'}
-        timeframe_ms = float(frame.attrs.get('timeframe_ms', 60000))
-        if (not math.isfinite(timeframe_ms) or timeframe_ms != 60000
-                or len(closed) < MA_CROSS_CHOP_LOOKBACK
-                or not required.issubset(closed.columns)
-                or not {'ma5', 'ma15', 'close'}.issubset(frame.columns)):
-            raise ValueError('insufficient MA history')
-
-        cross_history = closed.tail(MA_CROSS_CHOP_LOOKBACK)
-        stamps = [float(value) for value in cross_history['timestamp']]
-        if (not all(math.isfinite(value) and value > 0 for value in stamps)
-                or any(right - left != timeframe_ms
-                       for left, right in zip(stamps, stamps[1:]))):
-            raise ValueError('invalid one-minute MA history')
-        spreads = [
-            float(row.ma5) - float(row.ma15)
-            for row in cross_history.itertuples()
-        ]
-        if not all(math.isfinite(value) for value in spreads):
-            raise ValueError('invalid MA spread')
-        cross_count = 0
-        prior_sign = 0
-        for spread in spreads:
-            current_sign = 1 if spread > 0 else -1 if spread < 0 else 0
-            if current_sign and prior_sign and current_sign != prior_sign:
-                cross_count += 1
-            if current_sign:
-                prior_sign = current_sign
-
-        current_quote = float(
-            quote if quote is not None else live.get('close', float('nan'))
-        )
-        live_close = float(live.get('close', float('nan')))
-        live_ma5 = float(live.get('ma5', float('nan')))
-        live_ma15 = float(live.get('ma15', float('nan')))
-        values = (
-            current_quote, live_close, live_ma5, live_ma15,
-            *spreads,
-        )
-        if (not all(math.isfinite(value) for value in values)
-                or min(current_quote, live_close, live_ma5, live_ma15) <= 0):
-            raise ValueError('invalid MA evidence')
-
-        if has_live:
-            live_stamp = float(live.get('timestamp', float('nan')))
-            if (not math.isfinite(live_stamp) or live_stamp <= 0
-                    or live_stamp != stamps[-1] + timeframe_ms):
-                raise ValueError('invalid live one-minute MA history')
-        live_ma5 += (current_quote - live_close) / 5.0
-        live_ma15 += (current_quote - live_close) / 15.0
-        previous_closed = closed.iloc[-2]
-        previous_ma5 = float(previous_closed['ma5'])
-        previous_ma15 = float(previous_closed['ma15'])
-        current_ma5 = live_ma5
-        current_ma15 = live_ma15
-        if not all(math.isfinite(value) and value > 0 for value in (
-            previous_ma5, previous_ma15, current_ma5, current_ma15,
-        )):
-            raise ValueError('invalid MA slope evidence')
-
-        gap_pct = abs(current_ma5 - current_ma15) / current_quote
-        ma5_slope_pct = (current_ma5 - previous_ma5) / current_quote
-        ma15_slope_pct = (current_ma15 - previous_ma15) / current_quote
-
-        meme_impulse = False
-        if (is_meme_breakout_symbol(symbol)
-                and side in ('LONG', 'SHORT') and quote is not None):
-            live = frame.iloc[-1]
-            atr = float(closed.iloc[-1].get('atr', float('nan')))
-            opening = float(live.get('open', float('nan')))
-            close = float(live.get('close', float('nan')))
-            upper = float(live.get('kc_upper', float('nan')))
-            lower = float(live.get('kc_lower', float('nan')))
-            effective_close = current_quote if has_live else close
-            signed_body = effective_close - opening if side == 'LONG' else opening - effective_close
-            meme_impulse = (
-                SpatialBrain.analyze(frame, current_quote).state == 'EXPLOSIVE_EXPANSION'
-                and all(math.isfinite(value) and value > 0 for value in
-                        (atr, opening, effective_close, upper, lower))
-                and ((side == 'LONG' and current_quote > upper)
-                     or (side == 'SHORT' and current_quote < lower))
-                and signed_body >= MEME_BREAKOUT_BODY_ATR * atr
-            )
-
-        def below(value, threshold):
-            return value < threshold and not math.isclose(
-                value, threshold, rel_tol=1e-12, abs_tol=0.0,
-            )
-
-        recent_cross_compressed = (
-            cross_count >= MA_CROSS_CHOP_MIN_CROSSES
-            and below(gap_pct, 0.0004 if meme_impulse else MA_CROSS_CHOP_RECOVERY_GAP_PCT)
-        )
-        qualified_fast_cross = False
-        if allow_flat_ma15 and side in ('LONG', 'SHORT') and quote is not None:
-            # A fresh MA5/MA15 cross may have a naturally narrow MA gap.
-            # Exempt only when the shared evaluator confirms its candle,
-            # trend, KC-room, wick, and MA15-slope requirements. Repeated
-            # MA5/MA15 whipsaws remain blocked by recent_cross_compressed.
-            try:
-                qualified_fast_cross = fast_cross_evidence(
-                    frame, current_quote, side, symbol=symbol or None,
-                ) is not None
-            except Exception:
-                qualified_fast_cross = False
-        if (below(gap_pct, 0.0003 if meme_impulse else MA_GAP_CHOP_MIN_PCT)
-                and not qualified_fast_cross):
-            problem = 'BLOCKED_MA5_MA15_GAP_TOO_NARROW'
-        elif recent_cross_compressed:
-            problem = 'BLOCKED_MA5_MA15_CROSS_CHOP'
-        elif side == 'LONG' and not (
-            current_ma5 > previous_ma5
-            and (meme_impulse or current_ma15 > previous_ma15
-                 or (allow_flat_ma15 and current_ma15 >= previous_ma15))
-        ):
-            problem = 'BLOCKED_MA5_MA15_SLOPE_MISALIGNED'
-        elif side == 'SHORT' and not (
-            current_ma5 < previous_ma5
-            and (meme_impulse or current_ma15 < previous_ma15
-                 or (allow_flat_ma15 and current_ma15 <= previous_ma15))
-        ):
-            problem = 'BLOCKED_MA5_MA15_SLOPE_MISALIGNED'
-        else:
-            problem = None
-            status = 'PASSED'
-    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
-        problem = 'BLOCKED_INVALID_MA_CROSS_HISTORY'
-
+    """Block entries for MA crossings, MA convergence, or a flat contracting KC."""
+    evidence = closed_consolidation_evidence(frame, MA_CROSS_CHOP_LOOKBACK)
+    cross_count = evidence["cross_count_12"] if evidence is not None else None
+    problem = None
+    if evidence is None:
+        problem = "BLOCKED_INVALID_CONSOLIDATION_HISTORY"
+    elif evidence["is_consolidation"]:
+        reason = evidence["reason"]
+        problem = {
+            "VETO_MA5_MA15_CHOP": "BLOCKED_MA5_MA15_CROSS_CHOP",
+            "VETO_MA5_MA15_TIGHT_GAP": "BLOCKED_MA5_MA15_GAP_TOO_NARROW",
+            "VETO_KC_CONTRACTING_FLAT": "BLOCKED_KC_CONTRACTING_FLAT",
+        }[reason]
     if log_result:
-        bar_id = None
         try:
-            bar_id = float(frame.iloc[-1].get('timestamp'))
+            bar_id = float(frame.iloc[-1].get("timestamp"))
         except (AttributeError, TypeError, ValueError, IndexError, OverflowError):
-            pass
+            bar_id = None
+        status = "BLOCKED" if problem else "PASSED"
         log_key = (symbol or str(id(frame)), bar_id)
-        log_state = (status, cross_count, gap_pct, ma5_slope_pct, ma15_slope_pct)
+        log_state = (status, cross_count, problem)
         if _MA_CROSS_CHOP_LOGGED.get(log_key) != log_state:
             import logging
-            logging.getLogger('EntryChopCheck').info(
-                '[ChopCheck] Cross6=%s/1, MAGap=%s%%, MA5Slope=%s%%, '
-                'MA15Slope=%s%% -> Status: %s symbol=%s bar=%s reason=%s',
-                cross_count if cross_count is not None else 'INVALID',
-                f'{gap_pct * 100:.6f}' if gap_pct is not None else 'INVALID',
-                f'{ma5_slope_pct * 100:.6f}' if ma5_slope_pct is not None else 'INVALID',
-                f'{ma15_slope_pct * 100:.6f}' if ma15_slope_pct is not None else 'INVALID',
-                status, symbol or 'UNKNOWN', bar_id, problem or 'NONE',
+            logging.getLogger("EntryChopCheck").info(
+                "[ChopCheck] Cross12=%s/2 -> Status: %s symbol=%s bar=%s reason=%s",
+                cross_count if cross_count is not None else "INVALID",
+                status, symbol or "UNKNOWN", bar_id, problem or "NONE",
             )
             _MA_CROSS_CHOP_LOGGED[log_key] = log_state
             if len(_MA_CROSS_CHOP_LOGGED) > 2048:
@@ -1233,11 +1102,23 @@ class EntryGatePipeline:
                              allow_flat_lines: bool = False,
                              allow_unknown_direction: bool = False,
                              allow_ma_tangle: bool = False,
-                             signal_code: Optional[str] = None) -> Optional[str]:
-        """Fail closed on unknown/flat KC, tangled MAs, or weak in-channel candles."""
+                             signal_code: Optional[str] = None,
+                             symbol: Optional[str] = None) -> Optional[str]:
+        """Apply the shared meme consolidation lock before legacy quality checks."""
         try:
             if frame is None or frame.empty:
                 return 'BLOCKED_BY_CHOP_GATE_DATA'
+            if is_chop_filter_symbol(symbol):
+                evidence = closed_consolidation_evidence(frame, MA_CROSS_CHOP_LOOKBACK)
+                if evidence is None:
+                    return 'BLOCKED_INVALID_CONSOLIDATION_HISTORY'
+                if evidence['is_consolidation']:
+                    return {
+                        'VETO_MA5_MA15_CHOP': 'BLOCKED_MA5_MA15_CROSS_CHOP',
+                        'VETO_MA5_MA15_TIGHT_GAP': 'BLOCKED_MA5_MA15_GAP_TOO_NARROW',
+                        'VETO_KC_CONTRACTING_FLAT': 'BLOCKED_KC_CONTRACTING_FLAT',
+                    }[evidence['reason']]
+                return None
             if EntryGatePipeline.has_bearish_chop_breakout_override(frame, quote):
                 return None
             closed = closed_entry_candles(frame)
@@ -2708,6 +2589,7 @@ class EntryGatePipeline:
                     allow_unknown_direction=is_verified_live_breakout,
                     allow_ma_tangle=is_fast_cross,
                     signal_code=candidate_type,
+                    symbol=symbol,
                 )
             except TypeError:
                 chop_problem = self.chop_lockout_problem(frame, quote)

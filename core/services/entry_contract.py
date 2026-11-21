@@ -20,6 +20,7 @@ from core.symbol_aliases import (  # noqa: F401
     is_chop_filter_symbol,
 )
 from core.services.candle_data import (
+    closed_consolidation_evidence,
     closed_entry_candles,
     missed_breakout_trend_problem,
 )
@@ -2517,79 +2518,17 @@ def entry_trend_alignment_ready(frame, side):
 
 def entry_consolidation_problem(frame, quote, *, allow_directional_breakout=False,
                                side=None):
-    """Reject MA overlap, jointly flat MA15/KC, or unconfirmed MA5 oscillation."""
-    try:
-        closed = closed_entry_candles(frame)
-        required = {"ma5", "ma15", "kc_middle", "close", "atr"}
-        if len(closed) < 6 or not required.issubset(closed.columns):
-            return "WAIT_CONSOLIDATION_GATE_DATA"
-        latest = closed.iloc[-1]
-        ma5, ma15, close, atr = (
-            float(latest[key]) for key in ("ma5", "ma15", "close", "atr")
-        )
-        quote = float(quote)
-        if not all(math.isfinite(value) and value > 0 for value in
-                   (ma5, ma15, close, atr, quote)):
-            return "WAIT_CONSOLIDATION_GATE_DATA"
-        live_ma5 = ma5 + (quote - close) / 5.0
-        live_ma15 = ma15 + (quote - close) / 15.0
-        if not all(math.isfinite(value) and value > 0 for value in (live_ma5, live_ma15)):
-            return "WAIT_CONSOLIDATION_GATE_DATA"
-        if abs(live_ma5 - live_ma15) <= CHOP_MA_OVERLAP_ATR * atr:
-            return "BLOCKED_MA5_MA15_OVERLAP"
-
-        recent = closed.tail(6)
-        ma5_values = [float(value) for value in recent["ma5"]]
-        ma15_values = [float(value) for value in recent["ma15"]]
-        kc_values = [float(value) for value in recent["kc_middle"]]
-        if not all(math.isfinite(value) and value > 0
-                   for value in ma5_values + ma15_values + kc_values):
-            return "WAIT_CONSOLIDATION_GATE_DATA"
-
-        # Repeated MA5/MA15 crosses are a chop regime. A fresh cross alone is
-        # insufficient: require three completed MA5 steps to persist in the
-        # requested direction and MA5 to remain on that side of MA15.
-        spreads = [left - right for left, right in zip(ma5_values, ma15_values)]
-        cross_history = closed.tail(10)
-        cross_spreads = (
-            [float(ma5) - float(ma15)
-             for ma5, ma15 in zip(cross_history["ma5"], cross_history["ma15"])]
-            if len(cross_history) == 10 else []
-        )
-        cross_count = sum(
-            (left < 0 < right) or (left > 0 > right)
-            for left, right in zip(cross_spreads, cross_spreads[1:])
-        )
-        if cross_count >= 3:
-            return "BLOCKED_MA5_MA15_CROSS_CHOP"
-        if cross_count >= 2:
-            changes = [right - left for left, right in zip(ma5_values, ma5_values[1:])]
-            sign = 1 if side == "LONG" else -1 if side == "SHORT" else 0
-            aligned = (
-                sign != 0 and sign * spreads[-1] > 0
-                and len(changes) >= 3
-                and all(sign * change > 0 for change in changes[-3:])
-            )
-            if not aligned:
-                return "BLOCKED_MA5_MA15_CROSS_CHOP"
-
-        if (abs(ma15_values[-1] - ma15_values[0]) <= CHOP_FLAT_MOVE_ATR * atr
-                and abs(kc_values[-1] - kc_values[0]) <= CHOP_FLAT_MOVE_ATR * atr):
-            return "BLOCKED_FLAT_MA15_KC"
-
-        changes = [right - left for left, right in zip(ma5_values, ma5_values[1:])]
-        directions = [1 if change > 0 else -1 if change < 0 else 0 for change in changes]
-        nonzero_directions = [direction for direction in directions if direction]
-        reversals = sum(
-            previous != current
-            for previous, current in zip(nonzero_directions, nonzero_directions[1:])
-        )
-        if (not allow_directional_breakout and reversals >= 2
-                and max(ma5_values) - min(ma5_values) <= CHOP_MA5_RANGE_ATR * atr):
-            return "BLOCKED_MA5_REGULAR_OSCILLATION"
-        return None
-    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+    """Reject all new entries for the shared closed-bar consolidation state."""
+    evidence = closed_consolidation_evidence(frame, 12)
+    if evidence is None:
         return "WAIT_CONSOLIDATION_GATE_DATA"
+    if evidence["is_consolidation"]:
+        return {
+            "VETO_MA5_MA15_CHOP": "BLOCKED_MA5_MA15_CROSS_CHOP",
+            "VETO_MA5_MA15_TIGHT_GAP": "BLOCKED_MA5_MA15_GAP_TOO_NARROW",
+            "VETO_KC_CONTRACTING_FLAT": "BLOCKED_KC_CONTRACTING_FLAT",
+        }[evidence["reason"]]
+    return None
 
 
 
@@ -3710,6 +3649,19 @@ def _small_body_impulse_confirmation(candle, side, midpoint, atr):
 
 
 def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbol="", diagnostics=None):
+    if is_chop_filter_symbol(symbol):
+        quote_for_gate = price
+        if quote_for_gate is None and frame is not None and not frame.empty:
+            quote_for_gate = frame.iloc[-1].get("close")
+        consolidation_problem = entry_consolidation_problem(
+            frame, quote_for_gate, side=None,
+        )
+        if consolidation_problem:
+            if diagnostics is not None:
+                diagnostics.clear()
+                diagnostics["reason"] = consolidation_problem
+            return None
+
     def has_fresh_breakout_or_ma_cross(decision, quote):
         """Rebuild an entry trigger from the current frame before authorizing it."""
         side = decision.get('side')
@@ -5046,7 +4998,7 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                         return reject('BLOCKED_STRICT_MA_SPACING')
             except (KeyError, TypeError, ValueError, IndexError, OverflowError):
                 return reject('BLOCKED_STRICT_CHANNEL_CONVERGENCE')
-            if is_chop_filter_symbol(symbol) and not confirmed_pending_breakout:
+            if is_chop_filter_symbol(symbol):
                 consolidation_problem = entry_consolidation_problem(
                     frame, quote, allow_directional_breakout=True, side=side,
                 )

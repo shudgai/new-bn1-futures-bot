@@ -1222,15 +1222,6 @@ def evaluate_mtf_entry(
     if wave_conflict is not None:
         return {**htf, "allowed": False, "reason": wave_conflict}
     has_ltf_kc_bands = {"kc_upper", "kc_lower", "kc_middle"}.issubset(closed.columns)
-    if has_ltf_kc_bands:
-        if "ma5" in closed.columns and "ma15" in closed.columns and len(closed) >= 8:
-            spread = closed["ma5"].tail(8) - closed["ma15"].tail(8)
-            if int((spread * spread.shift(1) < 0).sum()) >= 2:
-                return {
-                    **htf,
-                    "allowed": False,
-                    "reason": "BLOCKED_MTF_KC_CONSOLIDATION:VETO_MA5_MA15_CHOP",
-                }
 
     from core.services.market_consolidation_filter import evaluate_market_blacklist
 
@@ -1409,11 +1400,21 @@ def evaluate_mtf_entry(
                 and ma_slope_aligned
             )
 
+        channel_width = upper - lower
+        available_room = upper - quote_value if is_long else quote_value - lower
+        kc_position = (quote_value - lower) / channel_width if channel_width > 0 else math.nan
+        channel_room_ok = (
+            math.isfinite(channel_width)
+            and channel_width > 0
+            and available_room >= 0.20 * channel_width
+        )
+        macro_location_ok = kc_position <= 0.35 if is_long else kc_position >= 0.65
         location_allowed = -1.0 < ratio < (
             1.5 if (colorless_reverse and has_ltf_kc_bands)
             else 1.30 if has_ltf_kc_bands
             else MAX_ENTRY_BAND_RATIO
-        )
+        ) and channel_room_ok and macro_location_ok
+        breakout_allowed = breakout_allowed and channel_room_ok and macro_location_ok
 
         pending_matches_next_bar = False
         pending_source_state = ""
@@ -1474,6 +1475,7 @@ def evaluate_mtf_entry(
                         "kc_lower_1m": lower,
                         "half_width_1m": half_width,
                         "entry_band_ratio": ratio,
+                        "kc_position": kc_position,
                         "ltf_atr": previous_atr,
                         "bandwidth_pct": bandwidth_pct,
                         "deferred_candidate": dict(pending_candidate),

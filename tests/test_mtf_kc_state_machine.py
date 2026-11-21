@@ -109,6 +109,27 @@ def _stub_entry_math(
     return closed, live
 
 
+def test_mtf_entry_consolidation_gate_blocks_before_midline_hold(monkeypatch):
+    frame, _closed, _live = _entry_frames()
+    _stub_entry_math(
+        monkeypatch, frame, htf_state="DOWNTREND",
+        mas={"ma5": 99.0, "ma5_prev": 99.5, "ma15": 100.0, "ma15_prev": 100.5},
+    )
+    monkeypatch.setattr(
+        "core.services.market_consolidation_filter.evaluate_market_blacklist",
+        lambda *_args, **_kwargs: (
+            True, "VETO_MA5_MA15_CHOP", {"cross_count_12": 2},
+        ),
+    )
+
+    result = mtf.evaluate_mtf_entry(
+        frame, object(), quote=99.0, side="SHORT",
+    )
+
+    assert result["allowed"] is False
+    assert result["reason"] == "BLOCKED_MTF_KC_CONSOLIDATION:VETO_MA5_MA15_CHOP"
+
+
 @pytest.mark.parametrize(
     ("timeframe_ms", "expected_reason"),
     [
@@ -898,7 +919,7 @@ def test_final_wick_gate_allows_colorless_mtf_midline_hold_entry(
     )
 
 
-def test_trend_entry_allows_long_inside_band_limit(monkeypatch):
+def test_trend_entry_blocks_long_above_macro_location_limit(monkeypatch):
     frame, _closed, _live = _entry_frames(open_price=101.0)
     _stub_entry_math(
         monkeypatch, frame, htf_state="UPTREND", mas=(102.0, 101.0, 101.5),
@@ -906,8 +927,29 @@ def test_trend_entry_allows_long_inside_band_limit(monkeypatch):
 
     result = mtf.evaluate_mtf_entry(frame, pd.DataFrame(), quote=102.0, side="LONG")
 
-    assert result["allowed"]
-    assert result["reason"] == "MTF_KC_MIDLINE_HOLD_ENTRY"
+    assert not result["allowed"]
+
+
+@pytest.mark.parametrize(
+    ("side", "trend", "open_price", "quote", "mas"),
+    [
+        ("LONG", "UPTREND", 107.0, 108.0, (108.0, 107.0, 106.0)),
+        ("SHORT", "DOWNTREND", 93.0, 92.0, (91.0, 92.0, 94.0)),
+    ],
+)
+def test_mtf_entry_blocks_ceiling_longs_and_floor_shorts(
+    monkeypatch, side, trend, open_price, quote, mas,
+):
+    frame, _closed, _live = _entry_frames(
+        previous_close=100.0, open_price=open_price,
+    )
+    _stub_entry_math(monkeypatch, frame, htf_state=trend, mas=mas)
+
+    result = mtf.evaluate_mtf_entry(
+        frame, pd.DataFrame(), quote=quote, side=side,
+    )
+
+    assert result["allowed"] is False
 
 
 @pytest.mark.parametrize(
@@ -1218,18 +1260,18 @@ def test_trend_entry_rejects_short_when_live_ltf_kc_midline_is_rising(monkeypatc
 
 
 def test_trend_entry_allows_price_in_lower_half_of_channel(monkeypatch):
-    frame, _closed, _live = _entry_frames(open_price=97.0)
+    frame, _closed, _live = _entry_frames(open_price=95.0)
     _stub_entry_math(
         monkeypatch, frame, htf_state="UPTREND", mas=(98.5, 97.5, 98.0),
     )
 
-    result = mtf.evaluate_mtf_entry(frame, pd.DataFrame(), quote=98.0, side="LONG")
+    result = mtf.evaluate_mtf_entry(frame, pd.DataFrame(), quote=96.0, side="LONG")
 
     assert result["allowed"]
     assert result["entry_band_ratio"] < 0
 
 
-def test_trend_entry_allows_price_near_outer_band_without_chasing(monkeypatch):
+def test_trend_entry_blocks_long_near_upper_rail(monkeypatch):
     frame, _closed, _live = _entry_frames(open_price=108.5)
     _stub_entry_math(
         monkeypatch, frame, htf_state="UPTREND", mas=(109.0, 108.0, 108.5),
@@ -1237,8 +1279,7 @@ def test_trend_entry_allows_price_near_outer_band_without_chasing(monkeypatch):
 
     result = mtf.evaluate_mtf_entry(frame, pd.DataFrame(), quote=109.0, side="LONG")
 
-    assert result["allowed"]
-    assert result["entry_band_ratio"] == 0.9
+    assert not result["allowed"]
 
 
 def test_entry_at_exactly_maximum_band_ratio_is_rejected(monkeypatch):

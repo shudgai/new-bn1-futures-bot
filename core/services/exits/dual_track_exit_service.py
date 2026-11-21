@@ -585,6 +585,11 @@ class DualTrackExitStrategy(IExitStrategy):
             if climax:
                 return climax['reason']
 
+            from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+            rail_turn = ma3_kc_rail_turn(frame, position)
+            if rail_turn is not None:
+                return rail_turn["reason"]
+
             result = evaluate_peak_trailing(position, current_price, kwargs.get('quote_ms', time.time()*1000),
                                             fee=TAKER_FEE_RATE, slippage=SLIPPAGE_PCT)
             return result['type'] if result else None
@@ -595,12 +600,46 @@ class DualTrackExitStrategy(IExitStrategy):
     def evaluate_exit(self, position, frame=None, current_price=None, is_closed=False, **kwargs):
         """出場主入口：以 TrendHoldingImmunityGate 作為出場流程的第一道最高防禦閘門，未獲放行者不得平倉。"""
         import logging
+        from core.services.swing_pivot_rules import is_pivot_cycle_position
+
+        if is_pivot_cycle_position(position):
+            from core.services.exits.priority_exit_manager import evaluate_priority_exit
+
+            priority = evaluate_priority_exit(
+                position,
+                frame,
+                None,
+                current_price,
+                {},
+            )
+            if priority.get("reason"):
+                return str(priority["reason"])
+            try:
+                atr = float(
+                    position.get("entry_atr")
+                    or (frame.iloc[-1].get("atr") if frame is not None and not frame.empty else 0.0)
+                    or 0.0
+                )
+                if (
+                    not is_closed
+                    and atr > 0
+                    and detect_emergency_dump_exit(
+                        frame, float(current_price), str(position.get("side") or "").upper(), atr,
+                    )
+                ):
+                    return "EMERGENCY_DUMP_EXIT"
+            except (AttributeError, TypeError, ValueError, IndexError, OverflowError):
+                return None
+            return None
+
         candidate_exit = self._evaluate_raw_exit(position, frame=frame, current_price=current_price, is_closed=is_closed, **kwargs)
         if not candidate_exit:
             return None
 
         # 極端安全風控（緊急暴跌防護、安全熔斷；⚠️ 2026-10-27 最高指示：開倉後不要硬止損割肉）
         if candidate_exit in ('FAIL_SAFE_EMERGENCY_EXIT', 'EMERGENCY_DUMP_EXIT'):
+            return candidate_exit
+        if candidate_exit == "EXIT_BY_MA3_KC_RAIL_TURN":
             return candidate_exit
 
         # 凡任何出場邏輯（包含階梯鎖利、利潤回吐平倉、指標平倉等）欲發出平倉訊號前，必須強制通過此 Gate 審查

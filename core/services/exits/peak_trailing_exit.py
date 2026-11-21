@@ -1285,6 +1285,12 @@ def evaluate_mature_reversal_exit(position, snapshot, state, sign, entry_atr):
 
 def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, slippage=0.0001):
     try:
+        from core.services.swing_pivot_rules import (
+            is_pivot_cycle_position,
+            is_pivot_cycle_safety_exit,
+        )
+
+        pivot_cycle = is_pivot_cycle_position(position)
         ident = position_identity(position)
         stamp = float(snapshot) if isinstance(snapshot, (int, float)) else float(snapshot.get('quote_ms', 0))
         price, stamp, fee, slippage = map(float, (price, stamp, fee, slippage))
@@ -1643,6 +1649,24 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
 
             if (is_channel_swing and reason != HARD_REASON
                     and trigger not in CHANNEL_SWING_EXIT_TRIGGERS):
+                reason, trigger = None, None
+
+            if (
+                pivot_cycle
+                and reason
+                and reason != HARD_REASON
+                and not is_pivot_cycle_safety_exit(trigger or reason)
+            ):
+                if (
+                    state.get("pending") not in (None, HARD_REASON)
+                    and not is_pivot_cycle_safety_exit(state.get("trigger"))
+                ):
+                    for key in (
+                        "pending", "trigger", "trigger_bar_ms",
+                        "trigger_confirmed_ms", "trigger_open", "trigger_atr",
+                        "trigger_price",
+                    ):
+                        state.pop(key, None)
                 reason, trigger = None, None
 
             live_breakout_side = live_body_breakout_position_side(position)

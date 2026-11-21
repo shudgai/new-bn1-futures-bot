@@ -8,7 +8,10 @@ from typing import Any, Optional
 import pandas as pd
 import numpy as np
 
-from core.services.candle_data import closed_entry_candles
+from core.services.candle_data import (
+    closed_consolidation_evidence,
+    closed_entry_candles,
+)
 
 
 LOOKBACK = 20
@@ -115,19 +118,15 @@ def evaluate_market_blacklist(
         adx = _num(current, "adx")
         dead_chop_adx = adx is not None and adx < 15.0
 
-        # Rapid MA5/KC-midline traversals, only counting low-amplitude crossings.
-        delta = ma5 - mid
-        signs = np.sign(delta).replace(0, np.nan).ffill()
-        cross = (signs * signs.shift(1) < 0)
-        low_amp = pd.concat([delta.abs(), delta.shift(1).abs()], axis=1).max(axis=1) < 0.5 * atr
-        checks["ma5_midline_crossings"] = int((cross & low_amp).tail(MIDLINE_LOOKBACK).sum())
-        if checks["ma5_midline_crossings"] >= MAX_MIDLINE_CROSSINGS and (
-            strict_consolidation
-            or ((not meme_policy and not is_breakout) or dead_chop_adx)
-        ):
-            return True, "VETO_MA5_KC_MIDLINE_CHOP", checks
+        consolidation = closed_consolidation_evidence(bars, 12)
+        if consolidation is None:
+            return True, "VETO_CONSOLIDATION_INVALID_MA_KC_HISTORY", checks
+        checks.update(consolidation)
+        if consolidation["is_consolidation"]:
+            return True, str(consolidation["reason"]), checks
 
-        # Rule A: Flat short-term mean (MA3 / MA5) or channel basis (KC middle).
+        # Keep independent candle-quality, volatility, direction and cooldown
+        # checks below; KC/MA slope flatness alone is not consolidation.
         ma3_delta_pct = abs(float(ma3.iloc[-1] - ma3.iloc[-MIDLINE_LOOKBACK])) / max(abs(float(ma3.iloc[-MIDLINE_LOOKBACK])), 1e-12)
         ma5_delta_pct = abs(float(ma5.iloc[-1] - ma5.iloc[-MIDLINE_LOOKBACK])) / max(abs(float(ma5.iloc[-MIDLINE_LOOKBACK])), 1e-12)
         mid_delta_pct = abs(float(mid.iloc[-1] - mid.iloc[-MIDLINE_LOOKBACK])) / max(abs(float(mid.iloc[-MIDLINE_LOOKBACK])), 1e-12)
@@ -138,63 +137,6 @@ def evaluate_market_blacklist(
             kc_middle_net_slope_pct=mid_delta_pct,
             kc_middle_slope_atr=kc_slope_atr,
         )
-        kc_slope_is_directional = (
-            kc_slope_atr >= KC_MIDDLE_FLAT_SLOPE_ATR
-            or math.isclose(kc_slope_atr, KC_MIDDLE_FLAT_SLOPE_ATR, rel_tol=1e-9, abs_tol=0)
-        )
-        if strict_consolidation and not confirmed_flat_kc_structure and (
-            not kc_slope_is_directional or mid_delta_pct < SLOPE_FLAT_PCT
-        ):
-            return True, "VETO_KC_MIDLINE_FLAT", {
-                **checks,
-                "strict_consolidation": True,
-            }
-        if (
-            not is_breakout
-            and not expansion
-            and not confirmed_flat_kc_structure
-            and (
-            ma3_delta_pct < SLOPE_FLAT_PCT
-            or ma5_delta_pct < SLOPE_FLAT_PCT
-            or (not independent_kc_direction and mid_delta_pct < SLOPE_FLAT_PCT)
-            )
-        ):
-            return True, "VETO_FLAT_MA5_OR_KC_MIDLINE", checks
-
-        # Rule B: Wave Entanglement — MA3/MA5 vs MA15 whipsaw count over recent window (Chop in last 8 bars >= 2, or over 20 bars >= 4)
-        spread_ma5 = ma5 - ma15
-        spread_ma3 = ma3 - ma15
-        recent_crossings_ma5 = int((spread_ma5 * spread_ma5.shift(1) < 0).tail(8).sum())
-        recent_crossings_ma3 = int((spread_ma3 * spread_ma3.shift(1) < 0).tail(8).sum())
-        total_crossings_ma5 = int((spread_ma5 * spread_ma5.shift(1) < 0).tail(LOOKBACK).sum())
-        total_crossings_ma3 = int((spread_ma3 * spread_ma3.shift(1) < 0).tail(LOOKBACK).sum())
-        recent_crossings = max(recent_crossings_ma5, recent_crossings_ma3)
-        total_crossings = max(total_crossings_ma5, total_crossings_ma3)
-        checks["ma3_ma15_recent_crossings"] = recent_crossings_ma3
-        checks["ma5_ma15_crossings"] = total_crossings
-        checks["ma5_ma15_recent_crossings"] = recent_crossings
-        if strict_consolidation and not confirmed_flat_kc_structure and (
-            recent_crossings >= MAX_MA_CROSSINGS or total_crossings >= 4
-        ):
-            return True, "VETO_MA5_MA15_CHOP", {
-                **checks,
-                "strict_consolidation": True,
-            }
-        if (
-            meme_policy
-            and (
-                recent_crossings >= 3
-                or total_crossings >= 5
-                or (dead_chop_adx and recent_crossings >= 2)
-            )
-        ) or (
-            not meme_policy and not is_breakout and (recent_crossings >= MAX_MA_CROSSINGS or total_crossings >= 4)
-        ):
-            return True, "VETO_MA5_MA15_CHOP", {
-                **checks,
-                **({"strict_consolidation": True} if strict_consolidation else {}),
-            }
-
         # Sudden KC expansion (current width versus prior mean, excluding current bar).
         prior_width = width.iloc[:-1].tail(LOOKBACK)
         big_mouth_ratio = float(width.iloc[-1] / prior_width.mean()) if len(prior_width) else math.inf
@@ -232,12 +174,10 @@ def evaluate_market_blacklist(
             low_trend_range and (meme_policy or meme_low_trend_override)
         )
         if low_trend_range and (
-            (strict_consolidation and not confirmed_flat_kc_structure)
+            strict_consolidation
             or not (meme_policy or meme_low_trend_override)
         ):
-            checks["strict_consolidation"] = strict_consolidation
             return True, "VETO_DONCHIAN_RANGE_LOW_TREND", checks
-
         # Weak-volume and wick-heavy signal candle.
         prior_vol = pd.to_numeric(bars["volume"].iloc[:-1].tail(5), errors="coerce")
         avg_vol = float(prior_vol.mean()) if len(prior_vol) == 5 and prior_vol.notna().all() else 0.0

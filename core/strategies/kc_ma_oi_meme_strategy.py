@@ -26,6 +26,9 @@ class StrategyConfig:
     min_ma_spread_atr_ratio: float = 0.15    # 【防橫盤條件2】MA5 與 MA15 最小發散間距 >= 0.15 ATR
     require_ma_diverging: bool = True        # 【防橫盤條件2】均線糾結防呆：要求 abs(MA5 - MA15) 正在擴大
     box_breakout_bars: int = 6               # 【防橫盤條件3】箱體突破確認需突破過去 6 根已收盤 K 線高低點
+    max_bars_since_cross: int = 4            # 【防追單條件】距離死叉/金叉超過 4 根 K 線禁止追單 (建議 3~5 根)
+    max_bias_from_mid_atr: float = 1.2       # 【防追單條件】價格偏離 KC 中軌超過 1.2 ATR 禁止追單
+    band_proximity_atr: float = 0.15         # 【防追單條件】價格距離 KC 外軌小於 0.15 ATR 禁止追單
     chop_max_consecutive_losses: int = 2     # 連虧 2 筆進入防洗冷卻
     chop_cooldown_bars: int = 5              # 【濾網3】防洗冷卻暫停 5 根 K 線
     max_wick_to_body_ratio: float = 0.60   # 反轉長影線大於實體 60% 否決
@@ -142,6 +145,7 @@ class KCMaOIStrategy:
         prev_ma15 = float(prev["ma15"])
         ma5_slope = float(curr["ma5_slope"])
         kc_mid = float(curr["kc_middle"])
+        prev_kc_mid = float(prev["kc_middle"]) if "kc_middle" in prev else kc_mid
         kc_mid_slope = float(curr["kc_middle_slope"])
         kc_upper_in = float(curr["kc_upper_inner"])
         kc_lower_in = float(curr["kc_lower_inner"])
@@ -590,130 +594,98 @@ class KCMaOIStrategy:
         # 【情境 B：空手狀態評估進場 —— 精簡敏捷開倉漏斗】
         # ═════════════════════════════════════════════════════════════════════
 
-        # 【第一層大方向過濾（Filter）—— 解除滯後限制，補上精準防盤整濾網】
-        # 必要條件：
-        #    做多：最新價格 > KC Middle（且近 4 根 K 線內曾處於中軌下方或剛完成突破），且 MA5 >= MA15
-        #    做空：最新價格 < KC Middle（且近 4 根 K 線內曾處於中軌上方或剛完成跌破），且 MA5 <= MA15
-        recent_bars = df.iloc[-4:] if len(df) >= 4 else df
-        was_below_or_at_kc_long = any(
-            float(r.get("low", float("inf"))) <= (float(r.get("kc_middle", 0.0)) + 0.15 * atr)
-            or float(r.get("open", float("inf"))) <= float(r.get("kc_middle", 0.0))
-            or float(r.get("close", float("inf"))) <= float(r.get("kc_middle", 0.0))
-            for _, r in recent_bars.iterrows()
-        )
-        was_above_or_at_kc_short = any(
-            float(r.get("high", float("-inf"))) >= (float(r.get("kc_middle", 0.0)) - 0.15 * atr)
-            or float(r.get("open", float("-inf"))) >= float(r.get("kc_middle", 0.0))
-            or float(r.get("close", float("-inf"))) >= float(r.get("kc_middle", 0.0))
-            for _, r in recent_bars.iterrows()
-        )
+        # ─────────────────────────────────────────────────────────────────
+        # 【均線交叉時效性計算】：追蹤距離最近一次金叉/死叉發生了幾根 K 線
+        # ─────────────────────────────────────────────────────────────────
+        bars_since_death_cross = 999
+        bars_since_golden_cross = 999
+        if len(df) >= 2:
+            lookback_len = min(len(df), 30)
+            for i in range(1, lookback_len):
+                b_curr = df.iloc[-i]
+                b_prev = df.iloc[-i - 1]
+                m5_c, m15_c = float(b_curr.get("ma5", 0.0)), float(b_curr.get("ma15", 0.0))
+                m5_p, m15_p = float(b_prev.get("ma5", 0.0)), float(b_prev.get("ma15", 0.0))
+                if bars_since_death_cross == 999 and m5_c <= m15_c and m5_p > m15_p:
+                    bars_since_death_cross = i - 1
+                if bars_since_golden_cross == 999 and m5_c >= m15_c and m5_p < m15_p:
+                    bars_since_golden_cross = i - 1
+                if bars_since_death_cross != 999 and bars_since_golden_cross != 999:
+                    break
 
-        # ═══ 【3 道防橫盤盤整硬條件（全部滿足才准開倉）】 ═══
+        # ─────────────────────────────────────────────────────────────────
+        # 【做空進場條件（OPEN_SHORT）】—— 核心三條件 + 防追空安全上限
+        # ─────────────────────────────────────────────────────────────────
+        # 1. 均線死叉確認：MA5 < MA15 且處於死叉初期 (<= 4 根 K 線內)
+        cond_death_cross = (ma5 < ma15) and (bars_since_death_cross <= self.config.max_bars_since_cross)
+        # 2. KC 中軌向下確認：KC_mid 嚴格小於前一根 KC_mid，中軌開始向下即視為有效向下趨勢
+        cond_kc_mid_down = (kc_mid < prev_kc_mid)
+        # 3. K 線方向確認：當前為陰線 (紅 K, price < open_price)，且實體具備基本動能
+        cond_red_candle = (price < open_price) and (candle_body >= 0.15 * atr)
+        # 位置確認：價格在中軌下方
+        cond_under_mid = (price < kc_mid)
 
-        # 1. 【K 線實體動能門檻（擋掉盤整迷你小 K 線 / 十字星）】
-        #    - 開倉當下，當前即時 K 線的實體長度 abs(current_price - current_open) 必須 >= 0.35 * ATR
-        #    - 且收盤與中軌距離 >= 0.12 * ATR（已明確脫離中軌，非剛好在中軌邊緣）
-        min_body = self.config.min_candle_body_atr_ratio * atr  # 0.35 * ATR
-        kc_sep = self.config.kc_separation_atr_ratio * atr       # 0.12 * ATR
-        body_ok_long = (candle_body >= min_body) and (price >= kc_mid + kc_sep)
-        body_ok_short = (candle_body >= min_body) and (price <= kc_mid - kc_sep)
+        short_core_ready = cond_death_cross and cond_kc_mid_down and cond_red_candle and cond_under_mid
 
-        # 2. 【均線發散間距門檻（擋掉 MA5 與 MA15 黏在一起的水平麻花捲）】
-        #    - 開倉時，MA5 與 MA15 必須已經拉開基本距離且正在擴大：
-        #      abs(MA5 - MA15) >= 0.15 * ATR 且 abs(MA5 - MA15) > abs(Prev_MA5 - Prev_MA15)
-        prev_ma15_safe = float(prev["ma15"]) if "ma15" in prev.index and not math.isnan(prev["ma15"]) else ma15
-        ma_gap_curr = abs(ma5 - ma15)
-        ma_gap_prev = abs(prev_ma5 - prev_ma15_safe)
-        min_ma_gap = self.config.min_ma_spread_atr_ratio * atr  # 0.15 * ATR
-        ma_spread_ok = (ma_gap_curr >= min_ma_gap) and (ma_gap_curr > ma_gap_prev) if self.config.require_ma_diverging else True
+        # 🚨【防追空 / 防跌深進場安全上限過濾（任一命中即一票否決開空）】
+        # A. 距離死叉點過遠 (超過 4 根 K 線，錯過起跌點)
+        veto_short_stale = (bars_since_death_cross > self.config.max_bars_since_cross)
+        # B. 貼近或跌破 KC 下軌 (價格空間已吃滿，隨時可能反彈)
+        veto_short_near_lower = (price <= kc_lower_in + self.config.band_proximity_atr * atr)
+        # C. 價格距離 KC 中軌負乖離過大 (>= 1.2 * ATR，跌深禁止追空)
+        bias_from_mid_atr_short = (kc_mid - price) / atr if atr > 0 else 0.0
+        veto_short_bias = (bias_from_mid_atr_short >= self.config.max_bias_from_mid_atr)
+        # D. 反轉長下影線攔截 (下影線大於實體 60%)
+        veto_short_wick = (candle_body > 0 and lower_wick > self.config.max_wick_to_body_ratio * candle_body)
 
-        # 3. 【箱體突破確認（禁止在橫盤箱體內部原地開倉）】
-        #    - 開多時：當前即時價格必須大於過去 6 根已收盤 K 線的最高價 (price > max(high[-6:]))，確認向上突破箱體
-        #    - 開空時：當前即時價格必須小於過去 6 根已收盤 K 線的最低價 (price < min(low[-6:]))，確認向下跌破箱體
-        closed_bars = df.iloc[:-1] if len(df) >= 2 else df
-        past_6_bars = closed_bars.iloc[-self.config.box_breakout_bars:] if len(closed_bars) >= self.config.box_breakout_bars else closed_bars
-        if len(past_6_bars) > 0:
-            box_high_6 = float(past_6_bars["high"].max())
-            box_low_6 = float(past_6_bars["low"].min())
-            box_breakout_long = price > box_high_6
-            box_breakout_short = price < box_low_6
-        else:
-            box_high_6 = price
-            box_low_6 = price
-            box_breakout_long = True
-            box_breakout_short = True
+        short_allowed = short_core_ready and not veto_short_stale and not veto_short_near_lower and not veto_short_bias and not veto_short_wick
 
-        # ─── 整合所有條件（3道硬條件必須全部滿足才准開倉） ───
-        long_filter = (
-            (price > kc_mid)
-            and was_below_or_at_kc_long
-            and (ma5 >= ma15)
-            and body_ok_long
-            and ma_spread_ok
-            and box_breakout_long
-        )
-        short_filter = (
-            (price < kc_mid)
-            and was_above_or_at_kc_short
-            and (ma5 <= ma15)
-            and body_ok_short
-            and ma_spread_ok
-            and box_breakout_short
-        )
+        # ─────────────────────────────────────────────────────────────────
+        # 【做多進場條件（OPEN_LONG）】—— 核心三條件 + 防追高安全上限
+        # ─────────────────────────────────────────────────────────────────
+        # 1. 均線金叉確認：MA5 > MA15 且處於金叉初期 (<= 4 根 K 線內)
+        cond_golden_cross = (ma5 > ma15) and (bars_since_golden_cross <= self.config.max_bars_since_cross)
+        # 2. KC 中軌向上確認：KC_mid 嚴格大於前一根 KC_mid
+        cond_kc_mid_up = (kc_mid > prev_kc_mid)
+        # 3. K 線方向確認：當前為陽線 (綠 K, price > open_price)，且實體具備基本動能
+        cond_green_candle = (price > open_price) and (candle_body >= 0.15 * atr)
+        # 位置確認：價格在中軌上方
+        cond_above_mid = (price > kc_mid)
 
-        # 【第二層動能進場觸發（Trigger）—— 破中軌即刻進場，不等上下軌】
-        # 做多觸發：1. MA5 向上拐頭 (ma5 > prev_ma5) 2. 即時價格 >= MA5 3. 綠K陽線 (price > open_price)
-        long_trigger = (ma5 > prev_ma5) and (price >= ma5) and (price > open_price)
-        # 做空觸發：1. MA5 向下拐頭 (ma5 < prev_ma5) 2. 即時價格 <= MA5 3. 紅K陰線 (price < open_price)
-        short_trigger = (ma5 < prev_ma5) and (price <= ma5) and (price < open_price)
+        long_core_ready = cond_golden_cross and cond_kc_mid_up and cond_green_candle and cond_above_mid
 
-        # 【第三層防追高追低 VETO —— 僅保留 2 項極端防呆】
-        # 1. 反轉長影線攔截：開多時上影線 > 實體 60% 否決；開空時下影線 > 實體 60% 否決
-        long_wick_veto = (candle_body > 0 and upper_wick > self.config.max_wick_to_body_ratio * candle_body)
-        short_wick_veto = (candle_body > 0 and lower_wick > self.config.max_wick_to_body_ratio * candle_body)
-        # 2. 極端乖離攔截：價格偏離 MA15 超過 3.0 * ATR 否決
-        bias_veto = bias_atr > self.config.max_bias_atr
+        # 🚨【防追高 / 防超買進場安全上限過濾（任一命中即一票否決開多）】
+        veto_long_stale = (bars_since_golden_cross > self.config.max_bars_since_cross)
+        veto_long_near_upper = (price >= kc_upper_in - self.config.band_proximity_atr * atr)
+        bias_from_mid_atr_long = (price - kc_mid) / atr if atr > 0 else 0.0
+        veto_long_bias = (bias_from_mid_atr_long >= self.config.max_bias_from_mid_atr)
+        veto_long_wick = (candle_body > 0 and upper_wick > self.config.max_wick_to_body_ratio * candle_body)
+
+        long_allowed = long_core_ready and not veto_long_stale and not veto_long_near_upper and not veto_long_bias and not veto_long_wick
 
         indicator_meta.update({
-            "long_filter": long_filter,
-            "short_filter": short_filter,
-            "long_trigger": long_trigger,
-            "short_trigger": short_trigger,
-            "long_wick_veto": long_wick_veto,
-            "short_wick_veto": short_wick_veto,
-            "bias_veto": bias_veto,
-            "body_ok_long": body_ok_long,
-            "body_ok_short": body_ok_short,
-            "ma_spread_ok": ma_spread_ok,
-            "ma_gap_curr": ma_gap_curr,
-            "ma_gap_prev": ma_gap_prev,
-            "min_ma_gap": min_ma_gap,
-            "box_breakout_long": box_breakout_long,
-            "box_breakout_short": box_breakout_short,
-            "box_high_6": box_high_6,
-            "box_low_6": box_low_6,
-            "min_body": min_body,
-            "kc_sep": kc_sep,
+            "short_allowed": short_allowed,
+            "long_allowed": long_allowed,
+            "bars_since_death_cross": bars_since_death_cross,
+            "bars_since_golden_cross": bars_since_golden_cross,
+            "cond_death_cross": cond_death_cross,
+            "cond_golden_cross": cond_golden_cross,
+            "cond_kc_mid_down": cond_kc_mid_down,
+            "cond_kc_mid_up": cond_kc_mid_up,
+            "cond_red_candle": cond_red_candle,
+            "cond_green_candle": cond_green_candle,
+            "veto_short_stale": veto_short_stale,
+            "veto_short_near_lower": veto_short_near_lower,
+            "veto_short_bias": veto_short_bias,
+            "veto_short_wick": veto_short_wick,
+            "veto_long_stale": veto_long_stale,
+            "veto_long_near_upper": veto_long_near_upper,
+            "veto_long_bias": veto_long_bias,
+            "veto_long_wick": veto_long_wick,
         })
 
-        # ── 做多開倉判定 (OPEN_LONG) ──
-        if long_filter and long_trigger and not long_wick_veto and not bias_veto:
-            sl_price = max(kc_mid, price - 1.5 * atr) if atr > 0 else kc_mid
-            tp_price = max(kc_upper_out, price + 1.5 * atr) if atr > 0 else price * 1.02
-            return TradeIntent(
-                intent_type=IntentType.OPEN_LONG,
-                symbol=symbol,
-                side=Side.LONG,
-                price=price,
-                amount_usdt=trade_amount,
-                suggested_sl_price=sl_price,
-                suggested_tp_price=tp_price,
-                reason="妖幣波段啟動開多 (突破KC中軌+實體力度+均線發散+MA5拐頭+綠K)",
-                indicators=indicator_meta,
-            )
-
         # ── 做空開倉判定 (OPEN_SHORT) ──
-        if short_filter and short_trigger and not short_wick_veto and not bias_veto:
+        if short_allowed:
             sl_price = min(kc_mid, price + 1.5 * atr) if atr > 0 else kc_mid
             tp_price = min(kc_lower_out, price - 1.5 * atr) if atr > 0 else price * 0.98
             return TradeIntent(
@@ -724,7 +696,23 @@ class KCMaOIStrategy:
                 amount_usdt=trade_amount,
                 suggested_sl_price=sl_price,
                 suggested_tp_price=tp_price,
-                reason="妖幣波段啟動開空 (跌破KC中軌+實體力度+均線發散+MA5拐頭+紅K)",
+                reason="死叉順勢開空 (MA5死叉MA15+KC中軌向下+紅K動能)",
+                indicators=indicator_meta,
+            )
+
+        # ── 做多開倉判定 (OPEN_LONG) ──
+        if long_allowed:
+            sl_price = max(kc_mid, price - 1.5 * atr) if atr > 0 else kc_mid
+            tp_price = max(kc_upper_out, price + 1.5 * atr) if atr > 0 else price * 1.02
+            return TradeIntent(
+                intent_type=IntentType.OPEN_LONG,
+                symbol=symbol,
+                side=Side.LONG,
+                price=price,
+                amount_usdt=trade_amount,
+                suggested_sl_price=sl_price,
+                suggested_tp_price=tp_price,
+                reason="金叉順勢開多 (MA5金叉MA15+KC中軌向上+綠K動能)",
                 indicators=indicator_meta,
             )
 

@@ -56,6 +56,18 @@ def test_short_breakdown_far_below_lower_band_is_rejected_as_chasing():
     assert decision.reason == "BLOCKED_SHORT_CHASE_KC_LOWER_EXTENSION"
 
 
+def test_master_gate_consolidation_veto_precedes_short_breakout_authority():
+    snapshot = short_breakout_snapshot()._replace(
+        consolidation_reason="VETO_KC_CONTRACTING_FLAT",
+        consolidation_data_valid=True,
+    )
+
+    blocked, reason = MasterGateFunnel.evaluate_market_blacklist(snapshot)
+
+    assert blocked is True
+    assert reason == "VETO_KC_CONTRACTING_FLAT"
+
+
 def test_confirmed_long_peak_is_not_vetoed_by_midline_or_green_candle():
     # Arrange: price remains above the KC midline and the current candle is
     # bullish, conditions that normally keep a long position open.

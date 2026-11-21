@@ -1505,7 +1505,12 @@ class TradingEngine:
             return False
 
         from core.symbol_aliases import is_meme_breakout_symbol
-        if not is_meme_breakout_symbol(canonical_sym):
+        from core.services.swing_pivot_rules import is_pivot_cycle_position
+
+        if (
+            not is_meme_breakout_symbol(canonical_sym)
+            and not is_pivot_cycle_position(pos)
+        ):
             from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
             should_close, lock_reason = check_stepwise_trailing_stop(pos, price)
             if should_close:
@@ -1604,32 +1609,33 @@ class TradingEngine:
                             meta={"raw_df": eval_frame, "is_bar_closed": False},
                         )
                         if closed:
-                            side = str(pos.get("side") or "").upper()
-                            entry_state = getattr(self.account, "entry_filter_last", None)
-                            if not isinstance(entry_state, dict):
-                                entry_state = {}
-                                self.account.entry_filter_last = entry_state
-                            reverse_tickets = entry_state.setdefault("mtf_cycle_reverse_pending", {})
-                            if isinstance(reverse_tickets, dict):
-                                target_side = "SHORT" if side == "LONG" else "LONG"
-                                bar_id = None
-                                try:
-                                    bar_id = int(float(eval_frame.iloc[-1]["timestamp"]))
-                                except Exception:
-                                    pass
-                                reverse_tickets[canonical_sym] = {
-                                    "source_side": side,
-                                    "target_side": target_side,
-                                    "reason": waterfall_reason,
-                                    "close_timestamp": getattr(self.account, "last_closed_at", {}).get(canonical_sym),
-                                    "bar_id": bar_id,
-                                }
-                                save_state = getattr(self.account, "save_state", None)
-                                if callable(save_state):
+                            if not is_pivot_cycle_position(pos):
+                                side = str(pos.get("side") or "").upper()
+                                entry_state = getattr(self.account, "entry_filter_last", None)
+                                if not isinstance(entry_state, dict):
+                                    entry_state = {}
+                                    self.account.entry_filter_last = entry_state
+                                reverse_tickets = entry_state.setdefault("mtf_cycle_reverse_pending", {})
+                                if isinstance(reverse_tickets, dict):
+                                    target_side = "SHORT" if side == "LONG" else "LONG"
+                                    bar_id = None
                                     try:
-                                        save_state()
+                                        bar_id = int(float(eval_frame.iloc[-1]["timestamp"]))
                                     except Exception:
                                         pass
+                                    reverse_tickets[canonical_sym] = {
+                                        "source_side": side,
+                                        "target_side": target_side,
+                                        "reason": waterfall_reason,
+                                        "close_timestamp": getattr(self.account, "last_closed_at", {}).get(canonical_sym),
+                                        "bar_id": bar_id,
+                                    }
+                                    save_state = getattr(self.account, "save_state", None)
+                                    if callable(save_state):
+                                        try:
+                                            save_state()
+                                        except Exception:
+                                            pass
                         return bool(closed)
                 except Exception as e:
                     logger.debug(f"[INSTANT_QUOTE_EXIT] {symbol} live waterfall check exception: {e}")

@@ -523,7 +523,12 @@ class ExecutionManager:
     ) -> Dict[str, Any]:
         reason = str(exit_result.get("reason") or "")
         priority = exit_result.get("priority")
-        if not (
+        from core.services.swing_pivot_rules import is_pivot_cycle_position
+
+        if is_pivot_cycle_position(position):
+            if reason != "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY":
+                return {"status": "NOT_APPLICABLE"}
+        elif not (
             priority in (0, 2)
             or reason == "PRIORITY_EXIT_P3_MA5_DIRECTION_REVERSAL"
         ):
@@ -618,6 +623,38 @@ class ExecutionManager:
                 "status": "UNKNOWN",
                 "reason": "REVERSAL_OPEN_REQUIRES_ACCOUNT_RECONCILIATION",
             }
+        if is_pivot_cycle_position(position):
+            pivot_flip_type = f"PEAK_VALLEY_FLIP_{target_side}"
+            new_position.update(
+                entry_type=pivot_flip_type,
+                is_peak_valley_inflection=True,
+                is_pv_flip=True,
+                pivot_cycle=True,
+            )
+            position_meta = getattr(account, "position_meta", None)
+            if isinstance(position_meta, dict):
+                meta = position_meta.setdefault(symbol, {})
+                if isinstance(meta, dict):
+                    meta.update(
+                        entry_type=pivot_flip_type,
+                        is_peak_valley_inflection=True,
+                        is_pv_flip=True,
+                        pivot_cycle=True,
+                    )
+            save_state = getattr(account, "save_state", None)
+            if callable(save_state):
+                try:
+                    save_state()
+                except Exception:
+                    logger.exception(
+                        "PRIORITY_EXIT_PIVOT_CYCLE_STATE_SAVE_FAILED symbol=%s side=%s",
+                        symbol, target_side,
+                    )
+                    return {
+                        "status": "UNKNOWN",
+                        "side": target_side,
+                        "reason": "PIVOT_CYCLE_STATE_PERSISTENCE_REQUIRES_RECONCILIATION",
+                    }
         return {"status": "REVERSED", "side": target_side}
 
     @classmethod
@@ -1882,7 +1919,12 @@ class ExecutionManager:
 
         if has_position and current_position:
             from core.symbol_aliases import is_meme_breakout_symbol
-            if not is_meme_breakout_symbol(symbol):
+            from core.services.swing_pivot_rules import is_pivot_cycle_position
+
+            if (
+                not is_meme_breakout_symbol(symbol)
+                and not is_pivot_cycle_position(current_position)
+            ):
                 from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
                 should_close, lock_reason = check_stepwise_trailing_stop(current_position, curr_quote)
                 if should_close:
@@ -2182,25 +2224,34 @@ class ExecutionManager:
             highest_profit_margin = max(stored_highest_margin, curr_profit_margin)
             current_position["highest_profit_margin"] = round(highest_profit_margin, 6)
 
-            staged_lock_hit, staged_lock_reason, staged_lock_meta = evaluate_staged_profit_lock(
-                position=current_position,
-                current_price=curr_quote,
-                side=pos_side,
-                current_ma3=m3_c,
-                current_ma15=m15_c,
-            )
-            scheme1_action = check_exit_conditions(
-                position=pos_side,
-                entry_price=pos_entry,
-                current_price=curr_quote,
-                highest_profit_margin=highest_profit_margin,
-                current_ma3=m3_c,
-                current_ma15=m15_c,
-                highest_roe_pct=peak_roe_pct,
-                current_roe_pct=cur_roe_pct,
-                tier1_start_roe_pct=10.0,
-                tier1_drawback_pct=0.20,
-            )
+            from core.services.swing_pivot_rules import is_pivot_cycle_position
+
+            pivot_cycle_position = is_pivot_cycle_position(current_position)
+            if pivot_cycle_position:
+                staged_lock_hit = False
+                staged_lock_reason = None
+                staged_lock_meta = {}
+                scheme1_action = "HOLD"
+            else:
+                staged_lock_hit, staged_lock_reason, staged_lock_meta = evaluate_staged_profit_lock(
+                    position=current_position,
+                    current_price=curr_quote,
+                    side=pos_side,
+                    current_ma3=m3_c,
+                    current_ma15=m15_c,
+                )
+                scheme1_action = check_exit_conditions(
+                    position=pos_side,
+                    entry_price=pos_entry,
+                    current_price=curr_quote,
+                    highest_profit_margin=highest_profit_margin,
+                    current_ma3=m3_c,
+                    current_ma15=m15_c,
+                    highest_roe_pct=peak_roe_pct,
+                    current_roe_pct=cur_roe_pct,
+                    tier1_start_roe_pct=10.0,
+                    tier1_drawback_pct=0.20,
+                )
 
             pv_pos_meta = getattr(account, "position_meta", {}).get(symbol, {})
             dual_trend_exit_candidate = cls._confirmed_dual_trend_exit_candidate(
@@ -2213,6 +2264,18 @@ class ExecutionManager:
                 market_data=market_data,
                 account=account,
             )
+            if pivot_cycle_position:
+                dual_trend_exit_candidate = False
+                confirmed_pivot_reason = any(marker in str(gate_reason or "").upper() for marker in (
+                    "TRUE_PEAK", "TRUE_VALLEY", "THREE_POINT_PIVOT",
+                    "EARLY_PIVOT", "FRACTAL_PEAK", "FRACTAL_VALLEY",
+                ))
+                if (
+                    gate_should_exit
+                    and gate_reason not in ExitGate.ABSOLUTE_SAFETY_REASONS
+                    and not confirmed_pivot_reason
+                ):
+                    gate_should_exit = False
             if (
                 gate_should_exit
                 and gate_reason in ExitGate.ABSOLUTE_SAFETY_REASONS
@@ -2522,6 +2585,11 @@ class ExecutionManager:
                         )
                 if not structure_reason and dual_trend_exit_candidate:
                     structure_reason = dual_trend_exit_candidate
+                if not structure_reason:
+                    from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+                    rail_turn = ma3_kc_rail_turn(raw_df, current_position)
+                    if rail_turn is not None:
+                        structure_reason = rail_turn["reason"]
                 is_emerg_bar_open = bool(
                     raw_df is not None
                     and isinstance(raw_df, pd.DataFrame)
@@ -6683,6 +6751,7 @@ class ExecutionManager:
         dual_trend_reversal = bool(
             position
             and exit_reason
+            and exit_reason != "EXIT_BY_MA3_KC_RAIL_TURN"
             and not is_dual_trend_emergency_exit(exit_reason)
             and dual_trend_exit_block_reason(position, frame, position_meta) is None
         )
@@ -6699,7 +6768,20 @@ class ExecutionManager:
             )
         )
         is_true_3pt_flip = False
+        if exit_reason == "EXIT_BY_MA3_KC_RAIL_TURN" and position is not None:
+            from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+            rail_turn = ma3_kc_rail_turn(frame, position)
+            if rail_turn is None:
+                return {
+                    "success": False,
+                    "side": "SHORT" if held == "LONG" else "LONG",
+                    "reason": "MA3_KC_RAIL_TURN_EVIDENCE_STALE",
+                }
+            candidate = (rail_turn["side"], "TRIGGER_MA3_KC_RAIL_TURN")
+            is_true_3pt_flip = True
         if (
+            not is_true_3pt_flip
+            and
             not sharp_exit
             and not angle_exit
             and
@@ -6715,6 +6797,8 @@ class ExecutionManager:
                 candidate = ("LONG", "TRIGGER_BULLISH_ORIGIN_MA5_TURN")
             is_true_3pt_flip = True
         elif (
+            not is_true_3pt_flip
+            and
             not sharp_exit
             and not angle_exit
             and
@@ -6747,9 +6831,9 @@ class ExecutionManager:
         is_dual_trend_location = bool(
             dual_trend_reversal and trigger == "TRIGGER_DUAL_TREND_REVERSAL"
         )
-        if (target_side == "LONG" and snapshot.kc_middle <= snapshot.kc_middle_prev) or (
+        if not is_true_3pt_flip and ((target_side == "LONG" and snapshot.kc_middle <= snapshot.kc_middle_prev) or (
             target_side == "SHORT" and snapshot.kc_middle >= snapshot.kc_middle_prev
-        ):
+        )):
             return {
                 "success": False,
                 "side": target_side,
@@ -6897,6 +6981,15 @@ class ExecutionManager:
                     "side": target_side,
                     "reason": "DUAL_TREND_REVERSAL_EVIDENCE_STALE",
                 }
+            if is_true_3pt_flip:
+                from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+                current_turn = ma3_kc_rail_turn(frame, position or {})
+                if current_turn is None or current_turn["side"] != target_side:
+                    return {
+                        "success": False,
+                        "side": target_side,
+                        "reason": "MA3_KC_RAIL_TURN_EVIDENCE_STALE",
+                    }
             if is_dual_trend_location:
                 from core.services.entry_methods import revalidate_entry_method
 

@@ -150,3 +150,30 @@ class TestSameBarAndProfitLockProtection:
         )
         assert can_exit is False
         assert reason == 'VETO_HOLDING_UNTIL_TRUE_PIVOT'
+
+    def test_pivot_cycle_profit_lock_is_vetoed_until_true_pivot(self):
+        live_ts = 1791941640000.0
+        df = make_frame([
+            {'open': 10.0, 'close': 10.2, 'high': 10.3, 'low': 9.9, 'timestamp': live_ts - 120000,
+             'ma5': 10.1, 'ma15': 9.8, 'kc_upper': 10.4, 'kc_lower': 9.6, 'kc_middle': 10.0, 'atr': 0.2},
+            {'open': 10.2, 'close': 10.5, 'high': 10.6, 'low': 10.1, 'timestamp': live_ts - 60000,
+             'ma5': 10.3, 'ma15': 9.9, 'kc_upper': 10.5, 'kc_lower': 9.7, 'kc_middle': 10.1, 'atr': 0.2},
+            {'open': 10.5, 'close': 10.6, 'high': 10.7, 'low': 10.4, 'timestamp': live_ts,
+             'ma5': 10.5, 'ma15': 10.1, 'kc_upper': 10.8, 'kc_lower': 9.8, 'kc_middle': 10.3, 'atr': 0.2},
+        ])
+        position = {
+            'symbol': '龙虾/USDT',
+            'side': 'LONG',
+            'entry_price': 10.1,
+            'qty': 100.0,
+            'open_timestamp': (live_ts - 120000 + 5000) / 1000.0,
+            'entry_type': 'SWING_PIVOT',
+        }
+
+        can_exit, reason, _ = HoldingProtectionExitGate.validate_exit(
+            position, df, quote=10.5,
+            candidate_reason='EXIT_BY_STAGED_PROFIT_LOCK_TIER1',
+        )
+
+        assert can_exit is False
+        assert reason == 'VETO_PIVOT_CYCLE_UNTIL_TRUE_PIVOT'

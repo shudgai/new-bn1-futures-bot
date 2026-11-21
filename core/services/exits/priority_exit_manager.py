@@ -542,6 +542,9 @@ def evaluate_priority_exit(
     side = str(position.get("side") or "").upper()
     if side not in ("LONG", "SHORT"):
         return {"priority": None, "reason": None, "evidence": {}, "state_changed": False}
+    from core.services.swing_pivot_rules import is_pivot_cycle_position
+
+    pivot_cycle = is_pivot_cycle_position(position)
 
     state = metadata.get(_STATE_KEY)
     if not isinstance(state, dict):
@@ -555,28 +558,29 @@ def evaluate_priority_exit(
     # 一旦即時報價/淨利跌破鎖利底線（如跌破 28.59U / 觸發價），不等收線、不等反轉，
     # 立即以最高優先級 P0 市價平倉鎖利落袋，絕不坐過山車吐回利潤！
     # ═════════════════════════════════════════════════════════════════════
-    try:
-        from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
-        should_lock_exit, lock_reason, lock_meta = evaluate_staged_profit_lock(
-            position=dict(position),
-            current_price=price,
-            side=side,
-        )
-        if should_lock_exit and lock_reason:
-            return {
-                "priority": 0,
-                "reason": "PRIORITY_EXIT_P0_PROFIT_LOCK",
-                "state_changed": state_changed,
-                "evidence": {
-                    "trigger": "STAGED_PROFIT_LOCK_FLOOR_BREACH",
-                    "side": side,
-                    "quote": price,
-                    "original_reason": lock_reason,
-                    **lock_meta,
-                },
-            }
-    except Exception as exc:
-        logging.getLogger(__name__).warning("PRIORITY_STAGED_PROFIT_LOCK_EVAL_ERROR error=%s", exc)
+    if not pivot_cycle:
+        try:
+            from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
+            should_lock_exit, lock_reason, lock_meta = evaluate_staged_profit_lock(
+                position=dict(position),
+                current_price=price,
+                side=side,
+            )
+            if should_lock_exit and lock_reason:
+                return {
+                    "priority": 0,
+                    "reason": "PRIORITY_EXIT_P0_PROFIT_LOCK",
+                    "state_changed": state_changed,
+                    "evidence": {
+                        "trigger": "STAGED_PROFIT_LOCK_FLOOR_BREACH",
+                        "side": side,
+                        "quote": price,
+                        "original_reason": lock_reason,
+                        **lock_meta,
+                    },
+                }
+        except Exception as exc:
+            logging.getLogger(__name__).warning("PRIORITY_STAGED_PROFIT_LOCK_EVAL_ERROR error=%s", exc)
 
     live_pair = _live_ltf_pair(frame_1m, current_time)
     live, previous = live_pair if live_pair is not None else (None, None)
@@ -639,6 +643,13 @@ def evaluate_priority_exit(
     pivot_confirmed, pivot_evidence = _confirmed_true_pivot(
         position, frame_1m, price,
     )
+    pivot_cycle_waiting_for_minimum_bars = False
+    if pivot_cycle and pivot_confirmed:
+        pivot_cycle_waiting_for_minimum_bars = len(
+            _post_entry_closed_bars(position, frame_1m)
+        ) < 3
+        if pivot_cycle_waiting_for_minimum_bars:
+            pivot_confirmed = False
 
     if live is not None and live_atr is not None and live_atr > 0:
         interval_ms = 60_000.0
@@ -821,6 +832,26 @@ def evaluate_priority_exit(
                 **pivot_evidence,
                 "side": side,
                 "quote": price,
+            },
+        }
+
+    if pivot_cycle:
+        return {
+            "priority": None,
+            "reason": None,
+            "state_changed": state_changed,
+            "htf_valid": bool(htf.get("valid")),
+            "htf_reason": htf.get("reason"),
+            "hold_reason": (
+                "HOLD_PIVOT_CYCLE_MINIMUM_HOLD_BARS"
+                if pivot_cycle_waiting_for_minimum_bars
+                else "HOLD_PIVOT_CYCLE_UNTIL_TRUE_PIVOT"
+            ),
+            "evidence": {
+                "side": side,
+                "closed_bars_after_entry": len(
+                    _post_entry_closed_bars(position, frame_1m)
+                ),
             },
         }
 

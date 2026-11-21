@@ -732,6 +732,7 @@ class TestEvaluateExitWithTrendLock:
         # 最新一根暫時跌破 KC 中軌，但中軌仍向上
         rows[-1]["open"] = 100.8
         rows[-1]["close"] = 100.2  # 實體破中軌
+        rows[-2]["kc_mid"] = 100.4  # 保持別名欄位的前值有效
         rows[-1]["kc_mid"] = 100.5  # c0 < kc_mid
         df = _make_df(rows)
         res = evaluate_exit_with_trend_lock(df, PositionState.LONG, entry_price=100.0)
@@ -772,6 +773,7 @@ class TestEvaluateExitWithTrendLock:
         # 最新一根暫時反彈超過中軌，但中軌仍向下
         rows[-1]["open"] = 99.2
         rows[-1]["close"] = 99.8   # 突破中軌
+        rows[-2]["kc_mid"] = 99.6  # 保持別名欄位的前值有效
         rows[-1]["kc_mid"] = 99.5  # c0 > kc_mid
         df = _make_df(rows)
         res = evaluate_exit_with_trend_lock(df, PositionState.SHORT, entry_price=100.0)

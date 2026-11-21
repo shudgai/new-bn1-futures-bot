@@ -582,6 +582,51 @@ def test_priority_exit_reversal_uses_entry_contract_and_reconciles_flat(monkeypa
     assert opened
 
 
+def test_pivot_cycle_true_peak_exit_can_atomic_flip_after_flat(monkeypatch):
+    from core.services import entry_contract
+    from core.services.execution_manager import ExecutionManager
+
+    account = type("Account", (), {
+        "positions": {},
+        "daily_loss_limit_hit": lambda self: (False, 0.0),
+    })()
+    engine = type("Engine", (), {})()
+    opened = []
+
+    async def execute(*args, **kwargs):
+        opened.append((args, kwargs))
+        account.positions["X/USDT"] = {"side": "SHORT"}
+        return True
+
+    engine._execute_confirmed_channel_break = execute
+    monkeypatch.setattr(
+        entry_contract,
+        "evaluate_entry_contract",
+        lambda *_args, **_kwargs: {
+            "side": "SHORT",
+            "type": "AUTHORIZED_REALTIME_BREAKOUT",
+            "confirmation_bar_id": 123,
+        },
+    )
+    position = _position("LONG")
+    position["entry_type"] = "SWING_PIVOT"
+    result = asyncio.run(ExecutionManager._attempt_priority_exit_reversal(
+        symbol="X/USDT",
+        account=account,
+        engine_or_account=engine,
+        frame_1m=pd.DataFrame(),
+        quote=99.0,
+        position=position,
+        exit_result={
+            "priority": 1,
+            "reason": "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
+        },
+    ))
+
+    assert result == {"status": "REVERSED", "side": "SHORT"}
+    assert opened
+
+
 def test_priority_exit_reversal_fails_closed_when_not_flat():
     from core.services.execution_manager import ExecutionManager
 
@@ -705,6 +750,36 @@ def test_pivot_exit_vetoed_when_kc_middle_trending_and_price_in_pullback(monkeyp
 
     assert result["priority"] == 1
     assert result["reason"] == "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY"
+
+
+def test_pivot_cycle_suppresses_profit_lock_and_non_pivot_exits(monkeypatch):
+    from core.gates import holding_protection_gate
+    from core.services.exits import staged_profit_lock
+
+    monkeypatch.setattr(
+        staged_profit_lock,
+        "evaluate_staged_profit_lock",
+        lambda **_kwargs: (True, "EXIT_BY_STAGED_PROFIT_LOCK_TIER1", {}),
+    )
+    monkeypatch.setattr(
+        holding_protection_gate,
+        "has_confirmed_true_pivot",
+        lambda *_args: (False, None, {}),
+    )
+    now = time.time()
+    position = _position("LONG")
+    position["entry_type"] = "SWING_PIVOT"
+    result = evaluate_priority_exit(
+        position,
+        _ltf(now, quote=100.0),
+        None,
+        100.0,
+        {},
+        now=now,
+    )
+
+    assert result["priority"] is None
+    assert result["hold_reason"] == "HOLD_PIVOT_CYCLE_UNTIL_TRUE_PIVOT"
 
 
 def test_ma5_turn_exit_vetoed_when_ma5_below_ma15_and_under_kc_mid(monkeypatch):

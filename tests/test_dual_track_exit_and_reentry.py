@@ -98,6 +98,45 @@ def test_extreme_bar_emergency_exit():
     assert detect_extreme_bar_emergency_exit(frame_small, 0.04295, 'LONG', atr) is False
 
 
+def test_swing_pivot_position_uses_only_priority_exit_authority(monkeypatch):
+    from core.services.exits import priority_exit_manager
+
+    strategy = DualTrackExitStrategy()
+    position = {
+        'side': 'LONG',
+        'entry_price': 100.0,
+        'entry_atr': 1.0,
+        'open_timestamp': 1_700_000_000.0,
+        'entry_type': 'SWING_PIVOT',
+    }
+    monkeypatch.setattr(
+        priority_exit_manager,
+        'evaluate_priority_exit',
+        lambda *_args, **_kwargs: {'priority': None, 'reason': None},
+    )
+    monkeypatch.setattr(
+        strategy,
+        '_evaluate_raw_exit',
+        lambda *_args, **_kwargs: pytest.fail('ordinary exits must be bypassed'),
+    )
+
+    assert strategy.evaluate_exit(
+        position, frame=pd.DataFrame(), current_price=100.0,
+    ) is None
+
+    monkeypatch.setattr(
+        priority_exit_manager,
+        'evaluate_priority_exit',
+        lambda *_args, **_kwargs: {
+            'priority': 1,
+            'reason': 'PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY',
+        },
+    )
+    assert strategy.evaluate_exit(
+        position, frame=pd.DataFrame(), current_price=100.0,
+    ) == 'PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY'
+
+
 def test_reentry_single_bar_pullback_ma5_support():
     """多單平倉後，回踩 MA5 獲得支撐並收陽線，成功觸發順勢延續開倉。"""
     close_trade_id = 1791862000000.0  # 平倉時間

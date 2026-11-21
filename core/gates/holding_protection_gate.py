@@ -1838,6 +1838,14 @@ class HoldingProtectionExitGate:
         if hard_exit:
             return _auth('EXIT_BY_CIRCUIT_BREAKER_HARD_SL')
 
+        from core.services.swing_pivot_rules import is_pivot_cycle_position
+
+        if (
+            is_pivot_cycle_position(position)
+            and _is_profit_lock_reason(clean_reason)
+        ):
+            return _reject(reason='VETO_PIVOT_CYCLE_UNTIL_TRUE_PIVOT')
+
         # 順勢K棒保護鎖：多單遇綠K、空單遇紅K，一律讓該分鐘走完不平倉（大瀑布/異常K例外）。
         color_block = bar_color_exit_block(side, frame, clean_reason)
         if color_block is not None:

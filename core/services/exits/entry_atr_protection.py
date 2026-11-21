@@ -132,6 +132,12 @@ async def enforce_atr_protection(account, symbol, price):
     entry_mode = str(position.get("entry_mode") or meta.get("entry_mode") or "").upper()
 
     from core.symbol_aliases import is_auto_entry_symbol
+    from core.services.swing_pivot_rules import (
+        is_pivot_cycle_position,
+        is_pivot_cycle_safety_exit,
+    )
+
+    pivot_cycle = is_pivot_cycle_position(position)
     short_trend_hold = False
     frame = None
     if is_auto_entry_symbol(symbol):
@@ -146,21 +152,52 @@ async def enforce_atr_protection(account, symbol, price):
             symbol, position, meta, price, frame,
         )
         if structure_exit_reason:
-            account.log(
-                f"KC_STRUCTURE_EXIT symbol={symbol} "
-                f"side={position.get('side')} reason={structure_exit_reason}",
-                "WARNING",
-            )
-            closed = await account.close_position(
-                symbol, price, structure_exit_reason, is_manual=True,
-            )
-            if not closed:
+            if not pivot_cycle or is_pivot_cycle_safety_exit(structure_exit_reason):
                 account.log(
-                    f"KC_STRUCTURE_EXIT_RETRY_PENDING symbol={symbol} "
-                    f"reason={structure_exit_reason}",
+                    f"KC_STRUCTURE_EXIT symbol={symbol} "
+                    f"side={position.get('side')} reason={structure_exit_reason}",
                     "WARNING",
                 )
-            return bool(closed)
+                closed = await account.close_position(
+                    symbol, price, structure_exit_reason, is_manual=True,
+                )
+                if not closed:
+                    account.log(
+                        f"KC_STRUCTURE_EXIT_RETRY_PENDING symbol={symbol} "
+                        f"reason={structure_exit_reason}",
+                        "WARNING",
+                    )
+                return bool(closed)
+            account.log(
+                f"PIVOT_CYCLE_VETO_NON_PIVOT_EXIT symbol={symbol} "
+                f"reason={structure_exit_reason}",
+                "INFO",
+            )
+        if pivot_cycle:
+            from core.gates.holding_protection_gate import has_confirmed_true_pivot
+
+            confirmed, pivot_type, pivot_evidence = has_confirmed_true_pivot(
+                position, frame, price,
+            )
+            if confirmed:
+                side = str(position.get("side") or "").upper()
+                pivot_reason = (
+                    "EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT"
+                    if side == "LONG"
+                    else "EXIT_BY_CONFIRMED_TRUE_VALLEY_PIVOT"
+                )
+                return await account.close_position(
+                    symbol,
+                    price,
+                    pivot_reason,
+                    is_manual=False,
+                )
+            account.log(
+                f"PIVOT_CYCLE_HOLD symbol={symbol} side={position.get('side')} "
+                f"reason=WAIT_TRUE_PIVOT",
+                "INFO",
+            )
+            return False
         from core.services.exits.strict_true_pivot import profitable_true_pivot_exit
         pivot = profitable_true_pivot_exit(position, frame, meta, quote=price)
         if pivot is not None:

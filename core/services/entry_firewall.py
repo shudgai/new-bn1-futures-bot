@@ -23,6 +23,7 @@ from core.gates.breakout_continuation_entry_gate import (
 from core.gates.meme_coin_gate import MEME_ENTRY_CODES
 from core.services.entry_contract import (
     ENTRY_CODES, ENTRY_EVIDENCE_KEYS, KC_PENDING_CODES,
+    entry_consolidation_problem,
     ma5_ma15_kc_midline_entry_problem,
     evaluate_entry_contract,
 )
@@ -48,6 +49,15 @@ class EntryFirewall:
                 "[FORBIDDEN_ENTRY] AUTOMATIC_ENTRY_SYMBOL_DISABLED: "
                 + str(symbol)
             )
+        from core.symbol_aliases import is_chop_filter_symbol
+        if is_chop_filter_symbol(symbol):
+            consolidation_problem = entry_consolidation_problem(
+                frame, None, side=side,
+            )
+            if consolidation_problem:
+                raise ValueError(
+                    "[FORBIDDEN_ENTRY] " + consolidation_problem
+                )
         require_final_trend_alignment(
             frame,
             side,
@@ -833,6 +843,7 @@ def require_macro_candle_structure(
     entry_pattern,
     structure_confirmation=None,
     channel_expanding=False,
+    strict=False,
 ):
     from core.gates.macro_candle_structure_gate import MacroCandleStructureGate
     from core.services.candle_data import closed_entry_candles
@@ -857,7 +868,7 @@ def require_macro_candle_structure(
             side,
             bar,
             indicators,
-            symbol=symbol,
+            symbol=None if strict else symbol,
             entry_pattern=entry_pattern,
             structure_confirmation=structure_confirmation,
             channel_expanding=channel_expanding,
@@ -1133,6 +1144,26 @@ async def validate_account_entry(account, symbol, side, context):
                     "[FORBIDDEN_ENTRY] MTF_KC_FINAL_REVALIDATION: "
                     + str(final_evaluation.get("reason"))
                 )
+            breakout_entry = (
+                final_evaluation.get("reason") == "MTF_KC_BREAKOUT_ENTRY"
+            )
+            from core.gates.macro_candle_structure_gate import (
+                MTF_KC_DIRECTIONAL_ENTRY,
+            )
+            require_macro_candle_structure(
+                fresh_frame,
+                side,
+                method_quote,
+                symbol,
+                entry_pattern="BREAKOUT" if breakout_entry else "CONTINUATION",
+                structure_confirmation=(
+                    "KC_OUTER_BREAKOUT" if breakout_entry
+                    else MTF_KC_DIRECTIONAL_ENTRY
+                ),
+                structure_confirmed=True,
+                channel_expanding=breakout_entry,
+                strict=True,
+            )
             logger.info(
                 "MTF_KC_PREORDER_PASS symbol=%s side=%s price=%s open=%s",
                 symbol, side, method_quote, final_evaluation["open"],

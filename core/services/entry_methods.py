@@ -778,23 +778,42 @@ def evaluate_entry_method(
             current_mid_slope = (
                 float(current["kc_middle"]) - float(bars[-2]["kc_middle"])
             )
+            directional_candle = (
+                float(current["close"]) > float(current["open"])
+                if cross_side == "LONG"
+                else float(current["close"]) < float(current["open"])
+            )
             delayed_price_aligned = (
                 sign * (float(current["close"]) - float(current["ma5"])) > 0
                 and sign * (current_quote - float(current["ma5"])) > 0
             )
+            edge = "kc_upper" if cross_side == "LONG" else "kc_lower"
+            rail_distance = (
+                float(current[edge]) - max(float(current["close"]), current_quote)
+                if cross_side == "LONG"
+                else min(float(current["close"]), current_quote) - float(current[edge])
+            )
+            near_or_beyond_rail = (
+                rail_distance <= 0.15 * float(current["atr"])
+                or math.isclose(rail_distance, 0.15 * float(current["atr"]), rel_tol=1e-12)
+            )
             if (
-                cross_age <= 2
+                cross_age <= 3
                 and cross_side == "LONG"
                 and current_spread > 0
                 and current_mid_slope > 0
+                and directional_candle
+                and not near_or_beyond_rail
                 and (cross_age == 0 or delayed_price_aligned)
             ):
                 candidates.append(_new_signal(MA5_MA15_CROSS, "LONG", bars))
             elif (
-                cross_age <= 2
+                cross_age <= 3
                 and cross_side == "SHORT"
                 and current_spread < 0
                 and current_mid_slope < 0
+                and directional_candle
+                and not near_or_beyond_rail
                 and (cross_age == 0 or delayed_price_aligned)
             ):
                 candidates.append(_new_signal(MA5_MA15_CROSS, "SHORT", bars))
