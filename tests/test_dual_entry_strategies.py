@@ -23,7 +23,13 @@ import numpy as np
 
 from core.services.strategies.dual_entry_strategies import DualEntryDetector
 from core.services.matching.pessimistic_matcher import PessimisticMatcher
-from run_dual_strategy_benchmark import simulate_single_strategy
+try:
+    from run_dual_strategy_benchmark import simulate_single_strategy
+except ImportError:
+    import sys
+    import os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "legacy_archive", "tools"))
+    from run_dual_strategy_benchmark import simulate_single_strategy
 
 
 def make_bar_df(bars: list) -> pd.DataFrame:

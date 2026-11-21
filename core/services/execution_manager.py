@@ -1881,26 +1881,27 @@ class ExecutionManager:
         raw_df = getattr(market_data, "raw_df", None)
 
         if has_position and current_position:
-            # 階梯移動鎖利防呆檢查（High-Water Mark 硬保護，優先於 AI 決策與大週期狀態機）
-            from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
-            should_close, lock_reason = check_stepwise_trailing_stop(current_position, curr_quote)
-            if should_close:
-                logger.warning(f"⚡ [STEPWISE_TRAILING_STOP] {symbol} {lock_reason}")
-                full_reason = f"ACTIVE_EXIT_STEPWISE_PROFIT_LOCK|{lock_reason}"
-                closed = await cls.close_position(
-                    account=account,
-                    symbol=symbol,
-                    price=curr_quote,
-                    reason=full_reason,
-                    meta={"raw_df": raw_df, "is_bar_closed": False, "is_manual": True},
-                )
-                if closed:
-                    return {
-                        "status": "EXIT_EXECUTED",
-                        "symbol": symbol,
-                        "reason": full_reason,
-                        "success": True,
-                    }
+            from core.symbol_aliases import is_meme_breakout_symbol
+            if not is_meme_breakout_symbol(symbol):
+                from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
+                should_close, lock_reason = check_stepwise_trailing_stop(current_position, curr_quote)
+                if should_close:
+                    logger.warning(f"⚡ [STEPWISE_TRAILING_STOP] {symbol} {lock_reason}")
+                    full_reason = f"ACTIVE_EXIT_STEPWISE_PROFIT_LOCK|{lock_reason}"
+                    closed = await cls.close_position(
+                        account=account,
+                        symbol=symbol,
+                        price=curr_quote,
+                        reason=full_reason,
+                        meta={"raw_df": raw_df, "is_bar_closed": False, "is_manual": True},
+                    )
+                    if closed:
+                        return {
+                            "status": "EXIT_EXECUTED",
+                            "symbol": symbol,
+                            "reason": full_reason,
+                            "success": True,
+                        }
         if isinstance(frame_15m, pd.DataFrame):
             macro_frames = getattr(account, "_macro_trend_frame_15m", None)
             if not isinstance(macro_frames, dict):
@@ -7120,6 +7121,17 @@ class ExecutionManager:
                     is_limit=is_limit,
                 )
                 if success and closed_side:
+                    from core.services.strategies.wave_start_entry import (
+                        clear_wave_start_setup,
+                    )
+                    try:
+                        clear_wave_start_setup(account, symbol)
+                    except (OSError, TypeError, ValueError) as exc:
+                        logger.critical(
+                            "WAVE_ENTRY_SETUP_CLEAR_AFTER_CLOSE_FAILED "
+                            "symbol=%s; stale setup must not authorize entry: %s",
+                            symbol, exc,
+                        )
                     close_label = "CLOSE_SHORT" if str(closed_side).upper() == "SHORT" else "CLOSE_LONG"
                     logger.info(
                         "[UI_DISPLAY: %s] action=%s symbol=%s price=%s reason=%s",
@@ -7639,11 +7651,28 @@ class ExecutionManager:
                 is_kc_up = eval_kc_mid > prev_kc_mid
                 is_kc_down = eval_kc_mid < prev_kc_mid
 
+                current_open = float(last_f_row.get("open", eval_f_o))
+                current_price = float(price)
+
+                # 提取 MA5 與 MA15 數值
+                raw_last_ma5 = last_f_row.get("ma5")
+                raw_prev_ma5 = prev_f_row.get("ma5")
+                raw_last_ma15 = last_f_row.get("ma15")
+                live_ma5 = float(raw_last_ma5) if raw_last_ma5 is not None and not pd.isna(raw_last_ma5) else (float(raw_prev_ma5) if raw_prev_ma5 is not None and not pd.isna(raw_prev_ma5) else 0.0)
+                prev_ma5 = float(raw_prev_ma5) if raw_prev_ma5 is not None and not pd.isna(raw_prev_ma5) else live_ma5
+                live_ma15 = float(raw_last_ma15) if raw_last_ma15 is not None and not pd.isna(raw_last_ma15) else (float(prev_f_row.get("ma15", 0.0)) if not pd.isna(prev_f_row.get("ma15")) else 0.0)
+
+                # 2026-11-21 放寬中軌方向攔截：當短均線已轉折發散且實體同向K線時，豁免中軌滯後攔截
+                ma_reversal_allowed = (
+                    (side.upper() == "LONG" and live_ma5 > live_ma15 and live_ma5 > prev_ma5 and current_price > current_open)
+                    or (side.upper() == "SHORT" and live_ma5 < live_ma15 and live_ma5 < prev_ma5 and current_price < current_open)
+                )
+
                 # 當市場方向明確為 KC_UP（中軌向上 / 介面標頭「只評估多單」）：
                 # 1. 不允許一般趨勢引擎開空。
                 # 2. 只有獨立的極值峰頂反轉引擎，在具備完整反轉證據時，才可評估逆勢空單。
                 if is_kc_up and side.upper() == "SHORT":
-                    if not is_extreme_reversal_entry:
+                    if not is_extreme_reversal_entry and not ma_reversal_allowed:
                         cls._last_open_error[symbol] = "BLOCKED_SHORT_ON_BULLISH_TREND"
                         logger.critical(
                             f"🛑 [DIRECTION_CONSISTENCY_VETO_SHORT] {symbol} 開空硬攔截：KC 中軌明確向上 (KC_UP, kc_mid={eval_kc_mid:.6f} > prev={prev_kc_mid:.6f})，"
@@ -7655,7 +7684,7 @@ class ExecutionManager:
                 # 1. 不允許一般趨勢引擎開多。
                 # 2. 只有獨立的極值谷底反轉引擎，在具備完整反轉證據時，才可評估逆勢多單。
                 if is_kc_down and side.upper() == "LONG":
-                    if not is_extreme_reversal_entry:
+                    if not is_extreme_reversal_entry and not ma_reversal_allowed:
                         cls._last_open_error[symbol] = "BLOCKED_LONG_ON_BEARISH_TREND"
                         logger.critical(
                             f"🛑 [DIRECTION_CONSISTENCY_VETO_LONG] {symbol} 開多硬攔截：KC 中軌明確向下 (KC_DOWN, kc_mid={eval_kc_mid:.6f} < prev={prev_kc_mid:.6f})，"
@@ -7663,18 +7692,6 @@ class ExecutionManager:
                         )
                         return False
                 # ──【開倉三大必要條件與即時 K 線顏色嚴格審查（Pre-Order Guard）】──
-                # 取得當前最新未收盤 K 棒 open 與最新即時價格
-                current_open = float(last_f_row.get("open", eval_f_o))
-                current_price = float(price)
-
-                # 提取 MA5 與 MA15 數值（若最新未收盤或為 NaN，透過 quote_adjusted_entry_mas 動態推算）
-                raw_last_ma5 = last_f_row.get("ma5")
-                raw_prev_ma5 = prev_f_row.get("ma5")
-                raw_last_ma15 = last_f_row.get("ma15")
-
-                live_ma5 = float(raw_last_ma5) if raw_last_ma5 is not None and not pd.isna(raw_last_ma5) else (float(raw_prev_ma5) if raw_prev_ma5 is not None and not pd.isna(raw_prev_ma5) else 0.0)
-                prev_ma5 = float(raw_prev_ma5) if raw_prev_ma5 is not None and not pd.isna(raw_prev_ma5) else live_ma5
-                live_ma15 = float(raw_last_ma15) if raw_last_ma15 is not None and not pd.isna(raw_last_ma15) else (float(prev_f_row.get("ma15", 0.0)) if not pd.isna(prev_f_row.get("ma15")) else 0.0)
 
                 if not bool(last_f_row.get("is_closed", True)) or pd.isna(raw_last_ma5) or pd.isna(raw_last_ma15):
                     from core.services.ma5_entry_slope import quote_adjusted_entry_mas
@@ -7766,6 +7783,17 @@ class ExecutionManager:
                     entry_context=entry_context,
                 )
                 if opened:
+                    from core.services.strategies.wave_start_entry import (
+                        clear_wave_start_setup,
+                    )
+                    try:
+                        clear_wave_start_setup(account, symbol)
+                    except (OSError, TypeError, ValueError) as exc:
+                        logger.critical(
+                            "WAVE_ENTRY_SETUP_CONSUMPTION_PERSIST_FAILED "
+                            "symbol=%s; position is open and entry remains blocked: %s",
+                            symbol, exc,
+                        )
                     cls._hourly_entry_records.setdefault(symbol, []).append(time.time())
                     from core.services.exits.staged_profit_lock import reset_profit_lock
                     if hasattr(account, "position_meta") and isinstance(account.position_meta, dict):

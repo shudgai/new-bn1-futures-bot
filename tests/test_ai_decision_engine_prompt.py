@@ -135,3 +135,39 @@ def test_ai_advisor_system_prompt_payload():
         assert "CLOSE_LONG_AND_OPEN_SHORT" in system_msg
 
     asyncio.run(_run())
+
+
+def test_ai_advisor_qwen_atomic_flip_and_signal_type():
+    def fake_request(payload: dict) -> dict:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"action": "ATOMIC_FLIP_LONG", "signal_type": "TRUE_VALLEY", "reason": "真谷底V型急勾反轉立即平空反手開多", "confidence": 95}'
+                    }
+                }
+            ]
+        }
+
+    async def _run():
+        advisor = LocalAIAdvisor("http://127.0.0.1:9999/v1/chat/completions", enabled=True, request_fn=fake_request)
+        res = await advisor.evaluate_trading_decision(
+            symbol="龙虾/USDT",
+            macro_trend="BEARISH",
+            position_status="SHORT",
+            entry_price=0.0150,
+            current_price=0.0142,
+            highest_profit_margin=0.08,
+            current_ma3=0.0143,
+            current_ma15=0.0146,
+            ma3_slope=0.0001,
+            use_engine_prompt=True,
+        )
+
+        assert res["action"] == "ATOMIC_FLIP_LONG"
+        assert res["signal_type"] == "TRUE_VALLEY"
+        assert res["entry_type"] == "TRUE_VALLEY"
+        assert res["confidence"] == 95
+        assert "真谷底" in res["reason"]
+
+    asyncio.run(_run())

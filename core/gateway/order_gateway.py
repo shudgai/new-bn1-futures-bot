@@ -1,0 +1,578 @@
+"""Unified Order Gateway (Last-Mile Dispatcher) with Strict Kill-Switch Enforcement."""
+
+from __future__ import annotations
+import asyncio
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional
+
+from core.config import is_live_trading_allowed, CLOSE_ONLY_MODE, DRY_RUN, TRADING_ENABLED
+from core.models.trading_types import (
+    IntentType, PositionSnapshot, Side, TradeIntent, PositionStateMachine, PositionStatus,
+)
+from core.symbol_aliases import to_binance_usdm_symbol
+
+logger = logging.getLogger("uvicorn.error")
+
+
+@dataclass
+class OrderResult:
+    """Standardized result returned by the Order Gateway."""
+    success: bool
+    order_id: str
+    symbol: str
+    side: str
+    order_type: str
+    qty: float
+    price: float = 0.0
+    status: str = "PENDING"
+    is_dry_run: bool = False
+    message: str = ""
+    timestamp_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+    raw_response: Dict[str, Any] = field(default_factory=dict)
+
+
+class OrderGateway:
+    """Single, unified gateway through which all order creation, cancellation, and margin settings pass."""
+
+    def __init__(
+        self,
+        exchange: Any = None,
+        max_order_usdt: Optional[float] = None,
+        slippage_tolerance_pct: float = 0.005,
+        default_leverage: int = 5,
+        default_margin_type: str = "ISOLATED",
+    ):
+        self.exchange = exchange
+        self.max_order_usdt = float(
+            max_order_usdt
+            if max_order_usdt is not None
+            else os.getenv("MAX_ORDER_USDT", "20.0")
+        )
+        self.slippage_tolerance_pct = slippage_tolerance_pct
+        self.default_leverage = default_leverage
+        self.default_margin_type = default_margin_type
+        self._symbol_margins: Dict[str, Dict[str, Any]] = {}
+        self._active_stop_losses: Dict[str, str] = {}
+        self._execution_lock = asyncio.Lock()
+
+    async def setup_symbol_margin(
+        self,
+        symbol: str,
+        leverage: int = 5,
+        margin_type: str = "ISOLATED",
+    ) -> bool:
+        """Configure isolated margin mode and leverage cap for the symbol."""
+        if not is_live_trading_allowed():
+            self._symbol_margins[symbol] = {
+                "leverage": leverage,
+                "margin_type": margin_type,
+                "is_dry_run": True,
+            }
+            logger.info(
+                "🛡️ [ORDER_GATEWAY_DRY_RUN] 模擬設定保證金: symbol=%s leverage=%dx margin_type=%s",
+                symbol, leverage, margin_type,
+            )
+            return True
+
+        if not self.exchange:
+            logger.error("GATEWAY_ERROR: 未配置交易所實例，無法設定槓桿與逐倉模式")
+            return False
+
+        try:
+            market_sym = to_binance_usdm_symbol(symbol)
+            # 1. 設定逐倉模式 (ISOLATED)
+            if hasattr(self.exchange, "set_margin_type"):
+                try:
+                    await self.exchange.set_margin_type(margin_type, market_sym)
+                except Exception as exc:
+                    # Binance throws error if margin type is already isolated
+                    if "No need to change" not in str(exc) and "margin type" not in str(exc).lower():
+                        logger.warning("GATEWAY_MARGIN_TYPE_WARN symbol=%s error=%s", symbol, exc)
+
+            # 2. 設定槓桿倍數 (Leverage)
+            if hasattr(self.exchange, "set_leverage"):
+                await self.exchange.set_leverage(leverage, market_sym)
+
+            self._symbol_margins[symbol] = {
+                "leverage": leverage,
+                "margin_type": margin_type,
+                "is_dry_run": False,
+            }
+            logger.info("✅ GATEWAY_MARGIN_SETUP symbol=%s leverage=%dx margin_type=%s", symbol, leverage, margin_type)
+            return True
+        except Exception as exc:
+            logger.error("❌ GATEWAY_MARGIN_SETUP_FAILED symbol=%s error=%s", symbol, exc)
+            return False
+
+    def get_active_stop_loss(self, symbol: str) -> Optional[str]:
+        """Return the active STOP_MARKET order ID for the symbol if present."""
+        return self._active_stop_losses.get(symbol)
+
+    async def cancel_active_stop_loss(self, symbol: str) -> bool:
+        """Cancel and untrack any existing STOP_MARKET order for the symbol."""
+        sl_order_id = self._active_stop_losses.pop(symbol, None)
+        if not sl_order_id:
+            return False
+        if not is_live_trading_allowed():
+            logger.info(
+                "🔭 [ORDER_GATEWAY_DRY_RUN] 取消/清理 STOP_MARKET 止損單: symbol=%s order_id=%s",
+                symbol, sl_order_id,
+            )
+            return True
+        return await self.cancel_order(symbol, sl_order_id)
+
+    async def fetch_position(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Fetch real-time position from exchange if supported."""
+        if not is_live_trading_allowed() or not self.exchange:
+            return None
+        try:
+            market_sym = to_binance_usdm_symbol(symbol)
+            if hasattr(self.exchange, "fetch_positions"):
+                positions = await self.exchange.fetch_positions([market_sym])
+                for p in positions:
+                    sym = p.get("symbol") or p.get("info", {}).get("symbol")
+                    if sym in (symbol, market_sym):
+                        contracts = float(p.get("contracts") or p.get("amount") or 0.0)
+                        if contracts > 0:
+                            return p
+            elif hasattr(self.exchange, "fetch_position"):
+                return await self.exchange.fetch_position(market_sym)
+        except Exception as exc:
+            logger.error("GATEWAY_FETCH_POSITION_ERROR symbol=%s error=%s", symbol, exc)
+        return None
+
+    async def fetch_order(self, order_id: str, symbol: str) -> Optional[Dict[str, Any]]:
+        """Safely fetch single order status without crashing caller."""
+        if not is_live_trading_allowed() or not self.exchange:
+            return None
+        try:
+            market_sym = to_binance_usdm_symbol(symbol)
+            if hasattr(self.exchange, "fetch_order"):
+                return await self.exchange.fetch_order(order_id, market_sym)
+        except Exception as exc:
+            logger.warning("GATEWAY_FETCH_ORDER_WARN symbol=%s order_id=%s error=%s", symbol, order_id, exc)
+        return None
+
+    async def reconcile_position(
+        self,
+        symbol: str,
+        state_machine: PositionStateMachine,
+        current_quote: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Reconcile local state machine with exchange position and stop-loss fills."""
+        # 1. 乾跑模式下的止損命中模擬對帳
+        if not is_live_trading_allowed():
+            if state_machine.status == PositionStatus.OPEN and state_machine.current_position:
+                pos = state_machine.current_position
+                sl_hit = False
+                exit_price = pos.stop_loss_price
+
+                if pos.side == Side.LONG and pos.stop_loss_price > 0 and current_quote > 0:
+                    if current_quote <= pos.stop_loss_price:
+                        sl_hit = True
+                        exit_price = min(pos.stop_loss_price, current_quote)
+                elif pos.side == Side.SHORT and pos.stop_loss_price > 0 and current_quote > 0:
+                    if current_quote >= pos.stop_loss_price:
+                        sl_hit = True
+                        exit_price = max(pos.stop_loss_price, current_quote)
+
+                if sl_hit:
+                    pnl = (
+                        (exit_price - pos.entry_price)
+                        if pos.side == Side.LONG
+                        else (pos.entry_price - exit_price)
+                    ) * pos.qty
+                    state_machine.on_close_completed(realized_pnl=pnl)
+                    await self.cancel_active_stop_loss(symbol)
+                    logger.warning(
+                        "🛑 [ORDER_GATEWAY_DRY_RUN_SL_TRIGGERED] symbol=%s side=%s stop=%.6f quote=%.6f pnl=%.4f consecutive_losses=%d status=%s cooldown_left=%d",
+                        symbol, pos.side.value, pos.stop_loss_price, current_quote, pnl,
+                        state_machine.consecutive_losses, state_machine.status.value, state_machine.cooldown_remaining_bars,
+                    )
+                    return {
+                        "reconciled": True,
+                        "event": "STOP_LOSS_TRIGGERED",
+                        "realized_pnl": pnl,
+                        "status": state_machine.status.value,
+                        "entry_price": pos.entry_price,
+                        "exit_price": exit_price,
+                        "qty": pos.qty,
+                        "side": pos.side.value,
+                    }
+            return {"reconciled": False, "event": "DRY_RUN_IN_SYNC"}
+
+        # 2. 實盤模式下的持倉與止損對帳
+        if not self.exchange:
+            return {"reconciled": False, "event": "NO_EXCHANGE"}
+
+        try:
+            exchange_pos = await self.fetch_position(symbol)
+            is_exchange_open = bool(exchange_pos and float(exchange_pos.get("contracts") or exchange_pos.get("amount") or 0.0) > 0)
+
+            # 狀況 A: 本地狀態機認為有倉位，但交易所已無倉位 (STOP_MARKET 觸發或外部平倉)
+            if state_machine.status == PositionStatus.OPEN and state_machine.current_position and not is_exchange_open:
+                pos = state_machine.current_position
+                sl_id = self.get_active_stop_loss(symbol)
+                exit_price = pos.stop_loss_price if pos.stop_loss_price > 0 else (current_quote or pos.entry_price)
+
+                if sl_id and hasattr(self.exchange, "fetch_order"):
+                    try:
+                        sl_order = await self.exchange.fetch_order(sl_id, symbol)
+                        if sl_order and sl_order.get("status") in ("closed", "filled"):
+                            exit_price = float(sl_order.get("average") or sl_order.get("price") or exit_price)
+                    except Exception as err:
+                        logger.warning("GATEWAY_FETCH_SL_ORDER_WARN symbol=%s id=%s error=%s", symbol, sl_id, err)
+
+                pnl = (
+                    (exit_price - pos.entry_price)
+                    if pos.side == Side.LONG
+                    else (pos.entry_price - exit_price)
+                ) * pos.qty
+
+                state_machine.on_close_completed(realized_pnl=pnl)
+                self._active_stop_losses.pop(symbol, None)
+
+                logger.warning(
+                    "🔄 [RECONCILIATION_SYNC] symbol=%s 偵測到交易所持倉歸零（STOP_MARKET觸發或外部平倉），狀態機同步平倉 exit_price=%.6f pnl=%.4f consecutive_losses=%d status=%s cooldown_left=%d",
+                    symbol, exit_price, pnl, state_machine.consecutive_losses,
+                    state_machine.status.value, state_machine.cooldown_remaining_bars,
+                )
+                return {
+                    "reconciled": True,
+                    "event": "EXTERNAL_OR_SL_CLOSED",
+                    "realized_pnl": pnl,
+                    "status": state_machine.status.value,
+                    "entry_price": pos.entry_price,
+                    "exit_price": exit_price,
+                    "qty": pos.qty,
+                    "side": pos.side.value,
+                }
+
+            # 狀況 B: 雙方持倉均存在，更新最新標記價格與浮盈
+            elif state_machine.status == PositionStatus.OPEN and state_machine.current_position and is_exchange_open:
+                pos = state_machine.current_position
+                mark_price = float(exchange_pos.get("markPrice") or current_quote or pos.mark_price)
+                if mark_price > 0:
+                    pos.mark_price = mark_price
+                    diff = (mark_price - pos.entry_price) if pos.side == Side.LONG else (pos.entry_price - mark_price)
+                    pos.unrealized_pnl = diff * pos.qty
+
+            return {"reconciled": False, "event": "LIVE_IN_SYNC"}
+
+        except Exception as exc:
+            logger.error("❌ RECONCILIATION_ERROR symbol=%s error=%s", symbol, exc)
+            return {"reconciled": False, "error": str(exc)}
+
+    async def execute_intent(
+        self,
+        intent: TradeIntent,
+        position: Optional[PositionSnapshot] = None,
+        current_price: Optional[float] = None,
+    ) -> OrderResult:
+        """Translate high-level TradeIntent into low-level orders with risk checks."""
+        if intent.intent_type == IntentType.NONE:
+            return OrderResult(
+                success=True, order_id="", symbol=intent.symbol,
+                side="", order_type="", qty=0.0, status="SKIPPED",
+                message="Intent is NONE",
+            )
+
+        async with self._execution_lock:
+            # 1. 處理開倉請求 (OPEN_LONG / OPEN_SHORT)
+            if intent.is_open:
+                if CLOSE_ONLY_MODE:
+                    logger.warning("🛡️ [GATEWAY_BLOCKED] CLOSE_ONLY_MODE 啟用中，拒絕開倉: %s", intent.symbol)
+                    return OrderResult(
+                        success=False, order_id="", symbol=intent.symbol,
+                        side=intent.side.value if intent.side else "",
+                        order_type="MARKET", qty=0.0, status="REJECTED",
+                        message="BLOCKED_CLOSE_ONLY_MODE",
+                    )
+
+                # 防滑點保護 (Slippage Check)
+                intent_extra = getattr(intent, "extra", {}) or {}
+                effective_price = current_price if (current_price and current_price > 0) else intent_extra.get("quote_price")
+                if effective_price and effective_price > 0 and intent.price > 0:
+                    slippage = abs(effective_price - intent.price) / intent.price
+                    if slippage > self.slippage_tolerance_pct:
+                        logger.warning(
+                            "🛑 [GATEWAY_SLIPPAGE_BLOCKED] 開倉滑點超標: symbol=%s intent_price=%.6f quote=%.6f slippage=%.4f > tol=%.4f",
+                            intent.symbol, intent.price, effective_price, slippage, self.slippage_tolerance_pct,
+                        )
+                        return OrderResult(
+                            success=False, order_id="", symbol=intent.symbol,
+                            side=intent.side.value if intent.side else "",
+                            order_type="MARKET", qty=0.0, status="REJECTED",
+                            message=f"EXCESSIVE_SLIPPAGE_{slippage:.4f}_EXCEEDS_{self.slippage_tolerance_pct:.4f}",
+                        )
+
+                # 自動確保逐倉模式與槓桿上限已設定
+                if intent.symbol not in self._symbol_margins:
+                    await self.setup_symbol_margin(
+                        symbol=intent.symbol,
+                        leverage=self.default_leverage,
+                        margin_type=self.default_margin_type,
+                    )
+
+                order_side = "BUY" if intent.intent_type == IntentType.OPEN_LONG else "SELL"
+                qty = (intent.amount_usdt / intent.price) if intent.price > 0 else 0.0
+
+                # 暴險硬上限保護
+                notional = qty * intent.price
+                if notional > self.max_order_usdt:
+                    logger.critical(
+                        "🛑 [GATEWAY_RISK_LIMIT] 下單金額 %.2f USDT 超過上限 %.2f USDT",
+                        notional, self.max_order_usdt,
+                    )
+                    return OrderResult(
+                        success=False, order_id="", symbol=intent.symbol,
+                        side=order_side, order_type="MARKET", qty=qty, status="REJECTED",
+                        message=f"EXCEEDS_MAX_ORDER_USDT_{self.max_order_usdt}",
+                    )
+
+                order_res = await self.place_order(
+                    symbol=intent.symbol,
+                    side=order_side,
+                    order_type="MARKET",
+                    qty=qty,
+                    price=intent.price,
+                    params={"reason": intent.reason},
+                )
+
+                # 開倉成交後立即補掛交易所原生 STOP_MARKET 止損單
+                if order_res.success and intent.suggested_sl_price > 0:
+                    await self.cancel_active_stop_loss(intent.symbol)
+                    sl_res = await self.place_stop_loss(
+                        symbol=intent.symbol,
+                        side=intent.side.value if intent.side else order_side,
+                        qty=order_res.qty,
+                        stop_price=intent.suggested_sl_price,
+                    )
+                    if sl_res.success:
+                        self._active_stop_losses[intent.symbol] = sl_res.order_id
+                        order_res.raw_response["stop_loss_order_id"] = sl_res.order_id
+                        order_res.raw_response["stop_price"] = intent.suggested_sl_price
+                        if not is_live_trading_allowed():
+                            logger.info(
+                                "🛡️ [ORDER_GATEWAY_DRY_RUN] 開倉成交，模擬補掛 STOP_MARKET 止損: symbol=%s stop_price=%.6f qty=%.4f sl_order_id=%s",
+                                intent.symbol, intent.suggested_sl_price, order_res.qty, sl_res.order_id,
+                            )
+                        else:
+                            logger.info(
+                                "🛡️ [GATEWAY_STOP_LOSS_PLACED] symbol=%s stop_price=%.6f qty=%.4f sl_order_id=%s",
+                                intent.symbol, intent.suggested_sl_price, order_res.qty, sl_res.order_id,
+                            )
+
+                return order_res
+
+            # 2. 處理平倉請求 (CLOSE_ALL / CLOSE_PARTIAL)
+            if intent.is_close:
+                if not position or not position.is_active:
+                    return OrderResult(
+                        success=False, order_id="", symbol=intent.symbol,
+                        side="", order_type="MARKET", qty=0.0, status="REJECTED",
+                        message="NO_ACTIVE_POSITION_TO_CLOSE",
+                    )
+
+                # 防滑點保護
+                intent_extra = getattr(intent, "extra", {}) or {}
+                effective_price = current_price if (current_price and current_price > 0) else intent_extra.get("quote_price")
+                if effective_price and effective_price > 0 and intent.price > 0:
+                    slippage = abs(effective_price - intent.price) / intent.price
+                    if slippage > self.slippage_tolerance_pct:
+                        logger.warning(
+                            "🛑 [GATEWAY_SLIPPAGE_BLOCKED] 平倉滑點超標: symbol=%s intent_price=%.6f quote=%.6f slippage=%.4f > tol=%.4f",
+                            intent.symbol, intent.price, effective_price, slippage, self.slippage_tolerance_pct,
+                        )
+                        return OrderResult(
+                            success=False, order_id="", symbol=intent.symbol,
+                            side="", order_type="MARKET", qty=0.0, status="REJECTED",
+                            message=f"EXCESSIVE_SLIPPAGE_{slippage:.4f}_EXCEEDS_{self.slippage_tolerance_pct:.4f}",
+                        )
+
+                close_side = "SELL" if position.side == Side.LONG else "BUY"
+
+                if intent.intent_type == IntentType.CLOSE_ALL:
+                    # 全平持倉：首先撤銷/清理既有的 STOP_MARKET 止損單
+                    await self.cancel_active_stop_loss(intent.symbol)
+                    return await self.place_order(
+                        symbol=intent.symbol,
+                        side=close_side,
+                        order_type="MARKET",
+                        qty=position.qty,
+                        price=intent.price,
+                        params={"reduceOnly": True, "reason": intent.reason},
+                    )
+
+                elif intent.intent_type == IntentType.CLOSE_PARTIAL:
+                    close_qty = position.qty * min(1.0, max(0.01, intent.close_ratio))
+                    res = await self.place_order(
+                        symbol=intent.symbol,
+                        side=close_side,
+                        order_type="MARKET",
+                        qty=close_qty,
+                        price=intent.price,
+                        params={"reduceOnly": True, "reason": intent.reason},
+                    )
+                    # 部分平倉成功後，調整剩餘部位的 STOP_MARKET 止損單數量
+                    if res.success:
+                        remaining_qty = max(0.0, position.qty - close_qty)
+                        await self.cancel_active_stop_loss(intent.symbol)
+                        sl_price = intent.suggested_sl_price or position.stop_loss_price
+                        if sl_price > 0 and remaining_qty > 0:
+                            sl_res = await self.place_stop_loss(
+                                symbol=intent.symbol,
+                                side=position.side.value,
+                                qty=remaining_qty,
+                                stop_price=sl_price,
+                            )
+                            if sl_res.success:
+                                self._active_stop_losses[intent.symbol] = sl_res.order_id
+                                res.raw_response["adjusted_stop_loss_order_id"] = sl_res.order_id
+                                if not is_live_trading_allowed():
+                                    logger.info(
+                                        "🔭 [ORDER_GATEWAY_DRY_RUN] 部分平倉，調整 STOP_MARKET 止損數量: symbol=%s new_qty=%.4f sl_price=%.6f",
+                                        intent.symbol, remaining_qty, sl_price,
+                                    )
+                    return res
+
+            return OrderResult(
+                success=False, order_id="", symbol=intent.symbol,
+                side="", order_type="", qty=0.0, status="UNKNOWN_INTENT",
+            )
+
+    async def place_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        qty: float,
+        price: Optional[float] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> OrderResult:
+        """Low-level order placement enforcing universal live safety kill-switches."""
+        params = dict(params or {})
+        side = side.upper()
+        order_type = order_type.upper()
+
+        # ── 物理電閘攔截 ──
+        if not is_live_trading_allowed():
+            mock_id = f"dry_run_{int(time.time() * 1000)}"
+            logger.info(
+                "🔭 [ORDER_GATEWAY_DRY_RUN] 觀測下單委託: symbol=%s side=%s type=%s qty=%.4f price=%s params=%s",
+                symbol, side, order_type, qty, price, json.dumps(params, ensure_ascii=False),
+            )
+            return OrderResult(
+                success=True,
+                order_id=mock_id,
+                symbol=symbol,
+                side=side,
+                order_type=order_type,
+                qty=qty,
+                price=price or 0.0,
+                status="FILLED",
+                is_dry_run=True,
+                message="DRY_RUN_SIMULATED_FILL",
+            )
+
+        if not self.exchange or not hasattr(self.exchange, "create_order"):
+            return OrderResult(
+                success=False, order_id="", symbol=symbol,
+                side=side, order_type=order_type, qty=qty, status="FAILED",
+                message="EXCHANGE_INSTANCE_NOT_CONFIGURED",
+            )
+
+        try:
+            market_sym = to_binance_usdm_symbol(symbol)
+            ccxt_side = "buy" if side == "BUY" else "sell"
+            ccxt_type = order_type.lower()
+
+            # 精度與步進格式化 (Format to LOT_SIZE and PRICE_FILTER)
+            formatted_qty = qty
+            formatted_price = price
+            formatted_params = dict(params or {})
+
+            if hasattr(self.exchange, "amount_to_precision"):
+                try:
+                    formatted_qty = float(self.exchange.amount_to_precision(market_sym, qty))
+                except Exception:
+                    pass
+
+            if price is not None and hasattr(self.exchange, "price_to_precision"):
+                try:
+                    formatted_price = float(self.exchange.price_to_precision(market_sym, price))
+                except Exception:
+                    pass
+
+            if "stopPrice" in formatted_params and hasattr(self.exchange, "price_to_precision"):
+                try:
+                    formatted_params["stopPrice"] = float(self.exchange.price_to_precision(market_sym, formatted_params["stopPrice"]))
+                except Exception:
+                    pass
+
+            resp = await self.exchange.create_order(
+                market_sym, ccxt_type, ccxt_side, formatted_qty, formatted_price, formatted_params,
+            )
+            return OrderResult(
+                success=True,
+                order_id=str(resp.get("id") or ""),
+                symbol=symbol,
+                side=side,
+                order_type=order_type,
+                qty=float(resp.get("amount") or formatted_qty),
+                price=float(resp.get("price") or formatted_price or 0.0),
+                status=str(resp.get("status") or "ACK").upper(),
+                is_dry_run=False,
+                message="LIVE_ORDER_PLACED",
+                raw_response=resp,
+            )
+        except Exception as exc:
+            logger.error("❌ GATEWAY_ORDER_FAILED symbol=%s error=%s", symbol, exc)
+            return OrderResult(
+                success=False, order_id="", symbol=symbol,
+                side=side, order_type=order_type, qty=qty, status="ERROR",
+                message=f"ORDER_EXCEPTION: {type(exc).__name__}: {exc}",
+            )
+
+    async def cancel_order(self, symbol: str, order_id: str) -> bool:
+        """Cancel pending order by ID."""
+        if self._active_stop_losses.get(symbol) == order_id:
+            self._active_stop_losses.pop(symbol, None)
+
+        if not is_live_trading_allowed():
+            logger.info("🔭 [ORDER_GATEWAY_DRY_RUN] 觀測撤單委託: symbol=%s order_id=%s", symbol, order_id)
+            return True
+
+        if not self.exchange or not hasattr(self.exchange, "cancel_order"):
+            return False
+
+        try:
+            market_sym = to_binance_usdm_symbol(symbol)
+            await self.exchange.cancel_order(order_id, market_sym)
+            return True
+        except Exception as exc:
+            logger.error("❌ GATEWAY_CANCEL_FAILED symbol=%s order_id=%s error=%s", symbol, order_id, exc)
+            return False
+
+    async def place_stop_loss(
+        self,
+        symbol: str,
+        side: str,
+        qty: float,
+        stop_price: float,
+    ) -> OrderResult:
+        """Place exchange-native STOP_MARKET protection order."""
+        close_side = "SELL" if side.upper() in ("LONG", "BUY") else "BUY"
+        params = {"stopPrice": stop_price, "reduceOnly": True, "workingType": "MARK_PRICE"}
+        return await self.place_order(
+            symbol=symbol,
+            side=close_side,
+            order_type="STOP_MARKET",
+            qty=qty,
+            price=None,
+            params=params,
+        )

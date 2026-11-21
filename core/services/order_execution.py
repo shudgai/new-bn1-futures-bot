@@ -9,6 +9,10 @@ class OrderExecutionService:
     @staticmethod
     async def execute_top_engulfing_flip(engine, symbol, frame, quote, position,
                                          exit_reason, details):
+        from core.config import TRADING_ENABLED
+        if not TRADING_ENABLED:
+            engine.account.log(f"🛡️ [TRADING_DISABLED] execute_top_engulfing_flip 阻斷: {symbol}", "WARNING")
+            return False
         locks = getattr(engine, "_atomic_flip_locks", None)
         if locks is None:
             locks = engine._atomic_flip_locks = {}
@@ -97,6 +101,10 @@ class OrderExecutionService:
     async def execute_bottom_reversal_flip(engine, symbol, frame, quote, position,
                                            exit_reason, details):
         """Coordinate a bottom valley reversal without opening before close fill."""
+        from core.config import TRADING_ENABLED
+        if not TRADING_ENABLED:
+            engine.account.log(f"🛡️ [TRADING_DISABLED] execute_bottom_reversal_flip 阻斷: {symbol}", "WARNING")
+            return False
         locks = getattr(engine, "_atomic_flip_locks", None)
         if locks is None:
             locks = engine._atomic_flip_locks = {}

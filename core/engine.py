@@ -1504,127 +1504,135 @@ class TradingEngine:
         if not pos or abs(float(pos.get("amount", 0.0) or pos.get("qty", 0.0))) <= 0:
             return False
 
-        # 0. 階梯移動鎖利防呆檢查（High-Water Mark 硬保護，毫秒級即時監控，優先於 AI 決策）
-        from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
-        should_close, lock_reason = check_stepwise_trailing_stop(pos, price)
-        if should_close:
-            from core.services.execution_manager import ExecutionManager
-            full_reason = f"ACTIVE_EXIT_STEPWISE_PROFIT_LOCK|{lock_reason}"
-            self.account.log(
-                f"⚡ [INSTANT_TICK_STEPWISE_LOCK] {canonical_sym} 即時成交秒級觸發階梯移動鎖利！{lock_reason}",
-                "WARNING"
-            )
-            closed = await ExecutionManager.close_position(
-                self.account,
-                canonical_sym,
-                price,
-                full_reason,
-                meta={"raw_df": None, "is_bar_closed": False, "is_manual": True},
-            )
-            if closed:
-                return True
+        from core.symbol_aliases import is_meme_breakout_symbol
+        if not is_meme_breakout_symbol(canonical_sym):
+            from core.services.exits.stepwise_trailing_stop import check_stepwise_trailing_stop
+            should_close, lock_reason = check_stepwise_trailing_stop(pos, price)
+            if should_close:
+                from core.services.execution_manager import ExecutionManager
+                full_reason = f"ACTIVE_EXIT_STEPWISE_PROFIT_LOCK|{lock_reason}"
+                self.account.log(
+                    f"⚡ [INSTANT_TICK_STEPWISE_LOCK] {canonical_sym} 即時成交秒級觸發階梯移動鎖利！{lock_reason}",
+                    "WARNING"
+                )
+                closed = await ExecutionManager.close_position(
+                    self.account,
+                    canonical_sym,
+                    price,
+                    full_reason,
+                    meta={"raw_df": None, "is_bar_closed": False, "is_manual": True},
+                )
+                if closed:
+                    return True
 
         # 1. 毫秒級極端反向大瀑布（實體 >= 1.5 ATR 且貫穿中軌）立即市價避險離場
-        frames = getattr(self, "_channel_exit_frames", {})
-        frame = frames.get(canonical_sym)
-        if frame is None:
-            frame = frames.get(symbol)
-        if frame is None:
-            dfs = getattr(self, "data_frames", {})
-            frame = dfs.get(canonical_sym) or dfs.get(symbol)
-        if frame is not None and isinstance(frame, pd.DataFrame) and len(frame) >= 2:
-            try:
-                from core.services.exits.abnormal_candle_exit import live_adverse_waterfall_evidence
-                from core.services.execution_manager import ExecutionManager
+        # 受 ENABLE_INSTANT_TICK_WATERFALL_EXIT 控制（預設停用），防止秒級插針毛刺誤判平倉。
+        from core.config import ENABLE_INSTANT_TICK_WATERFALL_EXIT
+        instant_waterfall_enabled = getattr(self, "enable_instant_tick_waterfall", None)
+        if instant_waterfall_enabled is None:
+            instant_waterfall_enabled = ENABLE_INSTANT_TICK_WATERFALL_EXIT
 
-                eval_frame = frame
-                now_tick_ms = float(quote_ms) if quote_ms is not None else (time.time() * 1000.0)
-                current_minute_ms = math.floor(now_tick_ms / 60_000.0) * 60_000.0
-                last_bar_ts = float(frame.iloc[-1]["timestamp"])
-                if last_bar_ts == current_minute_ms - 60_000.0:
-                    prev_close = float(frame.iloc[-1]["close"])
-                    prev_mid = float(frame.iloc[-1].get("kc_middle", 0.0))
-                    prev_atr = float(frame.iloc[-1].get("atr", 0.0))
-                    virtual_row = pd.DataFrame([{
-                        "timestamp": current_minute_ms,
-                        "open": prev_close,
-                        "high": max(prev_close, price),
-                        "low": min(prev_close, price),
-                        "close": price,
-                        "atr": prev_atr,
-                        "kc_middle": prev_mid,
-                        "kc_upper": float(frame.iloc[-1].get("kc_upper", 0.0)),
-                        "kc_lower": float(frame.iloc[-1].get("kc_lower", 0.0)),
-                        "is_closed": False,
-                    }])
-                    eval_frame = pd.concat([frame, virtual_row], ignore_index=True)
-                    eval_frame.attrs.update(frame.attrs)
-                    eval_frame.attrs["timeframe_ms"] = 60_000.0
-                    eval_frame.attrs["snapshot_ms"] = now_tick_ms
-                    eval_frame.attrs["live_kc_middle"] = prev_mid
-                    eval_frame.attrs["live_kc_middle_bar_timestamp"] = current_minute_ms
-                elif last_bar_ts == current_minute_ms:
-                    eval_frame = frame.copy()
-                    eval_frame.attrs.update(frame.attrs)
-                    eval_frame.attrs["timeframe_ms"] = 60_000.0
-                    eval_frame.attrs["snapshot_ms"] = now_tick_ms
-                    eval_frame.at[eval_frame.index[-1], "is_closed"] = False
-                    eval_frame.at[eval_frame.index[-1], "close"] = price
-                    eval_frame.at[eval_frame.index[-1], "high"] = max(float(eval_frame.iloc[-1]["high"]), price)
-                    eval_frame.at[eval_frame.index[-1], "low"] = min(float(eval_frame.iloc[-1]["low"]), price)
-                    mid_val = eval_frame.iloc[-1].get("kc_middle")
-                    if mid_val is None or not math.isfinite(float(mid_val)) or float(mid_val) <= 0:
-                        mid_val = eval_frame.iloc[-2].get("kc_middle", price)
-                        eval_frame.at[eval_frame.index[-1], "kc_middle"] = mid_val
-                    eval_frame.attrs["live_kc_middle"] = float(mid_val)
-                    eval_frame.attrs["live_kc_middle_bar_timestamp"] = current_minute_ms
+        if instant_waterfall_enabled:
+            frames = getattr(self, "_channel_exit_frames", {})
+            frame = frames.get(canonical_sym)
+            if frame is None:
+                frame = frames.get(symbol)
+            if frame is None:
+                dfs = getattr(self, "data_frames", {})
+                frame = dfs.get(canonical_sym) or dfs.get(symbol)
+            if frame is not None and isinstance(frame, pd.DataFrame) and len(frame) >= 2:
+                try:
+                    from core.services.exits.abnormal_candle_exit import live_adverse_waterfall_evidence
+                    from core.services.execution_manager import ExecutionManager
 
-                waterfall_evidence = live_adverse_waterfall_evidence(pos, eval_frame, price, now_ms=quote_ms)
-                if waterfall_evidence is not None:
-                    waterfall_reason = "EXIT_BY_EXTREME_WATERFALL"
-                    self.account.log(
-                        f"⚡ [INSTANT_TICK_WATERFALL_EXIT] {canonical_sym} 即時成交流秒級觸發大瀑布避險！"
-                        f"price={price} body={waterfall_evidence.get('body')} "
-                        f"atr={waterfall_evidence.get('atr')} threshold={waterfall_evidence.get('threshold')}",
-                        "CRITICAL"
-                    )
-                    closed = await ExecutionManager.close_position(
-                        self.account,
-                        canonical_sym,
-                        price,
-                        waterfall_reason,
-                        meta={"raw_df": eval_frame, "is_bar_closed": False},
-                    )
-                    if closed:
-                        side = str(pos.get("side") or "").upper()
-                        entry_state = getattr(self.account, "entry_filter_last", None)
-                        if not isinstance(entry_state, dict):
-                            entry_state = {}
-                            self.account.entry_filter_last = entry_state
-                        reverse_tickets = entry_state.setdefault("mtf_cycle_reverse_pending", {})
-                        if isinstance(reverse_tickets, dict):
-                            target_side = "SHORT" if side == "LONG" else "LONG"
-                            bar_id = None
-                            try:
-                                bar_id = int(float(eval_frame.iloc[-1]["timestamp"]))
-                            except Exception:
-                                pass
-                            reverse_tickets[canonical_sym] = {
-                                "source_side": side,
-                                "target_side": target_side,
-                                "reason": waterfall_reason,
-                                "close_timestamp": getattr(self.account, "last_closed_at", {}).get(canonical_sym),
-                                "bar_id": bar_id,
-                            }
-                            save_state = getattr(self.account, "save_state", None)
-                            if callable(save_state):
+                    eval_frame = frame
+                    now_tick_ms = float(quote_ms) if quote_ms is not None else (time.time() * 1000.0)
+                    current_minute_ms = math.floor(now_tick_ms / 60_000.0) * 60_000.0
+                    last_bar_ts = float(frame.iloc[-1]["timestamp"])
+                    if last_bar_ts == current_minute_ms - 60_000.0:
+                        prev_close = float(frame.iloc[-1]["close"])
+                        prev_mid = float(frame.iloc[-1].get("kc_middle", 0.0))
+                        prev_atr = float(frame.iloc[-1].get("atr", 0.0))
+                        virtual_row = pd.DataFrame([{
+                            "timestamp": current_minute_ms,
+                            "open": prev_close,
+                            "high": max(prev_close, price),
+                            "low": min(prev_close, price),
+                            "close": price,
+                            "atr": prev_atr,
+                            "kc_middle": prev_mid,
+                            "kc_upper": float(frame.iloc[-1].get("kc_upper", 0.0)),
+                            "kc_lower": float(frame.iloc[-1].get("kc_lower", 0.0)),
+                            "is_closed": False,
+                        }])
+                        eval_frame = pd.concat([frame, virtual_row], ignore_index=True)
+                        eval_frame.attrs.update(frame.attrs)
+                        eval_frame.attrs["timeframe_ms"] = 60_000.0
+                        eval_frame.attrs["snapshot_ms"] = now_tick_ms
+                        eval_frame.attrs["live_kc_middle"] = prev_mid
+                        eval_frame.attrs["live_kc_middle_bar_timestamp"] = current_minute_ms
+                    elif last_bar_ts == current_minute_ms:
+                        eval_frame = frame.copy()
+                        eval_frame.attrs.update(frame.attrs)
+                        eval_frame.attrs["timeframe_ms"] = 60_000.0
+                        eval_frame.attrs["snapshot_ms"] = now_tick_ms
+                        eval_frame.at[eval_frame.index[-1], "is_closed"] = False
+                        eval_frame.at[eval_frame.index[-1], "close"] = price
+                        eval_frame.at[eval_frame.index[-1], "high"] = max(float(eval_frame.iloc[-1]["high"]), price)
+                        eval_frame.at[eval_frame.index[-1], "low"] = min(float(eval_frame.iloc[-1]["low"]), price)
+                        mid_val = eval_frame.iloc[-1].get("kc_middle")
+                        if mid_val is None or not math.isfinite(float(mid_val)) or float(mid_val) <= 0:
+                            mid_val = eval_frame.iloc[-2].get("kc_middle", price)
+                            eval_frame.at[eval_frame.index[-1], "kc_middle"] = mid_val
+                        eval_frame.attrs["live_kc_middle"] = float(mid_val)
+                        eval_frame.attrs["live_kc_middle_bar_timestamp"] = current_minute_ms
+
+                    waterfall_evidence = live_adverse_waterfall_evidence(pos, eval_frame, price, now_ms=quote_ms)
+                    if waterfall_evidence is not None:
+                        waterfall_reason = "EXIT_BY_EXTREME_WATERFALL"
+                        self.account.log(
+                            f"⚡ [INSTANT_TICK_WATERFALL_EXIT] {canonical_sym} 即時成交流秒級觸發大瀑布避險！"
+                            f"price={price} body={waterfall_evidence.get('body')} "
+                            f"atr={waterfall_evidence.get('atr')} threshold={waterfall_evidence.get('threshold')}",
+                            "CRITICAL"
+                        )
+                        closed = await ExecutionManager.close_position(
+                            self.account,
+                            canonical_sym,
+                            price,
+                            waterfall_reason,
+                            meta={"raw_df": eval_frame, "is_bar_closed": False},
+                        )
+                        if closed:
+                            side = str(pos.get("side") or "").upper()
+                            entry_state = getattr(self.account, "entry_filter_last", None)
+                            if not isinstance(entry_state, dict):
+                                entry_state = {}
+                                self.account.entry_filter_last = entry_state
+                            reverse_tickets = entry_state.setdefault("mtf_cycle_reverse_pending", {})
+                            if isinstance(reverse_tickets, dict):
+                                target_side = "SHORT" if side == "LONG" else "LONG"
+                                bar_id = None
                                 try:
-                                    save_state()
+                                    bar_id = int(float(eval_frame.iloc[-1]["timestamp"]))
                                 except Exception:
                                     pass
-                    return bool(closed)
-            except Exception as e:
-                logger.debug(f"[INSTANT_QUOTE_EXIT] {symbol} live waterfall check exception: {e}")
+                                reverse_tickets[canonical_sym] = {
+                                    "source_side": side,
+                                    "target_side": target_side,
+                                    "reason": waterfall_reason,
+                                    "close_timestamp": getattr(self.account, "last_closed_at", {}).get(canonical_sym),
+                                    "bar_id": bar_id,
+                                }
+                                save_state = getattr(self.account, "save_state", None)
+                                if callable(save_state):
+                                    try:
+                                        save_state()
+                                    except Exception:
+                                        pass
+                        return bool(closed)
+                except Exception as e:
+                    logger.debug(f"[INSTANT_QUOTE_EXIT] {symbol} live waterfall check exception: {e}")
 
         # 2. 檢查帳戶/持倉市場熔斷 (虧損 >= 2.0% 或 3.0 ATR)
         from core.services.exits.hard_stop_service import enforce_hard_stop
@@ -2444,6 +2452,10 @@ class TradingEngine:
         return enriched
 
     async def _place_structured_entry(self, symbol, signal, live_price, channel_snapshot=None):
+        from core.config import TRADING_ENABLED
+        if not TRADING_ENABLED:
+            self.account.log(f"🔭 [OBSERVE_STRUCTURED_ENTRY] 觀測訊號（阻斷實體下單）: {symbol} {signal.get('side')} (TRADING_DISABLED)", "INFO")
+            return False
         locks = getattr(self,'_channel_entry_locks',None)
         if locks is None:
             locks = self._channel_entry_locks = {}
@@ -3035,6 +3047,10 @@ class TradingEngine:
         mode_name: str, meta_dict: dict = None, entry_mode: str = "CHANNEL_SWING",
     ) -> bool:
         """5M+15M 雙週期共振開倉授權直通執行通道 (Force Direct Order Execution)"""
+        from core.config import TRADING_ENABLED, DRY_RUN
+        if not TRADING_ENABLED:
+            self.account.log(f"🔭 [OBSERVE_DUAL_TF_ENTRY] 觀測訊號（阻斷實體下單）: {symbol} {side} mode={mode_name} price={price} (TRADING_DISABLED)", "INFO")
+            return False
         import time, math
         from core.symbol_aliases import is_auto_entry_symbol
         if not is_auto_entry_symbol(symbol):

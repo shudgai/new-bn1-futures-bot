@@ -4,6 +4,7 @@ Path: tests/test_dual_slot_architecture.py
 """
 
 import pytest
+pytest.importorskip("matplotlib")
 import numpy as np
 import pandas as pd
 from decimal import Decimal

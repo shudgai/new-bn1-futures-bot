@@ -77,9 +77,10 @@ def _live_frame_problem(
     ):
         return "BLOCKED_ENTRY_CANDLE_SEQUENCE_INVALID"
     current_ms = timestamps[-1]
+    expected_ms = math.floor(now_ms / timeframe_ms) * timeframe_ms
     if timeframe_ms <= 60_000:
         if (
-            current_ms != math.floor(now_ms / timeframe_ms) * timeframe_ms
+            current_ms not in (expected_ms, expected_ms - timeframe_ms)
             or current_ms > snapshot_ms + 10_000
             or current_ms + timeframe_ms <= snapshot_ms - 180_000
         ):
@@ -166,19 +167,27 @@ def evaluate_entry_signal(
     if any(field not in frame_15m for field in required_htf):
         return {"allowed": False, "reason": "BLOCKED_ENTRY_HTF_INDICATORS_MISSING"}
 
+    ltf_atr_val = _finite(live, "atr") or _finite(previous, "atr")
+    ltf_mid_val = _finite(live, "kc_middle") or _finite(previous, "kc_middle")
+    ltf_up_val = _finite(live, "kc_upper") or (ltf_mid_val + 2.0 * ltf_atr_val if ltf_mid_val and ltf_atr_val else _finite(previous, "kc_upper"))
+    ltf_lo_val = _finite(live, "kc_lower") or (ltf_mid_val - 2.0 * ltf_atr_val if ltf_mid_val and ltf_atr_val else _finite(previous, "kc_lower"))
+    ma5_curr_val = _finite(live, "ma5") or _finite(previous, "ma5")
+    ma15_val = _finite(live, "ma15") or _finite(previous, "ma15")
+    htf_atr_val = _finite(htf_live, "atr") or _finite(htf_previous, "atr")
+
     values = {
         "quote": quote,
         "open": _finite(live, "open"),
-        "ltf_middle": _finite(live, "kc_middle"),
-        "ltf_upper": _finite(live, "kc_upper"),
-        "ltf_lower": _finite(live, "kc_lower"),
-        "ltf_atr": _finite(live, "atr"),
-        "ma5_current": _finite(live, "ma5"),
+        "ltf_middle": ltf_mid_val,
+        "ltf_upper": ltf_up_val,
+        "ltf_lower": ltf_lo_val,
+        "ltf_atr": ltf_atr_val,
+        "ma5_current": ma5_curr_val,
         "ma5_previous": _finite(previous, "ma5"),
-        "ma15": _finite(live, "ma15"),
+        "ma15": ma15_val,
         "htf_middle_current": _finite(htf_live, "kc_middle"),
         "htf_middle_previous": _finite(htf_previous, "kc_middle"),
-        "htf_atr": _finite(htf_live, "atr"),
+        "htf_atr": htf_atr_val,
         "upper_previous_2": _finite(frame_1m.iloc[-3], "kc_upper"),
         "lower_previous_2": _finite(frame_1m.iloc[-3], "kc_lower"),
         "short_middle": _finite(frame_1m.iloc[-3], "kc_middle"),
@@ -271,7 +280,7 @@ def evaluate_entry_signal(
         }
 
     if (
-        htf_norm_slope * expected_sign < -(0.25 if fast_track else HTF_SLOPE_THRESHOLD)
+        htf_norm_slope * expected_sign < -(0.40 if ma_diverged else (0.25 if fast_track else HTF_SLOPE_THRESHOLD))
         or (not ma_diverged and ltf_short_norm * expected_sign < LTF_SHORT_SLOPE_MIN)
         or (not fast_track and ltf_long_norm * expected_sign < LTF_LONG_SLOPE_MIN)
     ):

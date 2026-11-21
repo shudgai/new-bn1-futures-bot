@@ -2829,25 +2829,40 @@ class EntryGate:
             )
 
         # 延續開倉防追高：強動能破軌或首波 2 根破軌放寬至 3.0 ATR；同側軌外延續且缺乏強動能者嚴格限制 0.5 ATR
+        # 2026-11-21 核心放寬：處於強勢單邊波段（ma5 > ma15 且 kc_slope >= 0 且實體綠K）時，放寬至 1.5 ATR 防誤殺強勢二次突破！
+        is_strong_swing_reentry = (
+            signal_side == "LONG"
+            and float(curr_k.get("ma5", 0)) > float(curr_k.get("ma15", 0))
+            and c_close > c_open
+            and kc_slope >= 0
+        )
+        is_strong_swing_reentry_short = (
+            signal_side == "SHORT"
+            and float(curr_k.get("ma5", 0)) < float(curr_k.get("ma15", 0))
+            and c_close < c_open
+            and kc_slope <= 0
+        )
+        allowed_band_ext = 1.5 * atr_val if (is_strong_swing_reentry or is_strong_swing_reentry_short) else 0.5 * atr_val
+
         is_late_chase = ("CONTINUATION" in signal_type.upper()) and not is_strong_momentum_breakout
         if is_late_chase:
             if signal_side == "LONG":
                 band_ext = max(quote, c_close) - kc_up
-                if band_ext > 0.5 * atr_val:
+                if band_ext > allowed_band_ext:
                     return False, "LATE_CHASE_BAND_EXTENSION", {
                         **meta,
                         "band_extension": band_ext,
-                        "max_allowed": 0.5 * atr_val,
-                        "cause": f"延續開倉距外軌過度延展一票否決: 乖離={band_ext:.6f} > 0.5*ATR({0.5*atr_val:.6f})，拒絕追高！",
+                        "max_allowed": allowed_band_ext,
+                        "cause": f"延續開倉距外軌過度延展一票否決: 乖離={band_ext:.6f} > {allowed_band_ext:.6f}，拒絕追高！",
                     }
             elif signal_side == "SHORT":
                 band_ext = kc_low - min(quote, c_close)
-                if band_ext > 0.5 * atr_val:
+                if band_ext > allowed_band_ext:
                     return False, "LATE_CHASE_BAND_EXTENSION", {
                         **meta,
                         "band_extension": band_ext,
-                        "max_allowed": 0.5 * atr_val,
-                        "cause": f"延續開倉距外軌過度延展一票否決: 乖離={band_ext:.6f} > 0.5*ATR({0.5*atr_val:.6f})，拒絕追低！",
+                        "max_allowed": allowed_band_ext,
+                        "cause": f"延續開倉距外軌過度延展一票否決: 乖離={band_ext:.6f} > {allowed_band_ext:.6f}，拒絕追低！",
                     }
 
             if isinstance(raw_df, pd.DataFrame) and len(raw_df) >= 3:
@@ -3075,6 +3090,9 @@ class EntryGate:
                 min_close = min(c_close, quote)
                 dist_to_lower = c_close - kc_low
                 is_near_lower = (c_close >= kc_low and dist_to_lower <= 0.2 * atr_val) or (quote >= kc_low and (quote - kc_low) <= 0.2 * atr_val)
+                # 2026-11-21 放寬二次進場：若為單邊空頭趨勢中反彈MA5受阻再轉跌，不視為緊貼下軌
+                if float(curr_k.get("ma5", 0)) < float(curr_k.get("ma15", 0)) and c_close < c_open:
+                    is_near_lower = False
                 # 剛從通道內穿出、兩根破軌、首根突破或延續開倉確認模式才允許在軌外（且妖幣延展不得大於 3.0 ATR，符合 AGENTS.md 規範）
                 is_fresh_outer_breakout = (
                     (not is_prev_outside)
@@ -3101,6 +3119,9 @@ class EntryGate:
                 max_close = max(c_close, quote)
                 dist_to_upper = kc_up - c_close
                 is_near_upper = (c_close <= kc_up and dist_to_upper <= 0.2 * atr_val) or (quote <= kc_up and (kc_up - quote) <= 0.2 * atr_val)
+                # 2026-11-21 放寬二次進場：若為單邊多頭趨勢中回測MA5獲支撐再突破，不視為緊貼上軌追多
+                if float(curr_k.get("ma5", 0)) > float(curr_k.get("ma15", 0)) and c_close > c_open:
+                    is_near_upper = False
                 # 剛從通道內穿出、兩根破軌、首根突破或延續開倉確認模式才允許在軌外（且妖幣延展不得大於 3.0 ATR，符合 AGENTS.md 規範）
                 is_fresh_outer_breakout = (
                     (not is_prev_outside)

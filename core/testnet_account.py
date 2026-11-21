@@ -204,6 +204,18 @@ class BinanceTestnetAccount:
             self._raw_create_order = self.exchange.create_order
             
             async def _master_breaker_create_order(symbol, order_type, side, amount, price=None, params=None):
+                from core.config import TRADING_ENABLED, DRY_RUN
+                if not TRADING_ENABLED or DRY_RUN:
+                    self.log(f"🛡️ [MASTER_BREAKER_INTERCEPT] 阻斷底層交易所下單: {symbol} {side} {order_type} amount={amount} (TRADING_ENABLED={TRADING_ENABLED}, DRY_RUN={DRY_RUN})", "WARNING")
+                    return {
+                        "id": f"dry_run_{int(time.time() * 1000)}",
+                        "status": "closed",
+                        "filled": amount,
+                        "amount": amount,
+                        "price": price or 0.0,
+                        "side": side,
+                        "symbol": symbol,
+                    }
                 from core.services.entry_firewall import validate_account_entry
                 from core.config import ENTRY_SUBMISSION_ENABLED
                 params = dict(params or {})
@@ -1388,9 +1400,31 @@ class BinanceTestnetAccount:
         finally:
             self.closing_lock.discard(symbol)
     async def update_positions(self, ticker_prices: Dict[str, float]) -> float:
-        from core.services.exits.hard_stop_service import enforce_hard_stop
         self.tickers = ticker_prices
         await self.refresh()
+
+        from core.config import is_live_trading_allowed
+        allow_live_exits = is_live_trading_allowed()
+
+        # Pure state calculation mode: never execute embedded closes during ticker polling
+        if not allow_live_exits:
+            total_unrealized = 0.0
+            for symbol, pos in list(self.positions.items()):
+                curr_p = ticker_prices.get(symbol) or ticker_prices.get(f"{symbol}:USDT") or ticker_prices.get(symbol.replace('/USDT', ''))
+                if curr_p is None:
+                    continue
+                curr_p = float(curr_p)
+                side = pos.get("side", "")
+                entry_p = float(pos.get("entry_price", 0.0))
+                qty = float(pos.get("amount") or pos.get("qty") or 0.0)
+                if entry_p > 0 and qty > 0:
+                    pnl = (curr_p - entry_p) * qty if side == "LONG" else (entry_p - curr_p) * qty
+                    pos["unrealized_pnl"] = round(pnl, 4)
+                    pos["current_price"] = curr_p
+                    total_unrealized += pnl
+            self.unrealized_pnl = total_unrealized
+            self.save_state()
+            return self.unrealized_pnl
 
         for symbol, pos in list(self.positions.items()):
             if staged_enabled(pos, self.position_meta.get(symbol, {})):
@@ -2518,6 +2552,18 @@ class BinanceTestnetAccount:
     async def _send_order(self, symbol, order_type, side, qty, price=None, params=None,
                           *, entry_context=None):
         """Single create-order boundary; only reduce-only exits bypass entry checks."""
+        from core.config import TRADING_ENABLED, DRY_RUN
+        if not TRADING_ENABLED or DRY_RUN:
+            self.log(f"🛡️ [DRY_RUN / TRADING_DISABLED] 攔截下單: {symbol} {side} {order_type} qty={qty}", "WARNING")
+            return {
+                "id": f"dry_run_{int(time.time() * 1000)}",
+                "status": "closed",
+                "filled": qty,
+                "amount": qty,
+                "price": price or 0.0,
+                "side": side,
+                "symbol": symbol,
+            }
         from core.services.entry_firewall import validate_account_entry
         params = dict(params or {})
         is_reduce = (params.get('reduceOnly') in (True, 'true', 'TRUE')
@@ -2578,7 +2624,13 @@ class BinanceTestnetAccount:
     ) -> bool:
         """市價進場（手動下單、或任何需要立即成交的路徑用這個）。
         訊號驅動的回調進場改用 place_limit_entry()，見下方。"""
-        from core.config import ENTRY_SUBMISSION_ENABLED
+        from core.config import ENTRY_SUBMISSION_ENABLED, TRADING_ENABLED, DRY_RUN, CLOSE_ONLY_MODE
+        if not TRADING_ENABLED and not DRY_RUN:
+            self.log(f"🛡️ [TRADING_DISABLED] 阻斷開倉: {symbol} {side} (目前為純觀測模式)", "WARNING")
+            return False
+        if CLOSE_ONLY_MODE:
+            self.log(f"🛡️ [CLOSE_ONLY_MODE] 阻斷開倉: {symbol} {side} (只准平倉)", "WARNING")
+            return False
         if not ENTRY_SUBMISSION_ENABLED:
             self.log(
                 f"ENTRY_GATE {symbol} BLOCKED_ENTRY_SUBMISSION_DISABLED",
@@ -3791,7 +3843,13 @@ class BinanceTestnetAccount:
         改以市價單（open_position）立即成交進場，避免價格快速拉升時錯過行情。
         """
         # ✅ 修正：配合突破確認後限價回踩優化，90 分以上也完全恢復使用限價單，移除先前強制轉市價的設定。
-        from core.config import ENTRY_SUBMISSION_ENABLED
+        from core.config import ENTRY_SUBMISSION_ENABLED, TRADING_ENABLED, DRY_RUN, CLOSE_ONLY_MODE
+        if not TRADING_ENABLED and not DRY_RUN:
+            self.log(f"🛡️ [TRADING_DISABLED] 阻斷開倉: {symbol} {side} (目前為純觀測模式)", "WARNING")
+            return False
+        if CLOSE_ONLY_MODE:
+            self.log(f"🛡️ [CLOSE_ONLY_MODE] 阻斷開倉: {symbol} {side} (只准平倉)", "WARNING")
+            return False
         if not ENTRY_SUBMISSION_ENABLED:
             self.log(
                 f"ENTRY_GATE {symbol} BLOCKED_ENTRY_SUBMISSION_DISABLED",
@@ -4528,6 +4586,10 @@ class BinanceTestnetAccount:
     async def close_position(
         self, symbol: str, current_price: float, close_reason: str, is_manual: bool = False, is_limit: bool = False, limit_price: float = None
     ) -> bool:
+        from core.config import TRADING_ENABLED, DRY_RUN
+        if not TRADING_ENABLED and not DRY_RUN:
+            self.log(f"🛡️ [TRADING_DISABLED] 阻斷平倉: {symbol} reason={close_reason} (目前為純觀測模式)", "WARNING")
+            return False
         if symbol not in self.positions or symbol in self.closing_lock:
             return False
         position = self.positions[symbol]

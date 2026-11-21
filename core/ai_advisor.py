@@ -450,13 +450,15 @@ class LocalAIAdvisor:
             message = response["choices"][0]["message"]
             content = message.get("content") or message.get("reasoning_content", "")
             parsed = self._extract_json(content)
+            sig_type = str(parsed.get("signal_type") or parsed.get("entry_type") or "NONE")
             return {
                 "macro_trend": str(parsed.get("macro_trend", macro_trend)),
                 "status_label": str(parsed.get("status_label", status_label)),
                 "position_state": str(parsed.get("position_state", position_status)),
                 "ma3_slope": float(parsed.get("ma3_slope", ma3_slope)),
                 "action": str(parsed.get("action", "HOLD")),
-                "entry_type": str(parsed.get("entry_type", "NONE")),
+                "entry_type": sig_type,
+                "signal_type": sig_type,
                 "confidence": int(parsed.get("confidence", 0) if str(parsed.get("confidence", "")).isdigit() else 0),
                 "reason": str(parsed.get("reason", ""))[:300],
             }

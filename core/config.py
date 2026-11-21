@@ -6,7 +6,22 @@ load_dotenv(find_dotenv())
 
 PORT = int(os.getenv("PORT", "8006"))
 PAPER_TRADING = os.getenv("PAPER_TRADING", "false").lower() == "true"
-ENTRY_SUBMISSION_ENABLED = os.getenv("ENTRY_SUBMISSION_ENABLED", "true").lower() == "true"
+TRADING_ENABLED = os.getenv("TRADING_ENABLED", "false").lower() in ("true", "1", "yes")
+DRY_RUN = os.getenv("DRY_RUN", "true").lower() in ("true", "1", "yes")
+CLOSE_ONLY_MODE = os.getenv("CLOSE_ONLY_MODE", "false").lower() in ("true", "1", "yes")
+ENTRY_SUBMISSION_ENABLED = (
+    os.getenv("ENTRY_SUBMISSION_ENABLED", "true").lower() == "true"
+    and (TRADING_ENABLED or PAPER_TRADING or DRY_RUN)
+    and not CLOSE_ONLY_MODE
+)
+
+def is_live_trading_allowed() -> bool:
+    """Universal kill-switch: True only if TRADING_ENABLED is true and DRY_RUN is false."""
+    return bool(TRADING_ENABLED and not DRY_RUN)
+
+MAX_ORDER_USDT = float(os.getenv("MAX_ORDER_USDT", "20.0"))
+PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "150.0"))
+PAPER_ORDER_FRACTION = float(os.getenv("PAPER_ORDER_FRACTION", "0.10"))
 INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "10000.0"))
 LEVERAGE = int(os.getenv("LEVERAGE", "5"))  # 預設槓桿：SYMBOL_LEVERAGE 未列出的幣種使用此值
 
@@ -230,6 +245,9 @@ RAPID_PIVOT_IMMEDIATE_REVERSE_BODY_ATR = max(
 
 # 單根反向瀑布出口獨立尺度；不連動雙異常K或送單前異常攔截。
 CHANNEL_WATERFALL_BODY_ATR = 1.5
+# 毫秒級即時成交流大瀑布避險開關：預設關閉，防止盤中秒級向上/向下插針毛刺誤判觸發平倉。
+# 新架構硬止損與平倉一律收斂至 OrderGateway (STOP_MARKET) 與策略收線確認機制。
+ENABLE_INSTANT_TICK_WATERFALL_EXIT = os.getenv("ENABLE_INSTANT_TICK_WATERFALL_EXIT", "false").lower() in ("true", "1", "yes")
 
 # 啟用後只接受 MA3/MA15 同向延續訊號；峰谷、KC 中軌與急速反手僅可平倉，不可反向開倉。
 CONTINUOUS_TREND_ONLY = os.getenv("CONTINUOUS_TREND_ONLY", "false").lower() == "true"

@@ -2,6 +2,7 @@ import os
 import numpy as np
 import pandas as pd
 import pytest
+pytest.importorskip("matplotlib")
 from core.services.chart_1m_scalper import (
     prepare_indicators_1m,
     generate_chart_signals,

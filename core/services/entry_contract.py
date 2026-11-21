@@ -2,6 +2,7 @@
 import math
 import time
 import logging
+import pandas as pd
 
 import numpy as np
 from core.config import TAKER_FEE_RATE, SLIPPAGE_PCT
@@ -498,31 +499,67 @@ def dual_timeframe_entry_problem(
     from core.gates.kc_overall_structure_gate import evaluate_entry_signal
     from core.services.low_latency_exit import unwrap_frame_ref
 
-    live_frames = getattr(account, "_channel_exit_frames", {})
-    live_frame = live_frames.get(symbol) if isinstance(live_frames, dict) else None
-    if live_frame is None:
-        live_frame_provider = getattr(account, "channel_exit_frame_provider", None)
-        if callable(live_frame_provider):
-            live_frame = live_frame_provider(symbol)
-    if live_frame is None:
-        live_frame = next(
-            (
-                context.get(key)
-                for key in ("raw_df", "frame", "entry_gate_frame")
-                if context.get(key) is not None
-            ),
-            fallback_frame,
-        )
-    live_frame = unwrap_frame_ref(live_frame)
+    candidates = [
+        context.get("raw_df"),
+        context.get("frame"),
+        context.get("entry_gate_frame"),
+    ]
+    if hasattr(account, "engine"):
+        engine = getattr(account, "engine", None)
+        if hasattr(engine, "_channel_exit_frames"):
+            candidates.append(engine._channel_exit_frames.get(symbol))
+    if hasattr(account, "_channel_exit_frames"):
+        candidates.append(account._channel_exit_frames.get(symbol))
+    live_frame_provider = getattr(account, "channel_exit_frame_provider", None)
+    if callable(live_frame_provider):
+        candidates.append(live_frame_provider(symbol))
+    candidates.append(fallback_frame)
 
-    frame_15m = context.get("frame_15m")
-    if frame_15m is None:
+    live_frame = None
+    best_snap = -1.0
+    for cand in candidates:
+        cand_unwrapped = unwrap_frame_ref(cand)
+        if isinstance(cand_unwrapped, pd.DataFrame) and not cand_unwrapped.empty:
+            cand_snap = float(getattr(cand_unwrapped, "attrs", {}).get("snapshot_ms", 0) or 0)
+            if cand_snap > best_snap:
+                best_snap = cand_snap
+                live_frame = cand_unwrapped
+    if live_frame is None:
+        for cand in candidates:
+            cand_unwrapped = unwrap_frame_ref(cand)
+            if isinstance(cand_unwrapped, pd.DataFrame) and not cand_unwrapped.empty:
+                live_frame = cand_unwrapped
+                break
+
+    candidates_15m = [
+        context.get("frame_15m"),
+    ]
+    if hasattr(account, "_macro_trend_frame_15m"):
         frames_15m = getattr(account, "_macro_trend_frame_15m", {})
-        frame_15m = (
-            frames_15m.get(symbol)
-            if isinstance(frames_15m, dict) else None
-        )
-    frame_15m = unwrap_frame_ref(frame_15m)
+        if isinstance(frames_15m, dict):
+            candidates_15m.append(frames_15m.get(symbol))
+    if hasattr(account, "engine"):
+        engine = getattr(account, "engine", None)
+        if hasattr(engine, "_macro_trend_frame_15m"):
+            frames_15m = getattr(engine, "_macro_trend_frame_15m", {})
+            if isinstance(frames_15m, dict):
+                candidates_15m.append(frames_15m.get(symbol))
+
+    frame_15m = None
+    best_snap_15m = -1.0
+    for cand in candidates_15m:
+        cand_unwrapped = unwrap_frame_ref(cand)
+        if isinstance(cand_unwrapped, pd.DataFrame) and not cand_unwrapped.empty:
+            cand_snap = float(getattr(cand_unwrapped, "attrs", {}).get("snapshot_ms", 0) or 0)
+            if cand_snap > best_snap_15m:
+                best_snap_15m = cand_snap
+                frame_15m = cand_unwrapped
+    if frame_15m is None:
+        for cand in candidates_15m:
+            cand_unwrapped = unwrap_frame_ref(cand)
+            if isinstance(cand_unwrapped, pd.DataFrame) and not cand_unwrapped.empty:
+                frame_15m = cand_unwrapped
+                break
 
     quote_provider = getattr(account, "wait_quote_provider", None)
     if not callable(quote_provider):
@@ -3680,6 +3717,21 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
         if side not in ('LONG', 'SHORT') or frame is None or frame.empty:
             return False
 
+        if decision.get('wave_start_strategy') is True:
+            from core.services.strategies.wave_start_entry import (
+                evaluate_wave_start_entry,
+            )
+            wave_candidate = evaluate_wave_start_entry(
+                frame, quote, account=account, symbol=symbol,
+                requested_side=side,
+            )
+            return bool(
+                wave_candidate
+                and wave_candidate.get('type') == signal_type
+                and wave_candidate.get('pending_signal_id')
+                    == decision.get('pending_signal_id')
+            )
+
         # MA-cross signals must still have a fresh, direction-matched MA5/MA15
         # cross in the latest quote snapshot. A stale label cannot authorize.
         cross = pipeline.detect_fast_cross(
@@ -3976,10 +4028,11 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
 
         if not decision.get('_is_authorized'):
             route = decision.get('type')
-            if code is not None and route is not None and route != code and not (
+            if (code is not None and route is not None and route != code
+                    and decision.get('wave_start_strategy') is not True and not (
                 code in ('AUTHORIZED_BY_TOP_WATERFALL_FLIP_SHORT', 'TOP_WATERFALL_FLIP')
                 and route in ('AUTHORIZED_BY_TOP_WATERFALL_FLIP_SHORT', 'TOP_WATERFALL_FLIP')
-            ):
+            )):
                 return reject('BLOCKED_ENTRY_ROUTE_NOT_AUTHORIZED')
             # KC pending and the currently authorized live/continuation/reversal
             # routes pass through this shared contract only when the requested route
@@ -3999,6 +4052,39 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             diagnostics.clear()
             diagnostics.update(decision)
         return decision
+
+
+    from core.symbol_aliases import is_meme_breakout_symbol
+    if (
+        symbol and is_meme_breakout_symbol(symbol)
+        and not (isinstance(code, str) and code.startswith("WAIT_"))
+    ):
+        if code is not None and code not in ENTRY_CODES:
+            return reject("BLOCKED_OBSOLETE_ENTRY_SIGNAL")
+        requested_side = (
+            "LONG" if isinstance(code, str) and "LONG" in code else
+            "SHORT" if isinstance(code, str) and "SHORT" in code else
+            None
+        )
+        from core.services.strategies.wave_start_entry import (
+            evaluate_wave_start_entry,
+        )
+        wave_candidate = evaluate_wave_start_entry(
+            frame, price if price is not None else float(frame.iloc[-1].get("close", 0.0)),
+            account=account, symbol=symbol, requested_side=requested_side,
+        )
+        if wave_candidate is None:
+            return reject("WAIT_KC_MIDLINE_SETUP_OR_MACRO_RETEST")
+        duplicate = any(
+            trade.get("symbol") == symbol
+            and trade.get("action") in ("OPEN_LONG", "OPEN_SHORT")
+            and (trade.get("entry_snapshot") or {}).get("pending_signal_id")
+                == wave_candidate["pending_signal_id"]
+            for trade in getattr(account, "trades", [])
+        )
+        if duplicate:
+            return reject("BLOCKED_KC_MIDLINE_RETEST_ALREADY_FILLED")
+        return authorize(wave_candidate, wave_candidate["price"])
 
 
     pending_wicks = _wick_pending_store(account)

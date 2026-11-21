@@ -497,12 +497,13 @@ def parse_qwen_entry_approval(text: str) -> Tuple[bool, str]:
             return False, "AI_INVALID_RESPONSE"
         obj = json.loads(raw[start:end + 1])
         verdict = str(obj.get("decision") or obj.get("verdict") or "").strip()
+        action = str(obj.get("action") or "").strip().upper()
         reason = str(obj.get("reason", "")).strip()
     except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
         return False, "AI_INVALID_RESPONSE"
-    if verdict == "APPROVED":
+    if verdict == "APPROVED" or action in ("OPEN_LONG", "OPEN_SHORT", "ATOMIC_FLIP_LONG", "ATOMIC_FLIP_SHORT"):
         return True, reason or "QWEN_APPROVED"
-    if verdict == "REJECTED":
+    if verdict == "REJECTED" or action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
         return False, reason or "QWEN_REJECTED"
     return False, "AI_EXPLICIT_APPROVAL_REQUIRED"
 

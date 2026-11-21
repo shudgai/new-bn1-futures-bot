@@ -1,11 +1,14 @@
 import asyncio
+import math
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pandas as pd
 import pytest
 
 from core.services.exits.authorized_position_exit import (
-    automated_position_exit_allowed,
+    UltimateExitGatekeeper, automated_position_exit_allowed,
 )
 from core.services.exits.strict_true_pivot import store_confirmed_pivot_exit
 
@@ -17,6 +20,108 @@ def position(side="LONG"):
         "entry_price": 100.0,
         "qty": 1.0,
     }
+
+
+def live_exit_frame(quote, *, previous_close=100.0):
+    now_ms = time.time() * 1000.0
+    live_bar_ms = math.floor(now_ms / 60_000) * 60_000
+    frame = pd.DataFrame([
+        {
+            "timestamp": live_bar_ms - 60_000,
+            "is_closed": True,
+            "open": 100.0,
+            "high": 101.0,
+            "low": min(99.0, previous_close),
+            "close": previous_close,
+            "kc_middle": 100.0,
+        },
+        {
+            "timestamp": live_bar_ms,
+            "is_closed": False,
+            "open": previous_close,
+            "high": max(previous_close, quote),
+            "low": min(previous_close, quote),
+            "close": quote,
+            "kc_middle": 100.0,
+        },
+    ])
+    frame.attrs.update(timeframe_ms=60_000.0, snapshot_ms=now_ms)
+    return frame
+
+
+def priority_exit_metadata(active_position, reason, quote):
+    return {
+        "priority_exit_authorization": {
+            "reason": reason,
+            "side": active_position["side"],
+            "issued_at": time.time(),
+            "quote": quote,
+            "position_open_timestamp": active_position["open_timestamp"],
+            "evidence": {"trigger": "TEST_AUTHORIZED_EXIT"},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("side", "quote", "expected"),
+    [
+        ("SHORT", 101.0, True),
+        ("SHORT", 99.0, False),
+        ("LONG", 99.0, True),
+        ("LONG", 101.0, False),
+    ],
+)
+def test_priority_strategy_exit_requires_live_kc_midline_reversal(
+    side, quote, expected,
+):
+    active_position = position(side)
+    reason = "PRIORITY_EXIT_P1_MTF_KC_REVERSAL"
+    frame = live_exit_frame(quote)
+
+    allowed = UltimateExitGatekeeper.can_execute_exit(
+        "CAP/USDT",
+        active_position,
+        priority_exit_metadata(active_position, reason, quote),
+        reason,
+        quote,
+        frame=frame,
+    )
+
+    assert allowed is expected
+
+
+def test_strategy_exit_rejects_midline_shadow_without_live_quote_crossing():
+    active_position = position("SHORT")
+    reason = "PRIORITY_EXIT_P1_MTF_KC_REVERSAL"
+    frame = live_exit_frame(99.5, previous_close=99.0)
+    frame.at[frame.index[-1], "high"] = 101.0
+
+    allowed = UltimateExitGatekeeper.can_execute_exit(
+        "CAP/USDT",
+        active_position,
+        priority_exit_metadata(active_position, reason, 99.5),
+        reason,
+        99.5,
+        frame=frame,
+    )
+
+    assert allowed is False
+
+
+def test_hard_stop_priority_exit_remains_exempt_from_midline_gate():
+    active_position = position("SHORT")
+    reason = "PRIORITY_EXIT_P2_ENTRY_HARD_STOP"
+    quote = 101.0
+
+    allowed = UltimateExitGatekeeper.can_execute_exit(
+        "CAP/USDT",
+        active_position,
+        priority_exit_metadata(active_position, reason, quote),
+        reason,
+        quote,
+    )
+
+    assert allowed is True
 
 
 def test_blocks_ordinary_and_loss_exits_for_lobster_and_cap():

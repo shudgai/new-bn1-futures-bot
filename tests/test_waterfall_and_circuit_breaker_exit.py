@@ -6,7 +6,9 @@ import pytest
 
 from core.gates.holding_protection_gate import HoldingProtectionExitGate
 from core.services.math_execution_gate import validate_exit_math, is_emergency_exit
-from core.services.exits.authorized_position_exit import automated_position_exit_allowed
+from core.services.exits.authorized_position_exit import (
+    UltimateExitGatekeeper, automated_position_exit_allowed,
+)
 
 
 def test_circuit_breaker_is_emergency_exit():
@@ -86,6 +88,10 @@ def test_extreme_waterfall_authorized_before_live_candle_closes():
     )
     assert allowed is True
     assert "EMERGENCY_EXIT" in code
+    assert UltimateExitGatekeeper.can_execute_exit(
+        "1000LOBSTER/USDT", pos, {}, "EXIT_BY_EXTREME_WATERFALL",
+        quote, frame=df, is_bar_closed=False,
+    ) is True
 
 
 def test_sub_1_5_atr_short_bounce_below_kc_midline_is_not_waterfall_exit():

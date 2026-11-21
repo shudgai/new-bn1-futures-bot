@@ -183,25 +183,9 @@ class RatchetNetProfitManager:
                 pass
             time.sleep(sleep_interval)
 
-        # 超過 3 秒仍未全部成交
+        # 超過 3 秒仍未全部成交（Gate 內部不再私自調用交易所下單/撤單 API）
         try:
-            order_info = ex.fetch_order(order_id, self.symbol)
-            remaining = float(order_info.get('remaining', 0.0))
-            if remaining > 0:
-                print(f"限價單未完全成交，剩餘數量: {remaining}，撤銷原單並重新追當前最佳買一/賣一家...", flush=True)
-                ex.cancel_order(order_id, self.symbol)
-                order_book = ex.fetch_order_book(self.symbol, limit=5)
-                new_price = order_book['bids'][0][0] if side == 'sell' else order_book['asks'][0][0]
-                if hasattr(ex, 'price_to_precision'):
-                    new_price = float(ex.price_to_precision(self.symbol, new_price))
-                ex.create_order(
-                    symbol=self.symbol,
-                    type='limit',
-                    side=side,
-                    amount=remaining,
-                    price=new_price,
-                    params={'reduceOnly': True}
-                )
+            print(f"[RatchetNetProfitGate] 限價單未完全成交，請由主引擎統一調度處理（已封鎖內部撤單追單）", flush=True)
         except Exception as e:
             print(f"Watchdog 追單異常: {e}", flush=True)
 
@@ -254,35 +238,11 @@ class RatchetNetProfitManager:
                 pass
             await asyncio.sleep(sleep_interval)
 
-        # 3 秒逾時檢查
+        # 3 秒逾時檢查（Gate 內部不再私自調用交易所下單/撤單 API）
         try:
-            if hasattr(ex, 'fetch_order'):
-                res = ex.fetch_order(order_id, self.symbol)
-                order_info = await res if asyncio.iscoroutine(res) else res
-                remaining = float((order_info or {}).get('remaining', 0.0))
-                if remaining > 0:
-                    print(f"[Async] 限價單未完全成交，剩餘: {remaining}，撤銷並改追最佳買一/賣一價...", flush=True)
-                    if hasattr(ex, 'cancel_order'):
-                        c_res = ex.cancel_order(order_id, self.symbol)
-                        if asyncio.iscoroutine(c_res):
-                            await c_res
-                    if hasattr(ex, 'fetch_order_book'):
-                        ob_res = ex.fetch_order_book(self.symbol, limit=5)
-                        order_book = await ob_res if asyncio.iscoroutine(ob_res) else ob_res
-                        new_price = order_book['bids'][0][0] if side == 'sell' else order_book['asks'][0][0]
-                        if hasattr(ex, 'price_to_precision'):
-                            new_price = float(ex.price_to_precision(self.symbol, new_price))
-                        if hasattr(ex, 'create_order'):
-                            o_res = ex.create_order(
-                                symbol=self.symbol,
-                                type='limit',
-                                side=side,
-                                amount=remaining,
-                                price=new_price,
-                                params={'reduceOnly': True}
-                            )
-                            if asyncio.iscoroutine(o_res):
-                                await o_res
+            print("[Async][RatchetNetProfitGate] 限價單未完全成交，請由主引擎統一調度處理（已封鎖內部撤單追單）", flush=True)
+        except Exception:
+            pass
         except Exception as e:
             print(f"[Async] Watchdog 追單異常: {e}", flush=True)
 

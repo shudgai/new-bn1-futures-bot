@@ -555,10 +555,20 @@ class PaperAccount:
         entry_context: dict = None,
         apply_slippage: bool = True,
     ) -> bool:
-        from core.config import ENTRY_SUBMISSION_ENABLED
+        from core.config import ENTRY_SUBMISSION_ENABLED, TRADING_ENABLED, DRY_RUN, CLOSE_ONLY_MODE
         if not isinstance(getattr(self, "open_reject_reasons", None), dict):
             self.open_reject_reasons = {}
         self.open_reject_reasons.pop(symbol, None)
+        if not TRADING_ENABLED and not DRY_RUN:
+            reason_code = "BLOCKED_TRADING_DISABLED"
+            self.open_reject_reasons[symbol] = reason_code
+            self.log(f"🛡️ [TRADING_DISABLED] 阻斷開倉: {symbol} {side} (目前為純觀測模式)", "WARNING")
+            return False
+        if CLOSE_ONLY_MODE:
+            reason_code = "BLOCKED_CLOSE_ONLY_MODE"
+            self.open_reject_reasons[symbol] = reason_code
+            self.log(f"🛡️ [CLOSE_ONLY_MODE] 阻斷開倉: {symbol} {side} (只准平倉)", "WARNING")
+            return False
         if not ENTRY_SUBMISSION_ENABLED:
             reason_code = "BLOCKED_ENTRY_SUBMISSION_DISABLED"
             self.open_reject_reasons[symbol] = reason_code
@@ -2046,8 +2056,7 @@ class PaperAccount:
         )
         exit_frame = None
         if (
-            not mtf_exit_approved
-            and (not is_manual or str(close_reason).strip() != "手動平倉")
+            not is_manual or str(close_reason).strip() != "手動平倉"
         ):
             frame_provider = getattr(self, "channel_exit_frame_provider", None)
             if not callable(frame_provider):
@@ -2326,6 +2335,28 @@ class PaperAccount:
         for symbol, price in ticker_prices.items():
             if price is not None:
                 self.latest_prices[str(symbol)] = float(price)
+
+        from core.config import DRY_RUN, TRADING_ENABLED
+        if DRY_RUN or not TRADING_ENABLED:
+            # 純數值更新，嚴禁在行情輪詢中觸發任何平倉
+            for symbol, pos in list(self.positions.items()):
+                curr_p = (
+                    ticker_prices.get(symbol)
+                    or ticker_prices.get(f"{symbol}:USDT")
+                    or ticker_prices.get(symbol.replace("/USDT", ""))
+                )
+                if curr_p is None:
+                    continue
+                curr_p = float(curr_p)
+                side = pos["side"]
+                sign = 1 if side == "LONG" else -1
+                entry_p = float(pos["entry_price"])
+                unrealized = (curr_p - entry_p) * float(pos["qty"]) * sign
+                pos.update(mark_price=curr_p, unrealized_pnl=unrealized)
+                total_unrealized += unrealized
+            self.unrealized_pnl = total_unrealized
+            self.save_state()
+            return total_unrealized
 
         for symbol, pos in list(self.positions.items()):
             if staged_enabled(pos, self.position_meta.get(symbol, {})):
