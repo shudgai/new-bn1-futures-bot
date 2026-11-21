@@ -208,7 +208,9 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
-                # 出場防護 c2：階梯鎖利保護（Ratchet Trailing）
+                # ─────────────────────────────────────────────────────────────────
+                # 出場防護 c2：階梯鎖利保護（最高優先級獲利保護）
+                # ─────────────────────────────────────────────────────────────────
                 cur_roe = ((price - current_position.entry_price) / current_position.entry_price * current_position.leverage * 100.0) if current_position.entry_price > 0 else 0.0
                 highest_roe = max(float(current_position.highest_roe or 0.0), cur_roe)
                 current_position.highest_roe = highest_roe
@@ -239,8 +241,9 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
-                # 出場觸發 a：波段力竭反轉
-                # 曾突破外軌走完主波段後，出現「大實體反向陰線吞沒前一棒」且收盤跌破 MA5（MA5 同步下拐）
+                # ─────────────────────────────────────────────────────────────────
+                # 出場觸發 a：波段力竭反轉 (WAVE_END) —— 三大硬性一票否決 (VETO_HOLD)
+                # ─────────────────────────────────────────────────────────────────
                 curr_bear_body = open_price - price
                 prev_bull_body = prev_close - prev_open
                 has_completed_wave = bool(current_position.extra.get("touched_kc_outer") or high_price >= kc_upper_in)
@@ -251,23 +254,41 @@ class KCMaOIStrategy:
                     and price < ma5
                     and ma5 < prev_ma5
                 )
-                if has_completed_wave and is_bear_engulf:
-                    return TradeIntent(
-                        intent_type=IntentType.CLOSE_ALL,
-                        symbol=symbol,
-                        side=Side.LONG,
-                        price=price,
-                        close_ratio=1.0,
-                        reason="波段力竭反轉平倉 (衝破KC外軌後大實體陰線吞沒前棒且跌破MA5)",
-                        indicators=indicator_meta,
-                    )
 
-                # 出場觸發 b：趨勢正式反轉
-                # 連續 2 根反向實體 K 線收盤明確站穩 KC 中軌另一側，且 MA5 反向交叉 MA15
+                # 判定是否有連續 2 根反向實體 K 線收盤站穩 KC 中軌另一側
                 two_bars_below_kc = (
                     price < open_price and price < kc_mid
                     and prev_close < prev_open and prev_close < prev_kc_mid
                 )
+
+                if has_completed_wave and is_bear_engulf:
+                    # 【否決1：波段中軌順向續抱鐵律】
+                    # KC 中軌斜率向上且最新收盤仍守在中軌之上，判定為正常回踩支撐，100% 駁回平倉！
+                    if kc_mid_slope > 0 and price >= kc_mid:
+                        pass  # VETO_HOLD
+                    # 【否決2：波段未實質展開防洗保護】
+                    # ROE < 8% 或最大浮動漲幅 < 1.0 * ATR，波段尚未拉開利潤空間，嚴禁在成本區洗盤出場！
+                    elif highest_roe < 8.0 or peak_gain_atr < 1.0:
+                        pass  # VETO_HOLD
+                    # 【否決3：放寬中軌回踩容忍度】
+                    # 即使回踩瞬間微幅刺穿中軌，只要沒有連續 2 根收盤站穩中軌下方且中軌未反向拐頭，一律續抱！
+                    elif not two_bars_below_kc and kc_mid_slope >= 0:
+                        pass  # VETO_HOLD
+                    else:
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL,
+                            symbol=symbol,
+                            side=Side.LONG,
+                            price=price,
+                            close_ratio=1.0,
+                            reason="波段力竭反轉平倉 (衝破KC外軌後大實體陰線吞沒前棒且跌破MA5)",
+                            indicators=indicator_meta,
+                        )
+
+                # ─────────────────────────────────────────────────────────────────
+                # 出場觸發 b：趨勢正式反轉
+                # ─────────────────────────────────────────────────────────────────
+                # 連續 2 根反向實體 K 線收盤明確站穩 KC 中軌另一側，且 MA5 反向交叉 MA15
                 ma5_dead_cross_ma15 = ma5 < ma15
                 if two_bars_below_kc and ma5_dead_cross_ma15:
                     return TradeIntent(
@@ -342,7 +363,9 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
-                # 出場防護 c2：階梯鎖利保護（Ratchet Trailing）
+                # ─────────────────────────────────────────────────────────────────
+                # 出場防護 c2：階梯鎖利保護（最高優先級獲利保護）
+                # ─────────────────────────────────────────────────────────────────
                 cur_roe = ((current_position.entry_price - price) / current_position.entry_price * current_position.leverage * 100.0) if current_position.entry_price > 0 else 0.0
                 highest_roe = max(float(current_position.highest_roe or 0.0), cur_roe)
                 current_position.highest_roe = highest_roe
@@ -373,8 +396,9 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
-                # 出場觸發 a：波段力竭反轉
-                # 曾跌破外軌走完主波段後，出現「大實體反向陽線吞沒前一棒」且收盤站上 MA5（MA5 同步上拐）
+                # ─────────────────────────────────────────────────────────────────
+                # 出場觸發 a：波段力竭反轉 (WAVE_END) —— 三大硬性一票否決 (VETO_HOLD)
+                # ─────────────────────────────────────────────────────────────────
                 curr_bull_body = price - open_price
                 prev_bear_body = prev_open - prev_close
                 has_completed_wave = bool(current_position.extra.get("touched_kc_outer") or low_price <= kc_lower_in)
@@ -385,23 +409,41 @@ class KCMaOIStrategy:
                     and price > ma5
                     and ma5 > prev_ma5
                 )
-                if has_completed_wave and is_bull_engulf:
-                    return TradeIntent(
-                        intent_type=IntentType.CLOSE_ALL,
-                        symbol=symbol,
-                        side=Side.SHORT,
-                        price=price,
-                        close_ratio=1.0,
-                        reason="波段力竭反轉平倉 (跌破KC外軌後大實體陽線吞沒前棒且站上MA5)",
-                        indicators=indicator_meta,
-                    )
 
-                # 出場觸發 b：趨勢正式反轉
-                # 連續 2 根反向實體 K 線收盤明確站穩 KC 中軌另一側，且 MA5 反向交叉 MA15
+                # 判定是否有連續 2 根反向實體 K 線收盤站穩 KC 中軌另一側
                 two_bars_above_kc = (
                     price > open_price and price > kc_mid
                     and prev_close > prev_open and prev_close > prev_kc_mid
                 )
+
+                if has_completed_wave and is_bull_engulf:
+                    # 【否決1：波段中軌順向續抱鐵律】
+                    # KC 中軌斜率向下且最新收盤仍壓在中軌之下，判定為正常反彈壓力，100% 駁回平倉！
+                    if kc_mid_slope < 0 and price <= kc_mid:
+                        pass  # VETO_HOLD
+                    # 【否決2：波段未實質展開防洗保護】
+                    # ROE < 8% 或最大浮動跌幅 < 1.0 * ATR，波段尚未拉開利潤空間，嚴禁在成本區洗盤出場！
+                    elif highest_roe < 8.0 or peak_gain_atr < 1.0:
+                        pass  # VETO_HOLD
+                    # 【否決3：放寬中軌回踩容忍度】
+                    # 即使反彈瞬間微幅刺穿中軌，只要沒有連續 2 根收盤站穩中軌上方且中軌未反向拐頭，一律續抱！
+                    elif not two_bars_above_kc and kc_mid_slope <= 0:
+                        pass  # VETO_HOLD
+                    else:
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL,
+                            symbol=symbol,
+                            side=Side.SHORT,
+                            price=price,
+                            close_ratio=1.0,
+                            reason="波段力竭反轉平倉 (跌破KC外軌後大實體陽線吞沒前棒且站上MA5)",
+                            indicators=indicator_meta,
+                        )
+
+                # ─────────────────────────────────────────────────────────────────
+                # 出場觸發 b：趨勢正式反轉
+                # ─────────────────────────────────────────────────────────────────
+                # 連續 2 根反向實體 K 線收盤明確站穩 KC 中軌另一側，且 MA5 反向交叉 MA15
                 ma5_golden_cross_ma15 = ma5 > ma15
                 if two_bars_above_kc and ma5_golden_cross_ma15:
                     return TradeIntent(

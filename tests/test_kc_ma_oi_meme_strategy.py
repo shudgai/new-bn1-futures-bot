@@ -210,7 +210,7 @@ def test_strategy_exit_on_kc_slope_reversal_after_protection():
 
 
 def test_strategy_exit_on_bearish_engulf_breaking_ma5():
-    """Verify that a large bearish engulfing bar breaking MA5 triggers full exit."""
+    """Verify that a large bearish engulfing bar breaking MA5 triggers full exit when profit is expanded and KC broken."""
     strategy = KCMaOIStrategy()
     rows = []
     base_price = 100.0
@@ -222,29 +222,33 @@ def test_strategy_exit_on_bearish_engulf_breaking_ma5():
     pos = PositionSnapshot(
         symbol="龙虾/USDT",
         side=Side.LONG,
-        entry_price=101.50,
+        entry_price=99.0,  # 顯著獲利 (ROE > 10%)
+        highest_roe=18.0,
         qty=10.0,
         margin=20.0,
         bars_held=12,
-        extra={"touched_kc_outer": True},  # Completed main wave
+        extra={"touched_kc_outer": True, "peak_gain_atr": 2.5},
     )
 
     last_idx = df.index[-1]
     prev_idx = df.index[-2]
 
-    # Previous bar: modest green bar
     df.loc[prev_idx, "open"] = 102.35
     df.loc[prev_idx, "close"] = 102.45
-    # Current bar: red engulfing bar closing below prev open and below MA5
     df.loc[last_idx, "open"] = 102.48
-    df.loc[last_idx, "close"] = 102.15
+    df.loc[last_idx, "close"] = 102.34
     df.loc[last_idx, "high"] = 102.50
-    df.loc[last_idx, "low"] = 102.10
+    df.loc[last_idx, "low"] = 102.30
 
-    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=pos)
+    calc_df = strategy.calculate_indicators(df)
+    calc_df.loc[last_idx, "kc_middle"] = 102.40  # 模擬跌破中軌且中軌下拐
+    calc_df.loc[last_idx, "kc_middle_slope"] = -0.01
+    strategy.calculate_indicators = lambda d: calc_df
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=calc_df, current_position=pos)
     assert intent.intent_type == IntentType.CLOSE_ALL
     assert intent.close_ratio == 1.0
-    assert "波段力竭反轉平倉" in intent.reason or "破位平多" in intent.reason
+    assert "波段力竭反轉平倉" in intent.reason or "破位平多" in intent.reason or "實質反轉向下" in intent.reason
 
 
 def test_strategy_holds_full_position_at_outer_rail():
@@ -351,3 +355,66 @@ def test_strategy_blocked_by_ma_tangle_not_diverging():
     intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
     assert intent.intent_type == IntentType.NONE
 
+
+
+def test_wave_end_vetoed_when_kc_midline_holds_or_unexpanded():
+    """Verify that WAVE_END is strictly vetoed (VETO_HOLD) when KC midline holds or profit not yet expanded."""
+    strategy = KCMaOIStrategy()
+    rows = []
+    base_price = 100.0
+    for i in range(50):
+        c = base_price + i * 0.05
+        rows.append({"timestamp": 1700000000000 + i * 60000, "open": c - 0.02, "high": c + 0.03, "low": c - 0.03, "close": c, "volume": 1000.0})
+    df = pd.DataFrame(rows)
+
+    # 1. 測試情境 A：多單持倉，雖然出現反向陰線包陽，但 KC 中軌向上且價格在 KC 中軌之上 -> 強制續抱！
+    pos_holding = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=101.50,
+        qty=10.0,
+        margin=20.0,
+        bars_held=12,
+        extra={"touched_kc_outer": True},
+    )
+    last_idx = df.index[-1]
+    prev_idx = df.index[-2]
+    df.loc[prev_idx, "open"] = 102.35
+    df.loc[prev_idx, "close"] = 102.45
+    df.loc[last_idx, "open"] = 102.48
+    df.loc[last_idx, "close"] = 102.15
+    df.loc[last_idx, "high"] = 102.50
+    df.loc[last_idx, "low"] = 102.10
+
+    intent_a = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=pos_holding)
+    assert intent_a.intent_type == IntentType.NONE
+    assert "HOLD_LONG" in intent_a.reason
+
+    # 2. 測試情境 B：空單持倉，雖然出現反向陽線包陰，但 KC 中軌向下且價格在 KC 中軌之下 -> 強制續抱！
+    rows_down = []
+    base_down = 100.0
+    for i in range(50):
+        c = base_down - i * 0.05
+        rows_down.append({"timestamp": 1700000000000 + i * 60000, "open": c + 0.02, "high": c + 0.03, "low": c - 0.03, "close": c, "volume": 1000.0})
+    df_down = pd.DataFrame(rows_down)
+    pos_short = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.SHORT,
+        entry_price=98.50,
+        qty=10.0,
+        margin=20.0,
+        bars_held=12,
+        extra={"touched_kc_outer": True},
+    )
+    last_idx_d = df_down.index[-1]
+    prev_idx_d = df_down.index[-2]
+    df_down.loc[prev_idx_d, "open"] = 97.65
+    df_down.loc[prev_idx_d, "close"] = 97.55
+    df_down.loc[last_idx_d, "open"] = 97.52
+    df_down.loc[last_idx_d, "close"] = 97.85
+    df_down.loc[last_idx_d, "high"] = 97.90
+    df_down.loc[last_idx_d, "low"] = 97.50
+
+    intent_b = strategy.evaluate(symbol="龙虾/USDT", df=df_down, current_position=pos_short)
+    assert intent_b.intent_type == IntentType.NONE
+    assert "HOLD_SHORT" in intent_b.reason
