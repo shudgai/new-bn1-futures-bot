@@ -208,6 +208,21 @@ def _wave_end_evidence(
             return None
         prior_body = abs(prev_close - prev_open)
         current_body = abs(curr_close - curr_open)
+
+        curr_middle = float(current.get("kc_middle", 0.0) or 0.0)
+        prev_middle = float(previous.get("kc_middle", 0.0) or 0.0)
+        # 【守穩中軌結構續抱防洗】：
+        # 多單持倉中：只要最新收盤價仍在 KC 中軌之上 (curr_close >= curr_middle) 且中軌走平或向上 (curr_middle >= prev_middle)，
+        # 一律嚴禁提前判定波段頂部結束，堅定守穩中軌續抱！
+        if side == "LONG" and curr_middle > 0:
+            if curr_close >= curr_middle and curr_middle >= prev_middle:
+                return None
+        # 空單持倉中：只要最新收盤價仍在 KC 中軌之下 (curr_close <= curr_middle) 且中軌走平或向下 (curr_middle <= prev_middle)，
+        # 一律嚴禁提前判定波段谷底結束，堅定守穩中軌續抱！
+        if side == "SHORT" and curr_middle > 0:
+            if curr_close <= curr_middle and curr_middle <= prev_middle:
+                return None
+
         if side == "SHORT":
             engulfing = (
                 prev_close < prev_open and curr_close > curr_open
