@@ -809,6 +809,21 @@ def evaluate_priority_exit(
                 },
             }
 
+    # 🚨【真峰谷最高優先獲利平倉鐵律】：
+    # 只要已收線確認真峰頂（多單）或真谷底（空單），立即授權 PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY 平倉獲利了結！
+    # 絕不用等跌回/漲回 KC 中軌，一票否決任何「中軌結構續抱」！
+    if pivot_confirmed:
+        return {
+            "priority": 1,
+            "reason": "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
+            "state_changed": state_changed,
+            "evidence": {
+                **pivot_evidence,
+                "side": side,
+                "quote": price,
+            },
+        }
+
     if is_wave_symbol:
         wave_end = _wave_end_evidence(position, frame_1m)
         if wave_end is not None:

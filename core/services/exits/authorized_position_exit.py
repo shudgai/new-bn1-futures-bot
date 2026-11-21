@@ -266,12 +266,12 @@ def _requires_live_kc_midline_confirmation(reason: str) -> bool:
     if any(token in normalized for token in (
         "STEPWISE", "PROFIT_LOCK", "PROFIT_FLOOR", "RATCHET",
         "TRAILING_LOCK", "TRAILING_PROFIT", "TAKE_PROFIT", "BREAKEVEN",
-        "NET_ROE", "GIVEBACK",
+        "NET_ROE", "GIVEBACK", "TRUE_PEAK_VALLEY", "TRUE_PIVOT",
+        "EARLY_PIVOT",
     )):
         return False
     if normalized.startswith("PRIORITY_EXIT_"):
         return any(token in normalized for token in (
-            "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
             "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
             "PRIORITY_EXIT_P3_MA5_DIRECTION_REVERSAL",
         ))
@@ -518,6 +518,7 @@ class UltimateExitGatekeeper:
                 "PRIORITY_EXIT_P0_PROFIT_LOCK",
                 "PRIORITY_EXIT_P0_CIRCUIT_BREAKER",
                 "PRIORITY_EXIT_P0_EXTREME_ADVERSE_BODY",
+                "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
                 "PRIORITY_EXIT_P1_WAVE_END",
                 "PRIORITY_EXIT_P1_KC_MIDLINE_REVERSAL",
                 "PRIORITY_EXIT_P2_ENTRY_HARD_STOP",
