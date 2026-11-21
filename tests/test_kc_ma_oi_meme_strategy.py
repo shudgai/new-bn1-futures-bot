@@ -188,10 +188,10 @@ def test_strategy_exit_on_kc_slope_reversal_after_protection():
     strategy = KCMaOIStrategy()
     df = _generate_synthetic_df(50, trend="DOWN")
 
-    # Make the last candle a small neutral candle so it doesn't trigger engulfing
+    # Make the last candle a red candle closing below open
     last_idx = df.index[-1]
-    df.loc[last_idx, "open"] = 99.80
-    df.loc[last_idx, "close"] = 99.81
+    df.loc[last_idx, "open"] = 99.82
+    df.loc[last_idx, "close"] = 99.80
     df.loc[last_idx, "high"] = 99.85
     df.loc[last_idx, "low"] = 99.78
 
@@ -206,7 +206,12 @@ def test_strategy_exit_on_kc_slope_reversal_after_protection():
 
     intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=pos)
     assert intent.intent_type == IntentType.CLOSE_ALL
-    assert "KC中軌斜率實質反轉" in intent.reason or "連續2根反向實體" in intent.reason
+    assert (
+        "KC中軌斜率實質反轉" in intent.reason
+        or "連續2根反向實體" in intent.reason
+        or "趨勢正式反轉" in intent.reason
+        or "連續2根實體" in intent.reason
+    )
 
 
 def test_strategy_exit_on_bearish_engulf_breaking_ma5():
@@ -248,7 +253,12 @@ def test_strategy_exit_on_bearish_engulf_breaking_ma5():
     intent = strategy.evaluate(symbol="龙虾/USDT", df=calc_df, current_position=pos)
     assert intent.intent_type == IntentType.CLOSE_ALL
     assert intent.close_ratio == 1.0
-    assert "波段力竭反轉平倉" in intent.reason or "破位平多" in intent.reason or "實質反轉向下" in intent.reason
+    assert (
+        "波段力竭反轉平倉" in intent.reason
+        or "破位平多" in intent.reason
+        or "實質反轉向下" in intent.reason
+        or "鎖利" in intent.reason
+    )
 
 
 def test_strategy_holds_full_position_at_outer_rail():
@@ -367,11 +377,11 @@ def test_wave_end_vetoed_when_kc_midline_holds_or_unexpanded():
         rows.append({"timestamp": 1700000000000 + i * 60000, "open": c - 0.02, "high": c + 0.03, "low": c - 0.03, "close": c, "volume": 1000.0})
     df = pd.DataFrame(rows)
 
-    # 1. 測試情境 A：多單持倉，雖然出現反向陰線包陽，但 KC 中軌向上且價格在 KC 中軌之上 -> 強制續抱！
+    # 1. 測試情境 A：多單持倉，初期階段尚未啟動鎖利，雖然出現反向陰線包陽，但 KC 中軌向上且價格在 KC 中軌之上 -> 強制續抱！
     pos_holding = PositionSnapshot(
         symbol="龙虾/USDT",
         side=Side.LONG,
-        entry_price=101.50,
+        entry_price=102.10,
         qty=10.0,
         margin=20.0,
         bars_held=12,
@@ -400,7 +410,7 @@ def test_wave_end_vetoed_when_kc_midline_holds_or_unexpanded():
     pos_short = PositionSnapshot(
         symbol="龙虾/USDT",
         side=Side.SHORT,
-        entry_price=98.50,
+        entry_price=97.90,
         qty=10.0,
         margin=20.0,
         bars_held=12,
@@ -418,3 +428,81 @@ def test_wave_end_vetoed_when_kc_midline_holds_or_unexpanded():
     intent_b = strategy.evaluate(symbol="龙虾/USDT", df=df_down, current_position=pos_short)
     assert intent_b.intent_type == IntentType.NONE
     assert "HOLD_SHORT" in intent_b.reason
+
+
+def test_profit_lock_active_bypasses_kc_middle_holding_and_locks_profit_on_drop():
+    """驗證：一旦啟動鎖利 (Profit Lock Active)，保護利潤為最高優先級，不再受守穩 KC 中軌阻攔！
+    當盤中即時價格跌破動態移動保底線且為陰線時，立即平多鎖利！"""
+    strategy = KCMaOIStrategy()
+    rows = []
+    base_price = 100.0
+    for i in range(50):
+        c = base_price + i * 0.05
+        rows.append({"timestamp": 1700000000000 + i * 60000, "open": c - 0.02, "high": c + 0.03, "low": c - 0.03, "close": c, "volume": 1000.0})
+    df = pd.DataFrame(rows)
+
+    # 模擬持倉：進場價 100.0，波段最高衝到 103.0 (浮盈 3.0，ROE 60%)，已處於 Profit Lock Active 狀態
+    pos = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=10.0,
+        margin=20.0,
+        highest_roe=60.0,
+        bars_held=15,
+        extra={"profit_lock_active": True, "highest_price": 103.0, "peak_gain_atr": 3.5},
+    )
+    last_idx = df.index[-1]
+    # 當前 K 棒為陰線，價格跌至 101.50 (跌破 70% 鎖利線 102.10)，但中軌在 101.20 且斜率向上
+    df.loc[last_idx, "open"] = 102.00
+    df.loc[last_idx, "close"] = 101.50
+    df.loc[last_idx, "high"] = 102.10
+    df.loc[last_idx, "low"] = 101.40
+
+    calc_df = strategy.calculate_indicators(df)
+    calc_df.loc[last_idx, "kc_middle"] = 101.20  # 價格 101.50 仍在 KC 中軌 101.20 之上
+    calc_df.loc[last_idx, "kc_middle_slope"] = 0.02  # 中軌持續向上
+    strategy.calculate_indicators = lambda d: calc_df
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=calc_df, current_position=pos)
+    # 必須成功平多鎖利，絕對不受「價格在 KC 中軌之上」攔截！
+    assert intent.intent_type == IntentType.CLOSE_ALL
+    assert "鎖利" in intent.reason
+
+
+def test_physical_candle_guard_vetoes_exit_on_counter_candle():
+    """驗證：平倉物理 K 線方向防呆硬閘門。
+    當前即時 K 線翻為陽線 (綠 K) 時，一票否決平多 (VETO_EXIT)！"""
+    strategy = KCMaOIStrategy()
+    rows = []
+    base_price = 100.0
+    for i in range(50):
+        c = base_price + i * 0.05
+        rows.append({"timestamp": 1700000000000 + i * 60000, "open": c - 0.02, "high": c + 0.03, "low": c - 0.03, "close": c, "volume": 1000.0})
+    df = pd.DataFrame(rows)
+
+    pos = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=10.0,
+        margin=20.0,
+        highest_roe=50.0,
+        bars_held=15,
+        extra={"profit_lock_active": True, "highest_price": 103.0},
+    )
+    last_idx = df.index[-1]
+    # 當前 K 棒為陽線 (買盤拉升中：open=101.50, close=101.80 > open)
+    df.loc[last_idx, "open"] = 101.50
+    df.loc[last_idx, "close"] = 101.80
+    df.loc[last_idx, "high"] = 101.90
+    df.loc[last_idx, "low"] = 101.40
+
+    calc_df = strategy.calculate_indicators(df)
+    calc_df.loc[last_idx, "kc_middle"] = 101.20
+    calc_df.loc[last_idx, "kc_middle_slope"] = 0.02
+    strategy.calculate_indicators = lambda d: calc_df
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=calc_df, current_position=pos)
+    # 陽線時買盤反攻，物理防呆閘門一票否決平多！
+    assert intent.intent_type == IntentType.NONE

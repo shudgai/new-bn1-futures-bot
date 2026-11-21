@@ -209,17 +209,58 @@ class KCMaOIStrategy:
                     )
 
                 # ─────────────────────────────────────────────────────────────────
-                # 出場防護 c2：階梯鎖利保護（最高優先級獲利保護）
+                # 出場防護 c2：階梯動態鎖利保護（最高優先級獲利保護，不等 1M 收盤）
                 # ─────────────────────────────────────────────────────────────────
                 cur_roe = ((price - current_position.entry_price) / current_position.entry_price * current_position.leverage * 100.0) if current_position.entry_price > 0 else 0.0
                 highest_roe = max(float(current_position.highest_roe or 0.0), cur_roe)
                 current_position.highest_roe = highest_roe
+
+                highest_price = max(
+                    float(getattr(current_position, "highest_price", 0.0) or 0.0),
+                    float(current_position.extra.get("highest_price", 0.0) or 0.0),
+                    high_price,
+                    price,
+                    current_position.entry_price,
+                )
+                current_position.highest_price = highest_price
+                current_position.extra["highest_price"] = highest_price
+
                 gain_atr = ((price - current_position.entry_price) / atr) if atr > 0 else 0.0
                 peak_gain_atr = max(float(current_position.extra.get("peak_gain_atr", 0.0)), gain_atr)
                 current_position.extra["peak_gain_atr"] = peak_gain_atr
 
+                # 記錄與標記「已啟動鎖利 (Profit Lock Active)」狀態（達到 +10% ROE 或已有獲利鎖利保護）
+                is_profit_lock_active = bool(highest_roe >= 10.0 or peak_gain_atr >= 1.0 or current_position.extra.get("profit_lock_active"))
+                if is_profit_lock_active:
+                    current_position.extra["profit_lock_active"] = True
+
+                # 【物理 K 線方向防呆硬閘門】：平多單時當前即時 K 線必須為「陰線 (紅 K)」(price < open_price)
+                # 若當前 K 線已經翻為「陽線 (綠 K)」(price >= open_price)，代表買盤正在拉升反攻，一票否決平多！
+                is_red_candle = price < open_price
+
+                # 【強化動態移動保底線（真正鎖住高點利潤，不等 1M 收盤）】
+                # 一旦啟動鎖利，保底鎖利線 (lock_floor_price) 隨波段最高價 (highest_price) 即時動態上移
+                # 至少鎖住最高浮動獲利的 70%，或設為 highest_price - 0.6 * ATR
+                max_gain = highest_price - current_position.entry_price
+                if is_profit_lock_active and max_gain > 0:
+                    target_lock_70 = current_position.entry_price + max_gain * 0.70
+                    target_lock_atr = highest_price - 0.6 * atr if atr > 0 else target_lock_70
+                    lock_floor_price = max(target_lock_70, target_lock_atr)
+                    current_position.extra["lock_floor_price"] = lock_floor_price
+
+                    if price < lock_floor_price and is_red_candle:
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL,
+                            symbol=symbol,
+                            side=Side.LONG,
+                            price=price,
+                            close_ratio=1.0,
+                            reason=f"動態移動鎖利觸發 (跌破保底線 {lock_floor_price:.6g}，鎖住高點利潤)",
+                            indicators=indicator_meta,
+                        )
+
                 # 達到 +20% ROE 時鎖定至少 +12%
-                if highest_roe >= 20.0 and cur_roe < 12.0:
+                if highest_roe >= 20.0 and cur_roe < 12.0 and is_red_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
@@ -230,7 +271,7 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
                 # 達到 +10% ROE 時鎖定至少 +4%
-                if highest_roe >= 10.0 and cur_roe < 4.0:
+                if highest_roe >= 10.0 and cur_roe < 4.0 and is_red_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
@@ -261,18 +302,18 @@ class KCMaOIStrategy:
                     and prev_close < prev_open and prev_close < prev_kc_mid
                 )
 
-                if has_completed_wave and is_bear_engulf:
+                if has_completed_wave and is_bear_engulf and is_red_candle:
                     # 【否決1：波段中軌順向續抱鐵律】
-                    # KC 中軌斜率向上且最新收盤仍守在中軌之上，判定為正常回踩支撐，100% 駁回平倉！
-                    if kc_mid_slope > 0 and price >= kc_mid:
+                    # 僅在「尚未啟動鎖利」的初期持倉階段才受中軌防洗攔截；已啟動鎖利後保護利潤為最高優先級！
+                    if not is_profit_lock_active and kc_mid_slope > 0 and price >= kc_mid:
                         pass  # VETO_HOLD
                     # 【否決2：波段未實質展開防洗保護】
                     # ROE < 8% 或最大浮動漲幅 < 1.0 * ATR，波段尚未拉開利潤空間，嚴禁在成本區洗盤出場！
-                    elif highest_roe < 8.0 or peak_gain_atr < 1.0:
+                    elif not is_profit_lock_active and (highest_roe < 8.0 or peak_gain_atr < 1.0):
                         pass  # VETO_HOLD
                     # 【否決3：放寬中軌回踩容忍度】
                     # 即使回踩瞬間微幅刺穿中軌，只要沒有連續 2 根收盤站穩中軌下方且中軌未反向拐頭，一律續抱！
-                    elif not two_bars_below_kc and kc_mid_slope >= 0:
+                    elif not is_profit_lock_active and not two_bars_below_kc and kc_mid_slope >= 0:
                         pass  # VETO_HOLD
                     else:
                         return TradeIntent(
@@ -290,7 +331,7 @@ class KCMaOIStrategy:
                 # ─────────────────────────────────────────────────────────────────
                 # 連續 2 根反向實體 K 線收盤明確站穩 KC 中軌另一側，且 MA5 反向交叉 MA15
                 ma5_dead_cross_ma15 = ma5 < ma15
-                if two_bars_below_kc and ma5_dead_cross_ma15:
+                if two_bars_below_kc and ma5_dead_cross_ma15 and is_red_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
@@ -303,7 +344,7 @@ class KCMaOIStrategy:
 
                 # 【開倉前 10 根 K 線保護期】：允許 KC 中軌慢慢轉平展開；只要無連續 2 根破位，禁止平倉
                 if bars_held < self.config.initial_protection_bars:
-                    if two_bars_below_kc:
+                    if two_bars_below_kc and is_red_candle:
                         return TradeIntent(
                             intent_type=IntentType.CLOSE_ALL,
                             symbol=symbol,
@@ -316,11 +357,12 @@ class KCMaOIStrategy:
                     return TradeIntent(intent_type=IntentType.NONE, symbol=symbol, reason="HOLD_LONG_INITIAL_PROTECTION")
 
                 # 【波段中繼抗洗盤】：持倉期間只要「KC 中軌保持順向」且「無連續 2 根反向實體 K 線收盤站穩 KC 中軌另一側」，中間小回調一律強制續抱！
-                if kc_mid_slope >= -1e-8 and not two_bars_below_kc:
+                # 僅在未啟動鎖利時生效；若已啟動鎖利，走高點保護通道
+                if not is_profit_lock_active and kc_mid_slope >= -1e-8 and not two_bars_below_kc:
                     return TradeIntent(intent_type=IntentType.NONE, symbol=symbol, reason="HOLD_LONG_WAVE_CONTINUATION")
 
                 # 後續若已連續 2 根破位站穩中軌下方，執行止損離場
-                if two_bars_below_kc:
+                if two_bars_below_kc and is_red_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
@@ -332,7 +374,7 @@ class KCMaOIStrategy:
                     )
 
                 # 若中軌斜率實質反轉向下，亦執行平倉離場
-                if kc_mid_slope < -1e-8:
+                if kc_mid_slope < -1e-8 and is_red_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
@@ -364,35 +406,76 @@ class KCMaOIStrategy:
                     )
 
                 # ─────────────────────────────────────────────────────────────────
-                # 出場防護 c2：階梯鎖利保護（最高優先級獲利保護）
+                # 出場防護 c2：階梯動態鎖利保護（最高優先級獲利保護，不等 1M 收盤）
                 # ─────────────────────────────────────────────────────────────────
                 cur_roe = ((current_position.entry_price - price) / current_position.entry_price * current_position.leverage * 100.0) if current_position.entry_price > 0 else 0.0
                 highest_roe = max(float(current_position.highest_roe or 0.0), cur_roe)
                 current_position.highest_roe = highest_roe
+
+                lowest_price = min(
+                    float(getattr(current_position, "lowest_price", float("inf")) or float("inf")),
+                    float(current_position.extra.get("lowest_price", float("inf")) or float("inf")),
+                    low_price,
+                    price,
+                    current_position.entry_price,
+                )
+                current_position.lowest_price = lowest_price
+                current_position.extra["lowest_price"] = lowest_price
+
                 gain_atr = ((current_position.entry_price - price) / atr) if atr > 0 else 0.0
                 peak_gain_atr = max(float(current_position.extra.get("peak_gain_atr", 0.0)), gain_atr)
                 current_position.extra["peak_gain_atr"] = peak_gain_atr
 
+                # 記錄與標記「已啟動鎖利 (Profit Lock Active)」狀態（達到 +10% ROE 或已有獲利鎖利保護）
+                is_profit_lock_active = bool(highest_roe >= 10.0 or peak_gain_atr >= 1.0 or current_position.extra.get("profit_lock_active"))
+                if is_profit_lock_active:
+                    current_position.extra["profit_lock_active"] = True
+
+                # 【物理 K 線方向防呆硬閘門】：平空單時當前即時 K 線必須為「陽線 (綠 K)」(price > open_price)
+                # 若當前 K 線為「陰線 (紅 K)」(price <= open_price)，代表賣盤正在下殺推波，一票否決平空！
+                is_green_candle = price > open_price
+
+                # 【強化動態移動保底線（真正鎖住低點利潤，不等 1M 收盤）】
+                # 一旦啟動鎖利，保底鎖利線 (lock_ceiling_price) 隨波段最低價 (lowest_price) 即時動態下移
+                # 至少鎖住最高浮動獲利的 70%，或設為 lowest_price + 0.6 * ATR
+                max_gain = current_position.entry_price - lowest_price
+                if is_profit_lock_active and max_gain > 0:
+                    target_lock_70 = current_position.entry_price - max_gain * 0.70
+                    target_lock_atr = lowest_price + 0.6 * atr if atr > 0 else target_lock_70
+                    lock_ceiling_price = min(target_lock_70, target_lock_atr)
+                    current_position.extra["lock_ceiling_price"] = lock_ceiling_price
+
+                    if price > lock_ceiling_price and is_green_candle:
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL,
+                            symbol=symbol,
+                            side=Side.SHORT,
+                            price=price,
+                            close_ratio=1.0,
+                            reason=f"動態移動鎖利觸發 (突破保底線 {lock_ceiling_price:.6g}，鎖住低點利潤)",
+                            indicators=indicator_meta,
+                        )
+
                 # 達到 +20% ROE 時鎖定至少 +12%
-                if highest_roe >= 20.0 and cur_roe < 12.0:
+                if highest_roe >= 20.0 and cur_roe < 12.0 and is_green_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
                         side=Side.SHORT,
                         price=price,
                         close_ratio=1.0,
-                        reason="階梯鎖利觸發 (浮盈自+20%回撤，鎖住 +12% ROE 出場)",
+                        reason="階梯鎖利觸發 (浮盈自+20%反彈，鎖住 +12% ROE 出場)",
                         indicators=indicator_meta,
                     )
                 # 達到 +10% ROE 時鎖定至少 +4%
-                if highest_roe >= 10.0 and cur_roe < 4.0:
+                if highest_roe >= 10.0 and cur_roe < 4.0 and is_green_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
                         side=Side.SHORT,
                         price=price,
                         close_ratio=1.0,
-                        reason="階梯鎖利觸發 (浮盈自+10%回撤，鎖住保底 +4% ROE 出場)",
+                        reason="階梯鎖利觸發 (浮盈自+10%反彈，鎖住保底 +4% ROE 出場)",
                         indicators=indicator_meta,
                     )
 
@@ -416,18 +499,18 @@ class KCMaOIStrategy:
                     and prev_close > prev_open and prev_close > prev_kc_mid
                 )
 
-                if has_completed_wave and is_bull_engulf:
+                if has_completed_wave and is_bull_engulf and is_green_candle:
                     # 【否決1：波段中軌順向續抱鐵律】
-                    # KC 中軌斜率向下且最新收盤仍壓在中軌之下，判定為正常反彈壓力，100% 駁回平倉！
-                    if kc_mid_slope < 0 and price <= kc_mid:
+                    # 僅在「尚未啟動鎖利」的初期持倉階段才受中軌防洗攔截；已啟動鎖利後保護利潤為最高優先級！
+                    if not is_profit_lock_active and kc_mid_slope < 0 and price <= kc_mid:
                         pass  # VETO_HOLD
                     # 【否決2：波段未實質展開防洗保護】
                     # ROE < 8% 或最大浮動跌幅 < 1.0 * ATR，波段尚未拉開利潤空間，嚴禁在成本區洗盤出場！
-                    elif highest_roe < 8.0 or peak_gain_atr < 1.0:
+                    elif not is_profit_lock_active and (highest_roe < 8.0 or peak_gain_atr < 1.0):
                         pass  # VETO_HOLD
                     # 【否決3：放寬中軌回踩容忍度】
                     # 即使反彈瞬間微幅刺穿中軌，只要沒有連續 2 根收盤站穩中軌上方且中軌未反向拐頭，一律續抱！
-                    elif not two_bars_above_kc and kc_mid_slope <= 0:
+                    elif not is_profit_lock_active and not two_bars_above_kc and kc_mid_slope <= 0:
                         pass  # VETO_HOLD
                     else:
                         return TradeIntent(
@@ -445,7 +528,7 @@ class KCMaOIStrategy:
                 # ─────────────────────────────────────────────────────────────────
                 # 連續 2 根反向實體 K 線收盤明確站穩 KC 中軌另一側，且 MA5 反向交叉 MA15
                 ma5_golden_cross_ma15 = ma5 > ma15
-                if two_bars_above_kc and ma5_golden_cross_ma15:
+                if two_bars_above_kc and ma5_golden_cross_ma15 and is_green_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
@@ -458,7 +541,7 @@ class KCMaOIStrategy:
 
                 # 【開倉前 10 根 K 線保護期】：允許 KC 中軌慢慢轉平展開；只要無連續 2 根破位，禁止平倉
                 if bars_held < self.config.initial_protection_bars:
-                    if two_bars_above_kc:
+                    if two_bars_above_kc and is_green_candle:
                         return TradeIntent(
                             intent_type=IntentType.CLOSE_ALL,
                             symbol=symbol,
@@ -471,11 +554,12 @@ class KCMaOIStrategy:
                     return TradeIntent(intent_type=IntentType.NONE, symbol=symbol, reason="HOLD_SHORT_INITIAL_PROTECTION")
 
                 # 【波段中繼抗洗盤】：持倉期間只要「KC 中軌保持順向」且「無連續 2 根反向實體 K 線收盤站穩 KC 中軌另一側」，中間小回調一律強制續抱！
-                if kc_mid_slope <= 1e-8 and not two_bars_above_kc:
+                # 僅在未啟動鎖利時生效；若已啟動鎖利，走高點保護通道
+                if not is_profit_lock_active and kc_mid_slope <= 1e-8 and not two_bars_above_kc:
                     return TradeIntent(intent_type=IntentType.NONE, symbol=symbol, reason="HOLD_SHORT_WAVE_CONTINUATION")
 
                 # 後續若已連續 2 根破位站穩中軌上方，執行止損離場
-                if two_bars_above_kc:
+                if two_bars_above_kc and is_green_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
@@ -487,7 +571,7 @@ class KCMaOIStrategy:
                     )
 
                 # 若中軌斜率實質反轉向上，亦執行平倉離場
-                if kc_mid_slope > 1e-8:
+                if kc_mid_slope > 1e-8 and is_green_candle:
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,

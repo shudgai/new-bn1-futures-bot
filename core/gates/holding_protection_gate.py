@@ -1815,7 +1815,11 @@ class HoldingProtectionExitGate:
         ))
         if clean_reason in _ENTRY_ONLY_CHOP_REASONS:
             return _reject(reason=HOLDING_THROUGH_CHOP_REJECT)
-        is_profit_lock = _is_profit_lock_reason(clean_reason)
+        is_profit_lock = (
+            _is_profit_lock_reason(clean_reason)
+            or bool((position or {}).get('profit_lock_active'))
+            or float((position or {}).get('highest_roe', 0.0)) >= 10.0
+        )
         is_closed_abnormal_exit = clean_reason == 'EXIT_BY_TWO_CLOSED_ADVERSE_ABNORMAL'
         verified_profit_lock = (
             _verified_profit_lock_details(position, quote)
@@ -1840,21 +1844,10 @@ class HoldingProtectionExitGate:
             details.update(bar_color_guard=color_block)
             return _reject(reason=color_block)
 
-        # Profit locks are not emergency exits.  They may preserve gains only
-        # after the position's post-entry true peak/valley has closed and
-        # confirmed, matching ExitGate's top-level holding rule.
+        # 🚨 鎖利獲利保護：一旦進入已啟動鎖利 (Profit Lock Active) 狀態，保護利潤為最高優先級，
+        # 不再受尚未收線形成真峰谷或守穩中軌規則的攔截，直接放行出場鎖住利潤！
         if is_profit_lock:
-            has_pivot, pivot_type, pivot_info = has_confirmed_true_pivot(
-                position, frame, quote,
-            )
-            if not has_pivot:
-                return _reject(reason='VETO_HOLDING_UNTIL_TRUE_PIVOT')
-            details.update(true_pivot_type=pivot_type, **pivot_info)
-            pivot_reason = (
-                'EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT'
-                if side == 'LONG' else 'EXIT_BY_CONFIRMED_TRUE_VALLEY_PIVOT'
-            )
-            return _auth(pivot_reason)
+            return _auth(clean_reason)
 
         if clean_reason == 'EXIT_BY_TWO_CLOSED_ADVERSE_ABNORMAL':
             from core.services.exits.abnormal_candle_exit import (

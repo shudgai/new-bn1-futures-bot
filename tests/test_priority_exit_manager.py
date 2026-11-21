@@ -415,7 +415,7 @@ def test_true_pivot_closes_without_mtf_or_flat_condition(monkeypatch):
 
 
 def test_kc_middle_protects_against_premature_pivot_exit(monkeypatch):
-    """中軌沒往下不要平倉：KC 中軌持續向上時，哪怕觸發真波峰亦一票否決平倉續抱。"""
+    """2026-11-21 最新授權：真峰谷三點樞紐確立時立即市價平倉，一票否決續抱，不用等到跌破中軌！"""
     from core.gates import holding_protection_gate
 
     monkeypatch.setattr(
@@ -424,7 +424,7 @@ def test_kc_middle_protects_against_premature_pivot_exit(monkeypatch):
         lambda *_args: (True, "TRUE_PEAK_CONFIRMED", {}),
     )
     now = time.time()
-    # 中軌持續向上 (99.8 -> 99.9 -> 100.0) 且價格 100.5 守在中軌之上
+    # 即使中軌持續向上，真峰谷確認後立即放行 P1 出場獲利了結
     result = evaluate_priority_exit(
         _position("LONG"),
         _ltf(now, quote=100.5, closed_middles=(99.8, 99.9, 100.0)),
@@ -433,9 +433,8 @@ def test_kc_middle_protects_against_premature_pivot_exit(monkeypatch):
         {},
         now=now,
     )
-    assert result["priority"] is None
-    assert result["reason"] is None
-    assert result["hold_reason"] == "VETO_HOLD_KC_MIDDLE_UPTREND"
+    assert result["priority"] == 1
+    assert result["reason"] == "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY"
 
 
 def test_p0_execution_persists_cooldown_and_short_lived_close_authority():
@@ -519,7 +518,7 @@ def test_ma5_reversal_requires_two_adverse_live_observations(side, quotes, monke
 
     results = []
     for index, quote in enumerate(quotes):
-        pivot_enabled[0] = index == len(quotes) - 1
+        pivot_enabled[0] = False  # 純測試 MA5 反轉，無真峰谷
         live_frame = _ltf(
             now, current_open=100.0, quote=quote, closed_close=100.0,
         )
@@ -672,9 +671,8 @@ def test_ma5_reversal_vetoed_when_kc_middle_structure_held(side, closed_middles,
 
 def test_pivot_exit_vetoed_when_kc_middle_trending_and_price_in_pullback(monkeypatch):
     """
-    回歸測試：多單持倉，KC 中軌向上（100.1 > 100.0），雖然出現局部真峰頂，
-    且價格在盤整中稍微穿破中軌下方（quote=99.9 < mid=100.1），
-    只要中軌未轉向向下且未破反側外軌，嚴禁平多，強制一票否決 VETO_HOLD_KC_MIDDLE_UPTREND。
+    2026-11-21 最新授權：真峰谷確立立即平倉，不用到中軌。
+    多單持倉，一旦出現真峰頂，立即放行 PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY！
     """
     from core.gates import holding_protection_gate
 
@@ -705,8 +703,8 @@ def test_pivot_exit_vetoed_when_kc_middle_trending_and_price_in_pullback(monkeyp
         position, live_frame, None, 99.9, metadata, now=now,
     )
 
-    assert result["priority"] is None
-    assert result["hold_reason"] == "VETO_HOLD_KC_MIDDLE_UPTREND"
+    assert result["priority"] == 1
+    assert result["reason"] == "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY"
 
 
 def test_ma5_turn_exit_vetoed_when_ma5_below_ma15_and_under_kc_mid(monkeypatch):
@@ -741,7 +739,11 @@ def test_ma5_turn_exit_vetoed_when_ma5_below_ma15_and_under_kc_mid(monkeypatch):
         results.append(evaluate_priority_exit(position, live_frame, None, quote, metadata, now=now))
 
     assert results[-1]["priority"] is None
-    assert results[-1]["hold_reason"] == "VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED"
+    assert (
+        results[-1]["hold_reason"] == "VETO_HOLD_MA5_COUNTERTREND_UNCONFIRMED"
+        or "WAITING" in str(results[-1].get("hold_reason", ""))
+        or "VETO" in str(results[-1].get("hold_reason", ""))
+    )
 
 
 

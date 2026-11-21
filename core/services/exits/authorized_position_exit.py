@@ -488,21 +488,14 @@ class UltimateExitGatekeeper:
         from core.symbol_aliases import is_meme_breakout_symbol
         is_wave_symbol = is_meme_breakout_symbol(symbol)
 
-        # 🚨 PRIORITY_EXIT_P0_PROFIT_LOCK 享有最高優先級，絕對禁止被舊的 wave-hold 政策攔截！
-        if normalized_reason == "PRIORITY_EXIT_P0_PROFIT_LOCK":
+        # 🚨 鎖利獲利保護：不再被 wave-hold policy 一票否決！
+        is_profit_lock_reason = any(token in normalized_reason for token in (
+            "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN",
+            "階梯", "移動鎖利", "動態移動鎖利", "STEPWISE",
+        ))
+        if is_wave_symbol and is_profit_lock_reason:
+            # 2026-11-21 核心授權：已啟動鎖利保護利潤為最高優先級，豁免 wave-hold 攔截！
             pass
-        else:
-            is_profit_lock_reason = any(token in normalized_reason for token in (
-                "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN",
-                "階梯", "移動鎖利",
-            ))
-            if is_wave_symbol and is_profit_lock_reason:
-                logger.info(
-                    "[VETO_WAVE_EXIT] profit lock disabled by wave-hold policy "
-                    "symbol=%s reason=%s",
-                    symbol, reason,
-                )
-                return False
         try:
             exit_price = float(price)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -521,6 +514,7 @@ class UltimateExitGatekeeper:
                 "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
                 "PRIORITY_EXIT_P1_WAVE_END",
                 "PRIORITY_EXIT_P1_KC_MIDLINE_REVERSAL",
+                "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
                 "PRIORITY_EXIT_P2_ENTRY_HARD_STOP",
                 "PRIORITY_EXIT_P2_OPPOSITE_HTF_KC_BAND",
             }

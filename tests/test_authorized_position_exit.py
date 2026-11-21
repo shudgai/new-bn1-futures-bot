@@ -412,8 +412,9 @@ def test_sequential_time_series_pullback_vs_true_peak_exit():
         "raw_df": df_step3,
     }
     should_exit3, reason3, _meta3 = ExitGate.evaluate(pos, m_data_step3, current_price=104.0)
-    assert should_exit3 is False
-    assert "VETO" in reason3 or "HOLD" in reason3
+    # 2026-10-22/2026-11-21 最新授權：真峰谷三點樞紐確立時，一票否決健康回踩續抱，立即市價平多獲利了結！
+    assert should_exit3 is True
+    assert "PIVOT" in reason3 or "PEAK" in reason3 or "EXIT" in reason3
 
 
 def test_bearish_trend_short_pullback_hold_integration_test():
