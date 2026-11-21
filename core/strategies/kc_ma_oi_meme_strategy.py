@@ -21,10 +21,12 @@ class StrategyConfig:
     atr_period: int = 14
     ma_fast_period: int = 5
     ma_slow_period: int = 15
-    min_candle_body_atr_ratio: float = 0.35  # 【濾網1】K 線實體力度門檻 >= 0.35 ATR
-    kc_separation_atr_ratio: float = 0.12    # 【濾網1】與 KC 中軌拉開距離 >= 0.12 ATR
-    require_ma_diverging: bool = True        # 【濾網2】均線糾結防呆：要求 abs(MA5 - MA15) 正在擴大
-    chop_max_consecutive_losses: int = 2     # 【濾網3】連虧 2 筆進入防洗冷卻
+    min_candle_body_atr_ratio: float = 0.35  # 【防橫盤條件1】K 線實體動能門檻 >= 0.35 ATR
+    kc_separation_atr_ratio: float = 0.12    # 與 KC 中軌拉開距離 >= 0.12 ATR
+    min_ma_spread_atr_ratio: float = 0.15    # 【防橫盤條件2】MA5 與 MA15 最小發散間距 >= 0.15 ATR
+    require_ma_diverging: bool = True        # 【防橫盤條件2】均線糾結防呆：要求 abs(MA5 - MA15) 正在擴大
+    box_breakout_bars: int = 6               # 【防橫盤條件3】箱體突破確認需突破過去 6 根已收盤 K 線高低點
+    chop_max_consecutive_losses: int = 2     # 連虧 2 筆進入防洗冷卻
     chop_cooldown_bars: int = 5              # 【濾網3】防洗冷卻暫停 5 根 K 線
     max_wick_to_body_ratio: float = 0.60   # 反轉長影線大於實體 60% 否決
     max_bias_atr: float = 3.0              # 極端乖離偏離 MA15 超過 3.0 ATR 否決
@@ -606,39 +608,57 @@ class KCMaOIStrategy:
             for _, r in recent_bars.iterrows()
         )
 
-        # ═══ 【3 道防盤整濾網】 ═══
+        # ═══ 【3 道防橫盤盤整硬條件（全部滿足才准開倉）】 ═══
 
-        # 【濾網1】K 線實體力度過濾：擋掉盤整小碎步穿線
-        #   - 當前 K 線實體 >= 0.35 * ATR（有動能，非盤整小蠟燭）
-        #   - 收盤與中軌距離 >= 0.12 * ATR（已明確脫離中軌，非剛好在中軌邊緣）
+        # 1. 【K 線實體動能門檻（擋掉盤整迷你小 K 線 / 十字星）】
+        #    - 開倉當下，當前即時 K 線的實體長度 abs(current_price - current_open) 必須 >= 0.35 * ATR
+        #    - 且收盤與中軌距離 >= 0.12 * ATR（已明確脫離中軌，非剛好在中軌邊緣）
         min_body = self.config.min_candle_body_atr_ratio * atr  # 0.35 * ATR
         kc_sep = self.config.kc_separation_atr_ratio * atr       # 0.12 * ATR
         body_ok_long = (candle_body >= min_body) and (price >= kc_mid + kc_sep)
         body_ok_short = (candle_body >= min_body) and (price <= kc_mid - kc_sep)
 
-        # 【濾網2】均線糾結防呆：abs(MA5 - MA15) 必須正在擴大（均線剛開始發散，非纏繞盤整）
+        # 2. 【均線發散間距門檻（擋掉 MA5 與 MA15 黏在一起的水平麻花捲）】
+        #    - 開倉時，MA5 與 MA15 必須已經拉開基本距離且正在擴大：
+        #      abs(MA5 - MA15) >= 0.15 * ATR 且 abs(MA5 - MA15) > abs(Prev_MA5 - Prev_MA15)
         prev_ma15_safe = float(prev["ma15"]) if "ma15" in prev.index and not math.isnan(prev["ma15"]) else ma15
         ma_gap_curr = abs(ma5 - ma15)
         ma_gap_prev = abs(prev_ma5 - prev_ma15_safe)
-        ma_diverging = (ma_gap_curr > ma_gap_prev) if self.config.require_ma_diverging else True
+        min_ma_gap = self.config.min_ma_spread_atr_ratio * atr  # 0.15 * ATR
+        ma_spread_ok = (ma_gap_curr >= min_ma_gap) and (ma_gap_curr > ma_gap_prev) if self.config.require_ma_diverging else True
 
-        # 【濾網3】同向連虧防洗冷卻：由 PositionStateMachine.can_open() 在 symbol_runner 層攔截，
-        #   strategy 層不需重複判斷（已從 state machine 返回 COOLDOWN_ACTIVE 阻斷）
+        # 3. 【箱體突破確認（禁止在橫盤箱體內部原地開倉）】
+        #    - 開多時：當前即時價格必須大於過去 6 根已收盤 K 線的最高價 (price > max(high[-6:]))，確認向上突破箱體
+        #    - 開空時：當前即時價格必須小於過去 6 根已收盤 K 線的最低價 (price < min(low[-6:]))，確認向下跌破箱體
+        closed_bars = df.iloc[:-1] if len(df) >= 2 else df
+        past_6_bars = closed_bars.iloc[-self.config.box_breakout_bars:] if len(closed_bars) >= self.config.box_breakout_bars else closed_bars
+        if len(past_6_bars) > 0:
+            box_high_6 = float(past_6_bars["high"].max())
+            box_low_6 = float(past_6_bars["low"].min())
+            box_breakout_long = price > box_high_6
+            box_breakout_short = price < box_low_6
+        else:
+            box_high_6 = price
+            box_low_6 = price
+            box_breakout_long = True
+            box_breakout_short = True
 
-        # ─── 整合所有條件 ───
+        # ─── 整合所有條件（3道硬條件必須全部滿足才准開倉） ───
         long_filter = (
             (price > kc_mid)
             and was_below_or_at_kc_long
             and (ma5 >= ma15)
             and body_ok_long
-            and ma_diverging
+            and ma_spread_ok
+            and box_breakout_long
         )
         short_filter = (
             (price < kc_mid)
             and was_above_or_at_kc_short
             and (ma5 <= ma15)
             and body_ok_short
-            and ma_diverging
+            and ma_spread_ok
+            and box_breakout_short
         )
 
         # 【第二層動能進場觸發（Trigger）—— 破中軌即刻進場，不等上下軌】
@@ -664,9 +684,14 @@ class KCMaOIStrategy:
             "bias_veto": bias_veto,
             "body_ok_long": body_ok_long,
             "body_ok_short": body_ok_short,
-            "ma_diverging": ma_diverging,
+            "ma_spread_ok": ma_spread_ok,
             "ma_gap_curr": ma_gap_curr,
             "ma_gap_prev": ma_gap_prev,
+            "min_ma_gap": min_ma_gap,
+            "box_breakout_long": box_breakout_long,
+            "box_breakout_short": box_breakout_short,
+            "box_high_6": box_high_6,
+            "box_low_6": box_low_6,
             "min_body": min_body,
             "kc_sep": kc_sep,
         })

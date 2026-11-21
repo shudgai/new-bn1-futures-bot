@@ -506,3 +506,48 @@ def test_physical_candle_guard_vetoes_exit_on_counter_candle():
     intent = strategy.evaluate(symbol="龙虾/USDT", df=calc_df, current_position=pos)
     # 陽線時買盤反攻，物理防呆閘門一票否決平多！
     assert intent.intent_type == IntentType.NONE
+
+
+def test_strategy_entry_blocked_by_narrow_ma_spread():
+    """驗證【防橫盤條件2】：MA5 與 MA15 發散間距小於 0.15 * ATR (水平麻花捲) 時，嚴禁開倉！"""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+    calc_df = strategy.calculate_indicators(df)
+    last_idx = calc_df.index[-1]
+    atr = float(calc_df.loc[last_idx, "atr"])
+    # 刻意將 MA5 與 MA15 設得極度黏著 (間距只有 0.05 * ATR < 0.15 * ATR)
+    calc_df.loc[last_idx, "ma5"] = calc_df.loc[last_idx, "kc_middle"] + 0.05 * atr
+    calc_df.loc[last_idx, "ma15"] = calc_df.loc[last_idx, "kc_middle"]
+    strategy.calculate_indicators = lambda d: calc_df
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=calc_df, current_position=None)
+    assert intent.intent_type == IntentType.NONE
+    assert intent.reason == "NO_SETUP"
+    assert intent.indicators.get("ma_spread_ok") is False
+
+
+def test_strategy_entry_blocked_inside_box():
+    """驗證【防橫盤條件3】：開多時未突破過去 6 根收盤棒最高價 (被壓在箱體內部) 時，嚴禁開倉！"""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+    # 將過去第 -4 根的 high 故意設得非常高 (例如 105.0)，模擬上方有箱體壓力未突破
+    df.loc[df.index[-4], "high"] = 105.0
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    # 當前價格約 100.32 < 105.0，未突破過去 6 根最高價箱體，嚴禁開多！
+    assert intent.intent_type == IntentType.NONE
+    assert intent.reason == "NO_SETUP"
+    assert intent.indicators.get("box_breakout_long") is False
+
+
+def test_strategy_entry_allowed_when_all_three_consolidation_guards_pass():
+    """驗證：當 1. 實體動能 >= 0.35 ATR 2. MA5/15 發散 >= 0.15 ATR 且擴大 3. 突破過去 6 根箱體
+    全部滿足時，順利授權開多！"""
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50, trend="UP")
+
+    intent = strategy.evaluate(symbol="龙虾/USDT", df=df, current_position=None)
+    assert intent.intent_type == IntentType.OPEN_LONG
+    assert intent.indicators.get("body_ok_long") is True
+    assert intent.indicators.get("ma_spread_ok") is True
+    assert intent.indicators.get("box_breakout_long") is True
