@@ -350,12 +350,8 @@ def detect_extreme_bar_emergency_exit(frame, quote: float, side: str, atr: float
 
 
 def observe_breakeven(position: dict, price: float) -> dict:
-    """Legacy helper to detect breakeven."""
-    strategy = DualTrackExitStrategy()
-    result_type = strategy.evaluate_exit(position, current_price=price)
-    if result_type == "BREAKEVEN":
-        return {"should_exit": True, "action": "BREAKEVEN", "reason": "BREAKEVEN_REACHED"}
-    return {"should_exit": False, "action": "HOLD", "reason": "NO_BREAKEVEN"}
+    """Legacy helper - 拔除中途保本砍單，未達 +5% 鎖利門檻前嚴禁保本平倉."""
+    return {"should_exit": False, "action": "HOLD", "reason": "NO_BREAKEVEN_BEFORE_5PCT"}
 
 
 class DualTrackExitStrategy(IExitStrategy):
@@ -389,9 +385,9 @@ class DualTrackExitStrategy(IExitStrategy):
         rail_turn = ma3_kc_rail_turn(frame, position)
         if rail_turn is None:
             return None
-        position['allow_flip'] = True
-        position['flip_target_side'] = rail_turn.get('flip_side')
-        position['flip_code'] = rail_turn.get('flip_code')
+        position['allow_flip'] = False
+        position['flip_target_side'] = None
+        position['flip_code'] = None
         return rail_turn['reason']
 
     def _evaluate_raw_exit_legacy(self, position, frame=None, current_price=None, is_closed=False, **kwargs):
@@ -468,13 +464,23 @@ class DualTrackExitStrategy(IExitStrategy):
                 ) if margin > 0 else 0.0
 
                 # ──【第二道防線：真峰頂趨勢逆轉（Confirmed True Peak Exit）與敏銳逃頂】──
-                is_kc_down = (
-                    channel_state in ('KC向下', 'DOWN', 'BEARISH', 'DOWNTREND', 'KC_TREND_DOWN')
-                    or (kc_mid > 0 and prev_kc_mid > 0 and kc_mid < prev_kc_mid - 1e-6)
+                # P3 加嚴（規格 2026-11-22）：
+                # 必須同時滿足：
+                #   1. 收盤實質跌破中軌 AND MA5（Close < KC_mid AND Close < MA5）
+                #   2. KC 上軌明確轉向向下（KC_upper[t] < KC_upper[t-1]）
+                #   3. MA5 向下拐頭（MA5[t] < MA5[t-1]）且實體紅K（Close < Open）
+                # 只要 Close >= KC_mid，代表中軌支撐未破，100% 嚴禁觸發 P3 平多！
+                kc_upper_curr = float(last_c.get('kc_upper', 0.0)) if frame is not None and len(frame) >= 1 else 0.0
+                kc_upper_prev = float(frame.iloc[-2].get('kc_upper', kc_upper_curr)) if frame is not None and len(frame) >= 2 else kc_upper_curr
+                long_p3_ok = (
+                    kc_mid > 0
+                    and curr_close < kc_mid          # 收盤實質跌破中軌
+                    and curr_close < curr_ma5         # 收盤實質跌破 MA5
+                    and kc_upper_curr > 0 and kc_upper_curr < kc_upper_prev  # KC 上軌轉向向下
+                    and curr_ma5 < prev_ma5           # MA5 向下拐頭
+                    and c_close < c_open              # 實體紅K
                 )
-                cond_b_trend_reverse = (kc_mid > 0 and curr_close < kc_mid) or is_kc_down
-                cond_c_ma_collapse = (delta_ma5 < -0.02 * atr) and (curr_ma15 > 0 and curr_close < curr_ma15)
-                if cond_b_trend_reverse or cond_c_ma_collapse:
+                if long_p3_ok:
                     return 'EXIT_BY_CONFIRMED_TRUE_PEAK'
 
                 # ──【峰頂敏銳判定（Fast Top Exit: EXIT_BY_FAST_PEAK_REVERSAL）】──
@@ -513,17 +519,8 @@ class DualTrackExitStrategy(IExitStrategy):
 
                 # Both peak net ROE and favorable movement must clear their thresholds.
                 favorable_atr = max_gain / current_atr if current_atr > 0 else 0.0
-                is_be_locked = position.get('breakeven_locked', False) or should_arm_breakeven_lock(
-                    peak_net_roe, favorable_atr,
-                )
-                if is_be_locked:
-                    position['breakeven_locked'] = True
-                    be_price = entry_p * 1.0005
-                    curr_sl = float(position.get('sl') or position.get('stop_loss') or 0.0)
-                    position['sl'] = max(curr_sl, be_price)
-                    position['stop_loss'] = max(curr_sl, be_price)
-                    if current_price <= be_price:
-                        return 'EXIT_BY_BREAKEVEN_LOCK'
+                # ──【拔除中途保本砍單】：未達 +5% 鎖利門檻前，嚴禁因回踩成本線平倉，正常回踩測試成本區一律抱單不平 ──
+                pass
 
                 # 寬幅階梯鎖利：達到目標浮盈後，自最高點回撤 1.3 ATR 或利潤回吐 35%
                 if atr > 0 and max_gain >= 1.5 * atr:
@@ -571,19 +568,30 @@ class DualTrackExitStrategy(IExitStrategy):
                     ) / margin * 100.0
                 ) if margin > 0 else 0.0
 
-                # ──【第一道鐵律：利潤保本移損線（Breakeven Floor - 嚴禁大賺放成虧損）】──
-                favorable_atr = max_gain / current_atr if current_atr > 0 else 0.0
-                is_be_locked = position.get('breakeven_locked', False) or should_arm_breakeven_lock(
-                    peak_net_roe, favorable_atr,
-                )
-                if is_be_locked:
-                    position['breakeven_locked'] = True
-                    be_price = entry_p * 0.9995
-                    curr_sl = float(position.get('sl') or position.get('stop_loss') or 999999999.0)
-                    position['sl'] = min(curr_sl, be_price)
-                    position['stop_loss'] = min(curr_sl, be_price)
-                    if current_price >= be_price:
-                        return 'EXIT_BY_BREAKEVEN_LOCK'
+                # ──【拔除中途保本砍單】：未達 +5% 鎖利門檻前，嚴禁因回彈成本線平倉，正常回踩測試成本區一律抱單不平 ──
+                pass
+
+                # ──【P3 空頭常規平倉（規格 2026-11-22）：加嚴五條件同步對稱】──
+                # 只要收盤仍壓在 KC_mid 之下，代表中軌壓力未破，100% 嚴禁觸發 P3 平空！
+                if frame is not None and len(frame) >= 1 and is_closed:
+                    _c_close_sh = float(last_c.get('close', current_price))
+                    _c_open_sh = float(last_c.get('open', current_price))
+                    _kc_mid_sh = float(last_c.get('kc_middle', last_c.get('kc_basis', 0.0)))
+                    _ma5_sh = float(last_c.get('ma5', 0.0))
+                    _prev_sh = frame.iloc[-2] if len(frame) >= 2 else last_c
+                    _prev_ma5_sh = float(_prev_sh.get('ma5', _ma5_sh))
+                    _kc_lower_sh = float(last_c.get('kc_lower', 0.0))
+                    _prev_kc_lower_sh = float(_prev_sh.get('kc_lower', _kc_lower_sh))
+                    short_p3_ok = (
+                        _kc_mid_sh > 0
+                        and _c_close_sh > _kc_mid_sh       # 收盤實質突破中軌
+                        and _c_close_sh > _ma5_sh           # 收盤實質突破 MA5
+                        and _kc_lower_sh > 0 and _kc_lower_sh > _prev_kc_lower_sh  # KC 下軌轉向向上
+                        and _ma5_sh > _prev_ma5_sh          # MA5 向上拐頭
+                        and _c_close_sh > _c_open_sh        # 實體綠K
+                    )
+                    if short_p3_ok:
+                        return 'EXIT_BY_CONFIRMED_TRUE_VALLEY'
 
                 # ──【極端避雷針動態收割（Spike Reversal Harvest - 鎖利優先）】──
                 if atr > 0 and max_gain >= 1.5 * atr:
@@ -614,9 +622,9 @@ class DualTrackExitStrategy(IExitStrategy):
             from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
             rail_turn = ma3_kc_rail_turn(frame, position)
             if rail_turn is not None:
-                position["allow_flip"] = True
-                position["flip_target_side"] = rail_turn.get("flip_side")
-                position["flip_code"] = rail_turn.get("flip_code")
+                position["allow_flip"] = False
+                position["flip_target_side"] = None
+                position["flip_code"] = None
                 return rail_turn["reason"]
 
             # ── 單邊主趨勢抱單（雙軌共振濾網）：主升段 / 主跌段確立時放寬微幅震盪平倉，抱牢至頂底反轉 ──
@@ -653,8 +661,6 @@ class DualTrackExitStrategy(IExitStrategy):
         # 極端安全風控（緊急暴跌防護、安全熔斷；⚠️ 2026-10-27 最高指示：開倉後不要硬止損割肉）
         if candidate_exit in ('FAIL_SAFE_EMERGENCY_EXIT', 'EMERGENCY_DUMP_EXIT'):
             return candidate_exit
-        if candidate_exit == "EXIT_BY_MA3_KC_RAIL_TURN":
-            return candidate_exit
 
         # 凡任何出場邏輯（包含階梯鎖利、利潤回吐平倉、指標平倉等）欲發出平倉訊號前，必須強制通過此 Gate 審查
         side = position.get('side')
@@ -663,9 +669,15 @@ class DualTrackExitStrategy(IExitStrategy):
         c_low = current_price
         curr_close = current_price
         curr_ma5 = current_price
+        prev_ma5 = current_price
         curr_ma15 = current_price
+        prev_ma15 = current_price
         ma15_slope = 0.0
         kc_mid = 0.0
+        kc_upper = 0.0
+        prev_kc_upper = 0.0
+        kc_lower = 0.0
+        prev_kc_lower = 0.0
 
         if frame is not None and len(frame) >= 1:
             last_c = frame.iloc[-1]
@@ -675,10 +687,15 @@ class DualTrackExitStrategy(IExitStrategy):
             c_high = float(last_c.get('high', current_price))
             c_low = float(last_c.get('low', current_price))
             curr_ma5 = float(last_c.get('ma5', current_price))
+            prev_ma5 = float(prev_c.get('ma5', curr_ma5))
             curr_ma15 = float(last_c.get('ma15', current_price))
             prev_ma15 = float(prev_c.get('ma15', curr_ma15))
             ma15_slope = curr_ma15 - prev_ma15
             kc_mid = float(last_c.get('kc_middle', last_c.get('kc_basis', 0.0)))
+            kc_upper = float(last_c.get('kc_upper', 0.0))
+            prev_kc_upper = float(prev_c.get('kc_upper', kc_upper))
+            kc_lower = float(last_c.get('kc_lower', 0.0))
+            prev_kc_lower = float(prev_c.get('kc_lower', kc_lower))
 
         is_profit_lock = any(k in candidate_exit.upper() for k in (
             'PROFIT_LOCK', 'RATCHET', 'BREAKEVEN', 'SPIKE_REVERSAL',
@@ -688,7 +705,18 @@ class DualTrackExitStrategy(IExitStrategy):
         can_exit, gate_msg = TrendHoldingImmunityGate().can_exit(
             position_side=side,
             bar={'close': curr_close, 'open': c_open, 'high': c_high, 'low': c_low},
-            indicators={'ma5': curr_ma5, 'ma15': curr_ma15, 'ma15_slope': ma15_slope, 'kc_middle': kc_mid},
+            indicators={
+                'ma5': curr_ma5,
+                'prev_ma5': prev_ma5,
+                'ma15': curr_ma15,
+                'prev_ma15': prev_ma15,
+                'ma15_slope': ma15_slope,
+                'kc_middle': kc_mid,
+                'kc_upper': kc_upper,
+                'prev_kc_upper': prev_kc_upper,
+                'kc_lower': kc_lower,
+                'prev_kc_lower': prev_kc_lower,
+            },
             is_profit_lock=is_profit_lock,
         )
         if not can_exit:

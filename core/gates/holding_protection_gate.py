@@ -2103,25 +2103,58 @@ class HoldingProtectionExitGate:
         else:
             current_profit_pct = 0.0
 
+        # 拔除中途保本砍單：未實現報酬率尚未達 +5.0% 門檻前，嚴禁因觸及開倉價或成本保本線平倉！正常回踩測試進場成本區一律抱單不平
+        if not hard_exit and not is_safety_exit:
+            if any(k in clean_reason.upper() for k in ('BREAKEVEN', 'COST', 'ENTRY_PRICE')) and current_profit_pct < 0.05:
+                return _reject(reason="VETO_BREAKEVEN_BEFORE_5PCT: 未達+5.0%門檻嚴禁成本保本平倉，正常回踩抱單不平")
+
         if not hard_exit and not is_safety_exit and not is_profit_lock and not is_true_pivot_confirmed and current_profit_pct < 0.10:
             # 1. 嚴禁使用每秒跳動的即時價平倉，改以「K 棒收盤確認 (Confirmed Bar Close)」為基準
             if not candle_closed:
                 return _reject(reason="VETO_HOLDING_UNTIL_BAR_CLOSED")
 
-            # 2. 只要多單收盤價仍高於 KC 中軌 / MA15，全部視為健康回踩，一律強制 VETO 否決平倉！
+            # 2. 雙線同時失守才平倉（多單 Close < KC_mid 且 Close < MA15；空單 Close > KC_mid 且 Close > MA15）
             curr_bar = frame.iloc[-1] if frame is not None and len(frame) >= 1 else {}
             bar_close_price = float(curr_bar.get('close', quote))
+            open_price = float(curr_bar.get('open', bar_close_price))
             kc_middle_val = float(curr_bar.get('kc_middle', curr_bar.get('kc_basis', 0.0)))
             ma15_val = float(curr_bar.get('ma15', kc_middle_val))
+            ma5_val = float(curr_bar.get('ma5', bar_close_price))
+            prev_bar = frame.iloc[-2] if frame is not None and len(frame) >= 2 else curr_bar
+            prev_ma5_val = float(prev_bar.get('ma5', ma5_val))
+            kc_upper = float(curr_bar.get('kc_upper', 0.0))
+            prev_kc_upper = float(prev_bar.get('kc_upper', kc_upper))
+            kc_lower = float(curr_bar.get('kc_lower', 0.0))
+            prev_kc_lower = float(prev_bar.get('kc_lower', kc_lower))
+            is_red = bar_close_price < open_price
+            is_green = bar_close_price > open_price
 
             if side == 'LONG':
-                protect_mid = min(kc_middle_val, ma15_val) if (kc_middle_val > 0 and ma15_val > 0) else (kc_middle_val or ma15_val)
-                if protect_mid > 0 and bar_close_price >= protect_mid:
-                    return _reject(reason="VETO_HOLDING_HEALTHY_PULLBACK_ABOVE_MID: TREND_INTACT_ABOVE_MA15")
+                # 只要收盤價仍站在 KC_mid 之上，代表中軌支撐未破，100% 一票否決平多！
+                if kc_middle_val > 0 and bar_close_price >= kc_middle_val:
+                    return _reject(reason="VETO_HOLDING_ABOVE_KC_MID: 收盤未跌破中軌KC_mid支撐健康回踩嚴禁平多")
+                long_p3_ok = (
+                    bar_close_price < kc_middle_val
+                    and bar_close_price < ma5_val
+                    and kc_upper < prev_kc_upper
+                    and ma5_val < prev_ma5_val
+                    and is_red
+                )
+                if not long_p3_ok:
+                    return _reject(reason="VETO_HOLDING_P3_LONG_CONDITIONS_NOT_MET: 須收盤實質跌破中軌與MA5+KC上軌轉向向下+MA5向下拐頭+實體紅K")
             elif side == 'SHORT':
-                protect_mid = max(kc_middle_val, ma15_val) if (kc_middle_val > 0 and ma15_val > 0) else (kc_middle_val or ma15_val)
-                if protect_mid > 0 and bar_close_price <= protect_mid:
-                    return _reject(reason="VETO_HOLDING_HEALTHY_PULLBACK_BELOW_MID: TREND_INTACT_BELOW_MA15")
+                # 只要收盤價仍壓在 KC_mid 之下，代表中軌壓力未破，100% 一票否決平空！
+                if kc_middle_val > 0 and bar_close_price <= kc_middle_val:
+                    return _reject(reason="VETO_HOLDING_BELOW_KC_MID: 收盤未突破中軌KC_mid壓力健康反彈嚴禁平空")
+                short_p3_ok = (
+                    bar_close_price > kc_middle_val
+                    and bar_close_price > ma5_val
+                    and kc_lower > prev_kc_lower
+                    and ma5_val > prev_ma5_val
+                    and is_green
+                )
+                if not short_p3_ok:
+                    return _reject(reason="VETO_HOLDING_P3_SHORT_CONDITIONS_NOT_MET: 須收盤實質突破中軌與MA5+KC下軌轉向向上+MA5向上拐頭+實體綠K")
 
         # ──【單邊趨勢全程護航閘門：Gate: StrictEntryAndImmunityGate & TrendHoldingImmunityGate】──
         # 凡任何出場邏輯（包含階梯鎖利、利潤回吐平倉、指標平倉等）欲發出平倉訊號前，必須強制通過此 Gate 審查。
