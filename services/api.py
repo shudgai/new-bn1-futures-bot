@@ -2,6 +2,7 @@ import asyncio
 import os
 import csv
 import io
+import json
 import time
 import math
 import logging
@@ -267,7 +268,7 @@ def positions_with_triggers():
         step4_sms = getattr(engine, "_step4_state_machines", {})
         if isinstance(step4_sms, dict):
             for symbol, sm in step4_sms.items():
-                if getattr(sm, "is_active", False) and getattr(sm, "current_position", None):
+                if (getattr(sm, "is_active", False) or (getattr(sm, "status", None) and getattr(sm.status, "value", None) == "OPEN")) and getattr(sm, "current_position", None):
                     pos = sm.current_position
                     current_price = _position_current_price(symbol, {"entry_price": pos.entry_price}, tickers)
                     side_str = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
@@ -276,6 +277,22 @@ def positions_with_triggers():
                     lev = max(float(getattr(pos, "leverage", 5.0) or 5.0), 1.0)
                     margin = round((pos.entry_price * pos.qty) / lev, 2)
                     roe_pct = (diff / pos.entry_price * lev * 100.0) if pos.entry_price > 0 else 0.0
+
+                    # 整合 ROI 階梯鎖利標籤
+                    from core.services.exits.peak_trailing_exit import update_gross_lock_state
+                    pos_dict = {
+                        "side": side_str,
+                        "entry_price": pos.entry_price,
+                        "margin": margin,
+                        "qty": pos.qty,
+                        "leverage": lev,
+                        "open_timestamp": getattr(pos, "open_timestamp_ms", 0),
+                        "highest_price": getattr(pos, "highest_price", getattr(pos, "extra", {}).get("highest_price")),
+                        "lowest_price": getattr(pos, "lowest_price", getattr(pos, "extra", {}).get("lowest_price")),
+                    }
+                    gross_lock_state = update_gross_lock_state(pos_dict, current_price)
+                    display_lbl = pos_dict.get("profit_lock_display_label") or (gross_lock_state.get("display_label") if gross_lock_state else "")
+
                     result.append({
                         "symbol": symbol,
                         "side": side_str,
@@ -289,12 +306,73 @@ def positions_with_triggers():
                         "estimated_net_unrealized_pnl": round(gross_pnl * 0.998, 4),
                         "roe_pct": round(roe_pct, 2),
                         "pnl_price": current_price,
-                        "entry_reason": "KCMaOiMemeStrategy 順勢突破開多",
+                        "entry_reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
                         "status": sm.status.value,
                         "trigger": {"active": False, "reasons": []},
+                        "gross_profit_lock_state": gross_lock_state,
+                        "profit_lock_display_label": display_lbl,
+                        "locked_profit_usdt": float(gross_lock_state.get("locked_gross_pnl") or 0.0),
+                        "locked_roi_pct": float(gross_lock_state.get("locked_roi_pct") or 0.0),
+                        "locked_phase": int(gross_lock_state.get("level") or 0),
+                        "trailing_profit_lock_armed": bool(gross_lock_state.get("armed")),
+                        "phase_info": f"第{gross_lock_state.get('level', 0)}階" if gross_lock_state.get("armed") else None,
                     })
 
     return result
+
+def all_historical_trades():
+    """匯總歷史成交明細：優先橋接 PaperAccountTracker 的持久化交易記錄，相容傳統 engine.account.trades"""
+    records = []
+    # 1. 優先從 PaperAccountTracker (logs/paper_trades.jsonl) 載入真實的乾跑成交歷史
+    tracker = getattr(engine, "_paper_tracker", None)
+    log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
+    target_path = os.path.abspath(log_file)
+    if os.path.exists(target_path):
+        try:
+            with open(target_path, "r", encoding="utf-8") as f:
+                lines = [l.strip() for l in f if l.strip()]
+            for line in lines:
+                try:
+                    data = json.loads(line)
+                    ts = int(data.get("timestamp") or 0)
+                    dt = datetime.fromtimestamp(ts / 1000, TAIPEI_TZ) if ts > 0 else datetime.now(TAIPEI_TZ)
+                    side = str(data.get("side") or "LONG").upper()
+                    qty = float(data.get("qty") or 0.0)
+                    pnl = float(data.get("realized_pnl") or 0.0)
+                    entry_p = float(data.get("entry_price") or 0.0)
+                    exit_p = float(data.get("exit_price") or entry_p)
+                    amt = round(entry_p * qty / 5.0, 2)
+                    records.append({
+                        "id": ts,
+                        "time": dt.strftime("%m/%d %H:%M:%S"),
+                        "symbol": str(data.get("symbol") or ""),
+                        "action": f"CLOSE_{side}",
+                        "side": side,
+                        "price": exit_p,
+                        "qty": qty,
+                        "amount": amt,
+                        "fee": 0.0,
+                        "pnl": pnl,
+                        "status": "CLOSED",
+                        "leverage": 5.0,
+                        "signal_score": None,
+                        "reason": str(data.get("reason") or ""),
+                        "sl": None,
+                        "tp": None,
+                    })
+                except Exception:
+                    continue
+        except Exception as e:
+            logger.debug(f"[API] read paper_trades.jsonl error: {e}")
+
+    # 2. 如果 JSONL 無記錄，退回使用 engine.account.trades
+    if not records:
+        records = list(engine.account.trades)
+    else:
+        # 新到舊排序 (id 為 timestamp 毫秒)
+        records.sort(key=lambda x: x.get("id", 0), reverse=True)
+    return records
+
 
 def active_leverage_by_score():
     return {
@@ -377,7 +455,12 @@ async def bot_supervisor_loop():
 async def startup_event():
     global _bot_supervisor_task
     from core.services.exits.hard_stop_service import price_atr_stop_disabled
+    from core.services.exits.peak_trailing_exit import (
+        FEE_BUFFER_ROI_PCT, BREATH_SPACE_ROI_PCT,
+        STEP_SIZE_ROI_PCT, START_THRESHOLD_ROI_PCT,
+    )
     from core.services.exits.strict_true_pivot import PROFIT_PIVOT_EXIT_POLICY
+    from core.services.strategies.unified_entry_strategy import trend_continuation_reentry_ready
     logger.warning(
         "POSITION_EXIT_POLICY policy=%s scope=EXISTING_AND_NEW "
         "price_atr_stops=%s ordinary_kc_reversal=DISABLED disaster_exits=MEME_VERIFIED_WATERFALL_ONLY "
@@ -390,6 +473,20 @@ async def startup_event():
     logger.warning(
         "ENTRY_REVERSAL_POLICY authority=KC_OUTER_PIVOT_REVERSAL "
         "confirmation=THREE_CLOSED_BARS kc_direction=SHARED_MEME_FILTER account_safety=REQUIRED"
+    )
+    logger.warning(
+        "PEAK_TRAILING_ROI_LADDER_CONFIG fee_buffer_pct=%.1f breath_space_pct=%.1f "
+        "step_size_pct=%.1f start_threshold_pct=%.1f lock_rule=ACCOUNT_BALANCE_GROSS_ROI_LADDER_V2 "
+        "terminal_rail_reversal=1M_CLOSED_MA3_KC_TURN_AND_MA5_CROSS",
+        FEE_BUFFER_ROI_PCT, BREATH_SPACE_ROI_PCT,
+        STEP_SIZE_ROI_PCT, START_THRESHOLD_ROI_PCT,
+    )
+    logger.warning(
+        "TREND_CONTINUATION_REENTRY_READY sides=LONG,SHORT confirmation=closed_1m "
+        "filters=MA5_MA15+MA5_slope+KC_mid_slope+candle+MA5_close non_consolidating=true "
+        "outer_rail_chase_exempt=true routine_cooldown_bars=0 websocket_spike_cooldown=3 "
+        "validator=%s",
+        trend_continuation_reentry_ready.__name__,
     )
     logger.warning(
         "MEME_MASTER_FUNNEL authority=MEME_GATE_ENTRY confirmation=ONE_CLOSED_1M_BAR "
@@ -629,16 +726,16 @@ async def get_status(response: Response):
     await engine.account.update_positions(engine.tickers)
     unrealized = current_unrealized_pnl()
     active_pos_list = positions_with_triggers()
+    hist_trades = all_historical_trades()
     tracker = getattr(engine, "_paper_tracker", None)
-    if tracker is not None:
-        balance_val = round(tracker.current_balance, 2)
-        total_margin = sum(float(p.get("margin", 0.0) or 0.0) for p in active_pos_list)
-        available_bal = round(max(0.0, tracker.current_balance - total_margin), 2)
-        realized_val = round(tracker.total_realized_pnl, 4)
-    else:
-        balance_val = round(engine.account.balance + sum(p.get("margin", 0.0) for p in engine.account.positions.values()), 2)
-        available_bal = round(engine.account.available_balance, 2)
-        realized_val = round(engine.account.realized_pnl, 2)
+    if tracker is None:
+        # Step 4 has its own persisted dry-run ledger. Load it even before the
+        # first strategy tick so the dashboard never reports the seed capital.
+        from core.models.paper_account_tracker import PaperAccountTracker
+        tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+    balance_val = round(tracker.current_balance, 2)
+    available_bal = round(tracker.current_balance, 2)
+    realized_val = round(tracker.total_realized_pnl, 4)
 
     payload = numpy_safe({
         "is_running": engine.is_running,
@@ -710,9 +807,9 @@ async def get_status(response: Response):
         "tickers": visible_tickers(),
         "ticker_updated_at": engine.last_ticker_success_ts,
         "positions": positions_with_triggers(),
-        "trades": engine.account.trades[:50],
-        "total_trades": len(engine.account.trades),
-        "trade_dates": sorted({trade_date_str(t) for t in engine.account.trades}, reverse=True),
+        "trades": hist_trades[:50],
+        "total_trades": len(hist_trades),
+        "trade_dates": sorted({trade_date_str(t) for t in hist_trades}, reverse=True),
         "logs": visible_system_logs(),
         "chart_metrics": get_chart_metrics()
     })
@@ -868,7 +965,7 @@ async def export_trades(date: str = None):
         "fee", "pnl", "status", "leverage", "signal_score", "reason", "sl", "tp"
     ]
     # trades 是新到舊排列 (insert(0, ...))，匯出時改成舊到新，方便照時間順序閱讀
-    all_trades = list(reversed(engine.account.trades))
+    all_trades = list(reversed(all_historical_trades()))
 
     if date:
         try:
@@ -934,11 +1031,42 @@ async def manual_close(req: ManualCloseRequest):
 
 @app.post("/api/reset_account")
 async def reset_account():
-    """清空帳戶所有狀態（損益、交易記錄、持倉），重新從初始餘額開始。"""
+    """清空帳戶所有狀態（損益、交易記錄、持倉、圖表打點），重新從初始餘額開始。"""
     reset_state = getattr(engine.account, "reset_state", None)
     if callable(reset_state):
         reset_state()
-        return {"status": "success", "message": "帳戶已重置，損益與交易記錄已清空"}
+        # 1. 重置 PaperAccountTracker
+        tracker = getattr(engine, "_paper_tracker", None)
+        if tracker and hasattr(tracker, "reset"):
+            try:
+                tracker.reset()
+            except Exception as e:
+                logger.warning(f"[RESET] tracker.reset error: {e}")
+        # 2. 清空 logs/paper_trades.jsonl
+        log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
+        target_path = os.path.abspath(log_file)
+        if os.path.exists(target_path):
+            try:
+                with open(target_path, "w", encoding="utf-8") as f:
+                    pass
+            except Exception as e:
+                logger.warning(f"[RESET] clear {target_path} error: {e}")
+        # 3. 清空狀態機持久化檔案與內存狀態
+        import glob
+        for sm_path in glob.glob("data/state_machine_*.json"):
+            try:
+                os.remove(sm_path)
+            except Exception:
+                pass
+        runners = getattr(engine, "_runners", {})
+        for sym, runner in runners.items():
+            sm = getattr(runner, "state_machine", None)
+            if sm and hasattr(sm, "reset"):
+                try:
+                    sm.reset()
+                except Exception:
+                    pass
+        return {"status": "success", "message": "帳戶已重置，損益、歷史明細與圖表標記已徹底清空"}
     raise HTTPException(
         status_code=501,
         detail="此交易所帳戶不支援本機重置；本機操作不會清除交易所持倉或重設餘額。",
@@ -983,34 +1111,92 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             else "FLAT" if kc_slope == 0 else "UNKNOWN"
         )
         trade_markers = {}
-        for trade in engine.account.trades:
+        # 1. 彙整所有成交事件（包括 paper_trades.jsonl 中的歷史開平倉）
+        marker_events = []
+        tracker = getattr(engine, "_paper_tracker", None)
+        log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
+        target_path = os.path.abspath(log_file)
+        if os.path.exists(target_path):
+            try:
+                with open(target_path, "r", encoding="utf-8") as f:
+                    lines = [l.strip() for l in f if l.strip()]
+                for line in lines:
+                    try:
+                        data = json.loads(line)
+                        if str(data.get("symbol") or "") != symbol:
+                            continue
+                        side = str(data.get("side") or "LONG").upper()
+                        ts = float(data.get("timestamp") or 0.0)
+                        open_ts = float(data.get("open_timestamp_ms") or (ts - 60000.0))
+                        entry_p = float(data.get("entry_price") or 0.0)
+                        exit_p = float(data.get("exit_price") or entry_p)
+                        reason = str(data.get("reason") or "")
+                        if open_ts > 0 and entry_p > 0:
+                            marker_events.append({
+                                "action": f"OPEN_{side}",
+                                "price": entry_p,
+                                "timestamp": open_ts,
+                                "reason": "順勢進場開倉",
+                            })
+                        if ts > 0 and exit_p > 0:
+                            marker_events.append({
+                                "action": f"CLOSE_{side}",
+                                "price": exit_p,
+                                "timestamp": ts,
+                                "reason": reason,
+                            })
+                    except Exception:
+                        continue
+            except Exception as e:
+                logger.debug(f"[API] parse paper_trades for markers error: {e}")
+
+        # 2. 補充當前持倉的即時開倉標記
+        step4_sms = getattr(engine, "_step4_state_machines", {})
+        if isinstance(step4_sms, dict) and symbol in step4_sms:
+            cur_sm = step4_sms[symbol]
+            if getattr(cur_sm, "is_active", False) and getattr(cur_sm, "current_position", None):
+                pos = cur_sm.current_position
+                side_str = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
+                open_ts = float(getattr(pos, "open_timestamp_ms", 0.0) or 0.0)
+                if open_ts > 0 and pos.entry_price > 0:
+                    marker_events.append({
+                        "action": f"OPEN_{side_str}",
+                        "price": pos.entry_price,
+                        "timestamp": open_ts,
+                        "reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
+                    })
+
+        # 3. 亦相容傳統 engine.account.trades
+        for trade in getattr(engine.account, "trades", []):
             if trade.get("symbol") != symbol:
                 continue
-            action = str(trade.get("action") or "")
-            if action not in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT",
-                              "PARTIAL_CLOSE_LONG", "PARTIAL_CLOSE_SHORT"):
-                continue
-            try:
-                trade_timestamp = float(trade["id"])
-                trade_price = float(trade["price"])
-                if (not math.isfinite(trade_timestamp) or trade_timestamp <= 0
-                        or not math.isfinite(trade_price) or trade_price <= 0):
-                    raise ValueError("invalid fill timestamp or price")
-            except (KeyError, TypeError, ValueError, OverflowError) as exc:
-                logger.warning("CHART_TRADE_MARKER_INVALID symbol=%s action=%s error=%s", symbol, action, exc)
-                continue
+            act = str(trade.get("action") or "")
+            if act in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT", "PARTIAL_CLOSE_LONG", "PARTIAL_CLOSE_SHORT"):
+                ts = float(trade.get("id") or 0.0)
+                p = float(trade.get("price") or 0.0)
+                if ts > 0 and p > 0:
+                    marker_events.append({
+                        "action": act,
+                        "price": p,
+                        "timestamp": ts,
+                        "reason": str(trade.get("reason") or ""),
+                    })
+
+        # 4. 映射到 K 線柱
+        for event in marker_events:
+            event_ts = event["timestamp"]
             matching_bars = df.index[
-                (df["timestamp"] <= trade_timestamp)
-                & (trade_timestamp < df["timestamp"] + interval_seconds * 1000)
+                (df["timestamp"] <= event_ts)
+                & (event_ts < df["timestamp"] + interval_seconds * 1000)
             ]
             if len(matching_bars) == 0:
                 continue
             marker_index = matching_bars[-1]
             trade_markers.setdefault(marker_index, []).append({
-                "action": action,
-                "reason": trade.get("reason") or "",
-                "price": trade.get("price"),
-                "timestamp": trade_timestamp,
+                "action": event["action"],
+                "reason": event.get("reason") or "",
+                "price": event.get("price"),
+                "timestamp": event_ts,
             })
         
         prealert = engine.pivot_prealerts.get(symbol, {})

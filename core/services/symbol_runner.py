@@ -479,6 +479,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     if frame is None or getattr(frame, "empty", True) or len(frame) < 20:
         return
 
+    from core.services.candle_data import closed_entry_candles
+    decision_frame = closed_entry_candles(frame)
+    if decision_frame.empty or len(decision_frame) < 20:
+        return
+
     from core.models.trading_types import (
         PositionStateMachine, PositionStatus, Side, IntentType,
     )
@@ -498,7 +503,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             state_machines[symbol] = loaded_sm
             logger.info("🔄 [STEP4_STATE_RESTORED] symbol=%s status=%s pos=%s", symbol, loaded_sm.status.value, loaded_sm.current_position is not None)
         else:
-            state_machines[symbol] = PositionStateMachine(symbol=symbol, cooldown_bars_config=2)
+            # 2026-11-22 最新授權：常規平倉冷卻期 = 0 根，WS spike 熔斷由 CIRCUIT_BREAKER 管
+            state_machines[symbol] = PositionStateMachine(symbol=symbol, cooldown_bars_config=0)
     sm = state_machines[symbol]
 
     gateway = getattr(engine, "_step4_order_gateway", None)
@@ -576,15 +582,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 info = fr_dict.get(symbol, {})
                 fr = float(info.get("fundingRate", 0.0) if isinstance(info, dict) else (info or 0.0))
 
-    curr_row = frame.iloc[-1]
-    prev_row = frame.iloc[-2] if len(frame) >= 2 else curr_row
+    curr_row = decision_frame.iloc[-1]
+    prev_row = decision_frame.iloc[-2] if len(decision_frame) >= 2 else curr_row
 
     dynamic_notional = paper_tracker.calculate_order_notional()
 
     inp = StrategyInput(
         symbol=symbol,
-        df=frame,
-        close=quote or float(curr_row.get("close", 0.0)),
+        df=decision_frame,
+        close=float(curr_row.get("close", 0.0)),
         high=float(curr_row.get("high", 0.0)),
         low=float(curr_row.get("low", 0.0)),
         open=float(curr_row.get("open", 0.0)),
@@ -605,6 +611,38 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     # 4. 產生決策意圖 TradeIntent
     intent = strategy.evaluate(strategy_input=inp)
 
+    # Closed-candle signal, live-quote execution: recheck the 25% KC room at
+    # the actual submission price so a valid close cannot become a late chase.
+    if intent.is_open:
+        kc_mid = float(intent.indicators.get("kc_mid", curr_row.get("kc_middle", 0.0)))
+        kc_upper = float(intent.indicators.get("kc_upper_out", curr_row.get("kc_upper", 0.0)))
+        kc_lower = float(intent.indicators.get("kc_lower_out", curr_row.get("kc_lower", 0.0)))
+        half_width = kc_upper - kc_mid
+        if intent.side == Side.LONG:
+            room_ratio = (
+                (kc_upper - quote) / half_width
+                if half_width > 0 else -1.0
+            )
+            quote_valid = quote > kc_mid and room_ratio >= 0.25
+        else:
+            half_width = kc_mid - kc_lower
+            room_ratio = (
+                (quote - kc_lower) / half_width
+                if half_width > 0 else -1.0
+            )
+            quote_valid = quote < kc_mid and room_ratio >= 0.25
+        if not quote_valid:
+            logger.info(
+                "🛡️ [STEP4_DRY_RUN_ENTRY_REJECTED] symbol=%s side=%s quote=%.8f kc_room=%.3f reason=LIVE_QUOTE_CHASE",
+                symbol, intent.side.value if intent.side else "", quote, room_ratio,
+            )
+            return
+        intent.price = quote
+    elif intent.is_close:
+        # Record and settle at the executable quote, while the exit signal
+        # itself remains based on the last completed candle.
+        intent.price = quote
+
     # 4b. 週期性結構化觀測日誌 (每 15 秒輸出一次即時策略狀態)
     now_ts = time.time()
     last_log_ts = getattr(sm, "_last_eval_log_ts", 0.0)
@@ -615,10 +653,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             symbol, inp.close, inp.ema20, inp.atr, inp.ma5, inp.ma15, inp.oi_change_pct, inp.funding_rate * 100,
             paper_tracker.current_balance, dynamic_notional, intent.intent_type.value, sm.status.value,
         )
+        if "decision_json" in intent.indicators:
+            logger.info("📊 [DECISION_JSON] %s", json.dumps(intent.indicators["decision_json"], ensure_ascii=False))
 
     # 5. 透過網關乾跑執行並同步狀態機
     if intent.intent_type != IntentType.NONE:
         if intent.is_open:
+            # 冷卻期明確日誌（與 STATE_COOLDOWN_ACTIVE 格式對齊）
+            if sm.cooldown_remaining_bars > 0:
+                logger.info(
+                    "⏳ [STATE_COOLDOWN_ACTIVE (Remaining: %d K-lines)] symbol=%s side=%s — 平倉後降溫冷卻中，拒絕開倉",
+                    sm.cooldown_remaining_bars, symbol,
+                    intent.side.value if intent.side else "",
+                )
             allowed, block_reason = sm.can_open(intent.side)
             if not allowed:
                 logger.info(
@@ -630,7 +677,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
             if result.success:
                 sl_order_id = result.raw_response.get("stop_loss_order_id")
-                extra = {"stop_loss_order_id": sl_order_id} if sl_order_id else {}
+                extra = {"stop_loss_order_id": sl_order_id, "entry_reason": intent.reason} if sl_order_id else {"entry_reason": intent.reason}
                 sm.on_entry(
                     side=intent.side,
                     entry_price=intent.price,
