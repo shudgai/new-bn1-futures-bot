@@ -19,6 +19,7 @@ data/paper_account.json
 data/ai_trade_analysis.json
 data/testnet_account.json
 data/symbol_selection.json
+data/state_machine_*.json
 data/backups/
 nohup.out
 
