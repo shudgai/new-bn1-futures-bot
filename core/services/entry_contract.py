@@ -3237,6 +3237,8 @@ def pre_flight_safety_check(
             decision_type in (
                 'AUTHORIZED_BY_MIDLINE_BREAK_SHORT',
                 'AUTHORIZED_BY_MIDLINE_BREAK_LONG',
+                'AUTHORIZED_BY_TREND_CONTINUATION_LONG',
+                'AUTHORIZED_BY_TREND_CONTINUATION_SHORT',
                 MOMENTUM_BURST_LONG_CODE,
                 MOMENTUM_BURST_SHORT_CODE,
                 GOLDEN_CROSS_FAST_LONG_CODE,
@@ -3253,7 +3255,13 @@ def pre_flight_safety_check(
             )
             or entry_phase == 'POST_CLOSE_CONTINUATION_ENTRY'
         )
-        is_trend_continuation = entry_phase == 'POST_CLOSE_CONTINUATION_ENTRY'
+        is_trend_continuation = (
+            entry_phase == 'POST_CLOSE_CONTINUATION_ENTRY'
+            or decision_type in (
+                'AUTHORIZED_BY_TREND_CONTINUATION_LONG',
+                'AUTHORIZED_BY_TREND_CONTINUATION_SHORT',
+            )
+        )
         is_confirmed_rail_breakout = (
             (decision_type in ('KC_2BAR_CONFIRM_LONG', 'KC_2BAR_CONFIRM_SHORT')
              and entry_phase == 'KC_2BAR_CLOSED_CONFIRM')

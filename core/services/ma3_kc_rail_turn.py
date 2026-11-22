@@ -23,6 +23,41 @@ import pandas as pd
 from core.services.candle_data import closed_entry_candles, closed_consolidation_evidence
 
 
+def healthy_single_counter_candle(frame: Optional[pd.DataFrame], side: str) -> bool:
+    """True when one closed counter candle is still a healthy MA5-side pullback."""
+    try:
+        if frame is None:
+            return False
+        closed = closed_entry_candles(frame)
+        if len(closed) < 2:
+            return False
+        current, previous = closed.iloc[-1], closed.iloc[-2]
+        values = [
+            float(current[key]) for key in ("open", "close", "ma5", "ma15")
+        ] + [
+            float(previous[key]) for key in ("open", "close", "ma5")
+        ]
+        if not all(math.isfinite(value) and value > 0 for value in values):
+            return False
+        open_now, close_now, ma5_now, ma15_now, open_prev, close_prev, ma5_prev = values
+        side = str(side or "").upper()
+        if side == "LONG":
+            return (
+                ma5_now > ma15_now and ma5_now > ma5_prev
+                and close_now < open_now and close_now > ma5_now
+                and close_prev >= open_prev
+            )
+        if side == "SHORT":
+            return (
+                ma5_now < ma15_now and ma5_now < ma5_prev
+                and close_now > open_now and close_now < ma5_now
+                and close_prev <= open_prev
+            )
+        return False
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return False
+
+
 def ma3_kc_rail_turn(frame: Optional[pd.DataFrame], position: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Return a side-reversal signal only when the position is at least three bars old."""
     if not isinstance(position, dict) or frame is None:
@@ -83,6 +118,11 @@ def ma3_kc_rail_turn(frame: Optional[pd.DataFrame], position: Optional[Dict[str,
 
         # 前置波段確認（真峰頂 / 真谷底過濾）
         recent_window = closed.tail(12)
+
+        # A single opposite-colour close that remains on the trend side of a
+        # rising/falling MA5 is a continuation breath, not a pivot exit.
+        if healthy_single_counter_candle(frame, side):
+            return None
 
         if side == "LONG":
             # ── 真峰頂轉折：平多 ＋ 馬上反手開空 ──

@@ -1580,19 +1580,16 @@ class EntryGatePipeline:
 
         # ── 1. 做多順勢延續（Re-entry & Missed Breakout Continuation）──
         if side is None or side == 'LONG':
-            # 禁開多單：若當前 MA5 斜率向下或走平，一律嚴禁開多單
-            if ma5 > prev_ma5 and ma5 > ma15 and quote > ma5:
-                # 情境 A: 均線順勢延續 (陽線站上 MA5 且 MA15 向上)
-                is_trend_ride = (
-                    solidity_ratio >= 0.45 and ma15 > prev_ma15 and quote > open_p
+            # Strong-trend re-entry: confirm an aligned rising channel plus
+            # either a closed-body high break or a green MA5 support retest.
+            if (ma5 > prev_ma5 and ma5 > ma15 and quote > ma5
+                    and kc_mid > prev_kc_mid and quote > open_p):
+                previous_high = float(prev.get('high', 0.0))
+                breaks_previous_high = quote > previous_high
+                holds_rising_ma5 = (
+                    low_p <= ma5 and quote > ma5
                 )
-                # 情境 B: 破軌沒開倉或平倉後軌外順向延續
-                is_outer_continuation = (
-                    kc_upper > 0 and quote > kc_upper
-                    and (prev_kc_mid <= 0 or kc_mid >= prev_kc_mid)
-                    and (quote > open_p or (high_p - quote) <= 0.4 * body)
-                )
-                if is_trend_ride or is_outer_continuation:
+                if breaks_previous_high or holds_rising_ma5:
                     return {
                         'type': 'AUTHORIZED_BY_TREND_CONTINUATION_LONG',
                         'side': 'LONG',
@@ -1602,25 +1599,24 @@ class EntryGatePipeline:
                         'confirmation_bar_id': float(curr.get('timestamp', 0)),
                         'breakout_bar_id': float(curr.get('timestamp', 0)),
                         'pending_signal_id': f"TREND_CONT:LONG:{curr.get('timestamp', 0)}",
-                        'entry_phase': 'KC_CONTINUATION_ENTRY',
+                        'entry_phase': 'POST_CLOSE_CONTINUATION_ENTRY',
+                        'trend_continuation_reentry': True,
+                        'bypass_kc_outer_room': True,
+                        'reentry_setup': 'PREVIOUS_HIGH_BREAK' if breaks_previous_high else 'MA5_SUPPORT_RETEST',
                         'reason': 'AUTHORIZED_BY_TREND_CONTINUATION_LONG',
                     }
 
         # ── 2. 做空順勢延續（Re-entry & Missed Breakout Continuation）──
         if side is None or side == 'SHORT':
-            # 禁開空單：若當前 MA5 斜率向上或走平，一律嚴禁開空單
-            if ma5 < prev_ma5 and ma5 < ma15 and quote < ma5:
-                # 情境 A: 均線順勢延續 (陰線壓制 MA5 且 MA15 向下)
-                is_trend_ride = (
-                    ma15 <= prev_ma15 and quote < open_p
+            # Symmetric strong-trend re-entry for an aligned falling channel.
+            if (ma5 < prev_ma5 and ma5 < ma15 and quote < ma5
+                    and kc_mid < prev_kc_mid and quote < open_p):
+                previous_low = float(prev.get('low', float('inf')))
+                breaks_previous_low = quote < previous_low
+                rejects_falling_ma5 = (
+                    high_p >= ma5 and quote < ma5
                 )
-                # 情境 B: 破軌沒開倉或平倉後軌外順向延續
-                is_outer_continuation = (
-                    kc_lower > 0 and quote < kc_lower
-                    and (prev_kc_mid <= 0 or kc_mid <= prev_kc_mid)
-                    and (quote < open_p or (quote - low_p) <= 0.4 * body)
-                )
-                if is_trend_ride or is_outer_continuation:
+                if breaks_previous_low or rejects_falling_ma5:
                     return {
                         'type': 'AUTHORIZED_BY_TREND_CONTINUATION_SHORT',
                         'side': 'SHORT',
@@ -1630,7 +1626,10 @@ class EntryGatePipeline:
                         'confirmation_bar_id': float(curr.get('timestamp', 0)),
                         'breakout_bar_id': float(curr.get('timestamp', 0)),
                         'pending_signal_id': f"TREND_CONT:SHORT:{curr.get('timestamp', 0)}",
-                        'entry_phase': 'KC_CONTINUATION_ENTRY',
+                        'entry_phase': 'POST_CLOSE_CONTINUATION_ENTRY',
+                        'trend_continuation_reentry': True,
+                        'bypass_kc_outer_room': True,
+                        'reentry_setup': 'PREVIOUS_LOW_BREAK' if breaks_previous_low else 'MA5_RESISTANCE_REJECTION',
                         'reason': 'AUTHORIZED_BY_TREND_CONTINUATION_SHORT',
                     }
 

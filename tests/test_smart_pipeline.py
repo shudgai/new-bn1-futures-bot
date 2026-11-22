@@ -1146,6 +1146,39 @@ def test_trend_continuation_without_kc_breakout():
     assert authorized is None, f"A mid-channel continuation is not an outer-rail breakout: {diagnostics}"
 
 
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_strong_trend_reentry_requires_aligned_midline_and_directional_confirmation(side):
+    if side == "LONG":
+        rows = [
+            {'timestamp': 1000, 'open': 99.5, 'high': 101.0, 'low': 99.0,
+             'close': 100.5, 'atr': 1.0, 'kc_middle': 100.0, 'kc_upper': 103.0,
+             'kc_lower': 97.0, 'ma5': 100.0, 'ma15': 99.0, 'is_closed': True},
+            {'timestamp': 2000, 'open': 101.0, 'high': 102.5, 'low': 100.8,
+             'close': 102.2, 'atr': 1.0, 'kc_middle': 100.2, 'kc_upper': 103.2,
+             'kc_lower': 97.2, 'ma5': 101.0, 'ma15': 99.5, 'is_closed': False},
+        ]
+        quote = 102.4
+    else:
+        rows = [
+            {'timestamp': 1000, 'open': 100.5, 'high': 101.0, 'low': 99.0,
+             'close': 99.5, 'atr': 1.0, 'kc_middle': 100.0, 'kc_upper': 103.0,
+             'kc_lower': 97.0, 'ma5': 100.0, 'ma15': 101.0, 'is_closed': True},
+            {'timestamp': 2000, 'open': 99.0, 'high': 99.2, 'low': 97.5,
+             'close': 98.0, 'atr': 1.0, 'kc_middle': 99.8, 'kc_upper': 102.8,
+             'kc_lower': 96.8, 'ma5': 99.0, 'ma15': 100.5, 'is_closed': False},
+        ]
+        quote = 97.8
+    frame = pd.DataFrame(rows)
+
+    signal = pipeline.detect_trend_continuation(frame, quote, side=side)
+
+    assert signal is not None
+    assert signal['side'] == side
+    assert signal['trend_continuation_reentry'] is True
+    assert signal['bypass_kc_outer_room'] is True
+    assert signal['entry_phase'] == 'POST_CLOSE_CONTINUATION_ENTRY'
+
+
 def test_trend_continuation_uses_strict_ma15_slope_without_atr_body_floor(monkeypatch):
     rows = [
         {'timestamp': 1000, 'open': 100.0, 'high': 100.1, 'low': 99.9, 'close': 100.0, 'atr': 1.0, 'kc_middle': 100.0, 'kc_upper': 103.0, 'kc_lower': 97.0, 'ma5': 99.9, 'ma15': 99.8, 'is_closed': True},
