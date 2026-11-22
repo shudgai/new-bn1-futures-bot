@@ -717,6 +717,8 @@ class UltimateShortExitGatekeeper:
         def allow(code: str) -> ExitVerdict:
             if (
                 normalized not in OWN_STRUCTURE_REASONS | OWN_DISASTER_REASONS
+                and normalized != "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER"
+                and "RAIL_TURN" not in normalized
                 and not any(token in normalized for token in PROFIT_LOCK_TOKENS)
             ):
                 # Gate-only authority: foreign labels (e.g. numeric hard SL) keep their own policy.
@@ -737,6 +739,23 @@ class UltimateShortExitGatekeeper:
         if not quote or quote <= 0 or not entry or entry <= 0 or not opened or opened <= 0:
             return hold("VETO_EXIT_INVALID_POSITION_DATA")
 
+        if normalized == "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER":
+            spike_evidence = position.get("ws_spike_evidence") or (metadata or {}).get("spike_evidence")
+            if isinstance(spike_evidence, Mapping):
+                evidence.update(spike_evidence=spike_evidence)
+                return allow("EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER")
+            return hold("VETO_UNVERIFIED_WS_SPIKE_CIRCUIT_BREAKER")
+
+        if normalized == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK":
+            from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
+            should_exit, _lock_reason, lock_evidence = evaluate_staged_profit_lock(
+                dict(position), quote, side,
+            )
+            if should_exit:
+                evidence.update(lock_evidence)
+                return allow("EXIT_BY_GROSS_STAGED_PROFIT_LOCK")
+            return hold("VETO_GROSS_ROI_LOCK_FLOOR_NOT_REACHED")
+
         try:
             closed = closed_entry_candles(frame) if frame is not None else None
         except Exception as exc:  # malformed frame must fail closed
@@ -746,6 +765,20 @@ class UltimateShortExitGatekeeper:
             from core.services.exits.authorized_position_exit import strategy_exit_bar_block_reason
             entry_bar = strategy_exit_bar_block_reason(position, metadata or {})
             return hold(entry_bar or "VETO_EXIT_CLOSED_DATA_UNAVAILABLE")
+
+        if normalized == "EXIT_BY_MA3_KC_RAIL_TURN":
+            from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+            signal = ma3_kc_rail_turn(frame, dict(position))
+            if signal is None:
+                return hold("VETO_RAIL_TURN_EVIDENCE_INVALID")
+            stamp = _float(signal.get("bar_id"))
+            current_time = time.time() if now is None else float(now)
+            if stamp is None or _minute(stamp) != int(current_time // 60) - 1:
+                return hold("VETO_RAIL_TURN_BAR_NOT_FRESH")
+            evidence.update(signal)
+            evidence["pnl_independent"] = True
+            return allow("EXIT_BY_MA3_KC_RAIL_TURN")
+
         from core.gates.master_gate_funnel import meme_distance_atr
 
         # 單筆部位固定 3.0 ATR 硬止損與反側外軌硬止損已依「不要硬止損，只留帳戶硬止損，大瀑布及市場熔斷！」全面停用

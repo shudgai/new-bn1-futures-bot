@@ -7253,27 +7253,6 @@ class ExecutionManager:
                 # 任何非極端閃崩熔斷的平倉單，必須通過即時物理 K 線陰陽方向檢查：
                 # 1. 平多單 (closed_side == 'LONG')：即時報價必須為陰線 (紅 K, price < open_p)。若當前翻為陽線 (綠 K, price >= open_p)，代表買盤正在拉升，一票否決平多！
                 # 2. 平空單 (closed_side == 'SHORT')：即時報價必須為陽線 (綠 K, price > open_p)。若當前為陰線 (紅 K, price <= open_p)，代表賣盤正在下殺，一票否決平空！
-                is_flash_crash = any(t in reason_upper for token in ("CATASTROPHIC", "EXTREME_ADVERSE_BODY", "閃崩") for t in (token,))
-                if not manual_exit and not is_flash_crash and raw_df is not None and not raw_df.empty:
-                    try:
-                        latest_k = raw_df.iloc[-1]
-                        open_p = float(latest_k.get("open") or 0.0)
-                        if open_p > 0:
-                            if str(closed_side).upper() == "LONG" and price >= open_p:
-                                logger.warning(
-                                    "🛑 [VETO_EXIT_PHYSICAL_CANDLE] %s 多單平倉被物理K線防呆否決！當前為陽線 (price=%.6g >= open=%.6g)，買盤反攻中，禁止平多！reason=%s",
-                                    symbol, price, open_p, reason,
-                                )
-                                return False
-                            elif str(closed_side).upper() == "SHORT" and price <= open_p:
-                                logger.warning(
-                                    "🛑 [VETO_EXIT_PHYSICAL_CANDLE] %s 空單平倉被物理K線防呆否決！當前為陰線 (price=%.6g <= open=%.6g)，賣盤推波中，禁止平空！reason=%s",
-                                    symbol, price, open_p, reason,
-                                )
-                                return False
-                    except Exception as e:
-                        logger.warning("VETO_EXIT_PHYSICAL_CANDLE_CHECK_FAILED symbol=%s error=%s", symbol, e)
-
                 is_limit = False if emergency_exit else bool((meta or {}).get("is_limit", False))
                 success = await account.close_position(
                     symbol=symbol,

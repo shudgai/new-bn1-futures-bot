@@ -2,6 +2,7 @@ import pytest
 
 from core.services.exits.peak_trailing_exit import evaluate_peak_trailing
 from core.services.exits.peak_trailing_exit import gross_lock_parameters, update_gross_lock_state
+from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
 
 
 def _position(side):
@@ -86,3 +87,27 @@ def test_200_equity_second_level_locks_2_90_usdt():
     assert state["locked_gross_pnl"] == pytest.approx(2.90)
     assert "已鎖定 +1.45% / 2.90 USDT" in position["profit_lock_display_label"]
     assert "第2階 | 步長 0.65% | 回踩 1.60%" in position["profit_lock_display_label"]
+
+
+def test_legacy_lock_adapter_uses_roi_floor_instead_of_fixed_usdt_floor():
+    position = _position("LONG")
+    position["highest_price"] = 103.05  # 6.10U peak = 3.05% of 200U equity
+
+    should_exit, reason, evidence = evaluate_staged_profit_lock(position, 101.44, "LONG")
+
+    assert should_exit is True
+    assert reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
+    assert evidence["profit_lock_rule"] == "ACCOUNT_BALANCE_GROSS_ROI_LADDER_V1"
+    assert evidence["locked_roi_pct"] == pytest.approx(1.45)
+    assert evidence["locked_gross_pnl"] == pytest.approx(2.90)
+
+
+def test_roi_floor_adapter_holds_before_floor_and_does_not_check_sign_for_other_exits():
+    position = _position("LONG")
+    position["highest_price"] = 103.05
+
+    should_exit, reason, evidence = evaluate_staged_profit_lock(position, 101.46, "LONG")
+
+    assert should_exit is False
+    assert reason is None
+    assert evidence["current_gross_roi_pct"] > evidence["locked_roi_pct"]

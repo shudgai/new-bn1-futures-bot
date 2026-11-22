@@ -443,20 +443,38 @@ def evaluate_staged_profit_lock(
     current_ma3: Optional[float] = None,
     current_ma15: Optional[float] = None,
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
-    """三階段階梯式淨利鎖利唯一裁決官（結合方案 1 MA3/MA15 趨勢過濾）：
-
-    回傳: (should_exit, reason, meta)
-    """
+    """Compatibility adapter for the account-equity gross ROI ladder."""
     if not position or current_price is None:
         return False, None, {}
     pos_side = str(side or position.get("side", "")).upper()
-    state = update_staged_profit_lock_state(position, current_price, pos_side)
-    gross = float(position.get("current_gross_pnl") or 0.0)
-    floor = float(position.get("locked_gross_pnl") or 0.0)
-    meta = {"gross_pnl": gross, "peak_gross_pnl": float(position.get("peak_gross_pnl") or 0.0),
-            "locked_gross_pnl": floor, "stage": int(state.get("stage") or 0),
-            "profit_lock_rule": "GROSS_USDT_1U_STAGED"}
-    if floor > 0 and gross <= floor:
+    if pos_side not in ("LONG", "SHORT"):
+        return False, None, {}
+    from core.services.exits.peak_trailing_exit import (
+        GROSS_LOCK_RULE,
+        update_gross_lock_state,
+    )
+    state = update_gross_lock_state(position, current_price)
+    if not isinstance(state, dict):
+        return False, None, {}
+    gross = float(state.get("current_gross_pnl") or 0.0)
+    peak = float(state.get("peak_gross_pnl") or 0.0)
+    floor = float(state.get("locked_gross_pnl") or 0.0)
+    current_roi = float(state.get("current_gross_roi_pct") or 0.0)
+    peak_roi = float(state.get("peak_gross_roi_pct") or 0.0)
+    floor_roi = float(state.get("locked_roi_pct") or 0.0)
+    level = int(state.get("lock_step") or 0)
+    meta = {
+        "gross_pnl": gross,
+        "peak_gross_pnl": peak,
+        "locked_gross_pnl": floor,
+        "current_gross_roi_pct": current_roi,
+        "peak_gross_roi_pct": peak_roi,
+        "locked_roi_pct": floor_roi,
+        "stage": level,
+        "level": level,
+        "profit_lock_rule": GROSS_LOCK_RULE,
+    }
+    if state.get("gross_lock_rule") == GROSS_LOCK_RULE and floor_roi > 0 and current_roi <= floor_roi + 1e-9:
         return True, "EXIT_BY_GROSS_STAGED_PROFIT_LOCK", meta
     return False, None, meta
 

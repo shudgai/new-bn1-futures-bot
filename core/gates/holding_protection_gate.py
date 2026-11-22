@@ -901,20 +901,27 @@ def _verified_profit_lock_details(position, quote):
         entry = float((position or {}).get('entry_price') or 0.0)
         qty = abs(float((position or {}).get('qty', (position or {}).get('quantity', 0.0)) or 0.0))
         price = float(quote)
-        peak_gross = float((position or {}).get('peak_gross_pnl') or 0.0)
-        locked_gross = float((position or {}).get('locked_gross_pnl') or 0.0)
+        peak_roi = float((gross_state or {}).get('peak_gross_roi_pct') or 0.0)
+        current_roi = float((gross_state or {}).get('current_gross_roi_pct') or 0.0)
+        locked_roi = float((gross_state or {}).get('locked_roi_pct') or 0.0)
+        locked_gross = float((gross_state or {}).get('locked_gross_pnl') or 0.0)
         if side in ('LONG', 'SHORT') and entry > 0 and qty > 0 and price > 0:
             current_gross = (price - entry) * qty if side == 'LONG' else (entry - price) * qty
-            if (isinstance(gross_state, dict) and peak_gross >= 2.0 and locked_gross >= 1.0
-                    and current_gross <= locked_gross):
+            current_roi = float(gross_state.get('current_gross_roi_pct', current_roi) or 0.0)
+            if (isinstance(gross_state, dict) and peak_roi >= 2.4 and locked_roi > 0.0
+                    and current_roi <= locked_roi + 1e-9):
                 return {
-                    'lock_type': 'GROSS_USDT_STAGED_FLOOR',
-                    'peak_gross_pnl': peak_gross,
+                    'lock_type': 'GROSS_ACCOUNT_ROI_STAGED_FLOOR',
+                    'peak_gross_roi_pct': peak_roi,
+                    'locked_roi_pct': locked_roi,
+                    'current_gross_roi_pct': current_roi,
                     'locked_gross_pnl': locked_gross,
                     'current_gross_pnl': current_gross,
-                    'step': int((position or {}).get('profit_lock_step') or 0),
+                    'step': int((gross_state or {}).get('level') or 0),
                 }
-            if isinstance(gross_state, dict):
+            if (isinstance(gross_state, dict)
+                    and 'current_gross_roi_pct' in gross_state
+                    and 'locked_roi_pct' in gross_state):
                 return None
     except (AttributeError, TypeError, ValueError, OverflowError):
         pass
