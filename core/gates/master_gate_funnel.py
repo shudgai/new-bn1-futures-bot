@@ -445,6 +445,7 @@ class MasterGateFunnel:
             else m.ma_cross_count_8
         )
         ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
+        ma_spread_unlocked = ma_gap_ratio >= 0.0015
         ma_gap_min_ratio = (
             max(0.0, kc_width) / m.kc_middle
             * CONSOLIDATION_MA_GAP_CHANNEL_FRACTION
@@ -457,8 +458,14 @@ class MasterGateFunnel:
             (diff_curr > 0 and diff_curr > diff_prev)
         )
         is_chop_consolidation = (
-            bool(m.consolidation_reason)
-            or (cross_count is not None and cross_count >= 2 and not is_diverging)
+            (bool(m.consolidation_reason) and not (
+                ma_spread_unlocked and m.consolidation_reason in {
+                    "VETO_MA5_MA15_CHOP", "VETO_MA5_MA15_TIGHT_GAP",
+                    "VETO_MA5_MA15_TIGHT_BOND",
+                }
+            ))
+            or (cross_count is not None and cross_count >= 2
+                and ma_gap_ratio < 0.0015 and not is_diverging)
         )
         in_outer_reversal_zone = (
             kc_position <= 0.35
@@ -473,6 +480,7 @@ class MasterGateFunnel:
             "ma15_slope": ma15_slope,
             "ma_cross_count_12": cross_count,
             "ma_gap_ratio": ma_gap_ratio,
+            "ma_spread_unlocked": ma_spread_unlocked,
             "consolidation_reason": m.consolidation_reason,
             "squeezed": squeezed,
             "kc_position": kc_position,
@@ -616,7 +624,13 @@ class MasterGateFunnel:
             return True, "VETO_INVALID_MARKET_DATA"
         if m.consolidation_data_valid is False:
             return True, "VETO_INVALID_CONSOLIDATION_HISTORY"
-        if m.consolidation_reason:
+        ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
+        ma_spread_unlocked = ma_gap_ratio >= 0.0015
+        stale_ma_chop_reason = m.consolidation_reason in {
+            "VETO_MA5_MA15_CHOP", "VETO_MA5_MA15_TIGHT_GAP",
+            "VETO_MA5_MA15_TIGHT_BOND",
+        }
+        if m.consolidation_reason and not (ma_spread_unlocked and stale_ma_chop_reason):
             return True, m.consolidation_reason
         cross_count = m.ma_cross_count_10 if m.ma_cross_count_10 is not None else (m.ma_cross_count_12 if m.ma_cross_count_12 is not None else m.ma_cross_count_8)
         diff_curr = m.ma5_curr - m.ma15_curr
@@ -625,7 +639,8 @@ class MasterGateFunnel:
             (diff_curr < 0 and diff_curr < diff_prev) or
             (diff_curr > 0 and diff_curr > diff_prev)
         )
-        if cross_count is not None and cross_count >= 2 and not is_diverging:
+        if (cross_count is not None and cross_count >= 2
+                and ma_gap_ratio < 0.0015 and not is_diverging):
             return True, "VETO_MA5_MA15_CHOP"
         expansion = (
             cls.is_expansion(m, "LONG") or cls.is_expansion(m, "SHORT")
@@ -836,27 +851,64 @@ class MasterGateFunnel:
         """
         ⚡ 一、 核心極速通道：斷頭級「真峰頂 / 真谷底」瞬間平倉＋反手開倉 (Zero-Delay Position Flip)
         當 1m K 棒確定收線 (is_bar_closed == True) 當下，一旦識別出斷頭級轉向，
-        100% 繞過平倉緩衝區、100% 秒解 Cooldown，但嚴格遵守 KC 中軌方向順勢鐵律：
+        100% 繞過平倉緩衝區、100% 秒解 Cooldown。
 
-        1. 真峰頂 / 斷頭轉向 (平多+開空 / 無倉開空)：
-           (1) 1m K 棒為「實體紅 K (陰線下殺，close < open, Body >= 0.35 ATR)」
-           (2) KC 中軌必須向下 (kc_middle < kc_middle_prev)，中軌向上嚴禁開空
-           (3) 1m 收盤價實質跌破 MA15 且跌破 KC 中軌
-           (4) MA5 實質向下死叉 MA15 (ma5_curr < ma15_curr) 或 MA5 陡峭向下跌破 MA15
+        2026-11-22 重構授權：以「KC 外軌轉向」為核心，豁免 KC 中軌滯後與 macro_trend 單向限制：
 
-        2. 真谷底 / V轉反彈 (平空+開多 / 無倉開多)：
-           (1) 1m K 棒為「實體綠 K (陽線反彈，close > open, Body >= 0.35 ATR)」
-           (2) KC 中軌必須向上 (kc_middle > kc_middle_prev)，中軌向下嚴禁開多
-           (3) 1m 收盤價強勢站回 MA15 且站上 KC 中軌
-           (4) MA5 實質向上金叉 MA15 (ma5_curr > ma15_curr) 或 MA5 陡峭向上突破 MA15
+        1. 真峰頂轉折 (KC 上軌由上轉下 -> 平多+開空)：
+           (1) KC 上軌開始收口下彎：kc_upper_prev (若可取) 存在且大於 kc_upper 或 kc_middle 走平/下行
+           (2) 實體紅 K (close < open)
+           (3) MA3 向下拐頭 (ma3_curr < ma3_prev)
+           (4) 豁免 KC 中軌尚未下彎的滯後延遲；不強制要求 macro_trend == "BEARISH"
+
+        2. 真谷底轉折 (KC 下軌由下轉上 -> 平空+開多)：
+           (1) KC 下軌開始收口上彎：kc_lower_prev (若可取) 存在且小於 kc_lower 或 kc_middle 走平/上行
+           (2) 實體綠 K (close > open)
+           (3) MA3 向上拐頭 (ma3_curr > ma3_prev)
+           (4) 豁免 KC 中軌尚未上彎的滯後延遲；不強制要求 macro_trend == "BULLISH"
         """
         if not m.is_closed or m.timeframe_ms != 60_000.0 or not math.isfinite(m.atr) or m.atr <= 0:
             return None
 
         side = str(position_side or "").upper() if position_side else None
 
-        # 頂部斷頭轉向 -> 開空 (KC 中軌走平或向下且非多頭大勢)
-        is_top_flip = (
+        # ── 2026-11-22 新版：KC 外軌轉向核心判定 ──
+        # 取 kc_upper_prev / kc_lower_prev（若 MarketSnapshot 有欄位）
+        kc_upper_prev = getattr(m, "kc_upper_prev", None)
+        kc_lower_prev_val = getattr(m, "kc_lower_prev", None)
+
+        # 真峰頂轉折：KC 上軌由上轉下（kc_upper_prev > kc_upper）或中軌下行，+紅K +MA3 下拐
+        # 豁免 kc_middle 方向與 macro_trend == BULLISH 限制
+        is_top_flip_new = (
+            m.close_price < m.open_price
+            and m.ma3_curr < m.ma3_prev
+            and (
+                # 優先：KC 上軌轉向確認
+                (kc_upper_prev is not None and math.isfinite(kc_upper_prev) and m.kc_upper < kc_upper_prev)
+                # 備選：KC 中軌已開始下行
+                or m.kc_middle < m.kc_middle_prev
+                # 備選：既有峰頂樞紐判定
+                or cls.is_top_pivot_short(m)
+            )
+        )
+
+        # 真谷底轉折：KC 下軌由下轉上（kc_lower_prev < kc_lower）或中軌上行，+綠K +MA3 上拐
+        # 豁免 kc_middle 方向與 macro_trend == BEARISH 限制
+        is_bottom_flip_new = (
+            m.close_price > m.open_price
+            and m.ma3_curr > m.ma3_prev
+            and (
+                # 優先：KC 下軌轉向確認
+                (kc_lower_prev_val is not None and math.isfinite(kc_lower_prev_val) and m.kc_lower > kc_lower_prev_val)
+                # 備選：KC 中軌已開始上行
+                or m.kc_middle > m.kc_middle_prev
+                # 備選：既有谷底樞紐判定
+                or cls.is_bottom_pivot_long(m)
+            )
+        )
+
+        # ── 保留舊版邏輯作為備援（KC 中軌向下且非多頭大勢）──
+        is_top_flip = is_top_flip_new or (
             m.kc_middle <= m.kc_middle_prev
             and str(m.macro_trend).upper() != "BULLISH"
             and (
@@ -876,8 +928,8 @@ class MasterGateFunnel:
             if side is None or side in ("LONG", "FLAT", ""):
                 return "SHORT", "TRIGGER_TOP_PIVOT_CROSS"
 
-        # 底部V轉反彈 -> 開多 (KC 中軌走平或向上且非空頭大勢)
-        is_bottom_flip = (
+        # 底部V轉反彈 -> 開多（2026-11-22 重構：豁免 KC 中軌滯後與 macro_trend 限制）
+        is_bottom_flip = is_bottom_flip_new or (
             m.kc_middle >= m.kc_middle_prev
             and str(m.macro_trend).upper() != "BEARISH"
             and (
@@ -1065,6 +1117,64 @@ class MasterGateFunnel:
         )
 
     @classmethod
+    def is_profit_lock_reentry(cls, m: MarketSnapshot, side: str) -> bool:
+        """
+        鎖利平倉後同向快速重進場條件：
+        1. KC 中軌仍同向（多：向上；空：向下）
+        2. MA5 仍在 MA15 順向側（多：ma5 >= ma15；空：ma5 <= ma15）
+        3. 價格回踩後重新站穩 MA5 收陽/陰線確認（多：收陽站穩 MA5；空：收陰受壓 MA5）
+        4. 仍保留防追高/防追低安全限制（貼外軌不追）：
+           多單：價格距 KC 上軌至少保留 0.15 ATR 安全空間（貼軌不追），且距 MA15 乖離 <= 1.2 ATR
+           空單：價格距 KC 下軌至少保留 0.15 ATR 安全空間（貼軌不追），且距 MA15 乖離 <= 1.2 ATR
+        """
+        if not math.isfinite(m.atr) or m.atr <= 0:
+            return False
+
+        if side == "LONG":
+            if m.kc_middle < m.kc_middle_prev:
+                return False
+            if m.ma5_curr < m.ma15_curr:
+                return False
+            if m.close_price <= m.open_price:
+                return False
+            if m.close_price < m.ma5_curr or m.quote < m.ma5_curr:
+                return False
+            pullback_detected = (
+                m.open_price <= m.ma5_curr + 0.15 * m.atr
+                or m.low_price <= m.ma5_curr + 0.15 * m.atr
+            )
+            if not pullback_detected:
+                return False
+            if max(m.quote, m.close_price) > m.kc_upper - 0.15 * m.atr:
+                return False
+            if (m.close_price - m.ma15_curr) > 1.2 * m.atr:
+                return False
+            return True
+
+        elif side == "SHORT":
+            if m.kc_middle > m.kc_middle_prev:
+                return False
+            if m.ma5_curr > m.ma15_curr:
+                return False
+            if m.close_price >= m.open_price:
+                return False
+            if m.close_price > m.ma5_curr or m.quote > m.ma5_curr:
+                return False
+            pullback_detected = (
+                m.open_price >= m.ma5_curr - 0.15 * m.atr
+                or m.high_price >= m.ma5_curr - 0.15 * m.atr
+            )
+            if not pullback_detected:
+                return False
+            if min(m.quote, m.close_price) < m.kc_lower + 0.15 * m.atr:
+                return False
+            if (m.ma15_curr - m.close_price) > 1.2 * m.atr:
+                return False
+            return True
+
+        return False
+
+    @classmethod
     def priority_channel(cls, m: MarketSnapshot, side: str) -> Optional[str]:
         """Priority triggers that may bypass the post-exit cooldown."""
         if cls.is_ma_cross_slope_entry(m, side):
@@ -1072,6 +1182,8 @@ class MasterGateFunnel:
         if cls.is_reverse_after_structure_exit(m, side):
             return REVERSE_TRIGGER
         if side == "SHORT":
+            if cls.is_profit_lock_reentry(m, "SHORT"):
+                return "TRIGGER_PROFIT_LOCK_REENTRY_SHORT"
             if cls.is_top_pivot_short(m):
                 return "TRIGGER_TOP_PIVOT_CROSS"
             if cls.is_squeeze_breakout_short(m):
@@ -1083,6 +1195,8 @@ class MasterGateFunnel:
             if cls.is_slope_aligned_trend_entry(m, "SHORT"):
                 return "TRIGGER_ALIGNED_TREND_SLOPES"
         elif side == "LONG":
+            if cls.is_profit_lock_reentry(m, "LONG"):
+                return "TRIGGER_PROFIT_LOCK_REENTRY_LONG"
             if cls.is_bottom_pivot_long(m):
                 return "TRIGGER_BOTTOM_PIVOT_CROSS"
             if cls.is_squeeze_breakout_long(m):
@@ -1110,6 +1224,8 @@ class MasterGateFunnel:
         if not math.isfinite(m.atr) or m.atr <= 0:
             return "VETO_INVALID_MARKET_DATA"
         breakout_priority = priority in {
+            "TRIGGER_PROFIT_LOCK_REENTRY_LONG",
+            "TRIGGER_PROFIT_LOCK_REENTRY_SHORT",
             "TRIGGER_EARLY_BREAKOUT_CHANNEL",
             "TRIGGER_EARLY_BREAKDOWN_CHANNEL",
             "TRIGGER_1145_EARLY_BREAKOUT",
@@ -1228,6 +1344,24 @@ class MasterGateFunnel:
             priority = None
         if priority:
             details["priority_channel"] = priority
+        terminal_pivot = priority in {
+            "TRIGGER_TOP_PIVOT_CROSS", "TRIGGER_BOTTOM_PIVOT_CROSS",
+            "TRIGGER_MA3_KC_RAIL_TURN_LONG", "TRIGGER_MA3_KC_RAIL_TURN_SHORT",
+            "TRIGGER_MA3_KC_RAIL_TURN", "TRIGGER_VALLEY_REVERSAL_FLIP",
+            "TRIGGER_PEAK_REVERSAL_FLIP", "TRIGGER_MODE_A_VALLEY_REVERSAL_LONG",
+            "TRIGGER_MODE_A_PEAK_REVERSAL_SHORT",
+        }
+        if m.consolidation_data_valid is False:
+            return block("VETO_INVALID_CONSOLIDATION_HISTORY")
+        ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
+        ma_spread_unlocked = ma_gap_ratio >= 0.0015
+        stale_ma_chop_reason = m.consolidation_reason in {
+            "VETO_MA5_MA15_CHOP", "VETO_MA5_MA15_TIGHT_GAP",
+            "VETO_MA5_MA15_TIGHT_BOND",
+        }
+        if (m.consolidation_reason and not terminal_pivot
+                and not (ma_spread_unlocked and stale_ma_chop_reason)):
+            return block(m.consolidation_reason)
         confirmed_short_continuation = (
             side == "SHORT"
             and (is_lobster_symbol(m.symbol) or is_pepe_symbol(m.symbol))
@@ -1236,6 +1370,8 @@ class MasterGateFunnel:
         )
         CONTINUATION_PRIORITY_TRIGGERS = {
             REVERSE_TRIGGER,
+            "TRIGGER_PROFIT_LOCK_REENTRY_LONG",
+            "TRIGGER_PROFIT_LOCK_REENTRY_SHORT",
             "TRIGGER_OUTER_RAIL_CONTINUATION_LONG",
             "TRIGGER_OUTER_RAIL_CONTINUATION_SHORT",
             "TRIGGER_CONTINUATION_ENTRY_LONG",
@@ -1273,15 +1409,15 @@ class MasterGateFunnel:
             if not is_continuation_pass:
                 return block("BLOCKED_BY_POST_EXIT_COOLDOWN")
         blocked, reason = cls.evaluate_market_blacklist(m)
-        if blocked and not (
-            flat_structure_authorized and reason == "VETO_FLAT_KC_MIDLINE_CHOP"
-        ):
+        if blocked and not (terminal_pivot and reason == "VETO_FLAT_KC_MIDLINE_CHOP"):
             return block(reason)
         sign = 1 if side == "LONG" else -1
         pivot_reversal = priority in {
             "TRIGGER_TOP_PIVOT_CROSS", "TRIGGER_BOTTOM_PIVOT_CROSS",
             "SWING_PIVOT_SHORT", "SWING_PIVOT_LONG", "TRIGGER_MODE_A_VALLEY_REVERSAL_LONG",
             "TRIGGER_MODE_A_PEAK_REVERSAL_SHORT",
+            "TRIGGER_MA3_KC_RAIL_TURN_LONG", "TRIGGER_MA3_KC_RAIL_TURN_SHORT",
+            "TRIGGER_MA3_KC_RAIL_TURN", "TRIGGER_VALLEY_REVERSAL_FLIP", "TRIGGER_PEAK_REVERSAL_FLIP",
         }
         ma_cross_entry = priority == "TRIGGER_B_MA_CROSS"
         from core.symbol_aliases import is_meme_breakout_symbol
@@ -1536,6 +1672,8 @@ class MasterGateFunnel:
             return block(f"BLOCKED_{side}_MA15_EXTENSION_1_ATR")
         # When the bias-from-open exemption was actually needed, cap the rail extension tightly.
         breakout_priority = priority in {
+            "TRIGGER_PROFIT_LOCK_REENTRY_LONG",
+            "TRIGGER_PROFIT_LOCK_REENTRY_SHORT",
             "TRIGGER_EARLY_BREAKOUT_CHANNEL",
             "TRIGGER_EARLY_BREAKDOWN_CHANNEL",
             "TRIGGER_1145_EARLY_BREAKOUT",
@@ -1907,15 +2045,6 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             pass
         return result
 
-    @staticmethod
-    def resolve_kc_header_mode(m: MarketSnapshot) -> str:
-        """解析當前 KC 趨勢標頭模式 ('LONG_ONLY', 'SHORT_ONLY', 'NEUTRAL')"""
-        if m.kc_middle > m.kc_middle_prev or str(m.macro_trend).upper() == "BULLISH":
-            return "LONG_ONLY"
-        if m.kc_middle < m.kc_middle_prev or str(m.macro_trend).upper() == "BEARISH":
-            return "SHORT_ONLY"
-        return "NEUTRAL"
-
     @classmethod
     def verify_breakout_authenticity(
         cls,
@@ -1944,7 +2073,7 @@ class MasterOpenGatekeeper(MasterGateFunnel):
         🛡️ 二、 做空：阻斷「超賣末端陷阱/地板空」(Anti-Oversold Trap Gate)
         當評估做空（尤其價格跌破 KC 下軌 close_price < kc_lower）時，出現任一特徵即 100% 阻斷 OPEN_SHORT：
         1. 【長下影線否決】：(min(open, close) - low) >= 0.4 * ATR
-        2. 【標頭單向否決】：標頭大趨勢為「KC 向上 (只評估多單)」(kc_middle >= kc_middle_prev 或 macro_trend == BULLISH)
+        2. 【方向證據】：KC 中軌／MACRO 趨勢可作為訊號品質輸入，不由介面標籤單向封鎖方向
         3. 【通道平走否決】：KC 通道未拉開張口，或 MA5 斜率趨近走平 ((ma5_prev - ma5_curr) < 0.15 * ATR)
         """
         normalized = str(side or "").upper()
@@ -2183,6 +2312,18 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             if not m.is_closed:
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_BAR_NOT_CLOSED", details)
 
+            # ── 2026-11-22 新增：真峰頂 KC 外軌轉向反手 Atomic Flip 觸發豁免旗標 ──
+            # 判定是否為「KC 上軌由上轉下」的真峰頂反手訊號（豁免 KC_mid 與 macro_trend 阻斷）
+            kc_upper_prev_val = getattr(m, "kc_upper_prev", None)
+            is_true_peak_rail_turn_short = (
+                m.close_price < m.open_price
+                and m.ma3_curr < m.ma3_prev
+                and (
+                    (kc_upper_prev_val is not None and math.isfinite(kc_upper_prev_val) and m.kc_upper < kc_upper_prev_val)
+                    or m.kc_middle < m.kc_middle_prev
+                )
+            )
+
             # 2. 【100% 必須為實體紅 K (陰線, close_price < open_price 且 quote < open_price)】
             #    🚨【綠 K 陽線一票否決】：若當根 K 棒為陽線 (close_price >= open_price 或 quote >= open_price)，
             #    【100% 傳回 False 一票否決】！絕對封鎖在綠 K 暴衝或 V 轉反彈途中逆勢摸頂開空！
@@ -2200,16 +2341,19 @@ class MasterOpenGatekeeper(MasterGateFunnel):
 
             # 3. 【MA5 必須在 MA15 下方 (ma5_curr < ma15_curr) 且向下發散】
             #    🚨【鐵律】：開空單時 MA5 必須在 MA15 下方（或當根剛死叉跌破且滿足交叉斜率），且收盤價嚴格低於 MA5！
-            if m.ma5_curr >= m.ma15_curr and not cls.is_ma_cross_slope_entry(m, "SHORT"):
-                return GateDecision(False, "HOLD", "BLOCKED_SHORT_MA5_NOT_BELOW_MA15", details)
-            if m.ma5_curr >= m.ma5_prev:
-                return GateDecision(False, "HOLD", "BLOCKED_SHORT_MA5_SLOPE_TOO_FLAT", details)
-            if m.close_price >= m.ma5_curr:
-                return GateDecision(False, "HOLD", "BLOCKED_SHORT_CLOSE_NOT_BELOW_MA5", details)
+            #    ⚡【豁免】：真峰頂 KC 外軌轉向反手豁免 MA5 位置限制（KC 上軌剛轉下，MA5 滯後尚未穿越正常）
+            if not is_true_peak_rail_turn_short:
+                if m.ma5_curr >= m.ma15_curr and not cls.is_ma_cross_slope_entry(m, "SHORT"):
+                    return GateDecision(False, "HOLD", "BLOCKED_SHORT_MA5_NOT_BELOW_MA15", details)
+                if m.ma5_curr >= m.ma5_prev:
+                    return GateDecision(False, "HOLD", "BLOCKED_SHORT_MA5_SLOPE_TOO_FLAT", details)
+                if m.close_price >= m.ma5_curr:
+                    return GateDecision(False, "HOLD", "BLOCKED_SHORT_CLOSE_NOT_BELOW_MA5", details)
 
             # 4. 【KC 中軌向上 100% 絕對禁止開空（最高鐵律）】：
             #    只要 KC 中軌向上 (kc_middle >= kc_middle_prev) 或 棕色 MA15 斜率向上 (ma15_curr > ma15_prev)，
             #    【100% 傳回 False 阻斷開空】！絕不允許在中軌向上升浪中逆勢伸手接刀！
+            #    ⚡【豁免】：真峰頂 KC 外軌轉向（KC 上軌已轉下）豁免 KC 中軌滯後尚未下彎的阻斷
             flat_top_pivot_authorized = (
                 is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
                 and cls.is_top_pivot_short(m)
@@ -2218,30 +2362,26 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 allow_early_base_breakout
                 and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
             )
-            if m.kc_middle >= m.kc_middle_prev and not (flat_top_pivot_authorized or flat_early_base_short_authorized):
+            if m.kc_middle >= m.kc_middle_prev and not (flat_top_pivot_authorized or flat_early_base_short_authorized or is_true_peak_rail_turn_short):
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_ON_BULLISH_TREND", details)
             # MA15 斜率與強勢破位容差審查 (多單/空單對稱，允許最多 0.05 ATR 滯後慣性)
-            is_strong_breakdown = (
-                m.is_closed
-                and m.open_price >= m.kc_middle and m.close_price < m.kc_middle
-                and m.ma5_curr < m.ma15_curr
-                and m.ma5_curr < m.ma5_prev
-                and (m.ma15_curr - m.ma5_curr) >= (m.ma15_prev - m.ma5_prev)
-                and (cls.is_big_body_breakout(m, "SHORT") or cls.is_squeeze_breakout(m, "SHORT") or (m.open_price - m.close_price >= 0.20 * m.atr))
-            )
-            ma15_up_slope = m.ma15_curr - m.ma15_prev
-            ma15_tolerance = 0.05 * m.atr
-            if ma15_up_slope > 0:
-                if not (is_strong_breakdown and (ma15_up_slope <= ma15_tolerance or math.isclose(ma15_up_slope, ma15_tolerance, rel_tol=1e-9, abs_tol=0))):
-                    return GateDecision(False, "HOLD", "BLOCKED_SHORT_BY_MA15_UPWARD_SLOPE", details)
-
-            # 5. 【標頭為『KC 向上 (只評估多單)』100% 封鎖開空】：
-            header_mode = cls.resolve_kc_header_mode(m)
-            if header_mode == "LONG_ONLY" or str(m.macro_trend).upper() == "BULLISH":
-                return GateDecision(False, "HOLD", "BLOCKED_SHORT_ON_BULLISH_TREND", details)
+            if not is_true_peak_rail_turn_short:
+                is_strong_breakdown = (
+                    m.is_closed
+                    and m.open_price >= m.kc_middle and m.close_price < m.kc_middle
+                    and m.ma5_curr < m.ma15_curr
+                    and m.ma5_curr < m.ma5_prev
+                    and (m.ma15_curr - m.ma5_curr) >= (m.ma15_prev - m.ma5_prev)
+                    and (cls.is_big_body_breakout(m, "SHORT") or cls.is_squeeze_breakout(m, "SHORT") or (m.open_price - m.close_price >= 0.20 * m.atr))
+                )
+                ma15_up_slope = m.ma15_curr - m.ma15_prev
+                ma15_tolerance = 0.05 * m.atr
+                if ma15_up_slope > 0:
+                    if not (is_strong_breakdown and (ma15_up_slope <= ma15_tolerance or math.isclose(ma15_up_slope, ma15_tolerance, rel_tol=1e-9, abs_tol=0))):
+                        return GateDecision(False, "HOLD", "BLOCKED_SHORT_BY_MA15_UPWARD_SLOPE", details)
 
             # 6. 結構審查 (頂頂低 LH) 與長下影天地針過濾
-            if curr_sh is not None and prev_sh is not None and curr_sh >= prev_sh:
+            if curr_sh is not None and prev_sh is not None and curr_sh >= prev_sh and not is_true_peak_rail_turn_short:
                 return GateDecision(False, "HOLD", "BLOCKED_SHORT_MULTI_BAR_STRUCTURE_NOT_LH", details)
             from core.symbol_aliases import is_meme_breakout_symbol
             effective_atr = meme_distance_atr(m.symbol, m.atr) if is_meme_breakout_symbol(m.symbol) else m.atr
@@ -2378,6 +2518,18 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             if not m.is_closed:
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_BAR_NOT_CLOSED", details)
 
+            # ── 2026-11-22 新增：真谷底 KC 外軌轉向反手 Atomic Flip 觸發豁免旗標 ──
+            # 判定是否為「KC 下軌由下轉上」的真谷底反手訊號（豁免 KC_mid 與 macro_trend 阻斷）
+            kc_lower_prev_check = getattr(m, "kc_lower_prev", None)
+            is_true_valley_rail_turn_long = (
+                m.close_price > m.open_price
+                and m.ma3_curr > m.ma3_prev
+                and (
+                    (kc_lower_prev_check is not None and math.isfinite(kc_lower_prev_check) and m.kc_lower > kc_lower_prev_check)
+                    or m.kc_middle > m.kc_middle_prev
+                )
+            )
+
             # 2. 【100% 必須為實體綠 K (陽線, close_price > open_price)】
             #    🚨【紅 K 陰線一票否決】：若當根 K 棒為紅 K (陰線, close_price <= open_price)，【100% 嚴禁發送買多 API】！
             is_flat_doji_long = (
@@ -2394,14 +2546,17 @@ class MasterOpenGatekeeper(MasterGateFunnel):
 
             # 3. 【MA5 必須在 MA15 上方 (ma5_curr > ma15_curr) 且向上拐頭 (ma5_curr > ma5_prev)】
             #    🚨【鐵律】：開多單時 MA5 必須在 MA15 上方（或當根剛金叉突破且滿足交叉斜率），且收盤價嚴格站上 MA5！
-            if m.ma5_curr <= m.ma15_curr and not cls.is_ma_cross_slope_entry(m, "LONG"):
-                return GateDecision(False, "HOLD", "BLOCKED_LONG_MA5_NOT_ABOVE_MA15", details)
-            if m.ma5_curr <= m.ma5_prev:
-                return GateDecision(False, "HOLD", "BLOCKED_LONG_MA5_SLOPE_TOO_FLAT", details)
-            if m.close_price <= m.ma5_curr:
-                return GateDecision(False, "HOLD", "BLOCKED_LONG_CLOSE_NOT_ABOVE_MA5", details)
+            #    ⚡【豁免】：真谷底 KC 外軌轉向反手豁免 MA5 位置限制（KC 下軌剛轉上，MA5 滯後尚未穿越正常）
+            if not is_true_valley_rail_turn_long:
+                if m.ma5_curr <= m.ma15_curr and not cls.is_ma_cross_slope_entry(m, "LONG"):
+                    return GateDecision(False, "HOLD", "BLOCKED_LONG_MA5_NOT_ABOVE_MA15", details)
+                if m.ma5_curr <= m.ma5_prev:
+                    return GateDecision(False, "HOLD", "BLOCKED_LONG_MA5_SLOPE_TOO_FLAT", details)
+                if m.close_price <= m.ma5_curr:
+                    return GateDecision(False, "HOLD", "BLOCKED_LONG_CLOSE_NOT_ABOVE_MA5", details)
 
             # 4. 順勢與結構過濾：中軌向上、非空頭標頭、底底高 (HL)
+            #    ⚡【豁免】：真谷底 KC 外軌轉向（KC 下軌已轉上）豁免 KC 中軌滯後尚未上彎的阻斷與 BEARISH macro_trend
             flat_bottom_pivot_authorized = (
                 is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
                 and cls.is_bottom_pivot_long(m)
@@ -2410,27 +2565,28 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 allow_early_base_breakout
                 and is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
             )
-            if m.kc_middle <= m.kc_middle_prev and not (flat_bottom_pivot_authorized or flat_early_base_long_authorized):
+            if m.kc_middle <= m.kc_middle_prev and not (flat_bottom_pivot_authorized or flat_early_base_long_authorized or is_true_valley_rail_turn_long):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_ON_BEARISH_TREND", details)
-            if str(m.macro_trend).upper() == "BEARISH":
+            if str(m.macro_trend).upper() == "BEARISH" and not is_true_valley_rail_turn_long:
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_MACRO_TREND_CONFLICT", details)
             # MA15 斜率與強勢破位容差審查 (多單對稱，允許最多 0.05 ATR 滯後慣性)
-            is_strong_breakout = (
-                m.is_closed
-                and m.open_price <= m.kc_middle and m.close_price > m.kc_middle
-                and m.ma5_curr > m.ma15_curr
-                and m.ma5_curr > m.ma5_prev
-                and (m.ma5_curr - m.ma15_curr) >= (m.ma5_prev - m.ma15_prev)
-                and (cls.is_big_body_breakout(m, "LONG") or cls.is_squeeze_breakout(m, "LONG") or (m.close_price - m.open_price >= 0.20 * m.atr))
-            )
-            ma15_down_slope = m.ma15_prev - m.ma15_curr
-            ma15_tolerance = 0.05 * m.atr
-            if ma15_down_slope > 0:
-                if not (is_strong_breakout and (ma15_down_slope <= ma15_tolerance or math.isclose(ma15_down_slope, ma15_tolerance, rel_tol=1e-9, abs_tol=0))):
-                    return GateDecision(False, "HOLD", "BLOCKED_LONG_BY_MA15_DOWNWARD_SLOPE", details)
-            if curr_sl is not None and prev_sl is not None and curr_sl <= prev_sl:
+            if not is_true_valley_rail_turn_long:
+                is_strong_breakout = (
+                    m.is_closed
+                    and m.open_price <= m.kc_middle and m.close_price > m.kc_middle
+                    and m.ma5_curr > m.ma15_curr
+                    and m.ma5_curr > m.ma5_prev
+                    and (m.ma5_curr - m.ma15_curr) >= (m.ma5_prev - m.ma15_prev)
+                    and (cls.is_big_body_breakout(m, "LONG") or cls.is_squeeze_breakout(m, "LONG") or (m.close_price - m.open_price >= 0.20 * m.atr))
+                )
+                ma15_down_slope = m.ma15_prev - m.ma15_curr
+                ma15_tolerance = 0.05 * m.atr
+                if ma15_down_slope > 0:
+                    if not (is_strong_breakout and (ma15_down_slope <= ma15_tolerance or math.isclose(ma15_down_slope, ma15_tolerance, rel_tol=1e-9, abs_tol=0))):
+                        return GateDecision(False, "HOLD", "BLOCKED_LONG_BY_MA15_DOWNWARD_SLOPE", details)
+            if curr_sl is not None and prev_sl is not None and curr_sl <= prev_sl and not is_true_valley_rail_turn_long:
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_MULTI_BAR_STRUCTURE_NOT_HL", details)
-            if m.ma5_curr <= m.ma15_curr and not cls.is_ma_cross_slope_entry(m, "LONG"):
+            if not is_true_valley_rail_turn_long and m.ma5_curr <= m.ma15_curr and not cls.is_ma_cross_slope_entry(m, "LONG"):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_MA5_NOT_ABOVE_MA15", details)
 
             # 4.1 長上影避雷針防護 (高波動妖幣放寬至 1.35 實體比，極小實體/十字星維持 0.70 / 0.40)
@@ -2446,7 +2602,7 @@ class MasterOpenGatekeeper(MasterGateFunnel):
                 return GateDecision(False, "HOLD", "BLOCKED_LONG_LIGHTNING_ROD_UPPER_WICK", details)
 
             # 4.2 MA5 乖離防追高保護：價格不能離 MA5 太遠 (乖離率 < 1.2% 或 <= 1.2 ATR)
-            if m.ma5_curr > 0:
+            if m.ma5_curr > 0 and not is_true_valley_rail_turn_long:
                 long_bias = (m.close_price - m.ma5_curr) / m.ma5_curr
                 if long_bias >= 0.012 and (m.close_price - m.ma5_curr) > 1.2 * m.atr:
                     return GateDecision(False, "HOLD", f"BLOCKED_LONG_MA5_BIAS_OVERHEAT: bias={long_bias:.2%}", {**details, "bias": long_bias})

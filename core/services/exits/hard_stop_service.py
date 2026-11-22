@@ -4,24 +4,33 @@ from collections.abc import Mapping
 import pandas as pd
 from core.interfaces.exit_interface import IExitStrategy
 
-POSITION_HARD_STOPS_ENABLED = False
-NEW_POSITION_LOSS_POLICY = "NO_PRICE_ATR_STOP_V1"
+POSITION_HARD_STOPS_ENABLED = True
+NEW_POSITION_LOSS_POLICY = "INITIAL_ATR_HARD_STOP_V1"
 
 
 def price_atr_stop_disabled(
     position: Mapping[str, Any], metadata: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    """The all-position policy disables numeric stops, not account emergencies."""
+    """Use the exchange/local initial stop for every managed position."""
     if not POSITION_HARD_STOPS_ENABLED:
         return True
-    policy = position.get("position_loss_policy")
-    if policy is None and isinstance(metadata, Mapping):
-        policy = metadata.get("position_loss_policy")
-    return policy == NEW_POSITION_LOSS_POLICY
+    return False
 
 
 def hard_stop_reason(position, price):
-    """Per-position price/ATR stops are disabled; emergencies use dedicated gates."""
+    """Trigger the fixed entry-time protective stop if live price crosses it."""
+    try:
+        if price_atr_stop_disabled(position):
+            return None
+        side = str(position.get("side") or "").upper()
+        price = float(price)
+        stop = float(position.get("initial_sl") or position.get("sl") or position.get("stop_loss") or 0.0)
+        if side == "LONG" and stop > 0 and price <= stop:
+            return "CIRCUIT_BREAKER_HARD_SL"
+        if side == "SHORT" and stop > 0 and price >= stop:
+            return "CIRCUIT_BREAKER_HARD_SL"
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
     return None
 
 

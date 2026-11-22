@@ -79,6 +79,7 @@ def test_chop_guard_does_not_count_an_unclosed_live_cross():
 def test_chop_guard_uses_latest_closed_ma_gap():
     frame = frame_with_spreads([0.5] * 10 + [0.11, 0.5], live=True)
 
+    # 最新已收線乖離小於 0.15%，仍屬均線粘合盤整。
     assert ma5_ma15_cross_chop_problem(frame, 100.0) == GAP_BLOCK
     assert ma5_ma15_cross_chop_problem(frame, 100.2) == GAP_BLOCK
 
@@ -107,7 +108,7 @@ def test_chop_guard_fails_closed_without_twelve_closed_one_minute_bars():
     [
         (0.119, GAP_BLOCK),
         (0.12, GAP_BLOCK),
-        (0.121, None),
+        (0.121, GAP_BLOCK),
     ],
 )
 def test_chop_guard_applies_point_twelve_percent_live_gap_threshold(
@@ -122,14 +123,21 @@ def test_chop_guard_applies_point_twelve_percent_live_gap_threshold(
     ("spread", "expected"),
     [
         (0.149, CROSS_BLOCK),
-        (0.15, CROSS_BLOCK),
-        (0.151, CROSS_BLOCK),
+        (0.15, None),
+        (0.151, None),
     ],
 )
 def test_ma_cross_veto_is_independent_of_gap_recovery(spread, expected):
     frame = frame_with_spreads([0.5] * 9 + [-0.5, 0.5, spread])
 
     assert ma5_ma15_cross_chop_problem(frame, 100.0) == expected
+
+
+@pytest.mark.parametrize("spread", [0.15, 0.151, 0.20])
+def test_ma_spread_at_or_above_point_fifteen_percent_unlocks_old_crosses(spread):
+    frame = frame_with_spreads([0.5] * 9 + [-0.5, 0.5, spread])
+
+    assert ma5_ma15_cross_chop_problem(frame, 100.0) is None
 
 
 @pytest.mark.parametrize(

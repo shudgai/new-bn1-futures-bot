@@ -413,12 +413,8 @@
                                     <div style="margin-top: 5px; text-align: center;">
                                         <span :class="['locked-profit-badge', getLockedProfitAmount(pos) === 0 ? 'zero' : '']" style="font-size: 11px; padding: 2px 8px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center;" :title="getLockedProfitStatusTitle(pos)">
                                             🔒 鎖利防線: 
-                                            <span v-if="getLockedProfitAmount(pos) > 0" style="color: #6ee7b7; font-weight: 800; margin-left: 4px;">
-                                                +{{ getLockedProfitAmount(pos).toFixed(4) }} USDT (防線: {{ formatPrice(pos.breakeven_price || (pos.channel_profit_protection && pos.channel_profit_protection.breakeven_price) || pos.sl) }})
-                                            </span>
-                                            <span v-else style="color: #94a3b8; margin-left: 4px;">
-                                                <template v-if="pos.trailing_profit_lock_armed">回撤止盈監控已啟動（非固定止損價）</template>
-                                                <template v-else>待啟動</template>
+                                            <span style="color: #6ee7b7; font-weight: 800; margin-left: 4px;">
+                                                {{ getLockedProfitDisplay(pos) }}
                                             </span>
                                         </span>
                                     </div>
@@ -621,8 +617,8 @@
                     <div class="chart-pane-header">
                         <span class="chart-symbol-trend">
                             <span>{{ formatSymbol(symbol) }}</span>
-                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="盤整判定使用最近10根已收線 MA5/MA15 交叉次數及發散判定">
-                                {{ { chop: '盤整中 (MA5穿梭MA15嚴禁開倉)', bull: 'KC 向上 (只評估多單)', bear: 'KC 向下 (只評估空單)', range: '盤整中 (MA5穿梭MA15嚴禁開倉)', wait: 'KC 資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
+                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="盤整判定使用最近12根已收線 MA5/MA15 交叉次數及發散判定">
+                                {{ { chop: '盤整中 (嚴禁開倉)', bull: '趨勢運行中 (多空雙向監控)', bear: '趨勢運行中 (多空雙向監控)', range: '盤整中 (嚴禁開倉)', wait: '趨勢資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
                             </span>
                             <span v-if="!getPos(symbol) && (chartModal.states[symbol] || {}).entryBlock" :title="((chartModal.states[symbol] || {}).entryBlock.detail || (chartModal.states[symbol] || {}).entryBlock.reason || '進場攔截')" style="font-size: 13px; margin-left: 6px; cursor: help; vertical-align: middle; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 2px 6px; color: #ef4444; font-weight: 500;">
                                 🚫 {{ (chartModal.states[symbol] || {}).entryBlock.short_reason || '進場攔截' }}
@@ -1354,8 +1350,8 @@
                         return Number.isFinite(parsed) ? parsed : null;
                     };
                     const bars = data.filter(bar => bar.is_live === false);
-                    if (bars.length < 10) return 'wait';
-                    const recent = bars.slice(-10);
+                    if (bars.length < 12) return 'wait';
+                    const recent = bars.slice(-12);
                     for (let index = 1; index < recent.length; index += 1) {
                         const previousTime = number(recent[index - 1].time);
                         const currentTime = number(recent[index].time);
@@ -1382,14 +1378,16 @@
                     }
                     const last = recent.length - 1;
                     let isDiverging = false;
+                    let currGap = 0;
                     if (recent.length >= 3) {
-                        const currGap = Math.abs(ma5Values[last] - ma15Values[last]);
+                        currGap = Math.abs(ma5Values[last] - ma15Values[last]);
                         const prevGap = Math.abs(ma5Values[last - 1] - ma15Values[last - 1]);
                         const isBullDiv = (ma5Values[last] > ma15Values[last]) && (ma5Values[last - 1] > ma15Values[last - 1]) && (currGap > prevGap);
                         const isBearDiv = (ma5Values[last] < ma15Values[last]) && (ma5Values[last - 1] < ma15Values[last - 1]) && (currGap > prevGap);
                         isDiverging = isBullDiv || isBearDiv;
                     }
-                    if (crossCount >= 2 && !isDiverging) return 'chop';
+                    const isTightlyBonded = ma15Values[last] > 0 && (currGap / ma15Values[last] < 0.0006) && !isDiverging;
+                    if ((crossCount >= 2 || isTightlyBonded) && !isDiverging) return 'chop';
                     const previous = bars[bars.length - 2];
                     const current = bars[bars.length - 1];
                     const currMid = number(current.kc_middle);
@@ -1398,7 +1396,7 @@
                     const currTime = number(current.time);
                     if (currMid === null || prevMid === null || currMid <= 0 || prevMid <= 0
                             || prevTime === null || currTime === null || currTime - prevTime !== 60) return 'wait';
-                    // 2026-11-21 最新授權：廢除 KC 持平，只要非盤整即按方向標記
+                    // Market label follows the closed-bar mode; consolidation has its own hard entry block.
                     if (currMid > prevMid) return 'bull';
                     if (currMid < prevMid) return 'bear';
                     return ma5Values[last] >= ma15Values[last] ? 'bull' : 'bear';
@@ -1413,9 +1411,9 @@
                 },
                 getChartMarketLabel(symbol) {
                     return {
-                        BULL: 'KC 向上 (只評估多單)',
-                        BEAR: 'KC 向下 (只評估空單)',
-                        RANGE: '盤整中 (MA5穿梭MA15嚴禁開倉)',
+                        BULL: '趨勢運行中 (多空雙向監控)',
+                        BEAR: '趨勢運行中 (多空雙向監控)',
+                        RANGE: '盤整中 (嚴禁開倉)',
                         TREND: '趨勢確認中',
                         WAIT: '等待判定',
                     }[this.getChartMarketMode(symbol)];
@@ -1595,11 +1593,15 @@
                 },
                 isLockedProfitArmed(pos) {
                     if (!pos) return false;
+                    if (pos.gross_profit_lock_state) return Boolean(pos.gross_profit_lock_state.armed);
                     const cpp = pos.channel_profit_protection || {};
                     return Boolean(cpp.armed || (pos.locked_profit_usdt && pos.locked_profit_usdt > 0) || (pos.breakeven_price && pos.breakeven_price > 0));
                 },
                 getLockedProfitAmount(pos) {
                     if (!pos) return 0.0;
+                    if (pos.gross_profit_lock_state) {
+                        return Number(pos.gross_profit_lock_state.locked_gross_pnl || 0);
+                    }
                     if (pos.locked_profit_usdt !== undefined && pos.locked_profit_usdt !== null && pos.locked_profit_usdt > 0) {
                         return Number(pos.locked_profit_usdt);
                     }
@@ -1609,16 +1611,22 @@
                     return 0.0;
                 },
                 getLockedProfitDisplay(pos) {
-                    if (!pos) return '0.00 USDT (待啟動｜門檻 +4.0%)';
+                    if (!pos) {
+                        return '0.00 USDT (待啟動 | 門檻 +2.40%)';
+                    }
+                    if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const state = pos.staged_profit_lock_state || {};
                     if (state.display_label) return state.display_label;
-                    if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const amt = this.getLockedProfitAmount(pos) || 0;
                     if (amt > 0) return `+${amt.toFixed(2)} USDT 🛡️已保本`;
-                    return '0.00 USDT (待啟動｜門檻 +4.0%)';
+                    return '0.00 USDT (待啟動 | 門檻 +2.40%)';
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';
+                    const gross = pos.gross_profit_lock_state || {};
+                    if (gross.armed) {
+                        return `最高毛利 ${Number(gross.peak_gross_roi_pct || 0).toFixed(2)}%；鎖利線 ${Number(gross.locked_roi_pct || 0).toFixed(2)}% / ${Number(gross.locked_gross_pnl || 0).toFixed(2)} USDT；步長 ${Number(gross.step_size_pct || 0).toFixed(2)}%；回踩 ${Number(gross.breath_space_pct || 0).toFixed(2)}%`;
+                    }
                     const amt = this.getLockedProfitAmount(pos) || 0;
                     const cpp = pos.channel_profit_protection || {};
                     if (amt > 0 || cpp.armed) {

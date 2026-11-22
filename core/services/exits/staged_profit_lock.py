@@ -50,6 +50,9 @@ def check_exit_conditions(
     tier1_drawback_pct: float = 0.20,
 ) -> str:
     """
+    # Percentage/ROE trailing exits are retired. The shared gross-USDT
+    # watermark in peak_trailing_exit owns the only staged-lock decision.
+    return "HOLD"
     方案 1 核心實作：持倉平倉與動態鎖利邏輯判定 (以 10% 門檻 + 20% 回吐鎖利 結合 MA3 / MA15 趨勢濾網)
     支援 SHORT 與 LONG 雙向鏡像。
 
@@ -196,21 +199,15 @@ def calculate_staged_net_pnl_and_roe(
 
 
 def calculate_stage2_revised_floor_roe(peak_roe: float) -> Tuple[int, Optional[float]]:
-    """依據最新修訂版規格計算階梯鎖利階段與保底 ROE：
-    * Stage 0（待啟動）：peak_roi < +4.0% -> (0, None)
-    * Stage 1（保本鎖利啟動）：+4.0% <= peak_roi < +7.0% -> (1, 2.0%)
-    * Stage 2（階梯動態推進）：peak_roi >= +7.0%
-      - 階梯保底基準：從 +7.0% 起算（對應保底 +4.5%），每增 3.0% 上調 3.0%。
-      - 最終保底線：locked_roi = max(階梯保底線, peak_roi - 2.5%) (只升不降)
-    """
-    if peak_roe < 4.0:
+    """Compatibility helper mapped to the shared gross ROI percentage ladder."""
+    try:
+        peak = float(peak_roe)
+        if not math.isfinite(peak) or peak < 2.4:
+            return 0, None
+        level = math.floor((peak - 2.4 + 1e-9) / 0.65) + 1
+        return level, round(0.8 + (level - 1) * 0.65, 2)
+    except (TypeError, ValueError, OverflowError):
         return 0, None
-    if peak_roe < 7.0:
-        return 1, 2.0
-    step = math.floor((peak_roe - 7.0) / 3.0)
-    ladder_floor = 4.5 + step * 3.0
-    dynamic_floor = peak_roe - 2.5
-    return 2, max(ladder_floor, dynamic_floor)
 
 
 def reset_profit_lock(position: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -225,7 +222,7 @@ def reset_profit_lock(position: Optional[Dict[str, Any]] = None) -> Dict[str, An
         "initial_margin": 0.0,
         "armed": False,
         "is_active": False,
-        "display_label": "0.0000 USDT（待啟動｜門檻 +4.0%）",
+        "display_label": "0.00 USDT (待啟動 | 門檻 +2.40%)",
     }
     if isinstance(position, dict):
         state["initial_margin"] = float(position.get("margin") or 0.0)
@@ -257,6 +254,21 @@ def update_staged_profit_lock_state(
     pos_side = str(side or position.get("side", "")).upper()
     if pos_side not in ("LONG", "SHORT"):
         return state
+
+    from core.services.exits.peak_trailing_exit import update_gross_lock_state
+    gross_state = update_gross_lock_state(position, current_price)
+    if gross_state is None:
+        return state
+    step = int(gross_state.get("lock_step") or 0)
+    floor = float(gross_state.get("locked_gross_pnl") or 0.0)
+    peak_gross = float(gross_state.get("peak_gross_pnl") or 0.0)
+    current_gross = float(gross_state.get("current_gross_pnl") or 0.0)
+    state.update(stage=step, armed=floor > 0, highest_net_pnl=peak_gross,
+                 lock_floor_net_pnl=floor, lock_floor_roe_pct=None,
+                 gross_pnl=current_gross,
+                 display_label=position.get("profit_lock_display_label", ""))
+    position.update(profit_lock_armed=floor > 0)
+    return state
 
     net_pnl, net_roe_pct, _, _ = calculate_staged_net_pnl_and_roe(position, current_price, pos_side)
     entry_p = float(position.get("entry_price") or 0.0)
@@ -291,10 +303,13 @@ def update_staged_profit_lock_state(
     # 階段單調遞增（不可降級）
     current_stage = int(state.get("stage", 0))
 
-    # 檢查是否啟用最新修訂版階梯鎖利（+4.0% 啟動、+7.0% 升級）
+    # 檢查是否啟用最新修訂版階梯鎖利（gross ROI 2.40% 啟動、gross ROI ladder 升級）
     use_revised = bool(
         position.get("use_revised_tiers")
         or os.getenv("USE_REVISED_STAGED_LOCK", "false").lower() in ("true", "1")
+    ) and not (
+        position.get("profit_lock_tier1_start_usdt") is not None
+        and position.get("profit_lock_tier1_floor_usdt") is not None
     )
     if use_revised and not position.get("use_legacy_tiers"):
         rev_stage, rev_floor_roe = calculate_stage2_revised_floor_roe(new_highest_roe)
@@ -321,10 +336,33 @@ def update_staged_profit_lock_state(
             state["lock_floor_net_pnl"] = None
             state["lock_floor_roe_pct"] = None
     else:
-        # 舊版 10% / 20% 階梯
-        if (new_highest_roe >= TIER2_START_ROE_PCT) or math.isclose(new_highest_roe, TIER2_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9):
+        # 反轉反手倉可指定第一階段以固定淨損益 U 數觸發與保底；預設仍沿用 ROE 階梯。
+        custom_tier1_start = position.get("profit_lock_tier1_start_usdt")
+        custom_tier1_floor = position.get("profit_lock_tier1_floor_usdt")
+        use_custom_tier1 = custom_tier1_start is not None and custom_tier1_floor is not None
+        if use_custom_tier1:
+            custom_start = float(custom_tier1_start)
+            custom_floor = float(custom_tier1_floor)
+        else:
+            custom_start = custom_floor = 0.0
+        custom_stage1 = use_custom_tier1 and new_highest_pnl >= custom_start
+
+        # 舊版 10% / 20% ROE 階梯（或特定反手倉的固定 U 階段 1）
+        if (
+            (not use_custom_tier1 or custom_stage1)
+            and (
+                new_highest_roe >= TIER2_START_ROE_PCT
+                or math.isclose(new_highest_roe, TIER2_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9)
+            )
+        ):
             current_stage = 2
-        elif (new_highest_roe >= TIER1_START_ROE_PCT) or math.isclose(new_highest_roe, TIER1_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9):
+        elif (
+            custom_stage1
+            or (not use_custom_tier1 and (
+                new_highest_roe >= TIER1_START_ROE_PCT
+                or math.isclose(new_highest_roe, TIER1_START_ROE_PCT, rel_tol=1e-9, abs_tol=1e-9)
+            ))
+        ):
             if current_stage < 1:
                 current_stage = 1
 
@@ -343,11 +381,18 @@ def update_staged_profit_lock_state(
         if current_stage == 2:
             floor_pnl = new_highest_pnl * TIER2_RETAIN_RATIO
             floor_roe = new_highest_roe * TIER2_RETAIN_RATIO
+            if use_custom_tier1:
+                floor_pnl = max(floor_pnl, custom_floor, float(state.get("lock_floor_net_pnl") or 0.0))
+                floor_roe = max(
+                    floor_roe,
+                    (floor_pnl / init_margin * 100.0) if init_margin > 0 else 0.0,
+                    float(state.get("lock_floor_roe_pct") or 0.0),
+                )
             state["lock_floor_net_pnl"] = round(floor_pnl, 6)
             state["lock_floor_roe_pct"] = round(floor_roe, 6)
         elif current_stage == 1:
-            floor_pnl = new_highest_pnl * TIER1_RETAIN_RATIO
-            floor_roe = new_highest_roe * TIER1_RETAIN_RATIO
+            floor_pnl = custom_floor if use_custom_tier1 else new_highest_pnl * TIER1_RETAIN_RATIO
+            floor_roe = (floor_pnl / init_margin * 100.0) if use_custom_tier1 and init_margin > 0 else new_highest_roe * TIER1_RETAIN_RATIO
             state["lock_floor_net_pnl"] = round(floor_pnl, 6)
             state["lock_floor_roe_pct"] = round(floor_roe, 6)
         else:
@@ -380,7 +425,7 @@ def update_staged_profit_lock_state(
     elif current_stage == 1:
         display_label = f"+{floor_pnl:.2f} USDT（階段 1 保底 +{floor_roe:.1f}%｜峰值 +{new_highest_roe:.1f}%）"
     else:
-        display_label = "0.00 USDT（待啟動｜門檻 +4.0%）"
+        display_label = "0.00 USDT (待啟動 | 門檻 +2.40%)"
 
     state["display_label"] = display_label
     state["is_active"] = (current_stage >= 1)
@@ -402,6 +447,19 @@ def evaluate_staged_profit_lock(
 
     回傳: (should_exit, reason, meta)
     """
+    if not position or current_price is None:
+        return False, None, {}
+    pos_side = str(side or position.get("side", "")).upper()
+    state = update_staged_profit_lock_state(position, current_price, pos_side)
+    gross = float(position.get("current_gross_pnl") or 0.0)
+    floor = float(position.get("locked_gross_pnl") or 0.0)
+    meta = {"gross_pnl": gross, "peak_gross_pnl": float(position.get("peak_gross_pnl") or 0.0),
+            "locked_gross_pnl": floor, "stage": int(state.get("stage") or 0),
+            "profit_lock_rule": "GROSS_USDT_1U_STAGED"}
+    if floor > 0 and gross <= floor:
+        return True, "EXIT_BY_GROSS_STAGED_PROFIT_LOCK", meta
+    return False, None, meta
+
     if not position or current_price is None:
         return False, None, {}
 

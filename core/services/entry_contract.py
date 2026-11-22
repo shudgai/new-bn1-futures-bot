@@ -2526,6 +2526,7 @@ def entry_consolidation_problem(frame, quote, *, allow_directional_breakout=Fals
         return {
             "VETO_MA5_MA15_CHOP": "BLOCKED_MA5_MA15_CROSS_CHOP",
             "VETO_MA5_MA15_TIGHT_GAP": "BLOCKED_MA5_MA15_GAP_TOO_NARROW",
+            "VETO_MA5_MA15_TIGHT_BOND": "BLOCKED_MA5_MA15_GAP_TOO_NARROW",
             "VETO_KC_CONTRACTING_FLAT": "BLOCKED_KC_CONTRACTING_FLAT",
         }[evidence["reason"]]
     return None
@@ -3649,7 +3650,7 @@ def _small_body_impulse_confirmation(candle, side, midpoint, atr):
 
 
 def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbol="", diagnostics=None):
-    if is_chop_filter_symbol(symbol):
+    if frame is not None:
         quote_for_gate = price
         if quote_for_gate is None and frame is not None and not frame.empty:
             quote_for_gate = frame.iloc[-1].get("close")
@@ -3661,6 +3662,14 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                 diagnostics.clear()
                 diagnostics["reason"] = consolidation_problem
             return None
+        if account is not None and symbol:
+            from core.services.exits.ws_spike_circuit_breaker import cooldown_problem
+            blocked = cooldown_problem(account, symbol, frame)
+            if blocked:
+                if diagnostics is not None:
+                    diagnostics.clear()
+                    diagnostics["reason"] = blocked
+                return None
 
     def has_fresh_breakout_or_ma_cross(decision, quote):
         """Rebuild an entry trigger from the current frame before authorizing it."""

@@ -19,12 +19,12 @@ from typing import Optional, Tuple, Dict, Any
 @dataclass(frozen=True)
 class NetRoeLockConfig:
     """可配置之淨 ROE 階梯鎖利參數"""
-    tier1_start: float = 8.0      # 第一階段啟動門檻 (預設 +8.0%)
-    tier1_floor: float = 4.0      # 第一階段鎖利底線 (預設 +4.0%)
-    tier2_start: float = 15.0     # 第二階段啟動門檻 (預設 +15.0%)
-    tier2_giveback: float = 4.0   # 第二階段回吐空間 (預設 4.0 個百分點)
-    tier3_start: float = 30.0     # 第三階段啟動門檻 (預設 +30.0%)
-    tier3_giveback: float = 5.0   # 第三階段回吐空間 (預設 5.0 個百分點)
+    tier1_start: float = 0.0
+    tier1_floor: float = 0.0
+    tier2_start: float = 0.0
+    tier2_giveback: float = 0.0
+    tier3_start: float = 0.0
+    tier3_giveback: float = 0.0
 
 
 DEFAULT_LOCK_CONFIG = NetRoeLockConfig()
@@ -37,68 +37,16 @@ BREAKEVEN_FAVORABLE_ATR_MULTIPLE = 0.5
 
 
 def should_arm_breakeven_lock(peak_net_roe_pct, favorable_move_atr):
-    """Arm only after both the net-ROE and favorable ATR thresholds are met."""
-    try:
-        net_roe = float(peak_net_roe_pct)
-        favorable_atr = float(favorable_move_atr)
-        if not math.isfinite(net_roe) or not math.isfinite(favorable_atr):
-            return False
-        return (
-            net_roe >= BREAKEVEN_NET_ROE_TRIGGER_PCT
-            and favorable_atr >= BREAKEVEN_FAVORABLE_ATR_MULTIPLE
-        )
-    except (TypeError, ValueError, OverflowError):
-        return False
+    """Legacy break-even ratchet is retired; use the shared gross ROI ladder."""
+    return False
 
 
 def tiered_net_roe_floor(
     peak_net_roe_pct: float,
     config: Optional[NetRoeLockConfig] = None,
 ) -> Tuple[Optional[float], int]:
-    """
-    階梯式淨 ROE 鎖利底線計算（Net-ROE Profit Lock Floor）：
-    - peak < tier1_start：尚未達到啟動門檻，回傳 (None, 0)。
-    - tier1_start <= peak < tier2_start (第一階段)：
-      鎖利底線固定為 tier1_floor (回傳 (tier1_floor, 1))。
-    - tier2_start <= peak < tier3_start (第二階段)：
-      底線為 peak - tier2_giveback，且保證不低於 tier1_floor (回傳 (floor, 2))。
-    - peak >= tier3_start (第三階段)：
-      底線為 peak - tier3_giveback，但嚴格受制於第二階段頂端底線防跌保護：
-      floor = max(tier3_start - tier2_giveback, peak - tier3_giveback)，
-      徹底杜絕階段切換時底線下退之漏洞！(回傳 (floor, 3))。
-    """
-    cfg = config or DEFAULT_LOCK_CONFIG
-    try:
-        peak = float(peak_net_roe_pct)
-        if not math.isfinite(peak):
-            return None, 0
-
-        # 浮點數精度保護
-        if peak < cfg.tier1_start and not math.isclose(
-            peak, cfg.tier1_start, rel_tol=1e-9, abs_tol=1e-9
-        ):
-            return None, 0
-
-        if peak < cfg.tier2_start and not math.isclose(
-            peak, cfg.tier2_start, rel_tol=1e-9, abs_tol=1e-9
-        ):
-            # 第一階段
-            return round(cfg.tier1_floor, 6), 1
-
-        if peak < cfg.tier3_start and not math.isclose(
-            peak, cfg.tier3_start, rel_tol=1e-9, abs_tol=1e-9
-        ):
-            # 第二階段：允許回吐 tier2_giveback，底線至少為 tier1_floor
-            floor = max(cfg.tier1_floor, peak - cfg.tier2_giveback)
-            return round(floor, 6), 2
-
-        # 第三階段：允許回吐 tier3_giveback，且底線絕不低於第二階段在 tier3_start 建立的頂部防守線
-        tier2_max_floor = cfg.tier3_start - cfg.tier2_giveback
-        floor = max(tier2_max_floor, peak - cfg.tier3_giveback)
-        return round(floor, 6), 3
-
-    except (TypeError, ValueError, OverflowError):
-        return None, 0
+    """Legacy net-ROE ratchet is disabled in favor of gross ROI percent ladder."""
+    return None, 0
 
 
 def has_reached_net_roe_floor(current_net_roe_pct: float, floor_net_roe_pct: float) -> bool:
@@ -184,8 +132,8 @@ def evaluate_net_roe_profit_lock(
     - 剛達啟動門檻時不因啟動動作立即平倉。
     - 回傳 (should_exit, reason, meta)。
     """
-    if not position or current_price is None:
-        return False, None, {}
+    # Compatibility adapter: all exits now share the gross-USDT 1U ladder.
+    return False, None, {"profit_lock_rule": "RETIRED_NET_ROE_LOCK"}
 
     cfg = config or DEFAULT_LOCK_CONFIG
     pos_side = str(side or position.get("side", "")).upper()

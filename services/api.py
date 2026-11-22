@@ -226,20 +226,17 @@ def positions_with_triggers():
         merged["unrealized_pnl"] = gross_pnl
         merged["estimated_net_unrealized_pnl"] = net_pnl
 
-        # ★ 即時計算並更新階梯鎖利狀態 (Staged Profit Lock)
-        from core.services.exits.staged_profit_lock import update_staged_profit_lock_state
-        staged_state = update_staged_profit_lock_state(pos, current_price)
-        pos["staged_profit_lock_state"] = staged_state
-        meta["staged_profit_lock_state"] = staged_state
-        merged["staged_profit_lock_state"] = staged_state
-        staged_armed = bool(staged_state.get("armed"))
-        staged_lock_net = float(staged_state.get("lock_floor_net_pnl") or 0.0)
-
-        merged["trailing_profit_lock_armed"] = bool(
-            staged_armed
-            or merged.get("profit_floor_armed") is True
-            or meta.get("profit_floor_armed") is True
-        )
+        # 即時計算 ROI 階梯鎖利。API 與執行引擎共用同一狀態，避免 UI 顯示舊 ROE/ATR 樓層。
+        from core.services.exits.peak_trailing_exit import update_gross_lock_state
+        gross_lock_state = update_gross_lock_state(pos, current_price)
+        pos["gross_profit_lock_state"] = gross_lock_state
+        meta["gross_profit_lock_state"] = gross_lock_state
+        merged["gross_profit_lock_state"] = gross_lock_state
+        merged["profit_lock_display_label"] = gross_lock_state.get("display_label", "")
+        merged["locked_profit_usdt"] = float(gross_lock_state.get("locked_gross_pnl") or 0.0)
+        merged["locked_roi_pct"] = float(gross_lock_state.get("locked_roi_pct") or 0.0)
+        merged["locked_phase"] = int(gross_lock_state.get("level") or 0)
+        merged["trailing_profit_lock_armed"] = bool(gross_lock_state.get("armed"))
 
         # --- 開倉原因 ---
         meta = getattr(engine.account, "position_meta", {}).get(symbol, {})
@@ -260,158 +257,8 @@ def positions_with_triggers():
         merged["atr_sl"] = float(merged.get("atr_sl") or meta.get("atr_sl") or 0.0)
 
 
-        # --- 動態利潤分層護航 (三段式與保本鎖利) 對接 UI ---
-        # ★ 優先處理新版階梯鎖利 (Staged Profit Lock)
-        if staged_armed and staged_lock_net > 0 and entry > 0 and qty > 0:
-            side = merged.get("side", "")
-            stage_num = int(staged_state.get("stage") or 1)
-            margin = float(merged.get("margin") or pos.get("margin") or 0.0)
-            if margin <= 0:
-                margin = (entry * qty) / max(float(merged.get("leverage") or 5.0), 1.0)
-            
-            locked_roi_pct = float(staged_state.get("lock_floor_roe_pct") or 0.0)
-            locked_usdt = round(margin * (locked_roi_pct / 100.0), 2)
-            
-            lev = max(float(merged.get("leverage") or pos.get("leverage") or 5.0), 1.0)
-            fee_rate = TAKER_FEE_RATE
-            slippage = SLIPPAGE_PCT
-            roe_dec = locked_roi_pct / (100.0 * lev)
-            if side == "LONG":
-                denom = 1.0 - fee_rate - slippage
-                staged_floor_price = entry * (1.0 + fee_rate + roe_dec) / denom if denom > 0 else entry
-            else:
-                denom = 1.0 + fee_rate + slippage
-                staged_floor_price = entry * (1.0 - fee_rate - roe_dec) / denom if denom > 0 else entry
-            
-            staged_floor_price = round(max(0.0, staged_floor_price), 8)
-            merged["ratchet_floor"] = staged_floor_price
-            merged["phase_info"] = f"Stage{stage_num}"
-            merged["locked_profit_usdt"] = locked_usdt
-            merged["locked_phase"] = stage_num
-            merged["stop_price"] = staged_floor_price
-            merged["breakeven_price"] = staged_floor_price
-            merged["channel_profit_protection"] = {
-                "locked_net": locked_usdt,
-                "breakeven_price": staged_floor_price,
-                "armed": True,
-                "status": "ARMED",
-                "phase": stage_num,
-                "lock_floor_roe_pct": locked_roi_pct,
-            }
-            pos["breakeven_price"] = staged_floor_price
-            pos["stop_price"] = staged_floor_price
-            pos["locked_profit_usdt"] = locked_usdt
-            pos["channel_profit_protection"] = merged["channel_profit_protection"]
-            meta["channel_profit_protection"] = merged["channel_profit_protection"]
-            meta["breakeven_price"] = staged_floor_price
-            meta["active_stop_price"] = staged_floor_price
-        else:
-            active_stop_price = (
-                merged.get("active_stop_price")
-                or meta.get("active_stop_price")
-                or merged.get("breakeven_price")
-                or meta.get("breakeven_price")
-            )
-            max_profit_atr = float(
-                merged.get("max_profit_atr")
-                or merged.get("peak_profit_atr")
-                or meta.get("max_profit_atr")
-                or 0.0
-            )
-            
-            # 兼容舊版 v10_phase_trailing 邏輯，若新版已啟動，直接蓋過
-            phase_state = (
-                merged.get("v10_phase_trailing")
-                or meta.get("v10_phase_trailing")
-                or {}
-            )
-            
-            if active_stop_price:
-                phase_stop_price = active_stop_price
-                if max_profit_atr >= 2.0:
-                    current_phase = 3
-                elif max_profit_atr >= 1.0:
-                    current_phase = 2
-                elif max_profit_atr >= 0.8:
-                    current_phase = 1
-                else:
-                    current_phase = 1
-            else:
-                phase_stop_price = phase_state.get("stop_price")
-                current_phase    = phase_state.get("phase", 0)
-
-            if phase_stop_price and float(phase_stop_price) > 0 and current_phase > 0:
-                stop_p = float(phase_stop_price)
-                merged["ratchet_floor"] = round(stop_p, 8)
-                merged["phase_info"]    = f"P{current_phase}"
-
-                # ── 計算保底獲利（USDT）──────────────────────────────────
-                # locked_profit = (stop_price - entry) × qty - 雙邊手續費 - 滑點
-                side = merged.get("side", "")
-                if side == "LONG":
-                    locked_gross = (stop_p - entry) * qty
-                elif side == "SHORT":
-                    locked_gross = (entry - stop_p) * qty
-                else:
-                    locked_gross = 0.0
-                fee_cost = (entry + stop_p) * qty * TAKER_FEE_RATE + stop_p * qty * SLIPPAGE_PCT
-                locked_net = locked_gross - fee_cost
-                merged["locked_profit_usdt"] = round(max(0.0, locked_net), 2)
-                merged["locked_phase"]       = current_phase
-                merged["stop_price"]         = stop_p
-                merged["breakeven_price"]     = stop_p
-                merged["swing_extreme"]      = phase_state.get("swing_extreme")
-                merged["channel_profit_protection"] = {
-                    "locked_net": round(max(0.0, locked_net), 2),
-                    "breakeven_price": stop_p,
-                    "armed": True,
-                    "status": "ARMED",
-                    "phase": current_phase,
-                }
-            elif (float(merged.get("peak_roe") or merged.get("highest_net_roe") or 0.0) >= 0.05 or max_profit_atr >= 0.5) and entry > 0 and qty > 0:
-                side = merged.get("side", "")
-                fee_rate = TAKER_FEE_RATE
-                slippage = SLIPPAGE_PCT
-                if side == "LONG":
-                    denom = qty * (1.0 - fee_rate - slippage)
-                    be_floor = (entry * qty * (1.0 + fee_rate)) / denom if denom > 0 else entry
-                else:
-                    denom = qty * (1.0 + fee_rate + slippage)
-                    be_floor = (entry * qty * (1.0 - fee_rate)) / denom if denom > 0 else entry
-                be_floor = round(max(0.0, be_floor), 8)
-                merged["ratchet_floor"] = be_floor
-                merged["phase_info"] = "保本"
-                merged["locked_profit_usdt"] = 0.0
-                merged["locked_phase"] = 0
-                merged["stop_price"] = be_floor
-                merged["breakeven_price"] = be_floor
-                merged["channel_profit_protection"] = {
-                    "locked_net": 0.0,
-                    "breakeven_price": be_floor,
-                    "armed": True,
-                    "status": "ARMED",
-                    "phase": 0,
-                    "peak_profit_atr": round(max_profit_atr, 2),
-                }
-                pos["breakeven_price"] = be_floor
-                pos["stop_price"] = be_floor
-                pos["channel_profit_protection"] = merged["channel_profit_protection"]
-                meta["channel_profit_protection"] = merged["channel_profit_protection"]
-                meta["breakeven_price"] = be_floor
-            else:
-                merged["ratchet_floor"]      = None
-                merged["phase_info"]         = None
-                if "locked_profit_usdt" not in merged:
-                    merged["locked_profit_usdt"] = 0.0
-                if "channel_profit_protection" not in merged or not merged.get("channel_profit_protection"):
-                    merged["channel_profit_protection"] = {
-                        "locked_net": 0.0,
-                        "breakeven_price": None,
-                        "armed": False,
-                        "status": "WAIT_TRIGGER",
-                        "peak_profit_atr": round(max_profit_atr, 2),
-                    }
-                merged["locked_phase"]       = 0
+        merged["ratchet_floor"] = None
+        merged["phase_info"] = f"第{gross_lock_state.get('level', 0)}階" if gross_lock_state.get("armed") else None
 
         result.append(merged)
 
@@ -840,7 +687,9 @@ async def get_status(response: Response):
             for symbol in DEFAULT_SYMBOLS
         },
         "market_modes": {
-            symbol: engine._continuous_market_mode.get(symbol, "WAIT")
+            symbol: engine._continuous_market_mode_for(
+                symbol, "", engine.tickers.get(symbol, 0.0),
+            )
             for symbol in visible_symbols()
         },
         "symbol_rotation": engine.symbol_rotation.status(),

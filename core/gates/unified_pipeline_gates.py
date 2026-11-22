@@ -856,7 +856,7 @@ class ExitGate:
 
         # ══════════════════════════════════════════════════════════════════
         # 第二級：階梯式保底鎖利（優先級最高，突破一切顏色與趨勢保護傘）
-        # Stage 1: +4.0% 門檻啟動鎖利 (保底 +2.0%)；Stage 2: +7.0% 階梯動態推進 (最大 2.5% 回撤)
+        # Gross staged lock: trigger at 2U, then lock floor advances by 1U per stage.
         # ══════════════════════════════════════════════════════════════════
         from core.services.exits.staged_profit_lock import (
             evaluate_staged_profit_lock,
@@ -874,15 +874,6 @@ class ExitGate:
             return True, staged_reason or "PROFIT_LOCK", {
                 **meta,
                 **staged_meta,
-            }
-
-        from core.services.exits.net_roe_profit_lock import evaluate_net_roe_profit_lock
-        should_lock_exit, lock_reason, lock_meta = evaluate_net_roe_profit_lock(pos, quote, side)
-        meta.update(lock_meta)
-        if should_lock_exit:
-            return True, lock_reason or "EXIT_BY_RATCHET_PROFIT_LOCK", {
-                **meta,
-                **lock_meta,
             }
 
         # ══════════════════════════════════════════════════════════════════
@@ -3406,17 +3397,24 @@ class PositionStateMachine:
         bars_passed = current_bar_index - self.last_exit.exit_bar_index
         candidate_side = candidate_side.upper()
 
-        # 1. 強制 K 棒冷卻期檢查 (若為強勢破軌則豁免冷卻)
-        if bars_passed < self.cooldown_bars:
-            if is_strong:
-                # 觸發強勢大確認棒，立刻豁免冷卻！
+        from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
+        is_profit_lock = is_profit_lock_reason(self.last_exit.exit_reason)
+        effective_cooldown = (0 if self.cooldown_bars <= 1 else 1) if is_profit_lock else self.cooldown_bars
+
+        # 1. 強制 K 棒冷卻期檢查 (若為強勢破軌或鎖利重進場則豁免冷卻)
+        if bars_passed < effective_cooldown:
+            if is_strong or (is_profit_lock and bars_passed >= 0):
+                # 觸發強勢大確認棒或鎖利快速重進場，立刻豁免冷卻！
                 pass
             else:
                 return False, f"COOLDOWN_VETO: 平倉冷卻中 (已過 {bars_passed}/{self.cooldown_bars} 根 K 棒，非強勢大確認棒嚴禁開倉)"
 
         # 2. 禁止同向原地追單檢查
         if candidate_side == self.last_exit.side:
-            if candidate_side == "LONG":
+            if is_profit_lock:
+                # 鎖利平倉同向重進場豁免原地追單突破前高/跌破前低限制 (由重進場條件與防貼外軌把關)
+                pass
+            elif candidate_side == "LONG":
                 # 多單：現價必須突破前一波段最高點，確認展開新一輪主升浪
                 if current_price <= self.last_exit.peak_price:
                     return False, (

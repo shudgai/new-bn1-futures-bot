@@ -160,7 +160,35 @@ def _evaluate_realtime_core_exit_gates(position, meta, price, stamp, snapshot, f
     return None, False
 
 def _evaluate_profit_lock_only(position, meta, price, stamp, snapshot, fee, slippage):
-    """Update and evaluate only the persisted net-ROE profit-lock floor."""
+    """Update and evaluate the shared account-normalized gross ROI ladder."""
+    from core.services.exits.peak_trailing_exit import evaluate_peak_trailing
+    before = tuple(position.get(key) for key in (
+        'peak_gross_roi_pct', 'locked_roi_pct', 'current_gross_roi_pct',
+    ))
+    try:
+        atr = float(snapshot.get('atr') or 0.0) if isinstance(snapshot, dict) else 0.0
+        decision = evaluate_peak_trailing(
+            position, price, snapshot, atr, fee=fee, slippage=slippage,
+        )
+        for key in (
+            'peak_gross_pnl', 'current_gross_pnl', 'locked_gross_pnl',
+            'peak_gross_roi_pct', 'current_gross_roi_pct', 'locked_roi_pct',
+            'profit_lock_step', 'gross_profit_lock_state',
+            'profit_lock_display_label', 'account_balance',
+        ):
+            if key in position:
+                meta[key] = copy.deepcopy(position[key])
+        after = tuple(position.get(key) for key in (
+            'peak_gross_roi_pct', 'locked_roi_pct', 'current_gross_roi_pct',
+        ))
+        reason = decision.get('reason') if isinstance(decision, dict) else None
+        if reason == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK':
+            return reason, before != after
+        return None, before != after
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return None, False
+
+    """Retired net-ROE implementation retained only for source compatibility."""
     if not isinstance(snapshot, dict) or snapshot.get('reason') is not None:
         return None, False
     try:
@@ -544,6 +572,8 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
             if state_changed:
                 account.save_state()
             if (
+                lock_trigger == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK'
+                or
                 lock_trigger == 'EXIT_BY_BREAKEVEN_LOCK'
                 or (lock_trigger and lock_trigger.startswith(PROFIT_LOCK_TRIGGER))
             ):
@@ -557,7 +587,11 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
                     is_manual=True,
                 )
 
-            # ── 3M 體系持倉守衛：徹底拔除 1M 階梯鎖利與 1M 峰谷平倉，全面對齊 3M K 棒 ──
+            # This legacy 3m exit family is retired; only the shared lock,
+            # confirmed 1m rail turn, and emergency exits may close the swing.
+            return False
+
+            # ── retired legacy 3m structure exit ──
             # 唯二允許平倉條件：
             # 1. 結構反轉：3M K 棒收盤實體實質站上/跌破 3M 13EMA（且突破 0.15% 緩衝帶）
             # 2. 極端暴利鎖利：持倉利潤曾達 >= 5U，且自最高利潤回吐達 30% 以上（即回落至 <= 70%）
@@ -588,10 +622,7 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
             if frame is not None and not frame.empty:
                 snapshot, atr = cached_tick_indicators(frame, price, stamp)
                 from core.config import SLIPPAGE_PCT, TAKER_FEE_RATE
-                same_bar_exit, net_rate = same_bar_net_profit_exit(
-                    position, price, stamp, snapshot,
-                    TAKER_FEE_RATE, SLIPPAGE_PCT,
-                )
+                same_bar_exit, net_rate = False, 0.0
                 if same_bar_exit:
                     account.log(
                         f'REALTIME_EXIT symbol={symbol} '
@@ -617,6 +648,8 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
                 if state_changed:
                     account.save_state()
                 if (
+                    lock_trigger == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK'
+                    or
                     lock_trigger == 'EXIT_BY_BREAKEVEN_LOCK'
                     or (lock_trigger and lock_trigger.startswith(PROFIT_LOCK_TRIGGER))
                 ):
@@ -866,57 +899,8 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
                             f'gate_reason={valid_reason}', 'INFO',
                         )
                 if entry_m == 'CHANNEL_SWING':
-                    # Lobster keeps running through every ordinary retracement.
-                    # Its only strategy exit is the staged net-ROE giveback,
-                    # which cannot arm until peak net ROE reaches 10%.
                     if lobster_hold:
                         return False
-                    # 1. Hybrid Dynamic Exit (Stage 1 ATR trailing 1.3 ATR / 20% giveback, Stage 2 Ratchet 20%, KC Midline breach)
-                    from core.services.exits.hybrid_dynamic_exit import evaluate_hybrid_dynamic_exit
-                    hybrid_trigger, hybrid_state_changed, hybrid_diag = evaluate_hybrid_dynamic_exit(
-                        position, meta, price, stamp, snapshot,
-                        fee=TAKER_FEE_RATE, slippage=SLIPPAGE_PCT,
-                    )
-                    if hybrid_state_changed:
-                        account.save_state()
-                    if hybrid_trigger:
-                        is_allowed, valid_reason, valid_details = HoldingProtectionExitGate.validate_exit(
-                            position, frame, price, hybrid_trigger,
-                            channel_swing=True,
-                        )
-                        if is_allowed:
-                            account.log(
-                                f'REALTIME_EXIT symbol={symbol} reason={valid_reason} '
-                                f'quote_ms={stamp} price={price} diag={hybrid_diag}',
-                                'WARNING',
-                            )
-                            await account.close_position(
-                                symbol, price, f'Channel Swing {valid_reason}',
-                                is_manual=True,
-                            )
-                            return True
-                        else:
-                            account.log(
-                                f'HOLDING_PROTECTION_BLOCKED symbol={symbol} reason={hybrid_trigger} '
-                                f'gate_reason={valid_reason}', 'INFO',
-                            )
-
-                    # 2. Holding Protection Veto on THREE_POINT_PIVOT:
-                    # One-vote veto: If latest candle or price holds on favorable side of KC middle
-                    # (close >= kc_middle for LONG, close <= kc_middle for SHORT), all regular pullback/pivot exits are vetoed!
-                    from core.services.exits.peak_trailing_exit import three_point_pivot_exit
-                    pivot = three_point_pivot_exit(position, snapshot)
-                    if pivot is not None:
-                        account.log(
-                            f'REALTIME_EXIT symbol={symbol} reason=THREE_POINT_PIVOT '
-                            f'quote_ms={stamp} price={price} evidence={pivot}',
-                            'WARNING',
-                        )
-                        await account.close_position(
-                            symbol, price, 'Channel Swing THREE_POINT_PIVOT',
-                            is_manual=True,
-                        )
-                        return True
                     if meta.get('trend_exit_last_audit_bar') != snapshot.get('snapshot_bar_id'):
                         account.log(
                             f'TREND_EXIT_GATE symbol={symbol} side={position.get("side")} '

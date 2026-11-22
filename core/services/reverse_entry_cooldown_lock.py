@@ -95,6 +95,26 @@ def evaluate_reverse_cooldown_guard(
     return allowed, action, reason
 
 
+def is_profit_lock_reason(reason: Any) -> bool:
+    """判斷平倉原因是否屬於鎖利出場（PROFIT_LOCK、動態移動鎖利、階梯鎖利等）。"""
+    if not reason:
+        return False
+    r = str(reason).upper()
+    tokens = (
+        "PROFIT_LOCK",
+        "RATCHET_PROFIT",
+        "TRAILING_PROFIT",
+        "STAGED_PROFIT",
+        "BREAKEVEN_LOCK",
+        "LADDER LOCK",
+        "LADDER_LOCK",
+    )
+    if any(token in r for token in tokens):
+        return True
+    s = str(reason)
+    return any(kw in s for kw in ("鎖利", "動態移動保底線", "固定階梯鎖利"))
+
+
 def check_same_direction_reentry_cooldown(
     target_action: str,
     last_closed_trade: Optional[dict[str, Any]],
@@ -107,6 +127,7 @@ def check_same_direction_reentry_cooldown(
     - 空單平倉後，阻擋同方向重新開空 (OPEN_SHORT)。
     - 反手進場不在此處阻擋（由 evaluate_reverse_cooldown_guard 處理）。
     - 遇到無效或未來時間戳時採保守策略拒絕 (Fail-Closed)。
+    - 若上一筆平倉原因為鎖利出場，豁免 120 秒同向冷卻（歸零放行）。
     """
     if target_action not in ("OPEN_LONG", "OPEN_SHORT"):
         return True, None
@@ -120,6 +141,13 @@ def check_same_direction_reentry_cooldown(
         (target_action == "OPEN_SHORT" and last_side in ("short", "sell"))
     )
     if not same_direction:
+        return True, None
+
+    last_reason = str(last_closed_trade.get("reason") or last_closed_trade.get("exit_reason") or "")
+    if is_profit_lock_reason(last_reason):
+        cooldown_seconds = 0.0
+
+    if cooldown_seconds <= 0:
         return True, None
 
     try:

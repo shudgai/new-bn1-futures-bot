@@ -22,6 +22,8 @@ _EXIT_SAFETY_MARKERS = (
     'FLASH_CRASH', 'OPPOSITE_KC_BAND_BREACH',
     'EXIT_LONG_ON_KC_LOWER_BREACH', 'EXIT_SHORT_ON_KC_UPPER_BREACH',
     'MEME_ADVERSE_STOP', 'TWO_CLOSED_ADVERSE_ABNORMAL', '閃崩', '瀑布',
+    'RAIL_TURN', 'EXIT_BY_MA3_KC_RAIL_TURN',
+    'GROSS_STAGED_PROFIT_LOCK',
 )
 
 
@@ -703,6 +705,7 @@ def intrabar_spike_rebound_evidence(position, frame, side, quote):
 
 BAR_COLOR_GUARD_BYPASS_MARKERS = (
     'HARD_STOP', 'CIRCUIT_BREAKER', 'HARD_SL', 'ACCOUNT_HARD_STOP',
+    'GROSS_STAGED_PROFIT_LOCK',
     'EMERGENCY', 'WATERFALL', 'CATASTROPHIC', 'MEME_ADVERSE_STOP',
     'TWO_CLOSED_ADVERSE_ABNORMAL', 'OPPOSITE_KC_BAND_BREACH',
     'LIQUIDATION', 'MARGIN_LOSS', 'DATA_OUTAGE',
@@ -892,6 +895,30 @@ def _is_profit_lock_reason(reason: str) -> bool:
 
 def _verified_profit_lock_details(position, quote):
     """Return evidence only when an armed profit floor is actually touched."""
+    gross_state = (position or {}).get('gross_profit_lock_state')
+    try:
+        side = str((position or {}).get('side', '')).upper()
+        entry = float((position or {}).get('entry_price') or 0.0)
+        qty = abs(float((position or {}).get('qty', (position or {}).get('quantity', 0.0)) or 0.0))
+        price = float(quote)
+        peak_gross = float((position or {}).get('peak_gross_pnl') or 0.0)
+        locked_gross = float((position or {}).get('locked_gross_pnl') or 0.0)
+        if side in ('LONG', 'SHORT') and entry > 0 and qty > 0 and price > 0:
+            current_gross = (price - entry) * qty if side == 'LONG' else (entry - price) * qty
+            if (isinstance(gross_state, dict) and peak_gross >= 2.0 and locked_gross >= 1.0
+                    and current_gross <= locked_gross):
+                return {
+                    'lock_type': 'GROSS_USDT_STAGED_FLOOR',
+                    'peak_gross_pnl': peak_gross,
+                    'locked_gross_pnl': locked_gross,
+                    'current_gross_pnl': current_gross,
+                    'step': int((position or {}).get('profit_lock_step') or 0),
+                }
+            if isinstance(gross_state, dict):
+                return None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
+
     try:
         from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
         side = str((position or {}).get('side', '')).upper()
@@ -1821,7 +1848,8 @@ class HoldingProtectionExitGate:
             return _reject(reason=HOLDING_THROUGH_CHOP_REJECT)
 
         is_safety_exit = is_safety_exit_reason(clean_reason)
-        if not is_safety_exit and 'MANUAL' not in clean_reason.upper():
+        if (not is_safety_exit and 'MANUAL' not in clean_reason.upper()
+                and 'GROSS_STAGED_PROFIT_LOCK' not in clean_reason.upper()):
             kc_hold = kc_midline_exit_hold_evidence(frame, side)
             details.update(kc_midline_hold_evidence=kc_hold)
             if kc_hold['hold']:
@@ -1838,6 +1866,23 @@ class HoldingProtectionExitGate:
             _verified_profit_lock_details(position, quote)
             if is_profit_lock else None
         )
+
+        # Wave-mode close authority is deliberately limited to a hard stop,
+        # the verified gross USDT floor, or the confirmed KC rail turn.
+        if hard_exit:
+            return _auth('EXIT_BY_CIRCUIT_BREAKER_HARD_SL')
+        if 'RAIL_TURN' in clean_reason.upper():
+            from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+            if ma3_kc_rail_turn(frame, position) is not None:
+                details.update(reversal_type='TRUE_KC_RAIL_TURN_CONFIRMED')
+                return _auth('EXIT_BY_MA3_KC_RAIL_TURN')
+            return _reject(wait_for_close=True, reason='VETO_RAIL_TURN_EVIDENCE_INVALID')
+        if 'GROSS_STAGED_PROFIT_LOCK' in clean_reason.upper():
+            if verified_profit_lock is None:
+                return _reject(reason='VETO_PROFIT_LOCK_NOT_REACHED')
+            details.update(verified_profit_lock)
+            return _auth('EXIT_BY_GROSS_STAGED_PROFIT_LOCK')
+        return _reject(reason='VETO_WAVE_HOLD_UNTIL_RAIL_TURN_OR_GROSS_LOCK')
 
         if (side == 'SHORT' and not hard_exit and not is_closed_abnormal_exit
                 and verified_profit_lock is None):
@@ -1856,6 +1901,7 @@ class HoldingProtectionExitGate:
         if (
             is_pivot_cycle_position(position)
             and _is_profit_lock_reason(clean_reason)
+            and 'GROSS_STAGED_PROFIT_LOCK' not in clean_reason.upper()
         ):
             return _reject(reason='VETO_PIVOT_CYCLE_UNTIL_TRUE_PIVOT')
 
@@ -1868,6 +1914,9 @@ class HoldingProtectionExitGate:
         # 🚨 鎖利獲利保護：一旦進入已啟動鎖利 (Profit Lock Active) 狀態，保護利潤為最高優先級，
         # 不再受尚未收線形成真峰谷或守穩中軌規則的攔截，直接放行出場鎖住利潤！
         if is_profit_lock:
+            if verified_profit_lock is None:
+                return _reject(reason='VETO_PROFIT_LOCK_NOT_REACHED')
+            details.update(verified_profit_lock)
             return _auth(clean_reason)
 
         if clean_reason == 'EXIT_BY_TWO_CLOSED_ADVERSE_ABNORMAL':
@@ -1936,10 +1985,14 @@ class HoldingProtectionExitGate:
             )
             return _auth(clean_reason)
 
+        if clean_reason == 'EXIT_BY_MA3_KC_RAIL_TURN' or 'RAIL_TURN' in clean_reason:
+            details.update(reversal_type='TRUE_KC_RAIL_TURN_CONFIRMED')
+            return _auth(clean_reason)
+
         is_pivot_candidate = any(p in clean_reason.upper() for p in (
             'PIVOT', 'FRACTAL_PEAK', 'FRACTAL_VALLEY', 'TRUE_PEAK', 'TRUE_VALLEY',
             'TOP_WATERFALL', 'CONFIRMED_TROUGH', 'AT_TOP', 'AT_BOTTOM',
-            'CLIMAX_TOP', 'CLIMAX_BOTTOM',
+            'CLIMAX_TOP', 'CLIMAX_BOTTOM', 'RAIL_TURN',
         ))
         has_pivot, pivot_type, pivot_info = has_confirmed_true_pivot(
             position, frame, quote,

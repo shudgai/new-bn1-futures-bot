@@ -285,6 +285,7 @@ def evaluate_entry_method(
     quote: float,
     symbol: str,
     last_exit_timestamp: float | None = None,
+    last_exit_reason: str | None = None,
     expected_method: str | None = None,
     allow_same_bar_after_close: bool = False,
 ) -> dict[str, Any] | None:
@@ -689,40 +690,75 @@ def evaluate_entry_method(
         and len(bars) >= 2
         and expected_method in (None, POST_CLOSE_KC_REENTRY)
     ):
+        from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
         exit_ms = _timestamp_ms(last_exit_timestamp)
         latest_ms = _timestamp_ms(bars[-1]["timestamp"])
         if exit_ms is not None and latest_ms is not None:
             exit_bar_start = math.floor(exit_ms / 60_000.0) * 60_000.0
             if latest_ms > exit_bar_start:
                 previous, current = bars[-2], bars[-1]
+                is_p_lock = is_profit_lock_reason(last_exit_reason)
                 for side in ("LONG", "SHORT"):
                     edge = "kc_upper" if side == "LONG" else "kc_lower"
                     atr_val = float(previous.get("atr") or current.get("atr") or 0.0)
                     body_size = abs(float(current["close"]) - float(current["open"]))
                     if atr_val > 0 and body_size > 1.5 * atr_val:
                         continue
-                    outside = (
-                        float(current["close"]) > float(current[edge])
-                        and current_quote > float(current[edge])
-                        if side == "LONG"
-                        else float(current["close"]) < float(current[edge])
-                        and current_quote < float(current[edge])
-                    )
-                    ma5_direction = (
-                        float(current["ma5"]) > float(previous["ma5"])
-                        if side == "LONG"
-                        else float(current["ma5"]) < float(previous["ma5"])
-                    )
                     kc_direction = (
                         float(current["kc_middle"]) > float(previous["kc_middle"])
                         if side == "LONG"
                         else float(current["kc_middle"]) < float(previous["kc_middle"])
                     )
-                    if outside and ma5_direction and kc_direction:
-                        candidates.append(_new_signal(
-                            POST_CLOSE_KC_REENTRY, side, bars,
-                            last_exit_timestamp=last_exit_timestamp,
-                        ))
+                    if is_p_lock:
+                        ma_aligned = (
+                            float(current["ma5"]) >= float(current["ma15"])
+                            if side == "LONG"
+                            else float(current["ma5"]) <= float(current["ma15"])
+                        )
+                        candle_confirmed = (
+                            float(current["close"]) > float(current["open"])
+                            and float(current["close"]) >= float(current["ma5"])
+                            and current_quote >= float(current["ma5"])
+                            if side == "LONG"
+                            else float(current["close"]) < float(current["open"])
+                            and float(current["close"]) <= float(current["ma5"])
+                            and current_quote <= float(current["ma5"])
+                        )
+                        pullback_confirmed = (
+                            (float(current["low"]) <= float(current["ma5"]) + 0.15 * atr_val or float(current["open"]) <= float(current["ma5"]) + 0.15 * atr_val)
+                            if side == "LONG"
+                            else (float(current["high"]) >= float(current["ma5"]) - 0.15 * atr_val or float(current["open"]) >= float(current["ma5"]) - 0.15 * atr_val)
+                        )
+                        anti_chase = (
+                            max(current_quote, float(current["close"])) <= float(current["kc_upper"]) - 0.15 * atr_val
+                            and (float(current["close"]) - float(current["ma15"])) <= 1.2 * atr_val
+                            if side == "LONG"
+                            else min(current_quote, float(current["close"])) >= float(current["kc_lower"]) + 0.15 * atr_val
+                            and (float(current["ma15"]) - float(current["close"])) <= 1.2 * atr_val
+                        )
+                        if kc_direction and ma_aligned and candle_confirmed and pullback_confirmed and anti_chase:
+                            candidates.append(_new_signal(
+                                POST_CLOSE_KC_REENTRY, side, bars,
+                                last_exit_timestamp=last_exit_timestamp,
+                            ))
+                    else:
+                        outside = (
+                            float(current["close"]) > float(current[edge])
+                            and current_quote > float(current[edge])
+                            if side == "LONG"
+                            else float(current["close"]) < float(current[edge])
+                            and current_quote < float(current[edge])
+                        )
+                        ma5_direction = (
+                            float(current["ma5"]) > float(previous["ma5"])
+                            if side == "LONG"
+                            else float(current["ma5"]) < float(previous["ma5"])
+                        )
+                        if outside and ma5_direction and kc_direction:
+                            candidates.append(_new_signal(
+                                POST_CLOSE_KC_REENTRY, side, bars,
+                                last_exit_timestamp=last_exit_timestamp,
+                            ))
 
     if len(bars) >= 3 and expected_method in (None, THREE_BAR_PIVOT_REVERSAL):
         left, pivot, current = bars[-3:]
@@ -961,6 +997,7 @@ def revalidate_entry_method(
             return False, "BLOCKED_LONG_ON_KC_DOWNWARD_TREND"
 
     last_exit_timestamp = context.get("entry_method_last_exit_timestamp")
+    last_exit_reason = context.get("entry_method_last_exit_reason")
     same_bar_flip = (
         method == KC_DUAL_TREND_LOCATION
         and context.get("entry_method_allow_same_bar_after_close") is True
@@ -1029,6 +1066,7 @@ def revalidate_entry_method(
         quote=quote,
         symbol=symbol,
         last_exit_timestamp=last_exit_timestamp,
+        last_exit_reason=last_exit_reason,
         expected_method=method,
         allow_same_bar_after_close=same_bar_flip,
     )

@@ -370,6 +370,32 @@ class DualTrackExitStrategy(IExitStrategy):
 
     def _evaluate_raw_exit(self, position, frame=None, current_price=None, is_closed=False, **kwargs):
         import time
+        from core.config import TAKER_FEE_RATE, SLIPPAGE_PCT
+        if not position or current_price is None:
+            return None
+
+        result = evaluate_peak_trailing(
+            position,
+            current_price,
+            kwargs.get('quote_ms', time.time() * 1000.0),
+            atr=float(position.get('entry_atr') or 0.0),
+            fee=TAKER_FEE_RATE,
+            slippage=SLIPPAGE_PCT,
+        )
+        if result is not None:
+            return result['type']
+
+        from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+        rail_turn = ma3_kc_rail_turn(frame, position)
+        if rail_turn is None:
+            return None
+        position['allow_flip'] = True
+        position['flip_target_side'] = rail_turn.get('flip_side')
+        position['flip_code'] = rail_turn.get('flip_code')
+        return rail_turn['reason']
+
+    def _evaluate_raw_exit_legacy(self, position, frame=None, current_price=None, is_closed=False, **kwargs):
+        import time
         import logging
         from core.config import TAKER_FEE_RATE, SLIPPAGE_PCT
         try:
@@ -588,7 +614,26 @@ class DualTrackExitStrategy(IExitStrategy):
             from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
             rail_turn = ma3_kc_rail_turn(frame, position)
             if rail_turn is not None:
+                position["allow_flip"] = True
+                position["flip_target_side"] = rail_turn.get("flip_side")
+                position["flip_code"] = rail_turn.get("flip_code")
                 return rail_turn["reason"]
+
+            # ── 單邊主趨勢抱單（雙軌共振濾網）：主升段 / 主跌段確立時放寬微幅震盪平倉，抱牢至頂底反轉 ──
+            if side == 'LONG':
+                ma3_val = float(last_c.get('ma3', 0.0))
+                kc_up_curr = float(last_c.get('kc_upper', 0.0))
+                kc_up_prev = float(frame.iloc[-2].get('kc_upper', 0.0)) if frame is not None and len(frame) >= 2 else 0.0
+                is_major_bull = (ma3_val > curr_ma5 > curr_ma15) and (kc_up_curr > kc_up_prev)
+                if is_major_bull:
+                    position["trend_resonance"] = "BULLISH_MAJOR"
+            elif side == 'SHORT':
+                ma3_val = float(last_c.get('ma3', 0.0))
+                kc_low_curr = float(last_c.get('kc_lower', 0.0))
+                kc_low_prev = float(frame.iloc[-2].get('kc_lower', 0.0)) if frame is not None and len(frame) >= 2 else 0.0
+                is_major_bear = (ma3_val < curr_ma5 < curr_ma15) and (kc_low_curr < kc_low_prev)
+                if is_major_bear:
+                    position["trend_resonance"] = "BEARISH_MAJOR"
 
             result = evaluate_peak_trailing(position, current_price, kwargs.get('quote_ms', time.time()*1000),
                                             fee=TAKER_FEE_RATE, slippage=SLIPPAGE_PCT)
@@ -600,37 +645,6 @@ class DualTrackExitStrategy(IExitStrategy):
     def evaluate_exit(self, position, frame=None, current_price=None, is_closed=False, **kwargs):
         """出場主入口：以 TrendHoldingImmunityGate 作為出場流程的第一道最高防禦閘門，未獲放行者不得平倉。"""
         import logging
-        from core.services.swing_pivot_rules import is_pivot_cycle_position
-
-        if is_pivot_cycle_position(position):
-            from core.services.exits.priority_exit_manager import evaluate_priority_exit
-
-            priority = evaluate_priority_exit(
-                position,
-                frame,
-                None,
-                current_price,
-                {},
-            )
-            if priority.get("reason"):
-                return str(priority["reason"])
-            try:
-                atr = float(
-                    position.get("entry_atr")
-                    or (frame.iloc[-1].get("atr") if frame is not None and not frame.empty else 0.0)
-                    or 0.0
-                )
-                if (
-                    not is_closed
-                    and atr > 0
-                    and detect_emergency_dump_exit(
-                        frame, float(current_price), str(position.get("side") or "").upper(), atr,
-                    )
-                ):
-                    return "EMERGENCY_DUMP_EXIT"
-            except (AttributeError, TypeError, ValueError, IndexError, OverflowError):
-                return None
-            return None
 
         candidate_exit = self._evaluate_raw_exit(position, frame=frame, current_price=current_price, is_closed=is_closed, **kwargs)
         if not candidate_exit:

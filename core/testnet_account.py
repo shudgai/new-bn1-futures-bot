@@ -106,6 +106,7 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 STATE_FILE = os.path.join(DATA_DIR, "testnet_account.json")
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 ENTRY_CONTEXT_KEYS = (
+    "account_balance",
     "profit_true_pivot_exit_pending_v1",
     "position_loss_policy",
     "trend_cycle_key",
@@ -137,6 +138,7 @@ ENTRY_CONTEXT_KEYS = (
     "dca_stage", "dca_base_price", "dca_original_amount", "wave_regime",
     "channel_entry_profile", "channel_entry_profile_basis",
     "profit_lock_usdt_v2",
+    "profit_lock_tier1_start_usdt", "profit_lock_tier1_floor_usdt",
     "entry_source",
     "entry_method_authority", "entry_method_signal", "entry_method_bar_id",
     "entry_method_event_id", "entry_method_last_exit_timestamp",
@@ -2642,6 +2644,7 @@ class BinanceTestnetAccount:
         from core.services.order_audit_trail import OrderAuditTrail
 
         entry_context = dict(entry_context or {})
+        entry_context.setdefault("account_balance", float(self.get_wallet_balance()))
         signal_id = entry_context.get("signal_id") or CentralEntryGate.generate_signal_id(symbol, side, str(reason or "OPEN"))
         entry_context["signal_id"] = signal_id
         entry_method_authority = entry_context.get("entry_method_authority")
@@ -3024,8 +3027,15 @@ class BinanceTestnetAccount:
             # =========================================================================
             from core.services.reverse_entry_cooldown_lock import (
                 check_same_direction_reentry_cooldown,
+                is_profit_lock_reason,
             )
             cooldown_seconds = 120.0
+            if last_trade and is_profit_lock_reason(last_trade.get("reason")):
+                cooldown_seconds = 0.0
+                self.log(
+                    f"🔓 [PROFIT_LOCK_REENTRY] {symbol} 前一筆平倉為鎖利出場 ({last_trade.get('reason')})，豁免 120s 同向冷卻 (cooldown=0s)",
+                    "INFO",
+                )
             gate_frame = entry_context.get("entry_gate_frame")
             gate_quote = entry_context.get("entry_gate_quote", price)
             from core.symbol_aliases import is_meme_breakout_symbol
@@ -3719,7 +3729,7 @@ class BinanceTestnetAccount:
                 # 是唯一一組，不管是不是搶輸了孤兒保護機制一步。
                 await self._cancel_all_orders(symbol)
                 if (POSITION_HARD_STOPS_ENABLED and ENABLE_EXCHANGE_INITIAL_STOP_LOSS
-                        and sl_price > 0 and not is_channel_swing):
+                        and sl_price > 0):
                     await self._create_protection_order(
                         symbol, close_side, "STOP_MARKET", qty, sl_price,
                     )
@@ -4283,6 +4293,13 @@ class BinanceTestnetAccount:
         fraction: float = 0.5,
         is_manual: bool = False,
     ) -> bool:
+        if not is_manual:
+            self.log(
+                f"POSITION_PARTIAL_EXIT_BLOCK symbol={symbol} reason={close_reason} "
+                "authority=FULL_SWING_HOLD_UNTIL_RAIL_TURN_OR_GROSS_LOCK",
+                "INFO",
+            )
+            return False
         if symbol not in self.positions or symbol in self.closing_lock:
             return False
         try:

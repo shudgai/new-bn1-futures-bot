@@ -2,6 +2,7 @@
 import copy
 import math
 import sys
+from decimal import Decimal, ROUND_HALF_UP
 
 from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
 from core.services.strategies.outer_strategy import ma5_ma15_trend_confirmed
@@ -63,6 +64,8 @@ RETIRED_KEYS = (
 )
 STATE_KEYS = (STATE_KEY, 'peak_price', 'peak_pnl', 'peak_pnl_usd', 'peak_net_pnl_usd',
               'peak_gain_atr', 'peak_unrealized_profit_usd', 'current_unrealized_pnl_usd',
+              'peak_gross_pnl', 'current_gross_pnl', 'locked_gross_pnl',
+              'profit_lock_step', 'gross_profit_lock_state', 'profit_lock_display_label',
               'current_net_pnl_usd', 'sl', 'tp', 'stop_loss', 'entry_atr', 'atr_sl',
               'atr_tp', 'atr_protection_version', 'initial_sl', 'initial_risk',
               'three_tier_net_roe_lock_state', 'highest_net_roe', 'peak_net_roe_pct', 'profit_lock_armed')
@@ -91,6 +94,122 @@ RETIRED_EXIT_TRIGGERS = frozenset({
 PROFIT_FLOOR_ENABLED = False
 LOCK_ARM_ATR = None
 TRAILING_DISTANCE_ATR = None
+GROSS_LOCK_RULE = 'ACCOUNT_BALANCE_GROSS_ROI_LADDER_V1'
+FEE_BUFFER_ROI_PCT = 0.8
+BREATH_SPACE_ROI_PCT = 1.6
+STEP_SIZE_ROI_PCT = 0.65
+START_THRESHOLD_ROI_PCT = 2.4
+
+
+def gross_lock_parameters(account_balance):
+    """Return fixed ROI percentages and their informational USDT equivalents."""
+    try:
+        balance = float(account_balance)
+        if not math.isfinite(balance) or balance <= 0:
+            return None
+        money = lambda value: float(Decimal(str(value)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+        return {
+            'account_balance': balance,
+            'fee_buffer_pct': FEE_BUFFER_ROI_PCT,
+            'breath_space_pct': BREATH_SPACE_ROI_PCT,
+            'step_size_pct': STEP_SIZE_ROI_PCT,
+            'start_threshold_pct': START_THRESHOLD_ROI_PCT,
+            'fee_buffer': money(balance * FEE_BUFFER_ROI_PCT / 100.0),
+            'breath_space': money(balance * BREATH_SPACE_ROI_PCT / 100.0),
+            'step_size': money(balance * STEP_SIZE_ROI_PCT / 100.0),
+            'start_threshold': money(balance * START_THRESHOLD_ROI_PCT / 100.0),
+        }
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def update_gross_lock_state(position, price, *, peak_price=None):
+    """Update gross PnL and its account-equity-normalized ROI ladder."""
+    try:
+        side = str(position.get('side') or '').upper()
+        entry = float(position.get('entry_price') or 0.0)
+        qty = abs(float(position.get('qty') or position.get('quantity') or 0.0))
+        price = float(price)
+        sign = 1 if side == 'LONG' else -1
+        if side not in ('LONG', 'SHORT') or min(entry, qty, price) <= 0:
+            return None
+        basis = position.get('account_balance') or position.get('equity_at_entry')
+        params = gross_lock_parameters(basis)
+        if params is None:
+            # Legacy positions without an entry snapshot use their saved margin
+            # as a deterministic fallback; new entries always persist equity.
+            fallback = position.get('margin') or entry * qty
+            params = gross_lock_parameters(fallback)
+        if params is None:
+            return None
+        current_gross = sign * (price - entry) * qty
+        favorable = float(peak_price or position.get('highest_price') or position.get('lowest_price') or entry)
+        if side == 'LONG':
+            favorable = max(entry, favorable, price)
+        else:
+            saved_low = position.get('lowest_price')
+            favorable = min(entry, price, float(saved_low) if saved_low else favorable)
+        peak_gross = max(0.0, sign * (favorable - entry) * qty,
+                         float(position.get('peak_gross_pnl') or 0.0))
+        gross_roi_pct = current_gross / params['account_balance'] * 100.0
+        peak_gross_roi_pct = peak_gross / params['account_balance'] * 100.0
+        step = 0
+        locked = 0.0
+        locked_roi = 0.0
+        if peak_gross_roi_pct >= START_THRESHOLD_ROI_PCT:
+            step = math.floor((peak_gross_roi_pct - START_THRESHOLD_ROI_PCT + 1e-9) / STEP_SIZE_ROI_PCT) + 1
+            locked_roi = float(Decimal(str(FEE_BUFFER_ROI_PCT + (step - 1) * STEP_SIZE_ROI_PCT)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+            locked = float(Decimal(str(locked_roi * params['account_balance'] / 100.0)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+        state = position.get('peak_trailing_state')
+        if not isinstance(state, dict):
+            state = {}
+        if state.get('gross_lock_rule') != GROSS_LOCK_RULE:
+            state['locked_gross_pnl'] = 0.0
+            state['locked_roi_pct'] = 0.0
+            state['lock_step'] = 0
+        locked = max(float(state.get('locked_gross_pnl') or 0.0), locked)
+        locked_roi = max(float(state.get('locked_roi_pct') or 0.0), locked_roi)
+        step = max(int(state.get('lock_step') or 0), step)
+        state.update(gross_lock_rule=GROSS_LOCK_RULE, peak_gross_pnl=peak_gross,
+                     current_gross_pnl=current_gross, locked_gross_pnl=locked,
+                     peak_gross_roi_pct=peak_gross_roi_pct,
+                     current_gross_roi_pct=gross_roi_pct,
+                     locked_roi_pct=locked_roi, lock_step=step, **params)
+        position.update(**params,
+                        peak_gross_pnl=peak_gross, current_gross_pnl=current_gross,
+                        locked_gross_pnl=locked, profit_lock_step=step,
+                        peak_trailing_state=state,
+                        gross_profit_lock_state={
+                            'peak_gross_pnl': peak_gross,
+                            'peak_gross_roi_pct': peak_gross_roi_pct,
+                            'current_gross_roi_pct': gross_roi_pct,
+                            'locked_gross_pnl': locked,
+                            'locked_roi_pct': locked_roi,
+                            'step': step,
+                            'level': step,
+                            'account_balance': params['account_balance'],
+                            'fee_buffer': params['fee_buffer'],
+                            'breath_space': params['breath_space'],
+                            'step_size': params['step_size'],
+                            'start_threshold': params['start_threshold'],
+                            'fee_buffer_pct': FEE_BUFFER_ROI_PCT,
+                            'breath_space_pct': BREATH_SPACE_ROI_PCT,
+                            'step_size_pct': STEP_SIZE_ROI_PCT,
+                            'start_threshold_pct': START_THRESHOLD_ROI_PCT,
+                            'armed': locked > 0,
+                        })
+        if locked > 0:
+            position['profit_lock_display_label'] = (
+                f"已鎖定 +{locked_roi:.2f}% / {locked:.2f} USDT "
+                f"(第{step}階 | 步長 {STEP_SIZE_ROI_PCT:.2f}% | 回踩 {BREATH_SPACE_ROI_PCT:.2f}%)"
+            )
+        else:
+            position['profit_lock_display_label'] = (
+                f"0.00 USDT (待啟動 | 門檻 +{START_THRESHOLD_ROI_PCT:.2f}%)"
+            )
+        return state
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def channel_swing_exit_allowed(reason=None, trigger=None):
@@ -115,6 +234,7 @@ def channel_swing_exit_allowed(reason=None, trigger=None):
         if 'PROFIT_LOCK' in value.upper() or 'BREAKEVEN' in value.upper():
             return True
         if (value in (
+                'EXIT_BY_MA3_KC_RAIL_TURN',
                 'EXIT_BY_TRUE_PEAK_EXTREME_REVERSAL',
                 'EXIT_BY_TRUE_VALLEY_EXTREME_REVERSAL',
                 'EXIT_BY_KC_MIDLINE_RETRACE',
@@ -585,7 +705,7 @@ def channel_initial_stop_disabled(position: dict, meta: dict | None = None) -> b
     is_climax_flip = (
         position.get('entry_phase') or meta.get('entry_phase')
     ) == 'EXTREME_CLIMAX_FLIP'
-    return is_channel_swing and not is_climax_flip
+    return is_channel_swing and not is_climax_flip and not POSITION_HARD_STOPS_ENABLED
 
 
 def migrate_peak_state(position, meta=None):
@@ -1347,6 +1467,24 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
         peak_net = estimated_net_pnl(entry, state['peak_price'], qty, sign, fee, slippage)
         net = estimated_net_pnl(entry, price, qty, sign, fee, slippage)
         state['peak_net_pnl'] = max(float(state.get('peak_net_pnl', peak_net)), peak_net)
+        gross_state = update_gross_lock_state(position, price, peak_price=state['peak_price'])
+        if gross_state is None:
+            return None
+        peak_gross_pnl = float(gross_state['peak_gross_pnl'])
+        current_gross_pnl = float(gross_state['current_gross_pnl'])
+        locked_gross_pnl = float(gross_state['locked_gross_pnl'])
+        current_gross_roi_pct = float(gross_state['current_gross_roi_pct'])
+        peak_gross_roi_pct = float(gross_state['peak_gross_roi_pct'])
+        locked_roi_pct = float(gross_state['locked_roi_pct'])
+        state.update(peak_gross_pnl=peak_gross_pnl,
+                     locked_gross_pnl=locked_gross_pnl,
+                     lock_step=int(gross_state['lock_step']),
+                     gross_lock_rule=GROSS_LOCK_RULE,
+                     fee_buffer=gross_state['fee_buffer'],
+                     breath_space=gross_state['breath_space'],
+                     step_size=gross_state['step_size'],
+                     start_threshold=gross_state['start_threshold'],
+                     account_balance=gross_state['account_balance'])
 
         is_channel_swing = channel_initial_stop_disabled(position)
         ladder_reason, ladder_trigger = None, None
@@ -1430,8 +1568,25 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
         position.update(peak_price=state['peak_price'], peak_pnl=gain*qty, peak_pnl_usd=gain*qty,
                         peak_net_pnl_usd=state['peak_net_pnl'], peak_gain_atr=gain/scale if scale>0 else 0.,
                         peak_unrealized_profit_usd=gain*qty, current_unrealized_pnl_usd=sign*(price-entry)*qty,
-                        current_net_pnl_usd=net)
-
+                        current_net_pnl_usd=net, peak_gross_pnl=peak_gross_pnl,
+                        current_gross_pnl=current_gross_pnl,
+                        locked_gross_pnl=locked_gross_pnl,
+                        profit_lock_step=state['lock_step'],
+                        gross_profit_lock_state={
+                            'peak_gross_pnl': peak_gross_pnl,
+                            'peak_gross_roi_pct': peak_gross_roi_pct,
+                            'current_gross_roi_pct': current_gross_roi_pct,
+                            'locked_gross_pnl': locked_gross_pnl,
+                            'locked_roi_pct': locked_roi_pct,
+                            'step': state['lock_step'],
+                            'armed': locked_gross_pnl > 0.0,
+                            'account_balance': state['account_balance'],
+                            'fee_buffer_pct': FEE_BUFFER_ROI_PCT,
+                            'breath_space_pct': BREATH_SPACE_ROI_PCT,
+                            'step_size_pct': STEP_SIZE_ROI_PCT,
+                            'start_threshold_pct': START_THRESHOLD_ROI_PCT,
+                        },
+                        locked_profit_usdt=locked_gross_pnl)
         initial_stop_enabled = (
             POSITION_HARD_STOPS_ENABLED
             and not channel_initial_stop_disabled(position)
@@ -1443,6 +1598,39 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
 
         if positive(stop):
             position.update(sl=stop,stop_loss=stop,atr_sl=stop,atr_tp=0.,tp=0.)
+
+        # Wave mode only exits at a confirmed KC rail turn or the gross USDT
+        # lock floor. Keep the exchange hard stop as the account safety net.
+        if positive(stop) and sign * (price - stop) <= 0:
+            state.update(pending=HARD_REASON, trigger='INITIAL_ATR')
+            position['channel_hard_stop_pending'] = True
+            return dict(action='FULL_CLOSE', type=HARD_REASON, reason=HARD_REASON,
+                        trigger='INITIAL_ATR', price=price)
+        if (POSITION_HARD_STOPS_ENABLED
+                and state.get('pending') == HARD_REASON):
+            return dict(action='FULL_CLOSE', type=HARD_REASON, reason=HARD_REASON,
+                        trigger=state.get('trigger') or 'INITIAL_ATR', price=price)
+        if (state.get('pending') == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK'
+                or (locked_roi_pct > 0.0 and (
+                    current_gross_roi_pct < locked_roi_pct
+                    or math.isclose(current_gross_roi_pct, locked_roi_pct, rel_tol=1e-9, abs_tol=1e-9)
+                ))):
+            state.update(pending='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
+                         trigger='GROSS_USDT_STAGED_FLOOR')
+            return dict(action='FULL_CLOSE', type='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
+                        reason='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
+                        trigger='GROSS_USDT_STAGED_FLOOR', price=price,
+                        peak_gross_pnl=peak_gross_pnl,
+                        locked_gross_pnl=locked_gross_pnl,
+                        step=state['lock_step'])
+        # Watermark updates are observable on every quote; no discretionary
+        # pullback, MA, doji, momentum-stall, or partial-close exit is allowed.
+        for key in ('pending', 'trigger', 'trigger_bar_ms', 'trigger_confirmed_ms',
+                    'trigger_open', 'trigger_atr', 'trigger_price'):
+            if state.get(key) != HARD_REASON:
+                state.pop(key, None)
+        state.pop('profit_lock_active', None)
+        return None
         reason, trigger = parabolic_reason or ladder_reason, parabolic_trigger or ladder_trigger
         pre_veto_reason = reason
         pre_veto_trigger = trigger

@@ -26,6 +26,23 @@ def swing_exit_authorization(
     metadata = metadata if isinstance(metadata, Mapping) else {}
     side = str(position.get("side") or "").upper()
 
+    if normalized == "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER":
+        evidence = position.get("ws_spike_evidence") or metadata.get("spike_evidence")
+        if isinstance(evidence, Mapping):
+            return True, "VERIFIED_WS_SPIKE_CIRCUIT_BREAKER"
+        return False, "BLOCKED_UNVERIFIED_WS_SPIKE_CIRCUIT_BREAKER"
+
+    if "EXIT_BY_GROSS_STAGED_PROFIT_LOCK" in normalized:
+        gross_lock = position.get("gross_profit_lock_state") or {}
+        try:
+            if (gross_lock.get("armed") is True
+                    and float(gross_lock.get("current_gross_roi_pct"))
+                    <= float(gross_lock.get("locked_roi_pct")) + 1e-9):
+                return True, "VERIFIED_GROSS_ROI_LOCK_FLOOR"
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return False, "BLOCKED_UNVERIFIED_GROSS_ROI_LOCK_FLOOR"
+
     if normalized == "PRIORITY_EXIT_P0_CIRCUIT_BREAKER":
         authorization = metadata.get("priority_exit_authorization")
         evidence = metadata.get("priority_exit_evidence")
@@ -504,6 +521,21 @@ class UltimateExitGatekeeper:
         if not math.isfinite(exit_price) or exit_price <= 0:
             logger.error("ULTIMATE_EXIT_INVALID_PRICE symbol=%s price=%s", symbol, price)
             return False
+
+        if "EXIT_BY_GROSS_STAGED_PROFIT_LOCK" in normalized_reason:
+            gross_lock = (position or {}).get("gross_profit_lock_state") or {}
+            try:
+                return bool(
+                    gross_lock.get("armed") is True
+                    and float(gross_lock.get("current_gross_roi_pct"))
+                    <= float(gross_lock.get("locked_roi_pct")) + 1e-9
+                )
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        if (normalized_reason == "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER"
+                and isinstance((metadata or {}).get("spike_evidence"), Mapping)):
+            return True
 
         normalized_reason = str(reason or "").upper()
         if is_wave_symbol and normalized_reason.startswith("PRIORITY_EXIT_"):

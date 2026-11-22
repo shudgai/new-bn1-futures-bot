@@ -136,6 +136,7 @@ def get_outer_run_net_giveback_usdt(_margin_usdt: float = 0.0) -> float:
     """OUTER_RUN 最高淨利回吐固定為 1U，不隨保證金或部位金額縮放。"""
     return OUTER_RUN_NET_GIVEBACK_USDT
 ENTRY_CONTEXT_KEYS = (
+    "account_balance",
     "profit_true_pivot_exit_pending_v1",
     "position_loss_policy",
     "trend_cycle_key",
@@ -170,6 +171,7 @@ ENTRY_CONTEXT_KEYS = (
     "eligibility_note", "wave_regime", "market_mode", "entry_market_mode",
     "channel_entry_profile", "channel_entry_profile_basis",
     "profit_lock_usdt_v2",
+    "profit_lock_tier1_start_usdt", "profit_lock_tier1_floor_usdt",
     "channel_live_ma3_exit_pending", "channel_live_ma3_favorable_bar",
     "channel_live_ma3_turn_exit_pending", "channel_ma3_turn_observed_bar",
     "entry_source",
@@ -593,6 +595,7 @@ class PaperAccount:
         from core.services.order_audit_trail import OrderAuditTrail
 
         entry_context = dict(entry_context or {})
+        entry_context.setdefault("account_balance", float(self.get_wallet_balance()))
         signal_id = entry_context.get("signal_id") or CentralEntryGate.generate_signal_id(symbol, side, str(reason or "OPEN"))
         entry_context["signal_id"] = signal_id
         entry_method_authority = entry_context.get("entry_method_authority")
@@ -1887,6 +1890,13 @@ class PaperAccount:
         fraction: float = 0.5,
         is_manual: bool = False,
     ) -> bool:
+        if not is_manual:
+            self.log(
+                f"POSITION_PARTIAL_EXIT_BLOCK symbol={symbol} reason={close_reason} "
+                "authority=FULL_SWING_HOLD_UNTIL_RAIL_TURN_OR_GROSS_LOCK",
+                "INFO",
+            )
+            return False
         if symbol not in self.positions or symbol in self.closing_lock:
             return False
         try:

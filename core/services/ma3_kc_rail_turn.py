@@ -1,11 +1,29 @@
-"""Closed-bar MA3/Keltner reversal evidence shared by exits and atomic flips."""
+"""Closed-bar MA3/Keltner reversal evidence shared by exits and atomic flips.
+
+核心規範：
+1. 真谷底轉折：平空 ＋ 馬上反手開多
+   - KC 下軌由下轉上：KC_lower[t] > KC_lower[t-1] 且 KC_lower[t-1] <= KC_lower[t-2]
+   - 前置波段確認：前面經歷過有效下跌（曾貼近或觸及 KC_lower 區域）
+   - MA3 同步向上拐頭：MA3[t] > MA3[t-1]
+   - K線物理顏色鐵律：綠K（收盤價 > 開盤價）
+   - 非盤整狀態（未觸發 MA5 反覆穿梭 MA15 盤整隔離罩）
+2. 真峰頂轉折：平多 ＋ 馬上反手開空
+   - KC 上軌由上轉下：KC_upper[t] < KC_upper[t-1] 且 KC_upper[t-1] >= KC_upper[t-2]
+   - 前置波段確認：前面經歷過有效上漲（曾貼近或觸及 KC_upper 區域）
+   - MA3 同步向下拐頭：MA3[t] < MA3[t-1]
+   - K線物理顏色鐵律：紅K（收盤價 < 開盤價）
+   - 非盤整狀態（未觸發 MA5 反覆穿梭 MA15 盤整隔離罩）
+3. 安全鎖 4：反手開倉後前 3 根 K 線內防誤洗保護（持倉 < 3 根 K 棒禁止反手）
+"""
 
 import math
+from typing import Optional, Dict, Any
+import pandas as pd
 
-from core.services.candle_data import closed_entry_candles
+from core.services.candle_data import closed_entry_candles, closed_consolidation_evidence
 
 
-def ma3_kc_rail_turn(frame, position):
+def ma3_kc_rail_turn(frame: Optional[pd.DataFrame], position: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Return a side-reversal signal only when the position is at least three bars old."""
     if not isinstance(position, dict) or frame is None:
         return None
@@ -14,56 +32,102 @@ def ma3_kc_rail_turn(frame, position):
         return None
     closed = closed_entry_candles(frame)
     required = {
-        "timestamp", "open", "high", "low", "close", "atr", "ma3", "ma5",
-        "kc_upper", "kc_lower",
+        "timestamp", "open", "high", "low", "close", "atr", "ma3", "ma5", "ma15",
+        "kc_upper", "kc_middle", "kc_lower",
     }
-    if len(closed) < 2 or not required.issubset(closed.columns):
+    if len(closed) < 3 or not required.issubset(closed.columns):
         return None
     try:
-        previous, current = closed.iloc[-2], closed.iloc[-1]
+        # 1. 安全鎖 4：反手開倉後前 3 根 K 線防誤洗保護（極重要）
+        # 谷底剛開多後的前 3 根 K 線內禁止評估峰頂反手；峰頂剛開空後前 3 根 K 線內禁止評估谷底反手
         opened_at = float(position.get("open_timestamp") or position.get("opened_at") or 0.0)
+        current = closed.iloc[-1]
+        previous = closed.iloc[-2]
+        prev2 = closed.iloc[-3]
         stamp = float(current["timestamp"])
-        if opened_at < 1e11:
+        if opened_at < 1e11 and opened_at > 0:
             opened_at *= 1000.0
-        if stamp < 1e11:
+        if stamp < 1e11 and stamp > 0:
             stamp *= 1000.0
-        values = [
-            float(current[key]) for key in
-            ("open", "high", "low", "close", "atr", "ma3", "ma5", "kc_upper", "kc_lower")
-        ] + [
-            float(previous[key]) for key in ("ma3", "kc_upper", "kc_lower")
-        ]
-        if (not all(math.isfinite(value) and value > 0 for value in values)
-                or not math.isfinite(opened_at) or opened_at <= 0
-                or stamp - opened_at < 3 * 60_000
-                or float(current["high"]) < max(float(current["open"]), float(current["close"]))
-                or float(current["low"]) > min(float(current["open"]), float(current["close"]))):
+
+        if opened_at > 0:
+            # Exchange-synced positions do not consistently expose bars_held.
+            # The closed-bar timestamps are authoritative for the three-bar
+            # entry shield; use the counter only when no open timestamp exists.
+            if stamp - opened_at < 3 * 60_000:
+                return None
+        elif int(position.get("bars_held") or 0) < 3:
             return None
-        opening, high, low, close, atr, ma3, ma5, upper, lower, prev_ma3, prev_upper, prev_lower = values
+
+        # 2. 盤整隔離罩檢驗：若處於 MA5 穿梭 MA15 盤整狀態，禁止觸發頂底反手
+        consolidation = closed_consolidation_evidence(frame, 12)
+        if consolidation and consolidation.get("is_consolidation"):
+            return None
+
+        atr = float(previous.get("atr") or current.get("atr") or 0.0)
+        if atr <= 0 or not math.isfinite(atr):
+            return None
+
+        c_open = float(current["open"])
+        c_high = float(current["high"])
+        c_low = float(current["low"])
+        c_close = float(current["close"])
+        ma3_curr = float(current["ma3"])
+        ma3_prev = float(previous["ma3"])
+        kc_upper_curr = float(current["kc_upper"])
+        kc_upper_prev = float(previous["kc_upper"])
+        kc_upper_prev2 = float(prev2["kc_upper"])
+        kc_lower_curr = float(current["kc_lower"])
+        kc_lower_prev = float(previous["kc_lower"])
+        kc_lower_prev2 = float(prev2["kc_lower"])
+
+        # 前置波段確認（真峰頂 / 真谷底過濾）
+        recent_window = closed.tail(12)
+
         if side == "LONG":
-            valid = (
-                close < opening
-                and ma3 < prev_ma3
-                and ma3 <= ma5
-                and upper < prev_upper
-                and high >= upper - 0.15 * atr
-            )
-            target = "SHORT"
-        else:
-            valid = (
-                close > opening
-                and ma3 > prev_ma3
-                and ma3 >= ma5
-                and lower > prev_lower
-                and low <= lower + 0.15 * atr
-            )
-            target = "LONG"
-        if not valid:
-            return None
-        return {
-            "side": target,
-            "bar_id": float(current["timestamp"]),
-            "reason": "EXIT_BY_MA3_KC_RAIL_TURN",
-        }
+            # ── 真峰頂轉折：平多 ＋ 馬上反手開空 ──
+            # (1) KC 上軌由上轉下：KC_upper[t] < KC_upper[t-1] 且前一根呈現上漲或走平
+            rail_turned_down = (kc_upper_curr < kc_upper_prev) and (kc_upper_prev >= kc_upper_prev2)
+            # (2) 前置波段確認：前面確實經歷過一段有效上漲（價格曾觸及或貼近 KC_upper 區域）
+            recent_high = float(recent_window["high"].max())
+            had_prior_rally = (recent_high >= kc_upper_prev - 0.25 * atr) or (float(position.get("highest_price") or position.get("peak_price") or 0.0) >= kc_upper_prev - 0.25 * atr)
+            # (3) MA3 同步向下拐頭
+            ma3_turned_down = ma3_curr < ma3_prev
+            # (4) K線物理顏色鐵律：紅K（收盤價 < 開盤價）
+            is_red_candle = c_close < c_open
+
+            if rail_turned_down and had_prior_rally and ma3_turned_down and is_red_candle:
+                return {
+                    "side": "SHORT",
+                    "bar_id": float(current["timestamp"]),
+                    "reason": "EXIT_BY_MA3_KC_RAIL_TURN",
+                    "flip_side": "SHORT",
+                    "allow_flip": True,
+                    "flip_code": "AUTHORIZED_BY_PEAK_FLIP_SHORT",
+                }
+
+        elif side == "SHORT":
+            # ── 真谷底轉折：平空 ＋ 馬上反手開多 ──
+            # (1) KC 下軌由下轉上：KC_lower[t] > KC_lower[t-1] 且前一根呈現下跌或走平
+            rail_turned_up = (kc_lower_curr > kc_lower_prev) and (kc_lower_prev <= kc_lower_prev2)
+            # (2) 前置波段確認：前面確實經歷過一段有效下跌（價格曾觸及或貼近 KC_lower 區域）
+            recent_low = float(recent_window["low"].min())
+            had_prior_drop = (recent_low <= kc_lower_prev + 0.25 * atr) or (float(position.get("lowest_price") or position.get("trough_price") or 999999999.0) <= kc_lower_prev + 0.25 * atr)
+            # (3) MA3 同步向上拐頭
+            ma3_turned_up = ma3_curr > ma3_prev
+            # (4) K線物理顏色鐵律：綠K（收盤價 > 開盤價）
+            is_green_candle = c_close > c_open
+
+            if rail_turned_up and had_prior_drop and ma3_turned_up and is_green_candle:
+                return {
+                    "side": "LONG",
+                    "bar_id": float(current["timestamp"]),
+                    "reason": "EXIT_BY_MA3_KC_RAIL_TURN",
+                    "flip_side": "LONG",
+                    "allow_flip": True,
+                    "flip_code": "AUTHORIZED_BY_VALLEY_REVERSAL_FLIP_LONG",
+                }
+
+        return None
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
         return None

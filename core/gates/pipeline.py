@@ -228,6 +228,7 @@ def ma5_ma15_cross_chop_problem(
         problem = {
             "VETO_MA5_MA15_CHOP": "BLOCKED_MA5_MA15_CROSS_CHOP",
             "VETO_MA5_MA15_TIGHT_GAP": "BLOCKED_MA5_MA15_GAP_TOO_NARROW",
+            "VETO_MA5_MA15_TIGHT_BOND": "BLOCKED_MA5_MA15_GAP_TOO_NARROW",
             "VETO_KC_CONTRACTING_FLAT": "BLOCKED_KC_CONTRACTING_FLAT",
         }[reason]
     if log_result:
@@ -1108,19 +1109,17 @@ class EntryGatePipeline:
         try:
             if frame is None or frame.empty:
                 return 'BLOCKED_BY_CHOP_GATE_DATA'
-            if is_chop_filter_symbol(symbol):
-                evidence = closed_consolidation_evidence(frame, MA_CROSS_CHOP_LOOKBACK)
-                if evidence is None:
-                    return 'BLOCKED_INVALID_CONSOLIDATION_HISTORY'
-                if evidence['is_consolidation']:
-                    return {
-                        'VETO_MA5_MA15_CHOP': 'BLOCKED_MA5_MA15_CROSS_CHOP',
-                        'VETO_MA5_MA15_TIGHT_GAP': 'BLOCKED_MA5_MA15_GAP_TOO_NARROW',
-                        'VETO_KC_CONTRACTING_FLAT': 'BLOCKED_KC_CONTRACTING_FLAT',
-                    }[evidence['reason']]
-                return None
-            if EntryGatePipeline.has_bearish_chop_breakout_override(frame, quote):
-                return None
+            evidence = closed_consolidation_evidence(frame, MA_CROSS_CHOP_LOOKBACK)
+            if evidence is None:
+                return 'BLOCKED_INVALID_CONSOLIDATION_HISTORY'
+            if evidence['is_consolidation']:
+                return {
+                    'VETO_MA5_MA15_CHOP': 'BLOCKED_MA5_MA15_CROSS_CHOP',
+                    'VETO_MA5_MA15_TIGHT_GAP': 'BLOCKED_MA5_MA15_GAP_TOO_NARROW',
+                    'VETO_MA5_MA15_TIGHT_BOND': 'BLOCKED_MA5_MA15_GAP_TOO_NARROW',
+                    'VETO_KC_CONTRACTING_FLAT': 'BLOCKED_KC_CONTRACTING_FLAT',
+                }[evidence['reason']]
+            return None
             closed = closed_entry_candles(frame)
             if len(closed) < 2:
                 return 'BLOCKED_BY_CHOPPY_UNKNOWN_DIRECTION'
@@ -2389,6 +2388,20 @@ class EntryGatePipeline:
             held = getattr(account, 'positions', {}).get(symbol) if account is not None and symbol else None
             if not held:
                 decision = self.detect_reversal_flip(frame, quote, side=requested_side)
+        if decision is not None:
+            from core.services.entry_contract import entry_consolidation_problem
+            problem = entry_consolidation_problem(frame, quote)
+            if problem:
+                if diagnostics is not None:
+                    diagnostics['reason'] = problem
+                return None
+            if account is not None and symbol:
+                from core.services.exits.ws_spike_circuit_breaker import cooldown_problem
+                blocked = cooldown_problem(account, symbol, frame)
+                if blocked:
+                    if diagnostics is not None:
+                        diagnostics['reason'] = blocked
+                    return None
         is_true_pivot_entry = bool(
             isinstance(decision, dict) and decision.get('is_true_pivot_entry') is True
         )

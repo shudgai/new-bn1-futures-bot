@@ -10,8 +10,8 @@ def check_stepwise_trailing_stop(position: Dict[str, Any], current_price: float)
     階梯移動鎖利防呆檢查（5x 槓桿 ROI 基準）
     規則：浮盈達 8% 啟動，之後每推進 5% 墊高一階，自最高浮盈回撤達 3% 立即市價平倉
     """
-    if not position or not current_price or current_price <= 0:
-        return False, ""
+    # Retired percentage/ROI ratchet. Gross 1U ladder is evaluated centrally.
+    return False, ""
     
     side = str(position.get("side") or "").upper()  # "LONG" 或 "SHORT"
     if side not in ("LONG", "SHORT"):

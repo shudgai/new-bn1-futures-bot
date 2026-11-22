@@ -701,7 +701,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             reason=intent.reason,
                             extra={"action": "CLOSE_ALL"},
                         )
-                    sm.on_close_completed(realized_pnl=realized_pnl)
+                    sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason)
                     if persist_enabled:
                         sm.save()
                     logger.info(

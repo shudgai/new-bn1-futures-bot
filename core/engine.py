@@ -183,6 +183,9 @@ class TradingEngine:
         # 穩不穩定影響）。
         self.exchange = ccxt.binanceusdm({"enableRateLimit": True})
         self.ws_exchange = ccxtpro.binanceusdm({"enableRateLimit": False})
+        # markPrice has the same CCXT subscription hash as ticker on Binance;
+        # use a separate public stream instance so both feeds remain live.
+        self.mark_ws_exchange = ccxtpro.binanceusdm({"enableRateLimit": False})
         self.execution_exchange = ccxt.binanceusdm({
             "apiKey": BINANCE_API_KEY,
             "secret": BINANCE_SECRET,
@@ -191,7 +194,7 @@ class TradingEngine:
         })
         configure_binance_execution_mode(self.execution_exchange, USE_DEMO_TRADING)
         # Ensure exchanges are closed if TradingEngine is garbage-collected
-        def _close_exchanges(e1, e2, e3=None):
+        def _close_exchanges(e1, e2, e3=None, e4=None):
             import asyncio
             try:
                 loop = asyncio.get_running_loop()
@@ -206,6 +209,8 @@ class TradingEngine:
                     loop.call_soon_threadsafe(lambda: asyncio.create_task(e2.close()))
                     if e3:
                         loop.call_soon_threadsafe(lambda: asyncio.create_task(e3.close()))
+                    if e4:
+                        loop.call_soon_threadsafe(lambda: asyncio.create_task(e4.close()))
                 except Exception:
                     pass
             else:
@@ -221,8 +226,13 @@ class TradingEngine:
                     asyncio.run(e3.close())
                 except Exception:
                     pass
+                try:
+                    asyncio.run(e4.close())
+                except Exception:
+                    pass
 
-        weakref.finalize(self, _close_exchanges, self.exchange, self.execution_exchange, self.ws_exchange)
+        weakref.finalize(self, _close_exchanges, self.exchange, self.execution_exchange,
+                         self.ws_exchange, self.mark_ws_exchange)
         self.strategy = SuperTrendKeltnerStrategy()
         self.account = PaperAccount() if PAPER_TRADING else BinanceTestnetAccount(self.execution_exchange)
         self.account.entry_frame_provider = self._entry_boundary_frame
@@ -643,6 +653,7 @@ class TradingEngine:
         # 行情任務獨立於交易開關；停止交易後仍供網頁與持倉估值使用。
         self.start_market_data()
         self.instant_exit_task = asyncio.create_task(self._instant_exit_trade_loop())
+        self.mark_price_task = asyncio.create_task(self._mark_price_exit_loop())
         # 啟動時檢查既有歷史；摘要未變時會由 digest 快取直接略過。
         self.request_trade_analysis()
 
@@ -671,6 +682,7 @@ class TradingEngine:
             "task", "rotation_task", "analysis_task", "trend_cache_task",
             "market_regime_task", "trigger_task", "fixed_stop_task", "trend_follow_task",
             "trailing_sl_task", "instant_exit_task",
+            "mark_price_task",
         ]
         if close_exchanges:
             task_names.append("ticker_task")
@@ -694,6 +706,7 @@ class TradingEngine:
         if close_exchanges:
             await self.exchange.close()
             await self.ws_exchange.close()
+            await self.mark_ws_exchange.close()
             await self.execution_exchange.close()
         if was_running:
             self.account.log("⏹️ 量化交易機器人已停止")
@@ -1504,6 +1517,68 @@ class TradingEngine:
         if not pos or abs(float(pos.get("amount", 0.0) or pos.get("qty", 0.0))) <= 0:
             return False
 
+        frames = getattr(self, "_channel_exit_frames", {})
+        frame = frames.get(canonical_sym)
+        if frame is None:
+            frame = frames.get(symbol)
+        if frame is None:
+            frame = getattr(self, "data_frames", {}).get(canonical_sym)
+        from core.services.exits.ws_spike_circuit_breaker import spike_circuit_evidence
+        spike = spike_circuit_evidence(pos, frame, price, quote_ms)
+        if spike:
+            from core.services.execution_manager import ExecutionManager
+            reason = "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER"
+            pos["ws_spike_evidence"] = spike
+            closed = await ExecutionManager.close_position(
+                self.account, canonical_sym, price, reason,
+                meta={"raw_df": frame, "is_bar_closed": False, "is_manual": True,
+                      "spike_evidence": spike},
+            )
+            if closed:
+                entry_state = getattr(self.account, "entry_filter_last", None)
+                if not isinstance(entry_state, dict):
+                    entry_state = {}
+                    self.account.entry_filter_last = entry_state
+                cooldowns = entry_state.setdefault("ws_spike_cooldown", {})
+                cooldowns[canonical_sym] = int(spike["bar_ms"])
+                save = getattr(self.account, "save_state", None)
+                if callable(save):
+                    save()
+                self.account.log(
+                    f"P1_WS_SPIKE_CIRCUIT {canonical_sym} side={spike['side']} "
+                    f"cause={spike['cause']} move={spike['minute_move_pct']:.3f}% cooldown=3bars",
+                    "CRITICAL",
+                )
+                return True
+            pos.pop("ws_spike_evidence", None)
+
+        # Every public trade/ticker/markPrice tick advances the same persistent
+        # gross watermark. Only its configured floor is allowed to close here.
+        frame = frames.get(canonical_sym) if isinstance(frames, dict) else None
+        if frame is None:
+            frame = frames.get(symbol) if isinstance(frames, dict) else None
+        latest = frame.iloc[-1] if isinstance(frame, pd.DataFrame) and not frame.empty else {}
+        lock_snapshot = {
+            "quote_ms": float(quote_ms) if quote_ms is not None else time.time() * 1000.0,
+            "kc_middle": latest.get("kc_middle") if hasattr(latest, "get") else None,
+            "atr": latest.get("atr") if hasattr(latest, "get") else None,
+        }
+        from core.services.exits.peak_trailing_exit import evaluate_peak_trailing
+        lock_decision = evaluate_peak_trailing(
+            pos, price, lock_snapshot,
+            atr=float(lock_snapshot.get("atr") or pos.get("entry_atr") or 0.0),
+        )
+        if lock_decision and lock_decision.get("reason") == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK":
+            from core.services.execution_manager import ExecutionManager
+            closed = await ExecutionManager.close_position(
+                self.account, canonical_sym, price,
+                "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+                meta={"raw_df": frame, "is_bar_closed": False,
+                      "gross_lock": lock_decision},
+            )
+            if closed:
+                return True
+
         from core.symbol_aliases import is_meme_breakout_symbol
         from core.services.swing_pivot_rules import is_pivot_cycle_position
 
@@ -1647,6 +1722,35 @@ class TradingEngine:
             return True
 
         return False
+
+    async def _mark_price_exit_loop(self):
+        """Second independent live feed; mark prices share ticker's ccxt hash."""
+        from core.symbol_aliases import to_binance_usdm_symbol
+        retry_delay = 1.0
+        while True:
+            try:
+                symbols = list(getattr(self.account, "positions", {}).keys())
+                if not symbols:
+                    await asyncio.sleep(0.25)
+                    continue
+                exchange_symbols = [to_binance_usdm_symbol(s) for s in symbols]
+                marks = await asyncio.wait_for(
+                    self.mark_ws_exchange.watch_mark_prices(exchange_symbols), timeout=3.0,
+                )
+                retry_delay = 1.0
+                for exchange_symbol, ticker in marks.items():
+                    symbol = exchange_symbol.replace(":USDT", "")
+                    info = ticker.get("info") or {}
+                    price = ticker.get("mark") or info.get("markPrice") or ticker.get("last")
+                    stamp = ticker.get("timestamp") or time.time() * 1000
+                    if price is not None and symbol in self.account.positions:
+                        await self._instant_quote_exit(symbol, float(price), stamp)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.account.log(f"MarkPrice 即時熔斷串流錯誤: {exc}", "WARNING")
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(30.0, retry_delay * 2.0)
 
     async def _channel_quote_exit(self, symbol, price, quote_ms=None):
         """Ticker shares the same lock-free decision path as aggTrade."""
@@ -2099,7 +2203,20 @@ class TradingEngine:
         return True
 
     def _continuous_market_mode_for(self, symbol: str, wave_regime: str, price: float) -> str:
-        return "TREND"
+        frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
+        if frame is None:
+            return "WAIT"
+        from core.services.candle_data import closed_consolidation_evidence, closed_entry_candles
+        evidence = closed_consolidation_evidence(frame, 12)
+        if evidence is None:
+            return "WAIT"
+        if evidence.get("is_consolidation"):
+            return "RANGE"
+        closed = closed_entry_candles(frame)
+        if len(closed) < 2:
+            return "WAIT"
+        middle_delta = float(closed.iloc[-1]["kc_middle"]) - float(closed.iloc[-2]["kc_middle"])
+        return "BULL" if middle_delta > 0 else "BEAR" if middle_delta < 0 else "TREND"
 
     def _same_side_entry_allowed(self, symbol: str, side: str) -> bool:
         return same_side_entry_allowed(self.account.positions, self.account.pending_limit_orders, side, MAX_SAME_SIDE_POSITIONS)

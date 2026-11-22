@@ -151,7 +151,10 @@ async def enforce_atr_protection(account, symbol, price):
         structure_exit_reason = UltimateShortExitGatekeeper.structure_exit_candidate(
             symbol, position, meta, price, frame,
         )
-        if structure_exit_reason:
+        if structure_exit_reason and any(
+            token in str(structure_exit_reason).upper()
+            for token in ("HARD_STOP", "CIRCUIT_BREAKER", "HARD_SL")
+        ):
             if not pivot_cycle or is_pivot_cycle_safety_exit(structure_exit_reason):
                 account.log(
                     f"KC_STRUCTURE_EXIT symbol={symbol} "
@@ -174,23 +177,36 @@ async def enforce_atr_protection(account, symbol, price):
                 "INFO",
             )
         if pivot_cycle:
+            from core.config import TAKER_FEE_RATE, SLIPPAGE_PCT
+            from core.services.exits.peak_trailing_exit import evaluate_peak_trailing
+
+            lock_or_stop = evaluate_peak_trailing(
+                position, price, time.time() * 1000,
+                atr=float(position.get("entry_atr") or position.get("atr") or 0.0),
+                fee=TAKER_FEE_RATE, slippage=SLIPPAGE_PCT,
+            )
+            observed = {key: copy.deepcopy(position[key]) for key in STATE_KEYS if key in position}
+            meta.update(observed)
+            if previous_meta != meta:
+                account.save_state()
+            if lock_or_stop is not None:
+                reason = lock_or_stop["type"]
+                if reason in ("EXIT_INITIAL_ATR_HARD_STOP", "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"):
+                    return await account.close_position(
+                        symbol, price, reason, is_manual=True,
+                    )
+
             from core.gates.holding_protection_gate import has_confirmed_true_pivot
 
             confirmed, pivot_type, pivot_evidence = has_confirmed_true_pivot(
                 position, frame, price,
             )
             if confirmed:
-                side = str(position.get("side") or "").upper()
-                pivot_reason = (
-                    "EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT"
-                    if side == "LONG"
-                    else "EXIT_BY_CONFIRMED_TRUE_VALLEY_PIVOT"
-                )
-                return await account.close_position(
-                    symbol,
-                    price,
-                    pivot_reason,
-                    is_manual=False,
+                account.log(
+                    f"PIVOT_CYCLE_WAIT_RAIL_TURN symbol={symbol} "
+                    f"side={position.get('side')} pivot={pivot_type}; "
+                    "atomic reversal remains with the unified exit pipeline",
+                    "INFO",
                 )
             account.log(
                 f"PIVOT_CYCLE_HOLD symbol={symbol} side={position.get('side')} "
@@ -201,8 +217,11 @@ async def enforce_atr_protection(account, symbol, price):
         from core.services.exits.strict_true_pivot import profitable_true_pivot_exit
         pivot = profitable_true_pivot_exit(position, frame, meta, quote=price)
         if pivot is not None:
-            return await account.close_position(
-                symbol, price, pivot[0], is_manual=False,
+            account.log(
+                f"TRUE_PIVOT_WAIT_RAIL_TURN symbol={symbol} "
+                f"side={position.get('side')} reason={pivot[0]}; "
+                "hold until the authorized KC rail-turn signal",
+                "INFO",
             )
         from core.services.exits.kc_true_extreme_exit import (
             evaluate_kc_true_extreme_exit,
@@ -217,7 +236,7 @@ async def enforce_atr_protection(account, symbol, price):
         )
         if state_changed:
             account.save_state()
-        if kc_exit is not None:
+        if kc_exit is not None and kc_exit[0] == "EXIT_BY_MA3_KC_RAIL_TURN":
             exit_reason, exit_details = kc_exit
             side = str(position.get("side", "")).upper()
             exit_cause = str(exit_details.get("cause") or "")
@@ -378,6 +397,13 @@ async def enforce_atr_protection(account, symbol, price):
     meta.update(observed)
     if previous_meta != meta:
         account.save_state()
+    if reason == "EXIT_BY_MA3_KC_RAIL_TURN":
+        account.log(
+            f"RAIL_TURN_WAIT_ATOMIC_FLIP symbol={symbol} side={position.get('side')} "
+            "exit authority remains with the unified position-flip pipeline",
+            "INFO",
+        )
+        return False
     if not reason:
         return False
     if entry_mode == "CHANNEL_SWING":

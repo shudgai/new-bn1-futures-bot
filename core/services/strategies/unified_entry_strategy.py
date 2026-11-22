@@ -458,6 +458,13 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
     if closed is None or closed.empty:
         return wait("NOT_READY")
 
+    from core.services.candle_data import closed_consolidation_evidence
+    consolidation = closed_consolidation_evidence(frame, 12)
+    if consolidation is None:
+        return wait("BLOCKED_INVALID_CONSOLIDATION_HISTORY")
+    if consolidation.get("is_consolidation"):
+        return wait(str(consolidation.get("reason") or "BLOCKED_CONSOLIDATION"))
+
     # 【均線相對位置的絕對限制】第一道開倉閘門底線
     passed, reason = validate_ma_alignment(frame, side, price)
     if not passed:

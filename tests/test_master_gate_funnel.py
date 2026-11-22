@@ -68,6 +68,22 @@ def test_master_gate_consolidation_veto_precedes_short_breakout_authority():
     assert reason == "VETO_KC_CONTRACTING_FLAT"
 
 
+def test_master_gate_unlocks_stale_cross_chop_when_ma_spread_reaches_point_fifteen_pct():
+    snapshot = short_breakout_snapshot()._replace(
+        ma5_curr=100.2,
+        ma15_curr=100.0,
+        ma5_prev=99.9,
+        ma15_prev=100.0,
+        ma_cross_count_12=3,
+        consolidation_reason="VETO_MA5_MA15_CHOP",
+        consolidation_data_valid=True,
+    )
+
+    blocked, reason = MasterGateFunnel.evaluate_market_blacklist(snapshot)
+
+    assert not blocked, reason
+
+
 def test_confirmed_long_peak_is_not_vetoed_by_midline_or_green_candle():
     # Arrange: price remains above the KC midline and the current candle is
     # bullish, conditions that normally keep a long position open.

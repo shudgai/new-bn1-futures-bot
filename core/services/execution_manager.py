@@ -3688,6 +3688,7 @@ class ExecutionManager:
                     or "V_REVERSAL" in str(reason).upper()
                     or "BOTTOM_GREEN_CANDLE" in str(reason).upper()
                     or "BOTTOM" in str(reason).upper()
+                    or "RAIL_TURN" in str(reason).upper()
                 )
                 is_flip_to_long = bool(pos_side == "SHORT" and is_real_bottom)
 
@@ -3712,12 +3713,20 @@ class ExecutionManager:
                 is_flip_to_short = bool(pos_side == "LONG" and is_real_peak)
 
                 # 🟢 斷頭與谷底轉折反手授權（Position Flip）：
-                # 當收線出現確定性真峰谷或結構貫穿反轉時，授權秒級反手，但必須嚴格遵守 KC 中軌順勢鐵律！
+                # 當收線出現確定性真峰谷或結構貫穿反轉時，授權秒級反手！
+                # 2026-11-22 最新授權：真谷底/真峰頂反手豁免 KC_mid 尚未翻揚/下彎的斜率延遲！
                 from core.symbol_aliases import is_meme_breakout_symbol
-                if is_flip_to_long and kc_slope <= 0:
+                is_true_rail_flip = (
+                    "EXIT_BY_MA3_KC_RAIL_TURN" in str(reason).upper()
+                    or "RAIL_TURN" in str(reason).upper()
+                    or bool((meta or {}).get("allow_flip"))
+                    or is_true_bottom
+                    or is_true_peak
+                )
+                if is_flip_to_long and kc_slope <= 0 and not is_true_rail_flip:
                     logger.info(f"🚫 [BLOCKED_FLIP_LONG_ON_BEARISH_TREND] {symbol} KC 中軌下行或走平 (kc_slope={kc_slope:.6f})，嚴禁平空後逆勢反手開多！")
                     is_flip_to_long = False
-                if is_flip_to_short and kc_slope >= 0:
+                if is_flip_to_short and kc_slope >= 0 and not is_true_rail_flip:
                     logger.info(f"🚫 [BLOCKED_FLIP_SHORT_ON_BULLISH_TREND] {symbol} KC 中軌上行或走平 (kc_slope={kc_slope:.6f})，嚴禁平多後逆勢反手開空！")
                     is_flip_to_short = False
                 can_flip = is_meme_breakout_symbol(symbol) and (is_flip_to_long or is_flip_to_short)
@@ -3744,6 +3753,12 @@ class ExecutionManager:
                         "upstream_entry_gate_authorized": True,
                         "allow_kc_internal": True,
                         "strategy_mode": "AGILE_MOMENTUM",
+                        "confirmed_rail_turn_flip": "RAIL_TURN" in str(reason).upper(),
+                        # 真谷底平空反手開多：淨浮盈達 1U 後固定鎖住 1U，回吐到保底即全平。
+                        **({
+                            "profit_lock_tier1_start_usdt": 1.0,
+                            "profit_lock_tier1_floor_usdt": 1.0,
+                        } if flip_side == "LONG" and is_true_rail_flip else {}),
                         "raw_df": klines_df,
                         "source": f"UNIFIED_PIPELINE|{flip_action_name}",
                         "atr": atr_v,
@@ -6834,11 +6849,18 @@ class ExecutionManager:
         if not is_true_3pt_flip and ((target_side == "LONG" and snapshot.kc_middle <= snapshot.kc_middle_prev) or (
             target_side == "SHORT" and snapshot.kc_middle >= snapshot.kc_middle_prev
         )):
-            return {
-                "success": False,
-                "side": target_side,
-                "reason": "BLOCKED_LONG_ON_BEARISH_TREND" if target_side == "LONG" else "BLOCKED_SHORT_ON_BULLISH_TREND",
-            }
+            # 2026-11-22 授權：TRIGGER_MA3_KC_RAIL_TURN 與 TRIGGER_VALLEY/PEAK_REVERSAL_FLIP 豁免中軌阻斷
+            is_rail_turn_flip = trigger in (
+                "TRIGGER_MA3_KC_RAIL_TURN", "TRIGGER_MA3_KC_RAIL_TURN_LONG", "TRIGGER_MA3_KC_RAIL_TURN_SHORT",
+                "TRIGGER_VALLEY_REVERSAL_FLIP", "TRIGGER_PEAK_REVERSAL_FLIP",
+                "AUTHORIZED_BY_VALLEY_REVERSAL_FLIP_LONG", "AUTHORIZED_BY_PEAK_FLIP_SHORT",
+            )
+            if not is_rail_turn_flip:
+                return {
+                    "success": False,
+                    "side": target_side,
+                    "reason": "BLOCKED_LONG_ON_BEARISH_TREND" if target_side == "LONG" else "BLOCKED_SHORT_ON_BULLISH_TREND",
+                }
         if symbol in getattr(account, "positions", {}):
             return {"success": False, "side": target_side, "reason": "POSITION_NOT_FLAT"}
         dual_trend_entry_context = None
@@ -7531,11 +7553,6 @@ class ExecutionManager:
 
             engine = engine_or_account if hasattr(engine_or_account, "account") else None
             leverage = 5
-            if engine and hasattr(engine, "symbol_rotation"):
-                try:
-                    leverage = engine.symbol_rotation.get_dynamic_leverage(symbol, 100)
-                except Exception:
-                    leverage = 5
 
             amount_usdt = 0.0
             fee_buffer = 1.0 + leverage * 0.0005
@@ -7623,8 +7640,9 @@ class ExecutionManager:
                         frame.attrs["entry_method_quote"] = float(price)
 
             atr = float((meta or {}).get("atr") or (price * 0.015))
-            no_rigid_sl = True
-            initial_sl = 0.0  # 不要硬止損，只留帳戶硬止損、大瀑布及市場熔斷：全面取消單倉固定價位/ATR硬止損
+            no_rigid_sl = False
+            stop_distance = min(max(0.0, atr) * 3.0, price * 0.02)
+            initial_sl = price - stop_distance if side.upper() == "LONG" else price + stop_distance
 
             bar_id = None
             if frame is not None and len(frame) > 0:
@@ -7667,6 +7685,7 @@ class ExecutionManager:
             )
 
             entry_context = {
+                "account_balance": round(wallet, 8),
                 "is_manual": True,
                 "managed_by_bot": True,
                 "entry_mode": "WILD_SWING",
@@ -7694,6 +7713,15 @@ class ExecutionManager:
                 ),
                 "upstream_entry_gate_authorized": bool(
                     (meta or {}).get("upstream_entry_gate_authorized")
+                ),
+                "confirmed_rail_turn_flip": bool(
+                    (meta or {}).get("confirmed_rail_turn_flip")
+                ),
+                "profit_lock_tier1_start_usdt": (meta or {}).get(
+                    "profit_lock_tier1_start_usdt"
+                ),
+                "profit_lock_tier1_floor_usdt": (meta or {}).get(
+                    "profit_lock_tier1_floor_usdt"
                 ),
                 "intrabar_authorized": bool((meta or {}).get("intrabar_authorized")),
                 "entry_pattern": confirmation,
@@ -7768,6 +7796,10 @@ class ExecutionManager:
                 eval_f_c = float(eval_f_row.get("close", price))
                 eval_f_o = float(eval_f_row.get("open", price))
             is_entry_ma5_ma15_entry = entry_method_authority == "MA5_MA15_CROSS"
+            confirmed_rail_turn_flip = bool(
+                (meta or {}).get("confirmed_rail_turn_flip")
+                and side.upper() == "LONG"
+            )
             is_extreme_reversal_entry = (
                 entry_method_authority in ("KC_OUTER_PIVOT_REVERSAL", "THREE_BAR_PIVOT_REVERSAL")
                 or any(k in str(reason).upper() for k in ("PIVOT", "REVERSAL", "MODE_A", "VALLEY", "PEAK"))
@@ -7788,8 +7820,6 @@ class ExecutionManager:
             ):
                 eval_kc_mid = float(eval_f_row.get("kc_middle", 0.0))
                 prev_kc_mid = float(prev_eval_f_row.get("kc_middle", eval_kc_mid))
-                is_kc_up = eval_kc_mid > prev_kc_mid
-                is_kc_down = eval_kc_mid < prev_kc_mid
 
                 current_open = float(last_f_row.get("open", eval_f_o))
                 current_price = float(price)
@@ -7808,29 +7838,6 @@ class ExecutionManager:
                     or (side.upper() == "SHORT" and live_ma5 < live_ma15 and live_ma5 < prev_ma5 and current_price < current_open)
                 )
 
-                # 當市場方向明確為 KC_UP（中軌向上 / 介面標頭「只評估多單」）：
-                # 1. 不允許一般趨勢引擎開空。
-                # 2. 只有獨立的極值峰頂反轉引擎，在具備完整反轉證據時，才可評估逆勢空單。
-                if is_kc_up and side.upper() == "SHORT":
-                    if not is_extreme_reversal_entry and not ma_reversal_allowed:
-                        cls._last_open_error[symbol] = "BLOCKED_SHORT_ON_BULLISH_TREND"
-                        logger.critical(
-                            f"🛑 [DIRECTION_CONSISTENCY_VETO_SHORT] {symbol} 開空硬攔截：KC 中軌明確向上 (KC_UP, kc_mid={eval_kc_mid:.6f} > prev={prev_kc_mid:.6f})，"
-                            f"界面方向為『KC 向上 (只評估多單)』，一般趨勢引擎絕對禁止開空！(只有獨立極值峰頂反轉具備完整證據時才允許)"
-                        )
-                        return False
-
-                # 當市場方向明確為 KC_DOWN（中軌向下 / 介面標頭「只評估空單」）：
-                # 1. 不允許一般趨勢引擎開多。
-                # 2. 只有獨立的極值谷底反轉引擎，在具備完整反轉證據時，才可評估逆勢多單。
-                if is_kc_down and side.upper() == "LONG":
-                    if not is_extreme_reversal_entry and not ma_reversal_allowed:
-                        cls._last_open_error[symbol] = "BLOCKED_LONG_ON_BEARISH_TREND"
-                        logger.critical(
-                            f"🛑 [DIRECTION_CONSISTENCY_VETO_LONG] {symbol} 開多硬攔截：KC 中軌明確向下 (KC_DOWN, kc_mid={eval_kc_mid:.6f} < prev={prev_kc_mid:.6f})，"
-                            f"界面方向為『KC 向下 (只評估空單)』，一般趨勢引擎絕對禁止開多！(只有獨立極值谷底反轉具備完整證據時才允許)"
-                        )
-                        return False
                 # ──【開倉三大必要條件與即時 K 線顏色嚴格審查（Pre-Order Guard）】──
 
                 if not bool(last_f_row.get("is_closed", True)) or pd.isna(raw_last_ma5) or pd.isna(raw_last_ma15):
@@ -7855,12 +7862,12 @@ class ExecutionManager:
                     # 條件 A: MA5 > MA15
                     # 條件 B: MA5 向上 (live_ma5 > prev_ma5)
                     # 條件 C: 嚴格綠 K (current_price > current_open)
-                    if not (live_ma5 > live_ma15):
+                    if not (live_ma5 > live_ma15) and not confirmed_rail_turn_flip:
                         logger.critical(
                             f"🛑 [防呆攔截] {symbol} 準備開多但 MA5 未大於 MA15 (MA5={live_ma5:.6f} <= MA15={live_ma15:.6f})，取消下單"
                         )
                         return False
-                    if not (live_ma5 > prev_ma5):
+                    if not (live_ma5 > prev_ma5) and not confirmed_rail_turn_flip:
                         logger.critical(
                             f"🛑 [防呆攔截] {symbol} 準備開多但 MA5 未向上推進 (MA5={live_ma5:.6f} <= 前一根={prev_ma5:.6f})，取消下單"
                         )

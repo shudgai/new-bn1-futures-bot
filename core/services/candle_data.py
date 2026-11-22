@@ -134,7 +134,8 @@ def closed_ma_cross_count(frame: Optional[pd.DataFrame], lookback: int = 10) -> 
         return None
 
 
-CONSOLIDATION_LOOKBACK = 10
+CONSOLIDATION_LOOKBACK = 12
+CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO = 0.0015
 CONSOLIDATION_MA_GAP_CHANNEL_FRACTION = 0.25
 CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS = 0.20
 CONSOLIDATION_MA5_WAVE_MIN_TURNS = 3
@@ -227,14 +228,26 @@ def closed_consolidation_evidence(
             (diff_curr > 0 and diff_curr > diff_prev)
         )
 
+        # 明確開口（>= 0.15%）優先解除歷史交叉計數造成的盤整鎖。
+        # 只有均線仍收窄時，12 根交叉次數才可觸發鎖定。
+        ma_spread_unlocked = gap_ratio >= CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO
+        is_chopping = (
+            cross_count >= 2
+            and not ma_spread_unlocked
+            and not is_diverging
+        )
+        is_tightly_bonded = gap_ratio < CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO and not is_diverging
         reason = (
-            "VETO_MA5_MA15_CHOP" if (cross_count >= 2 and not is_diverging) else None
+            "VETO_MA5_MA15_CHOP" if is_chopping
+            else "VETO_MA5_MA15_TIGHT_GAP" if is_tightly_bonded
+            else None
         )
         return {
             "is_consolidation": reason is not None,
             "reason": reason,
             "cross_count_12": cross_count,
             "ma_gap_ratio": gap_ratio,
+            "ma_spread_unlocked": ma_spread_unlocked,
             "min_ma_gap_ratio": min_ma_gap_ratio,
             "ma5_wave_turns": ma5_wave_turns,
             "ma5_wave_net_efficiency": ma5_wave_net_efficiency,

@@ -166,6 +166,7 @@ class PositionStateMachine:
         self.loss_history: list[int] = []
         self.last_closed_side: Optional[Side] = None
         self.last_closed_timestamp_ms: int = 0
+        self.last_closed_reason: str = ""
 
     def can_open(self, side: Side) -> Tuple[bool, str]:
         """Check whether opening a new position for the given side is authorized."""
@@ -181,6 +182,9 @@ class PositionStateMachine:
         if self.status == PositionStatus.COOLDOWN or self.cooldown_remaining_bars > 0:
             # 2026-11-21 最新授權：打通真谷底轉上開多與真峰頂轉下開空！反向轉折開倉豁免冷卻
             if self.last_closed_side is not None and side != self.last_closed_side:
+                pass
+            # 鎖利平倉後同向快速重進場豁免：降為 0 或 1 根
+            elif self._is_last_closed_profit_lock() and self.cooldown_remaining_bars <= 1:
                 pass
             else:
                 return False, f"COOLDOWN_ACTIVE: 平倉後防洗冷卻中 (剩餘 {self.cooldown_remaining_bars} 根 K 棒)"
@@ -228,13 +232,39 @@ class PositionStateMachine:
             if self.current_position:
                 self.current_position.status = PositionStatus.CLOSING
 
-    def on_close_completed(self, realized_pnl: float, timestamp_ms: Optional[int] = None) -> None:
+    def _is_last_closed_profit_lock(self) -> bool:
+        """Check if the last closed position was exited due to profit lock."""
+        reason = getattr(self, "last_closed_reason", "")
+        if not reason:
+            return False
+        r = str(reason).upper()
+        tokens = (
+            "PROFIT_LOCK",
+            "RATCHET_PROFIT",
+            "TRAILING_PROFIT",
+            "STAGED_PROFIT",
+            "BREAKEVEN_LOCK",
+            "LADDER LOCK",
+            "LADDER_LOCK",
+        )
+        if any(token in r for token in tokens):
+            return True
+        s = str(reason)
+        return any(kw in s for kw in ("鎖利", "動態移動保底線", "固定階梯鎖利"))
+
+    def on_close_completed(
+        self,
+        realized_pnl: float,
+        timestamp_ms: Optional[int] = None,
+        reason: str = "",
+    ) -> None:
         """Finalizes position closure, tracks losses, and enters cooldown."""
         now_ms = timestamp_ms or int(time.time() * 1000)
         if self.current_position:
             self.last_closed_side = self.current_position.side
 
         self.last_closed_timestamp_ms = now_ms
+        self.last_closed_reason = str(reason or "")
         self.current_position = None
 
         if realized_pnl < 0:
@@ -259,8 +289,13 @@ class PositionStateMachine:
             self.status = PositionStatus.CIRCUIT_BREAKER
             self.cooldown_remaining_bars = self.chop_cooldown_bars
         elif self.cooldown_bars_config > 0:
-            self.status = PositionStatus.COOLDOWN
-            self.cooldown_remaining_bars = self.cooldown_bars_config
+            if self._is_last_closed_profit_lock():
+                # 鎖利平倉同向快速重進場豁免：同向冷卻從 2 根 K 棒降為 0 或 1 根
+                self.cooldown_remaining_bars = 0 if self.cooldown_bars_config <= 1 else 1
+                self.status = PositionStatus.COOLDOWN if self.cooldown_remaining_bars > 0 else PositionStatus.NONE
+            else:
+                self.status = PositionStatus.COOLDOWN
+                self.cooldown_remaining_bars = self.cooldown_bars_config
         else:
             self.status = PositionStatus.NONE
             self.cooldown_remaining_bars = 0
@@ -296,6 +331,7 @@ class PositionStateMachine:
             "loss_history": list(getattr(self, "loss_history", [])),
             "last_closed_side": self.last_closed_side.value if isinstance(self.last_closed_side, Side) else (str(self.last_closed_side) if self.last_closed_side else None),
             "last_closed_timestamp_ms": self.last_closed_timestamp_ms,
+            "last_closed_reason": getattr(self, "last_closed_reason", ""),
         }
 
     @classmethod
@@ -314,6 +350,7 @@ class PositionStateMachine:
         sm.cooldown_remaining_bars = int(data.get("cooldown_remaining_bars", 0))
         sm.consecutive_losses = int(data.get("consecutive_losses", 0))
         sm.loss_history = [int(ts) for ts in data.get("loss_history", [])]
+        sm.last_closed_reason = str(data.get("last_closed_reason", ""))
         last_closed = data.get("last_closed_side")
         sm.last_closed_side = Side(last_closed) if last_closed else None
         sm.last_closed_timestamp_ms = int(data.get("last_closed_timestamp_ms", 0))
