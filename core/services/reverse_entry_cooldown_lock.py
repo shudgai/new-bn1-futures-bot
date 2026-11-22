@@ -28,6 +28,14 @@ def check_reverse_cooldown_lock(
     last_exit_index = int(last_closed_trade.get('bar_index', 0))
     bars_since_last_exit = current_bar_index - last_exit_index
 
+    # 2026-11-21 最新授權：真峰頂轉折與真谷底轉折反手開倉，豁免 3 根 K 棒冷卻
+    last_reason = str(last_closed_trade.get('reason') or '').upper()
+    if (
+        bool(last_closed_trade.get('allow_flip'))
+        or any(k in last_reason for k in ('PIVOT', 'PEAK', 'VALLEY', 'REVERSAL', 'FLIP', 'WATERFALL', 'CROSS'))
+    ):
+        return target_action, None
+
     # 1. 剛平多單（LONG），若想反手開空（OPEN_SHORT）：
     if target_action == "OPEN_SHORT" and last_side in ('long', 'buy'):
         # 妖幣敏捷放寬：平多後冷卻 3 根 K 棒；滿 3 根後不因滯後 60MA 阻斷順勢開空

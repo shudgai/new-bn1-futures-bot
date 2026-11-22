@@ -7,6 +7,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from core.models.trading_types import IntentType, PositionSnapshot, Side, TradeIntent
@@ -236,7 +237,11 @@ class KCMaOIStrategy:
                 current_position.extra["peak_gain_atr"] = peak_gain_atr
 
                 # 記錄與標記「已啟動鎖利 (Profit Lock Active)」狀態（達到 +10% ROE 或已有獲利鎖利保護）
-                is_profit_lock_active = bool(highest_roe >= 10.0 or peak_gain_atr >= 1.0 or current_position.extra.get("profit_lock_active"))
+                is_profit_lock_active = bool(
+                    highest_roe >= 10.0
+                    or (peak_gain_atr >= 1.5 and highest_roe >= 5.0)
+                    or current_position.extra.get("profit_lock_active")
+                )
                 if is_profit_lock_active:
                     current_position.extra["profit_lock_active"] = True
 
@@ -331,6 +336,24 @@ class KCMaOIStrategy:
                             reason="波段力竭反轉平倉 (衝破KC外軌後大實體陰線吞沒前棒且跌破MA5)",
                             indicators=indicator_meta,
                         )
+
+                # ─────────────────────────────────────────────────────────────────
+                # 出場觸發 a2：真峰頂轉下前平多（高位滯漲／長上影線／MA5下拐／跌破實體中點）
+                # ─────────────────────────────────────────────────────────────────
+                peak_warning_zone = (peak_gain_atr >= 0.5 or highest_roe >= 5.0) and (high_price >= kc_upper_in - 0.3 * atr or price >= kc_mid + 0.5 * atr)
+                is_top_pinbar = (upper_wick >= 0.6 * candle_body or upper_wick >= 0.4 * atr) and is_red_candle
+                is_top_ma5_turn = (ma5 < prev_ma5) and (price < ma5) and is_red_candle
+                is_top_engulf = (price < (prev_open + prev_close) / 2.0) and (price < ma5) and is_red_candle
+                if (bars_held >= self.config.initial_protection_bars or (is_profit_lock_active and highest_roe >= 8.0)) and peak_warning_zone and (is_top_pinbar or is_top_ma5_turn or is_top_engulf):
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL,
+                        symbol=symbol,
+                        side=Side.LONG,
+                        price=price,
+                        close_ratio=1.0,
+                        reason="真峰頂滯漲轉下平多 (高位MA5下拐+紅K跌破MA5/長上影線)",
+                        indicators=indicator_meta,
+                    )
 
                 # ─────────────────────────────────────────────────────────────────
                 # 出場觸發 b：趨勢正式反轉
@@ -433,7 +456,11 @@ class KCMaOIStrategy:
                 current_position.extra["peak_gain_atr"] = peak_gain_atr
 
                 # 記錄與標記「已啟動鎖利 (Profit Lock Active)」狀態（達到 +10% ROE 或已有獲利鎖利保護）
-                is_profit_lock_active = bool(highest_roe >= 10.0 or peak_gain_atr >= 1.0 or current_position.extra.get("profit_lock_active"))
+                is_profit_lock_active = bool(
+                    highest_roe >= 10.0
+                    or (peak_gain_atr >= 1.5 and highest_roe >= 5.0)
+                    or current_position.extra.get("profit_lock_active")
+                )
                 if is_profit_lock_active:
                     current_position.extra["profit_lock_active"] = True
 
@@ -530,6 +557,24 @@ class KCMaOIStrategy:
                         )
 
                 # ─────────────────────────────────────────────────────────────────
+                # 出場觸發 a2：真谷底轉上前平空（低位止跌／長下影線／MA5上拐／站上實體中點）
+                # ─────────────────────────────────────────────────────────────────
+                valley_warning_zone = (peak_gain_atr >= 0.5 or highest_roe >= 5.0) and (low_price <= kc_lower_in + 0.3 * atr or price <= kc_mid - 0.5 * atr)
+                is_bottom_pinbar = (lower_wick >= 0.6 * candle_body or lower_wick >= 0.4 * atr) and is_green_candle
+                is_bottom_ma5_turn = (ma5 > prev_ma5) and (price > ma5) and is_green_candle
+                is_bottom_engulf = (price > (prev_open + prev_close) / 2.0) and (price > ma5) and is_green_candle
+                if (bars_held >= self.config.initial_protection_bars or (is_profit_lock_active and highest_roe >= 8.0)) and valley_warning_zone and (is_bottom_pinbar or is_bottom_ma5_turn or is_bottom_engulf):
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL,
+                        symbol=symbol,
+                        side=Side.SHORT,
+                        price=price,
+                        close_ratio=1.0,
+                        reason="真谷底止跌轉上前平空 (低位MA5上拐+綠K站上MA5/長下影線)",
+                        indicators=indicator_meta,
+                    )
+
+                # ─────────────────────────────────────────────────────────────────
                 # 出場觸發 b：趨勢正式反轉
                 # ─────────────────────────────────────────────────────────────────
                 # 連續 2 根反向實體 K 線收盤明確站穩 KC 中軌另一側，且 MA5 反向交叉 MA15
@@ -599,6 +644,7 @@ class KCMaOIStrategy:
         # ─────────────────────────────────────────────────────────────────
         bars_since_death_cross = 999
         bars_since_golden_cross = 999
+        ma_cross_count_10 = 0
         if len(df) >= 2:
             lookback_len = min(len(df), 30)
             for i in range(1, lookback_len):
@@ -613,55 +659,138 @@ class KCMaOIStrategy:
                 if bars_since_death_cross != 999 and bars_since_golden_cross != 999:
                     break
 
-        # ─────────────────────────────────────────────────────────────────
-        # 【做空進場條件（OPEN_SHORT）】—— 核心三條件 + 防追空安全上限
-        # ─────────────────────────────────────────────────────────────────
-        # 1. 均線死叉確認：MA5 < MA15 且處於死叉初期 (<= 4 根 K 線內)
-        cond_death_cross = (ma5 < ma15) and (bars_since_death_cross <= self.config.max_bars_since_cross)
-        # 2. KC 中軌向下確認：KC_mid 嚴格小於前一根 KC_mid，中軌開始向下即視為有效向下趨勢
-        cond_kc_mid_down = (kc_mid < prev_kc_mid)
-        # 3. K 線方向確認：當前為陰線 (紅 K, price < open_price)，且實體具備基本動能
-        cond_red_candle = (price < open_price) and (candle_body >= 0.15 * atr)
-        # 位置確認：價格在中軌下方
-        cond_under_mid = (price < kc_mid)
+            # 統計最近 10 根 1m K 線內 MA5 與 MA15 交叉次數
+            recent_10 = df.iloc[-min(len(df), 10):]
+            m5_series = recent_10["ma5"].to_numpy(dtype=float)
+            m15_series = recent_10["ma15"].to_numpy(dtype=float)
+            diffs_10 = m5_series - m15_series
+            signs_10 = np.sign(diffs_10)
+            nonzero_10 = signs_10[signs_10 != 0]
+            if len(nonzero_10) >= 2:
+                ma_cross_count_10 = int(np.count_nonzero(nonzero_10[1:] != nonzero_10[:-1]))
 
-        short_core_ready = cond_death_cross and cond_kc_mid_down and cond_red_candle and cond_under_mid
+        # 檢查 MA5 是否脫離纏繞、單邊向上或向下發散擴大
+        prev_ma15_safe = float(prev["ma15"]) if "ma15" in prev.index and not math.isnan(prev["ma15"]) else ma15
+        ma_gap_curr = abs(ma5 - ma15)
+        ma_gap_prev = abs(prev_ma5 - prev_ma15_safe)
+        min_ma_gap = self.config.min_ma_spread_atr_ratio * atr  # 0.15 * ATR
+        ma_spread_ok = (ma_gap_curr >= min_ma_gap) and (ma_gap_curr > ma_gap_prev) if self.config.require_ma_diverging else True
+        is_diverging = (
+            (ma5 < ma15 and ma_gap_curr > ma_gap_prev) or
+            (ma5 > ma15 and ma_gap_curr > ma_gap_prev)
+        )
+        # 盤整硬判定：最近 10 根 K 線 MA5 穿梭 MA15 >= 2 次，且尚未單邊發散擴大
+        is_consolidation_chop = (ma_cross_count_10 >= 2 and not is_diverging)
+
+        # ═══ 3 道防盤整濾網指標計算 ═══
+        min_body = self.config.min_candle_body_atr_ratio * atr
+        kc_sep = self.config.kc_separation_atr_ratio * atr
+        body_ok_long = (candle_body >= min_body) and (price >= kc_mid + kc_sep)
+        body_ok_short = (candle_body >= min_body) and (price <= kc_mid - kc_sep)
+
+        closed_bars = df.iloc[:-1] if len(df) >= 2 else df
+        past_6_bars = closed_bars.iloc[-self.config.box_breakout_bars:] if len(closed_bars) >= self.config.box_breakout_bars else closed_bars
+        if len(past_6_bars) > 0:
+            box_high_6 = float(past_6_bars["high"].max())
+            box_low_6 = float(past_6_bars["low"].min())
+            box_breakout_long = price > box_high_6
+            box_breakout_short = price < box_low_6
+        else:
+            box_high_6 = price
+            box_low_6 = price
+            box_breakout_long = True
+            box_breakout_short = True
+
+        recent_bars = df.iloc[-4:] if len(df) >= 4 else df
+        was_below_or_at_kc_long = any(
+            float(r.get("low", float("inf"))) <= (float(r.get("kc_middle", 0.0)) + 0.15 * atr)
+            or float(r.get("open", float("inf"))) <= float(r.get("kc_middle", 0.0))
+            or float(r.get("close", float("inf"))) <= float(r.get("kc_middle", 0.0))
+            for _, r in recent_bars.iterrows()
+        )
+        was_above_or_at_kc_short = any(
+            float(r.get("high", float("-inf"))) >= (float(r.get("kc_middle", 0.0)) - 0.15 * atr)
+            or float(r.get("open", float("-inf"))) >= float(r.get("kc_middle", 0.0))
+            or float(r.get("close", float("-inf"))) >= float(r.get("kc_middle", 0.0))
+            for _, r in recent_bars.iterrows()
+        )
+
+        # ─────────────────────────────────────────────────────────────────
+        # 【做空進場條件（OPEN_SHORT）】—— 核心兩大觸發 + 防追空安全上限
+        # ─────────────────────────────────────────────────────────────────
+        # 觸發 1（真峰頂轉下優先反轉開空）：近 5 根曾處高位 + MA5 拐頭向下 + 紅 K 確認
+        recent_bars_5 = df.iloc[-min(len(df), 5):]
+        was_at_top = any(
+            float(r.get("high", 0.0)) >= float(r.get("kc_upper_inner", 0.0)) - 0.15 * atr
+            for _, r in recent_bars_5.iterrows()
+        )
+        trigger_top_reversal_short = was_at_top and (ma5 < prev_ma5) and (price < open_price)
+
+        # 觸發 2（均線死叉確認順勢開空）：MA5 < MA15 (<= 4 根內) + KC 中軌向下 + 紅 K 確認 + 價格在中軌下方
+        cond_death_cross = (ma5 < ma15) and (bars_since_death_cross <= self.config.max_bars_since_cross)
+        cond_kc_mid_down = (kc_mid < prev_kc_mid)
+        cond_red_candle = (price < open_price)
+        cond_under_mid = (price < kc_mid)
+        trigger_death_cross_short = (
+            cond_death_cross and cond_kc_mid_down and cond_red_candle and cond_under_mid
+            and (body_ok_short or candle_body >= 0.15 * atr)
+        )
+
+        short_core_ready = (trigger_top_reversal_short or trigger_death_cross_short) and not is_consolidation_chop
 
         # 🚨【防追空 / 防跌深進場安全上限過濾（任一命中即一票否決開空）】
-        # A. 距離死叉點過遠 (超過 4 根 K 線，錯過起跌點)
-        veto_short_stale = (bars_since_death_cross > self.config.max_bars_since_cross)
+        # A. 距離死叉點過遠 (若非峰頂轉下，超過 4 根 K 線錯過起跌點)
+        veto_short_stale = (not trigger_top_reversal_short) and (bars_since_death_cross > self.config.max_bars_since_cross)
         # B. 貼近或跌破 KC 下軌 (價格空間已吃滿，隨時可能反彈)
-        veto_short_near_lower = (price <= kc_lower_in + self.config.band_proximity_atr * atr)
+        veto_short_near_lower = (price <= kc_lower_in + self.config.band_proximity_atr * atr) and (bars_since_death_cross > 3)
         # C. 價格距離 KC 中軌負乖離過大 (>= 1.2 * ATR，跌深禁止追空)
         bias_from_mid_atr_short = (kc_mid - price) / atr if atr > 0 else 0.0
-        veto_short_bias = (bias_from_mid_atr_short >= self.config.max_bias_from_mid_atr)
+        veto_short_bias = (bias_from_mid_atr_short >= self.config.max_bias_from_mid_atr) and (bars_since_death_cross > 3)
         # D. 反轉長下影線攔截 (下影線大於實體 60%)
         veto_short_wick = (candle_body > 0 and lower_wick > self.config.max_wick_to_body_ratio * candle_body)
+        # E. 極端乖離偏離 MA15 超過 3.0 ATR 否決
+        bias_veto = bias_atr > self.config.max_bias_atr
 
-        short_allowed = short_core_ready and not veto_short_stale and not veto_short_near_lower and not veto_short_bias and not veto_short_wick
+        short_allowed = short_core_ready and not veto_short_stale and not veto_short_near_lower and not veto_short_bias and not veto_short_wick and not bias_veto
 
         # ─────────────────────────────────────────────────────────────────
-        # 【做多進場條件（OPEN_LONG）】—— 核心三條件 + 防追高安全上限
+        # 【做多進場條件（OPEN_LONG）】—— 核心兩大觸發 + 防追高安全上限
         # ─────────────────────────────────────────────────────────────────
-        # 1. 均線金叉確認：MA5 > MA15 且處於金叉初期 (<= 4 根 K 線內)
+        # 觸發 1（真谷底轉上優先反轉開多）：近 5 根曾處低位 + MA5 拐頭向上 + 綠 K 確認
+        was_at_bottom = any(
+            float(r.get("low", float("inf"))) <= float(r.get("kc_lower_inner", 0.0)) + 0.15 * atr
+            for _, r in recent_bars_5.iterrows()
+        )
+        trigger_bottom_reversal_long = was_at_bottom and (ma5 > prev_ma5) and (price > open_price)
+
+        # 觸發 2（均線金叉確認順勢開多）：MA5 > MA15 (<= 4 根內) + KC 中軌向上 + 綠 K 確認 + 價格在中軌上方 + 3道硬條件
         cond_golden_cross = (ma5 > ma15) and (bars_since_golden_cross <= self.config.max_bars_since_cross)
-        # 2. KC 中軌向上確認：KC_mid 嚴格大於前一根 KC_mid
         cond_kc_mid_up = (kc_mid > prev_kc_mid)
-        # 3. K 線方向確認：當前為陽線 (綠 K, price > open_price)，且實體具備基本動能
-        cond_green_candle = (price > open_price) and (candle_body >= 0.15 * atr)
-        # 位置確認：價格在中軌上方
+        cond_green_candle = (price > open_price)
         cond_above_mid = (price > kc_mid)
+        long_filter_standard = (
+            (price > kc_mid)
+            and was_below_or_at_kc_long
+            and (ma5 >= ma15)
+            and body_ok_long
+            and ma_spread_ok
+            and box_breakout_long
+            and (ma5 > prev_ma5)
+            and (price >= ma5)
+            and (price > open_price)
+        )
+        trigger_golden_cross_long = (cond_golden_cross and cond_kc_mid_up and cond_green_candle and cond_above_mid and box_breakout_long) or long_filter_standard
 
-        long_core_ready = cond_golden_cross and cond_kc_mid_up and cond_green_candle and cond_above_mid
+        long_core_ready = (trigger_bottom_reversal_long or trigger_golden_cross_long) and not is_consolidation_chop
 
         # 🚨【防追高 / 防超買進場安全上限過濾（任一命中即一票否決開多）】
-        veto_long_stale = (bars_since_golden_cross > self.config.max_bars_since_cross)
-        veto_long_near_upper = (price >= kc_upper_in - self.config.band_proximity_atr * atr)
+        veto_long_stale = (not trigger_bottom_reversal_long) and (bars_since_golden_cross > self.config.max_bars_since_cross) and not long_filter_standard
+        veto_long_near_upper = (price >= kc_upper_in - self.config.band_proximity_atr * atr) and (bars_since_golden_cross > 3) and not long_filter_standard
         bias_from_mid_atr_long = (price - kc_mid) / atr if atr > 0 else 0.0
-        veto_long_bias = (bias_from_mid_atr_long >= self.config.max_bias_from_mid_atr)
+        veto_long_bias = (bias_from_mid_atr_long >= self.config.max_bias_from_mid_atr) and (bars_since_golden_cross > 3) and not long_filter_standard
         veto_long_wick = (candle_body > 0 and upper_wick > self.config.max_wick_to_body_ratio * candle_body)
 
-        long_allowed = long_core_ready and not veto_long_stale and not veto_long_near_upper and not veto_long_bias and not veto_long_wick
+        long_allowed = long_core_ready and not veto_long_stale and not veto_long_near_upper and not veto_long_bias and not veto_long_wick and not bias_veto
 
         indicator_meta.update({
             "short_allowed": short_allowed,
@@ -674,6 +803,20 @@ class KCMaOIStrategy:
             "cond_kc_mid_up": cond_kc_mid_up,
             "cond_red_candle": cond_red_candle,
             "cond_green_candle": cond_green_candle,
+            "is_consolidation_chop": is_consolidation_chop,
+            "ma_cross_count_10": ma_cross_count_10,
+            "body_ok_long": body_ok_long,
+            "body_ok_short": body_ok_short,
+            "ma_spread_ok": ma_spread_ok,
+            "ma_gap_curr": ma_gap_curr,
+            "ma_gap_prev": ma_gap_prev,
+            "min_ma_gap": min_ma_gap,
+            "box_breakout_long": box_breakout_long,
+            "box_breakout_short": box_breakout_short,
+            "box_high_6": box_high_6,
+            "box_low_6": box_low_6,
+            "min_body": min_body,
+            "kc_sep": kc_sep,
             "veto_short_stale": veto_short_stale,
             "veto_short_near_lower": veto_short_near_lower,
             "veto_short_bias": veto_short_bias,
@@ -688,6 +831,7 @@ class KCMaOIStrategy:
         if short_allowed:
             sl_price = min(kc_mid, price + 1.5 * atr) if atr > 0 else kc_mid
             tp_price = min(kc_lower_out, price - 1.5 * atr) if atr > 0 else price * 0.98
+            reason_text = "真峰頂轉下優先開空 (高位MA5拐頭+紅K確認)" if trigger_top_reversal_short else "死叉順勢開空 (MA5死叉MA15+KC中軌向下+紅K動能)"
             return TradeIntent(
                 intent_type=IntentType.OPEN_SHORT,
                 symbol=symbol,
@@ -696,7 +840,7 @@ class KCMaOIStrategy:
                 amount_usdt=trade_amount,
                 suggested_sl_price=sl_price,
                 suggested_tp_price=tp_price,
-                reason="死叉順勢開空 (MA5死叉MA15+KC中軌向下+紅K動能)",
+                reason=reason_text,
                 indicators=indicator_meta,
             )
 
@@ -704,6 +848,7 @@ class KCMaOIStrategy:
         if long_allowed:
             sl_price = max(kc_mid, price - 1.5 * atr) if atr > 0 else kc_mid
             tp_price = max(kc_upper_out, price + 1.5 * atr) if atr > 0 else price * 1.02
+            reason_text = "真谷底轉上優先開多 (低位MA5拐頭+綠K確認)" if trigger_bottom_reversal_long else "金叉順勢開多 (MA5金叉MA15+KC中軌向上+綠K動能)"
             return TradeIntent(
                 intent_type=IntentType.OPEN_LONG,
                 symbol=symbol,
@@ -712,7 +857,7 @@ class KCMaOIStrategy:
                 amount_usdt=trade_amount,
                 suggested_sl_price=sl_price,
                 suggested_tp_price=tp_price,
-                reason="金叉順勢開多 (MA5金叉MA15+KC中軌向上+綠K動能)",
+                reason=reason_text,
                 indicators=indicator_meta,
             )
 

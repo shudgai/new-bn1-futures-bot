@@ -307,7 +307,7 @@ def evaluate_entry_signal(
                 "allowed": False, "reason": "BLOCKED_ENTRY_KC_BANDS_NOT_RISING",
                 "evidence": evidence,
             }
-        if quote <= values["ltf_middle"]:
+        if not fast_track and quote <= values["ltf_middle"]:
             return {
                 "allowed": False, "reason": "BLOCKED_ENTRY_PRICE_NOT_ABOVE_MIDDLE",
                 "evidence": evidence,
@@ -340,7 +340,7 @@ def evaluate_entry_signal(
                 "allowed": False, "reason": "BLOCKED_ENTRY_KC_BANDS_NOT_FALLING",
                 "evidence": evidence,
             }
-        if quote >= values["ltf_middle"]:
+        if not fast_track and quote >= values["ltf_middle"]:
             return {
                 "allowed": False, "reason": "BLOCKED_ENTRY_PRICE_NOT_BELOW_MIDDLE",
                 "evidence": evidence,

@@ -134,7 +134,7 @@ def closed_ma_cross_count(frame: Optional[pd.DataFrame], lookback: int = 10) -> 
         return None
 
 
-CONSOLIDATION_LOOKBACK = 12
+CONSOLIDATION_LOOKBACK = 10
 CONSOLIDATION_MA_GAP_CHANNEL_FRACTION = 0.25
 CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS = 0.20
 CONSOLIDATION_MA5_WAVE_MIN_TURNS = 3
@@ -220,13 +220,15 @@ def closed_consolidation_evidence(
             and ma5_wave_path_atr >= CONSOLIDATION_MA5_WAVE_MIN_PATH_ATR
         )
 
+        diff_curr = float(ma5[-1] - ma15[-1])
+        diff_prev = float(ma5[-2] - ma15[-2])
+        is_diverging = (
+            (diff_curr < 0 and diff_curr < diff_prev) or
+            (diff_curr > 0 and diff_curr > diff_prev)
+        )
+
         reason = (
-            "VETO_MA5_MA15_CHOP" if cross_count >= 2 else
-            "VETO_MA5_REGULAR_WAVE_CHOP" if ma5_regular_wave else
-            "VETO_MA5_MA15_TIGHT_GAP"
-            if gap_ratio <= min_ma_gap_ratio else
-            "VETO_KC_CONTRACTING_FLAT"
-            if kc_contracting_flat else None
+            "VETO_MA5_MA15_CHOP" if (cross_count >= 2 and not is_diverging) else None
         )
         return {
             "is_consolidation": reason is not None,

@@ -3093,6 +3093,12 @@ class BinanceTestnetAccount:
                 or entry_context.get("allow_flip") is True
                 or "BREAKOUT" in str(entry_context.get("candidate_signal_type", ""))
                 or "CONTINUATION" in str(entry_context.get("candidate_signal_type", ""))
+                or "REVERSAL" in str(entry_context.get("candidate_signal_type", "")).upper()
+                or "PIVOT" in str(entry_context.get("candidate_signal_type", "")).upper()
+                or "PEAK" in str(entry_context.get("candidate_signal_type", "")).upper()
+                or "VALLEY" in str(entry_context.get("candidate_signal_type", "")).upper()
+                or "FLIP" in str(entry_context.get("candidate_signal_type", "")).upper()
+                or any(k in str(reason).upper() for k in ("REVERSAL", "PIVOT", "PEAK", "VALLEY", "FLIP"))
                 or bool(entry_context.get("intrabar_authorized"))
             )
             if not is_ema_cross_entry:

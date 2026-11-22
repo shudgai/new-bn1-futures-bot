@@ -450,10 +450,15 @@ class MasterGateFunnel:
             * CONSOLIDATION_MA_GAP_CHANNEL_FRACTION
             if m.kc_middle > 0 else math.inf
         )
+        diff_curr = m.ma5_curr - m.ma15_curr
+        diff_prev = m.ma5_prev - m.ma15_prev
+        is_diverging = (
+            (diff_curr < 0 and diff_curr < diff_prev) or
+            (diff_curr > 0 and diff_curr > diff_prev)
+        )
         is_chop_consolidation = (
             bool(m.consolidation_reason)
-            or cross_count >= 2
-            or ma_gap_ratio <= ma_gap_min_ratio
+            or (cross_count is not None and cross_count >= 2 and not is_diverging)
         )
         in_outer_reversal_zone = (
             kc_position <= 0.35
@@ -613,19 +618,15 @@ class MasterGateFunnel:
             return True, "VETO_INVALID_CONSOLIDATION_HISTORY"
         if m.consolidation_reason:
             return True, m.consolidation_reason
-        cross_count = m.ma_cross_count_12
-        if cross_count is None:
-            cross_count = m.ma_cross_count_10 if m.ma_cross_count_10 is not None else m.ma_cross_count_8
-        if cross_count >= 2:
-            return True, "VETO_MA5_MA15_CHOP"
-        ma_gap_ratio = abs(m.ma5_curr - m.ma15_curr) / m.ma15_curr
-        ma_gap_min_ratio = (
-            max(0.0, m.kc_upper - m.kc_lower) / m.kc_middle
-            * CONSOLIDATION_MA_GAP_CHANNEL_FRACTION
-            if m.kc_middle > 0 else math.inf
+        cross_count = m.ma_cross_count_10 if m.ma_cross_count_10 is not None else (m.ma_cross_count_12 if m.ma_cross_count_12 is not None else m.ma_cross_count_8)
+        diff_curr = m.ma5_curr - m.ma15_curr
+        diff_prev = m.ma5_prev - m.ma15_prev
+        is_diverging = (
+            (diff_curr < 0 and diff_curr < diff_prev) or
+            (diff_curr > 0 and diff_curr > diff_prev)
         )
-        if ma_gap_ratio <= ma_gap_min_ratio:
-            return True, "VETO_MA5_MA15_TIGHT_GAP"
+        if cross_count is not None and cross_count >= 2 and not is_diverging:
+            return True, "VETO_MA5_MA15_CHOP"
         expansion = (
             cls.is_expansion(m, "LONG") or cls.is_expansion(m, "SHORT")
             or cls.is_early_long(m) or cls.is_top_pivot_short(m)
@@ -2171,6 +2172,8 @@ class MasterOpenGatekeeper(MasterGateFunnel):
         # =========================================================================
         # Shared 12-bar MA/KC consolidation evidence precedes directional entries.
         kc_width_curr = m.kc_upper - m.kc_lower
+        from core.symbol_aliases import is_meme_breakout_symbol as _is_meme_gate_sym
+        _is_meme = _is_meme_gate_sym(m.symbol)
 
         # =========================================================================
         # 🛡️ 一、 做空開倉 (OPEN_SHORT) 100% 一票否決鐵律 (Red Candle & MA Alignment Lock)

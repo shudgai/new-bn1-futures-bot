@@ -179,7 +179,11 @@ class PositionStateMachine:
             return False, "POSITION_CLOSING_IN_PROGRESS: 平倉處理中，禁止直接反手"
 
         if self.status == PositionStatus.COOLDOWN or self.cooldown_remaining_bars > 0:
-            return False, f"COOLDOWN_ACTIVE: 平倉後防洗冷卻中 (剩餘 {self.cooldown_remaining_bars} 根 K 棒)"
+            # 2026-11-21 最新授權：打通真谷底轉上開多與真峰頂轉下開空！反向轉折開倉豁免冷卻
+            if self.last_closed_side is not None and side != self.last_closed_side:
+                pass
+            else:
+                return False, f"COOLDOWN_ACTIVE: 平倉後防洗冷卻中 (剩餘 {self.cooldown_remaining_bars} 根 K 棒)"
 
         return True, "AUTHORIZED"
 

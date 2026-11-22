@@ -621,8 +621,8 @@
                     <div class="chart-pane-header">
                         <span class="chart-symbol-trend">
                             <span>{{ formatSymbol(symbol) }}</span>
-                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="盤整判定優先使用最近12根已收線 MA5/MA15 交叉、均線乖離及 KC 收口證據">
-                                {{ { chop: '盤整中 (嚴禁開倉)', bull: 'KC 向上 (只評估多單)', bear: 'KC 向下 (只評估空單)', range: 'KC 持平 (不開新倉)', wait: 'KC 資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
+                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="盤整判定使用最近10根已收線 MA5/MA15 交叉次數及發散判定">
+                                {{ { chop: '盤整中 (MA5穿梭MA15嚴禁開倉)', bull: 'KC 向上 (只評估多單)', bear: 'KC 向下 (只評估空單)', range: '盤整中 (MA5穿梭MA15嚴禁開倉)', wait: 'KC 資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
                             </span>
                             <span v-if="!getPos(symbol) && (chartModal.states[symbol] || {}).entryBlock" :title="((chartModal.states[symbol] || {}).entryBlock.detail || (chartModal.states[symbol] || {}).entryBlock.reason || '進場攔截')" style="font-size: 13px; margin-left: 6px; cursor: help; vertical-align: middle; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 2px 6px; color: #ef4444; font-weight: 500;">
                                 🚫 {{ (chartModal.states[symbol] || {}).entryBlock.short_reason || '進場攔截' }}
@@ -1354,8 +1354,8 @@
                         return Number.isFinite(parsed) ? parsed : null;
                     };
                     const bars = data.filter(bar => bar.is_live === false);
-                    if (bars.length < 12) return 'wait';
-                    const recent = bars.slice(-12);
+                    if (bars.length < 10) return 'wait';
+                    const recent = bars.slice(-10);
                     for (let index = 1; index < recent.length; index += 1) {
                         const previousTime = number(recent[index - 1].time);
                         const currentTime = number(recent[index].time);
@@ -1381,19 +1381,15 @@
                         if (signs[index] !== signs[index - 1]) crossCount += 1;
                     }
                     const last = recent.length - 1;
-                    const gapRatio = Math.abs(ma5Values[last] - ma15Values[last]) / ma15Values[last];
-                    const fiveStart = recent.length - 5;
-                    const upperDelta = upperValues[last] - upperValues[fiveStart];
-                    const middleDelta = middleValues[last] - middleValues[fiveStart];
-                    const lowerDelta = lowerValues[last] - lowerValues[fiveStart];
-                    const startWidth = upperValues[fiveStart] - lowerValues[fiveStart];
-                    const endWidth = upperValues[last] - lowerValues[last];
-                    const kcContractingFlat = upperDelta <= 0 && lowerDelta >= 0
-                        && endWidth <= startWidth
-                        && Math.abs(middleDelta) <= 0.20 * atrValues[last];
-                    const tightGap = gapRatio <= 0.0012
-                        || Math.abs(gapRatio - 0.0012) <= 1.2e-15;
-                    if (crossCount >= 2 || tightGap || kcContractingFlat) return 'chop';
+                    let isDiverging = false;
+                    if (recent.length >= 3) {
+                        const currGap = Math.abs(ma5Values[last] - ma15Values[last]);
+                        const prevGap = Math.abs(ma5Values[last - 1] - ma15Values[last - 1]);
+                        const isBullDiv = (ma5Values[last] > ma15Values[last]) && (ma5Values[last - 1] > ma15Values[last - 1]) && (currGap > prevGap);
+                        const isBearDiv = (ma5Values[last] < ma15Values[last]) && (ma5Values[last - 1] < ma15Values[last - 1]) && (currGap > prevGap);
+                        isDiverging = isBullDiv || isBearDiv;
+                    }
+                    if (crossCount >= 2 && !isDiverging) return 'chop';
                     const previous = bars[bars.length - 2];
                     const current = bars[bars.length - 1];
                     const currMid = number(current.kc_middle);
@@ -1402,11 +1398,10 @@
                     const currTime = number(current.time);
                     if (currMid === null || prevMid === null || currMid <= 0 || prevMid <= 0
                             || prevTime === null || currTime === null || currTime - prevTime !== 60) return 'wait';
-                    const atr = number(current.atr) || (currMid * 0.005);
-                    // 2026-11-21 最新授權：解除過高斜率閾值誤判為 KC 持平，只要中軌開始傾斜即標記方向
+                    // 2026-11-21 最新授權：廢除 KC 持平，只要非盤整即按方向標記
                     if (currMid > prevMid) return 'bull';
                     if (currMid < prevMid) return 'bear';
-                    return 'range';
+                    return ma5Values[last] >= ma15Values[last] ? 'bull' : 'bear';
                 },
                 getChartMarketMode(symbol) {
                     const rawMode = String(
@@ -1420,7 +1415,7 @@
                     return {
                         BULL: 'KC 向上 (只評估多單)',
                         BEAR: 'KC 向下 (只評估空單)',
-                        RANGE: 'KC 持平 (不開新倉)',
+                        RANGE: '盤整中 (MA5穿梭MA15嚴禁開倉)',
                         TREND: '趨勢確認中',
                         WAIT: '等待判定',
                     }[this.getChartMarketMode(symbol)];
