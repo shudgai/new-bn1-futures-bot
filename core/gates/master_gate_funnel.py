@@ -1100,18 +1100,32 @@ class MasterGateFunnel:
 
     @classmethod
     def is_profit_lock_reentry(cls, m: MarketSnapshot, side: str) -> bool:
-        """Authorize a confirmed trend continuation without an outer-rail veto."""
+        """Authorize same-trend re-entry only after a closed-bar MA5 retest/reclaim."""
         if side not in ("LONG", "SHORT"):
             return False
         sign = 1.0 if side == "LONG" else -1.0
+        # A continuation candle alone is not a pullback re-entry. Require the
+        # completed candle to test MA5 and then close back on the trend side;
+        # this prevents the priority channel from acting as an unconditional
+        # cooldown bypass during uninterrupted or stretched moves.
+        ma5_retest_reclaimed = (
+            m.low_price <= m.ma5_curr
+            and m.close_price > m.ma5_curr
+            if side == "LONG"
+            else m.high_price >= m.ma5_curr
+            and m.close_price < m.ma5_curr
+        )
         return (
-            math.isfinite(m.atr) and m.atr > 0
+            m.is_closed
+            and math.isfinite(m.atr) and m.atr > 0
             and sign * (m.ma5_curr - m.ma15_curr) > 0
             and sign * (m.ma5_curr - m.ma5_prev) > 0
+            and sign * (m.ma15_curr - m.ma15_prev) >= 0
             and sign * (m.kc_middle - m.kc_middle_prev) > 0
             and sign * (m.close_price - m.open_price) > 0
             and sign * (m.close_price - m.ma5_curr) > 0
             and sign * (m.quote - m.ma5_curr) >= 0
+            and ma5_retest_reclaimed
         )
 
     @classmethod
