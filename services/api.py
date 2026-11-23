@@ -101,7 +101,30 @@ def _paper_account_tracker():
 
 
 def _account_balance_snapshot() -> dict:
-    """Read the account that actually executes and settles the positions."""
+    """Read the balance ledger used by the active execution path.
+
+    In paper mode Step 4 is the strategy runner that creates and settles the
+    displayed dry-run positions. Its persisted tracker is therefore the source
+    of truth for the UI balance; the legacy PaperAccount stays at its seed
+    balance because Step 4 does not settle trades into it.
+    """
+    if PAPER_TRADING:
+        tracker = _paper_account_tracker()
+        wallet = float(tracker.current_balance)
+        reserved_margin = 0.0
+        for sm in _step4_state_machines().values():
+            pos = getattr(sm, "current_position", None)
+            if pos is None or not getattr(pos, "is_active", False):
+                continue
+            leverage = max(float(getattr(pos, "leverage", 5.0) or 5.0), 1.0)
+            reserved_margin += float(pos.entry_price) * float(pos.qty) / leverage
+        return {
+            "balance": round(wallet, 2),
+            "available_balance": round(max(0.0, wallet - reserved_margin), 2),
+            "realized_pnl": round(float(tracker.total_realized_pnl), 4),
+            "source": "step4_paper_tracker",
+        }
+
     account = engine.account
     wallet_fn = getattr(account, "get_wallet_balance", None)
     available_fn = getattr(account, "get_available_balance", None)
@@ -112,6 +135,7 @@ def _account_balance_snapshot() -> dict:
         "balance": round(wallet, 2),
         "available_balance": round(available, 2),
         "realized_pnl": round(realized, 4),
+        "source": "engine_account",
     }
 
 
