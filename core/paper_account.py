@@ -679,6 +679,17 @@ class PaperAccount:
             or str(reason or "").upper() == "MANUAL"
         )
         if not is_ui_force_manual:
+            from core.services.post_exit_reentry_guard import post_exit_reentry_problem
+            post_exit_problem = post_exit_reentry_problem(
+                self, symbol, side, eval_frame, float(price or 0.0),
+            )
+            if post_exit_problem:
+                self.log(
+                    f"POST_EXIT_ENTRY_VETO {symbol} side={side} reason={post_exit_problem}",
+                    "WARNING",
+                )
+                return False
+        if not is_ui_force_manual:
 
             if eval_frame is not None:
                 if isinstance(eval_frame, pd.DataFrame):

@@ -381,6 +381,17 @@ class DualTrackExitStrategy(IExitStrategy):
         if result is not None:
             return result['type']
 
+        if is_closed:
+            from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+            p3_evidence = p3_midline_exit_evidence(frame, position.get('side'))
+            if p3_evidence is not None:
+                position['last_p3_evidence'] = p3_evidence
+                return (
+                    'EXIT_BY_CONFIRMED_TRUE_PEAK'
+                    if position.get('side') == 'LONG'
+                    else 'EXIT_BY_CONFIRMED_TRUE_VALLEY'
+                )
+
         from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
         rail_turn = ma3_kc_rail_turn(frame, position)
         if rail_turn is None:
@@ -472,14 +483,8 @@ class DualTrackExitStrategy(IExitStrategy):
                 # 只要 Close >= KC_mid，代表中軌支撐未破，100% 嚴禁觸發 P3 平多！
                 kc_upper_curr = float(last_c.get('kc_upper', 0.0)) if frame is not None and len(frame) >= 1 else 0.0
                 kc_upper_prev = float(frame.iloc[-2].get('kc_upper', kc_upper_curr)) if frame is not None and len(frame) >= 2 else kc_upper_curr
-                long_p3_ok = (
-                    kc_mid > 0
-                    and curr_close < kc_mid          # 收盤實質跌破中軌
-                    and curr_close < curr_ma5         # 收盤實質跌破 MA5
-                    and kc_upper_curr > 0 and kc_upper_curr < kc_upper_prev  # KC 上軌轉向向下
-                    and curr_ma5 < prev_ma5           # MA5 向下拐頭
-                    and c_close < c_open              # 實體紅K
-                )
+                from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+                long_p3_ok = is_closed and p3_midline_exit_evidence(frame, 'LONG') is not None
                 if long_p3_ok:
                     return 'EXIT_BY_CONFIRMED_TRUE_PEAK'
 
@@ -582,14 +587,8 @@ class DualTrackExitStrategy(IExitStrategy):
                     _prev_ma5_sh = float(_prev_sh.get('ma5', _ma5_sh))
                     _kc_lower_sh = float(last_c.get('kc_lower', 0.0))
                     _prev_kc_lower_sh = float(_prev_sh.get('kc_lower', _kc_lower_sh))
-                    short_p3_ok = (
-                        _kc_mid_sh > 0
-                        and _c_close_sh > _kc_mid_sh       # 收盤實質突破中軌
-                        and _c_close_sh > _ma5_sh           # 收盤實質突破 MA5
-                        and _kc_lower_sh > 0 and _kc_lower_sh > _prev_kc_lower_sh  # KC 下軌轉向向上
-                        and _ma5_sh > _prev_ma5_sh          # MA5 向上拐頭
-                        and _c_close_sh > _c_open_sh        # 實體綠K
-                    )
+                    from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+                    short_p3_ok = is_closed and p3_midline_exit_evidence(frame, 'SHORT') is not None
                     if short_p3_ok:
                         return 'EXIT_BY_CONFIRMED_TRUE_VALLEY'
 

@@ -39,7 +39,15 @@ class StrategyConfig:
     max_wick_to_body_ratio: float = 0.60   # 反轉長影線大於實體 60% 否決
     max_bias_atr: float = 3.0              # 極端乖離偏離 MA15 超過 3.0 ATR 否決
     extreme_stop_loss_atr: float = 2.0     # 極端反向插針熔斷 2.0 ATR
-    initial_protection_bars: int = 10      # 開倉保護期 10 根 K 線
+    initial_protection_bars: int = 5       # 普通 P3 出場保護前 5 根完整 K 線
+    hard_stop_loss_pct: float = 0.02       # 進場價反向 2% 硬止損
+    hard_stop_loss_atr: float = 1.5        # ATR 硬止損距離，與交易所止損取較近者
+    spike_lock_trigger_pct: float = 0.018  # 順向價格移動 1.8% 啟動尖峰鎖利
+    spike_lock_trigger_atr: float = 2.0    # 或浮盈達初始 ATR 的 2 倍啟動
+    spike_lock_drawdown_pct: float = 0.005 # 峰值回撤進場價的 0.5% 即鎖利
+    extreme_reversal_body_atr: float = 1.25
+    structural_mid_break_atr: float = 0.25
+    structural_mid_slope_atr: float = 0.10
     default_trade_amount_usdt: float = 20.0
 
 
@@ -49,6 +57,8 @@ class StrategyInput:
     symbol: str
     df: Optional[pd.DataFrame] = None
     close: float = 0.0
+    live_quote: float = 0.0
+    live_bar_open: float = 0.0
     high: float = 0.0
     low: float = 0.0
     open: float = 0.0
@@ -159,6 +169,12 @@ class KCMaOIStrategy:
         prev = df.iloc[-2]
 
         price = float(curr["close"])
+        live_quote = float(strategy_input.live_quote or 0.0) if strategy_input is not None else 0.0
+        if not math.isfinite(live_quote) or live_quote <= 0:
+            live_quote = price
+        live_bar_open = float(strategy_input.live_bar_open or 0.0) if strategy_input is not None else 0.0
+        if not math.isfinite(live_bar_open) or live_bar_open <= 0:
+            live_bar_open = price
         open_price = float(curr["open"])
         high_price = float(curr.get("high", price))
         low_price = float(curr.get("low", price))
@@ -215,7 +231,7 @@ class KCMaOIStrategy:
         # 【修改四：出場架構重構 —— 抗中間洗盤，完整抱到波段結束】
         # ═════════════════════════════════════════════════════════════════════
         if current_position and current_position.is_active:
-            bars_held = getattr(current_position, "bars_held", 0)
+            bars_held = max(0, int(getattr(current_position, "bars_held", 0) or 0))
             prev_close = float(prev["close"])
             prev_open = float(prev["open"])
             prev_kc_mid = float(prev["kc_middle"])
@@ -241,13 +257,28 @@ class KCMaOIStrategy:
                 half_kc_lower = kc_mid - kc_lower
                 kc_pos_ratio_short = (price - kc_lower) / half_kc_lower if half_kc_lower > 0 else 0.0
 
-                current_loss_pct = (current_position.entry_price - price) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
-                breach_lower_pct = (kc_lower_in - price) / kc_lower_in * 100.0 if (price < kc_lower_in and kc_lower_in > 0) else 0.0
-                candle_swing_pct = (open_price - price) / open_price * 100.0 if open_price > 0 else 0.0
+                entry_price = float(current_position.entry_price)
+                entry_atr = float(current_position.extra.get("entry_atr") or atr or 0.0)
+                exchange_stop = float(getattr(current_position, "stop_loss_price", 0.0) or 0.0)
+                stop_candidates = [entry_price * (1.0 - self.config.hard_stop_loss_pct)]
+                if entry_atr > 0:
+                    stop_candidates.append(entry_price - self.config.hard_stop_loss_atr * entry_atr)
+                if exchange_stop > 0:
+                    stop_candidates.append(exchange_stop)
+                hard_stop_price = max(stop_candidates)
+
+                current_loss_pct = (entry_price - live_quote) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
+                breach_lower_pct = (kc_lower_in - live_quote) / kc_lower_in * 100.0 if (live_quote < kc_lower_in and kc_lower_in > 0) else 0.0
+                candle_swing_pct = (live_bar_open - live_quote) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
                 # 貫穿外軌 >= 0.4% 或 單根波動 >= 1.2% 或 單筆浮虧達帳戶本金 2.5%
-                is_p1_breach = (breach_lower_pct >= 0.4) or (candle_swing_pct >= 1.2) or (current_loss_pct >= 2.5)
+                is_p1_breach = (
+                    live_quote <= hard_stop_price
+                    or breach_lower_pct >= 0.4
+                    or candle_swing_pct >= 1.2
+                    or current_loss_pct >= 2.5
+                )
                 if is_p1_breach:
                     reason_msg = f"P1秒級暴力反向插針熔斷平多 (貫穿外軌={breach_lower_pct:.2f}%, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
                     dec = self._create_decision_json("CLOSE_LONG", 0.99, kc_pos_ratio_long, reason_msg)
@@ -256,7 +287,7 @@ class KCMaOIStrategy:
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
                         side=Side.LONG,
-                        price=price,
+                        price=live_quote,
                         close_ratio=1.0,
                         reason=reason_msg,
                         indicators=indicator_meta,
@@ -264,20 +295,49 @@ class KCMaOIStrategy:
 
                 # 【P2 次高優先級】移動鎖利機制（Profit Locking）
                 # 當未實現淨利率達到 +5.0% 啟動保底鎖利；之後每上漲 +2.0% 階梯式上移鎖利線，若從最高獲利點回撤達 3.0%，無條件市價平倉落袋
-                current_gross = (price - current_position.entry_price) * qty
+                current_gross = (live_quote - entry_price) * qty
                 highest_price = max(
                     float(getattr(current_position, "highest_price", 0.0) or 0.0),
                     float(current_position.extra.get("highest_price", 0.0) or 0.0),
-                    high_price,
-                    price,
-                    current_position.entry_price,
+                    high_price if bars_held > 0 else entry_price,
+                    live_quote,
+                    entry_price,
                 )
                 current_position.highest_price = highest_price
                 current_position.extra["highest_price"] = highest_price
 
-                peak_gross = max(0.0, (highest_price - current_position.entry_price) * qty)
+                peak_gross = max(0.0, (highest_price - entry_price) * qty)
                 gross_roi_pct = current_gross / account_balance * 100.0
                 peak_gross_roi_pct = peak_gross / account_balance * 100.0
+
+                peak_move_pct = max(0.0, (highest_price - entry_price) / entry_price)
+                peak_move_atr = (highest_price - entry_price) / entry_atr if entry_atr > 0 else 0.0
+                spike_lock_armed = (
+                    bars_held < self.config.initial_protection_bars
+                    and (
+                        peak_move_pct >= self.config.spike_lock_trigger_pct
+                        or peak_move_atr >= self.config.spike_lock_trigger_atr
+                    )
+                )
+                if spike_lock_armed:
+                    current_position.extra["profit_lock_active"] = True
+                    current_position.extra["spike_profit_lock_active"] = True
+                    current_position.extra["spike_peak_price"] = highest_price
+                    drawdown_pct = (highest_price - live_quote) / entry_price
+                    if drawdown_pct >= self.config.spike_lock_drawdown_pct:
+                        reason_msg = (
+                            f"PROFIT_LOCK_SPIKE_LONG peak_move={peak_move_pct:.3%}/"
+                            f"{peak_move_atr:.2f}ATR drawdown={drawdown_pct:.3%}"
+                        )
+                        indicator_meta["exit_class"] = "PROFIT_LOCK"
+                        indicator_meta["decision_json"] = self._create_decision_json(
+                            "CLOSE_LONG", 0.98, kc_pos_ratio_long, reason_msg,
+                        )
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                            side=Side.LONG, price=live_quote, close_ratio=1.0,
+                            reason=reason_msg, indicators=indicator_meta,
+                        )
 
                 if peak_gross_roi_pct >= (5.0 - 1e-7):
                     lock_step = int((peak_gross_roi_pct - 5.0 + 1e-7) // 2.0) + 1
@@ -297,7 +357,7 @@ class KCMaOIStrategy:
                             intent_type=IntentType.CLOSE_ALL,
                             symbol=symbol,
                             side=Side.LONG,
-                            price=price,
+                            price=live_quote,
                             close_ratio=1.0,
                             reason=reason_msg,
                             indicators=indicator_meta,
@@ -307,10 +367,35 @@ class KCMaOIStrategy:
                 # 嚴禁因回踩開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
 
                 # 普通反轉只走 P3；外軌觸碰、影線或 MA3 抖動不得繞過中軌確認。
-                if bars_held < 5:
+                if bars_held < self.config.initial_protection_bars:
+                    prev_body_low = min(prev_open, prev_close)
+                    prev_body_high = max(prev_open, prev_close)
+                    extreme_engulf = (
+                        price < open_price and open_price >= prev_body_high
+                        and price <= prev_body_low and atr > 0
+                        and abs(price - open_price) >= self.config.extreme_reversal_body_atr * atr
+                    )
+                    previous_mid_slope = float(prev.get("kc_middle_slope", 0.0) or 0.0)
+                    current_mid_slope = float(curr.get("kc_middle_slope", 0.0) or 0.0)
+                    mid_failure = (
+                        price < kc_mid - self.config.structural_mid_break_atr * atr
+                        and previous_mid_slope > 0
+                        and current_mid_slope <= -self.config.structural_mid_slope_atr * atr
+                    )
+                    if extreme_engulf or mid_failure:
+                        reason_msg = "STRUCTURE_FAILURE_EARLY_EXIT_LONG (反向吞沒或中軌結構轉空)"
+                        indicator_meta["exit_class"] = "STRUCTURE_FAILURE"
+                        indicator_meta["decision_json"] = self._create_decision_json(
+                            "CLOSE_LONG", 0.96, kc_pos_ratio_long, reason_msg,
+                        )
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                            side=Side.LONG, price=price, close_ratio=1.0,
+                            reason=reason_msg, indicators=indicator_meta,
+                        )
                     return TradeIntent(
                         intent_type=IntentType.NONE, symbol=sym,
-                        reason=f"HOLD_MINIMUM_CLOSED_BARS_LONG ({bars_held}/5)",
+                        reason=f"HOLD_MINIMUM_CLOSED_BARS_LONG ({bars_held}/{self.config.initial_protection_bars})",
                         indicators=indicator_meta,
                     )
 
@@ -319,17 +404,15 @@ class KCMaOIStrategy:
                 # (2) 收盤實質跌破中軌與 MA5（Close < KC_mid 且 Close < MA5）
                 # (3) KC 上軌明確轉向向下（KC_upper[t] < KC_upper[t-1]）
                 # (4) MA5 向下拐頭與實體紅 K（MA5[t] < MA5[t-1] 且 Close < Open）
-                is_red_candle = price < open_price
-                kc_upper_turn_down = kc_upper < prev_kc_upper
-                ma5_turn_down = ma5 < prev_ma5
-                close_break_mid_and_ma5 = (price < kc_mid) and (price < ma5)
+                from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+                p3_evidence = p3_midline_exit_evidence(df, "LONG")
 
                 if price >= kc_mid:
                     reason_msg = "健康回調續抱多單 (收盤未跌破KC中軌支撐，嚴禁被洗出場)"
                     dec = self._create_decision_json("HOLD", 0.85, kc_pos_ratio_long, reason_msg)
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(intent_type=IntentType.NONE, symbol=symbol, reason="HOLD_LONG_TREND_ALIGNED", indicators=indicator_meta)
-                elif close_break_mid_and_ma5 and kc_upper_turn_down and ma5_turn_down and is_red_candle:
+                elif p3_evidence is not None:
                     reason_msg = "P3常規平多 (收盤實質跌破中軌與MA5+KC上軌轉向向下+MA5向下拐頭+實體紅K)"
                     dec = self._create_decision_json("CLOSE_LONG", 0.90, kc_pos_ratio_long, reason_msg)
                     indicator_meta["decision_json"] = dec
@@ -340,6 +423,12 @@ class KCMaOIStrategy:
                         price=price,
                         close_ratio=1.0,
                         reason=reason_msg,
+                        indicators=indicator_meta,
+                    )
+                else:
+                    return TradeIntent(
+                        intent_type=IntentType.NONE, symbol=symbol,
+                        reason="HOLD_LONG_WAITING_FOR_CONFIRMED_P3_MIDLINE_REVERSAL",
                         indicators=indicator_meta,
                     )
 
@@ -362,13 +451,28 @@ class KCMaOIStrategy:
                 half_kc_lower = kc_mid - kc_lower
                 kc_pos_ratio_short = (price - kc_lower) / half_kc_lower if half_kc_lower > 0 else 0.0
 
-                current_loss_pct = (price - current_position.entry_price) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
-                breach_upper_pct = (price - kc_upper_in) / kc_upper_in * 100.0 if (price > kc_upper_in and kc_upper_in > 0) else 0.0
-                candle_swing_pct = (price - open_price) / open_price * 100.0 if open_price > 0 else 0.0
+                entry_price = float(current_position.entry_price)
+                entry_atr = float(current_position.extra.get("entry_atr") or atr or 0.0)
+                exchange_stop = float(getattr(current_position, "stop_loss_price", 0.0) or 0.0)
+                stop_candidates = [entry_price * (1.0 + self.config.hard_stop_loss_pct)]
+                if entry_atr > 0:
+                    stop_candidates.append(entry_price + self.config.hard_stop_loss_atr * entry_atr)
+                if exchange_stop > 0:
+                    stop_candidates.append(exchange_stop)
+                hard_stop_price = min(stop_candidates)
+
+                current_loss_pct = (live_quote - entry_price) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
+                breach_upper_pct = (live_quote - kc_upper_in) / kc_upper_in * 100.0 if (live_quote > kc_upper_in and kc_upper_in > 0) else 0.0
+                candle_swing_pct = (live_quote - live_bar_open) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
                 # 貫穿外軌 >= 0.4% 或 單根波動 >= 1.2% 或 單筆浮虧達帳戶本金 2.5%
-                is_p1_breach = (breach_upper_pct >= 0.4) or (candle_swing_pct >= 1.2) or (current_loss_pct >= 2.5)
+                is_p1_breach = (
+                    live_quote >= hard_stop_price
+                    or breach_upper_pct >= 0.4
+                    or candle_swing_pct >= 1.2
+                    or current_loss_pct >= 2.5
+                )
                 if is_p1_breach:
                     reason_msg = f"P1秒級暴力反向插針熔斷平空 (貫穿外軌={breach_upper_pct:.2f}%, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
                     dec = self._create_decision_json("CLOSE_SHORT", 0.99, kc_pos_ratio_short, reason_msg)
@@ -377,7 +481,7 @@ class KCMaOIStrategy:
                         intent_type=IntentType.CLOSE_ALL,
                         symbol=symbol,
                         side=Side.SHORT,
-                        price=price,
+                        price=live_quote,
                         close_ratio=1.0,
                         reason=reason_msg,
                         indicators=indicator_meta,
@@ -385,20 +489,49 @@ class KCMaOIStrategy:
 
                 # 【P2 次高優先級】移動鎖利機制（Profit Locking）
                 # 當未實現淨利率達到 +5.0% 啟動保底鎖利；之後每上漲 +2.0% 階梯式上移鎖利線，若從最高獲利點回撤達 3.0%，無條件市價平倉落袋
-                current_gross = (current_position.entry_price - price) * qty
+                current_gross = (entry_price - live_quote) * qty
                 lowest_price = min(
                     float(getattr(current_position, "lowest_price", float("inf")) or float("inf")),
                     float(current_position.extra.get("lowest_price", float("inf")) or float("inf")),
-                    low_price,
-                    price,
-                    current_position.entry_price,
+                    low_price if bars_held > 0 else entry_price,
+                    live_quote,
+                    entry_price,
                 )
                 current_position.lowest_price = lowest_price
                 current_position.extra["lowest_price"] = lowest_price
 
-                peak_gross = max(0.0, (current_position.entry_price - lowest_price) * qty)
+                peak_gross = max(0.0, (entry_price - lowest_price) * qty)
                 gross_roi_pct = current_gross / account_balance * 100.0
                 peak_gross_roi_pct = peak_gross / account_balance * 100.0
+
+                peak_move_pct = max(0.0, (entry_price - lowest_price) / entry_price)
+                peak_move_atr = (entry_price - lowest_price) / entry_atr if entry_atr > 0 else 0.0
+                spike_lock_armed = (
+                    bars_held < self.config.initial_protection_bars
+                    and (
+                        peak_move_pct >= self.config.spike_lock_trigger_pct
+                        or peak_move_atr >= self.config.spike_lock_trigger_atr
+                    )
+                )
+                if spike_lock_armed:
+                    current_position.extra["profit_lock_active"] = True
+                    current_position.extra["spike_profit_lock_active"] = True
+                    current_position.extra["spike_peak_price"] = lowest_price
+                    drawdown_pct = (live_quote - lowest_price) / entry_price
+                    if drawdown_pct >= self.config.spike_lock_drawdown_pct:
+                        reason_msg = (
+                            f"PROFIT_LOCK_SPIKE_SHORT peak_move={peak_move_pct:.3%}/"
+                            f"{peak_move_atr:.2f}ATR drawdown={drawdown_pct:.3%}"
+                        )
+                        indicator_meta["exit_class"] = "PROFIT_LOCK"
+                        indicator_meta["decision_json"] = self._create_decision_json(
+                            "CLOSE_SHORT", 0.98, kc_pos_ratio_short, reason_msg,
+                        )
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                            side=Side.SHORT, price=live_quote, close_ratio=1.0,
+                            reason=reason_msg, indicators=indicator_meta,
+                        )
 
                 if peak_gross_roi_pct >= (5.0 - 1e-7):
                     lock_step = int((peak_gross_roi_pct - 5.0 + 1e-7) // 2.0) + 1
@@ -418,7 +551,7 @@ class KCMaOIStrategy:
                             intent_type=IntentType.CLOSE_ALL,
                             symbol=symbol,
                             side=Side.SHORT,
-                            price=price,
+                            price=live_quote,
                             close_ratio=1.0,
                             reason=reason_msg,
                             indicators=indicator_meta,
@@ -428,10 +561,35 @@ class KCMaOIStrategy:
                 # 嚴禁因回彈開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
 
                 # 普通反轉只走 P3；外軌觸碰、影線或 MA5 V 型不得繞過中軌確認。
-                if bars_held < 5:
+                if bars_held < self.config.initial_protection_bars:
+                    prev_body_low = min(prev_open, prev_close)
+                    prev_body_high = max(prev_open, prev_close)
+                    extreme_engulf = (
+                        price > open_price and open_price <= prev_body_low
+                        and price >= prev_body_high and atr > 0
+                        and abs(price - open_price) >= self.config.extreme_reversal_body_atr * atr
+                    )
+                    previous_mid_slope = float(prev.get("kc_middle_slope", 0.0) or 0.0)
+                    current_mid_slope = float(curr.get("kc_middle_slope", 0.0) or 0.0)
+                    mid_failure = (
+                        price > kc_mid + self.config.structural_mid_break_atr * atr
+                        and previous_mid_slope < 0
+                        and current_mid_slope >= self.config.structural_mid_slope_atr * atr
+                    )
+                    if extreme_engulf or mid_failure:
+                        reason_msg = "STRUCTURE_FAILURE_EARLY_EXIT_SHORT (反向吞沒或中軌結構轉多)"
+                        indicator_meta["exit_class"] = "STRUCTURE_FAILURE"
+                        indicator_meta["decision_json"] = self._create_decision_json(
+                            "CLOSE_SHORT", 0.96, kc_pos_ratio_short, reason_msg,
+                        )
+                        return TradeIntent(
+                            intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                            side=Side.SHORT, price=price, close_ratio=1.0,
+                            reason=reason_msg, indicators=indicator_meta,
+                        )
                     return TradeIntent(
                         intent_type=IntentType.NONE, symbol=sym,
-                        reason=f"HOLD_MINIMUM_CLOSED_BARS_SHORT ({bars_held}/5)",
+                        reason=f"HOLD_MINIMUM_CLOSED_BARS_SHORT ({bars_held}/{self.config.initial_protection_bars})",
                         indicators=indicator_meta,
                     )
 
@@ -441,17 +599,15 @@ class KCMaOIStrategy:
                 # (2) 收盤實質突破中軌與 MA5（Close > KC_mid 且 Close > MA5）
                 # (3) KC 下軌明確轉向向上（KC_lower[t] > KC_lower[t-1]）
                 # (4) MA5 向上拐頭與實體綠 K（MA5[t] > MA5[t-1] 且 Close > Open）
-                is_green_candle = price > open_price
-                kc_lower_turn_up = kc_lower > prev_kc_lower
-                ma5_turn_up = ma5 > prev_ma5
-                close_break_mid_and_ma5 = (price > kc_mid) and (price > ma5)
+                from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+                p3_evidence = p3_midline_exit_evidence(df, "SHORT")
 
                 if price <= kc_mid:
                     reason_msg = "健康反彈續抱空單 (收盤未突破KC中軌壓力，嚴禁被洗出場)"
                     dec = self._create_decision_json("HOLD", 0.85, kc_pos_ratio_short, reason_msg)
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(intent_type=IntentType.NONE, symbol=symbol, reason="HOLD_SHORT_TREND_ALIGNED", indicators=indicator_meta)
-                elif close_break_mid_and_ma5 and kc_lower_turn_up and ma5_turn_up and is_green_candle:
+                elif p3_evidence is not None:
                     reason_msg = "P3常規平空 (收盤實質突破中軌與MA5+KC下軌轉向向上+MA5向上拐頭+實體綠K)"
                     dec = self._create_decision_json("CLOSE_SHORT", 0.90, kc_pos_ratio_short, reason_msg)
                     indicator_meta["decision_json"] = dec
@@ -462,6 +618,12 @@ class KCMaOIStrategy:
                         price=price,
                         close_ratio=1.0,
                         reason=reason_msg,
+                        indicators=indicator_meta,
+                    )
+                else:
+                    return TradeIntent(
+                        intent_type=IntentType.NONE, symbol=symbol,
+                        reason="HOLD_SHORT_WAITING_FOR_CONFIRMED_P3_MIDLINE_REVERSAL",
                         indicators=indicator_meta,
                     )
 
@@ -578,18 +740,27 @@ class KCMaOIStrategy:
         # MA5 上穿 MA15 必須發生在最近 1～3 根 K 線內 (0 <= bars_since_golden_cross <= 3)；若交叉已久且價格遠離中軌，等待回踩 KC 中軌不破再進場
         pullback_mid_held_long = was_below_or_at_kc_long or (low_price <= kc_mid + 0.25 * atr)
         timing_or_pullback_ok_long = (0 <= bars_since_golden_cross <= 3) or (pullback_mid_held_long and price > kc_mid)
-        long_momentum_ok = (ma3 > ma5) and (ma5 > ma15) and (ma5 > prev_ma5) and timing_or_pullback_ok_long
+        long_momentum_ok = (ma5 > ma15) and (ma5 > prev_ma5)
 
         # 空頭動能：MA3 < MA5 < MA15 呈空頭發散，且 MA5 具備明顯向下斜率
         # MA5 下穿 MA15 必須發生在最近 1～3 根 K 線內 (0 <= bars_since_death_cross <= 3)；若交叉已久且價格遠離中軌，等待反彈 KC 中軌受阻再進場
         bounce_mid_resisted_short = was_above_or_at_kc_short or (high_price >= kc_mid - 0.25 * atr)
         timing_or_bounce_ok_short = (0 <= bars_since_death_cross <= 3) or (bounce_mid_resisted_short and price < kc_mid)
-        short_momentum_ok = (ma3 < ma5) and (ma5 < ma15) and (ma5 < prev_ma5) and timing_or_bounce_ok_short
+        short_momentum_ok = (ma5 < ma15) and (ma5 < prev_ma5)
+
+        # 使用共用的「外軌轉折 → MA5/MA15 交叉 → 同向收線」入口檢查。
+        from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
+        cross_long_ok, cross_long_reason, cross_long_details = validate_ma5_ma15_cross_entry(
+            df, "LONG", price=price,
+        )
+        cross_short_ok, cross_short_reason, cross_short_details = validate_ma5_ma15_cross_entry(
+            df, "SHORT", price=price,
+        )
 
         # 雙根發散與冷卻期檢查
         is_in_cooldown = (getattr(strategy_input, "cooldown_remaining_bars", 0) > 0)
-        dual_bar_spread_ok_short = (ma_spread_pct >= 0.0008) and (ma_spread_prev >= 0.0008)
-        dual_bar_spread_ok_long = (ma_spread_pct >= 0.0008) and (ma_spread_prev >= 0.0008)
+        dual_bar_spread_ok_short = True
+        dual_bar_spread_ok_long = True
 
         # 通道連續 2 根斜率確認
         channel_a_short = (kc_mid < prev_kc_mid) and (prev_kc_mid < prev2_kc_mid)
@@ -607,10 +778,10 @@ class KCMaOIStrategy:
             and is_red_k
             and kc_space_ok_short
             and short_momentum_ok
-            and (channel_a_short or channel_b_short)
+            and cross_short_ok
         )
         short_reason = (
-            f"均線空頭發散(MA3<MA5<MA15)+實體紅K+KC下半部空間{kc_pos_ratio_short * 100:.1f}%>=25%+MA5向下發散"
+            f"逢頂轉向+MA5死叉MA15+實體紅K+KC下軌剩餘空間{kc_pos_ratio_short * 100:.1f}%"
         )
 
         # ─────────────────────────────────────────────────────────────────
@@ -623,10 +794,10 @@ class KCMaOIStrategy:
             and is_green_k
             and kc_space_ok_long
             and long_momentum_ok
-            and (channel_a_long or channel_b_long)
+            and cross_long_ok
         )
         long_reason = (
-            f"均線多頭發散(MA3>MA5>MA15)+實體綠K+KC上半部空間{kc_pos_ratio_long * 100:.1f}%>=25%+MA5向上發散"
+            f"逢谷轉向+MA5金叉MA15+實體綠K+KC上軌剩餘空間{kc_pos_ratio_long * 100:.1f}%"
         )
 
         indicator_meta.update({
@@ -652,6 +823,10 @@ class KCMaOIStrategy:
             "dual_bar_spread_ok_long": dual_bar_spread_ok_long,
             "dual_bar_spread_ok_short": dual_bar_spread_ok_short,
             "ma_cross_count_10": ma_cross_count_10,
+            "cross_long_reason": cross_long_reason,
+            "cross_short_reason": cross_short_reason,
+            "cross_long_details": cross_long_details,
+            "cross_short_details": cross_short_details,
         })
 
         # ── 做空開倉判定 (OPEN_SHORT) ──

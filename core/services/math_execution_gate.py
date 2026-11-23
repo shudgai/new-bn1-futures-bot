@@ -39,6 +39,7 @@ def validate_entry_math(
     side: str,
     *,
     profit_lock_fast_track: bool = False,
+    trend_continuation_reentry: bool = False,
     is_outer_entry: bool = False,
     is_dip_sniper: bool = False,
     is_meme_hunter: bool = False,
@@ -344,6 +345,22 @@ def validate_entry_math(
     )
     if wick_blocked:
         return False, "BLOCKED_ENTRY_MATH_LONG_WICK"
+
+    if trend_continuation_reentry:
+        kc_middle = _number(current.get("kc_middle"))
+        previous_middle = _number(previous.get("kc_middle"))
+        directional = (
+            close > opened and close > ma5 and ma5 > previous_ma5 and ma5 > ma15
+            and kc_middle is not None and previous_middle is not None
+            and kc_middle > previous_middle
+            if side == "LONG" else
+            close < opened and close < ma5 and ma5 < previous_ma5 and ma5 < ma15
+            and kc_middle is not None and previous_middle is not None
+            and kc_middle < previous_middle
+        )
+        if directional:
+            return True, "ENTRY_MATH_TREND_CONTINUATION_REENTRY"
+        return False, "BLOCKED_ENTRY_MATH_TREND_CONTINUATION_STRUCTURE"
 
     if profit_lock_fast_track:
         if side == "LONG" and close > opened and close > upper:
@@ -1463,6 +1480,7 @@ async def validate_entry_at_execution(
         side,
         symbol=symbol,
         profit_lock_fast_track=fast_track,
+        trend_continuation_reentry=bool(payload.get("trend_continuation_reentry")),
         is_outer_entry=is_outer,
         is_dip_sniper=is_dip,
         is_meme_hunter=is_meme,

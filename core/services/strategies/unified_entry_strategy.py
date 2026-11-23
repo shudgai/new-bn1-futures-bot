@@ -10,6 +10,7 @@
 空單規則完全對稱。
 """
 import math
+import logging
 
 from core.interfaces.entry_interface import IEntryStrategy
 from core.services.candle_data import closed_entry_candles
@@ -24,6 +25,13 @@ ANTI_BOTTOM_SHORT_BOUNCE_BODY_ATR = 0.50
 ANTI_BOTTOM_SHORT_COOLDOWN_BARS = 3
 ANTI_BOTTOM_SHORT_TREND_LOOKBACK_BARS = 3
 ANTI_BOTTOM_SHORT_MIN_KC_DROP_ATR = 0.10
+
+logger = logging.getLogger(__name__)
+logger.info(
+    "TREND_CONTINUATION_REENTRY_READY sides=LONG,SHORT confirmation=closed_1m "
+    "filters=MA5_MA15+MA5_slope+KC_mid_slope+candle+MA5_close non_consolidating=true "
+    "outer_rail_chase_exempt=true routine_cooldown_bars=0 spike_cooldown=preserved"
+)
 
 # 合法入場信號：三大純粹模式 (TREND_BREAKOUT, MA_CROSS_FAST, MOMENTUM_GUILLOTINE)
 RULE_CODES = frozenset(
@@ -449,6 +457,40 @@ def anti_bottom_short_problem(
         return None
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
         return 'BLOCKED_SHORT_ANTI_BOTTOM_INVALID_DATA'
+
+
+def trend_continuation_reentry_ready(frame, side: str) -> bool:
+    """Confirm a post-close continuation from a closed 1m MA5/KC-mid structure."""
+    try:
+        side = str(side or '').upper()
+        if side not in ('LONG', 'SHORT') or frame is None:
+            return False
+        from core.services.candle_data import closed_consolidation_evidence
+        closed = closed_entry_candles(frame)
+        if len(closed) < 12:
+            return False
+        evidence = closed_consolidation_evidence(frame, 12)
+        if evidence is None or evidence.get('is_consolidation'):
+            return False
+        current, previous = closed.iloc[-1], closed.iloc[-2]
+        opening, close, ma5, ma15, middle = (
+            float(current[key]) for key in ('open', 'close', 'ma5', 'ma15', 'kc_middle')
+        )
+        previous_ma5, previous_middle = (
+            float(previous[key]) for key in ('ma5', 'kc_middle')
+        )
+        if not all(math.isfinite(value) and value > 0 for value in (
+                opening, close, ma5, ma15, middle, previous_ma5, previous_middle)):
+            return False
+        if side == 'LONG':
+            return (ma5 > ma15 and ma5 > previous_ma5 and middle > previous_middle
+                    and close > opening and close > ma5 and close > ma15
+                    and close > middle)
+        return (ma5 < ma15 and ma5 < previous_ma5 and middle < previous_middle
+                and close < opening and close < ma5 and close < ma15
+                and close < middle)
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return False
 
 
 def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account=None, symbol=''):

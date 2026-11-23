@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import pytest
+import pandas as pd
 from unittest.mock import MagicMock, patch
 
 from core.services.reverse_entry_cooldown_lock import (
@@ -12,6 +13,7 @@ from core.services.reverse_entry_cooldown_lock import (
     check_reverse_cooldown_lock,
     evaluate_reverse_cooldown_guard,
 )
+from core.services.entry_contract import same_side_anti_churn_problem
 
 
 def test_block_short_reentry_after_48_seconds():
@@ -75,6 +77,28 @@ def test_allow_long_reentry_after_cooldown():
     )
     assert allowed is True
     assert reason is None
+
+
+def test_profit_lock_reentry_is_not_extended_by_same_side_anti_churn():
+    class Account:
+        last_closed_side = {"龙虾/USDT": "LONG"}
+        last_closed_at = {"龙虾/USDT": 1_000.0}
+        last_closed_price = {"龙虾/USDT": 100.0}
+        trades = [{
+            "symbol": "龙虾/USDT", "action": "CLOSE_LONG", "status": "CLOSED",
+            "id": 1_000_000, "price": 100.0,
+            "reason": "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+        }]
+
+    frame = pd.DataFrame([
+        {"timestamp": 1_000_000, "open": 100.0, "high": 100.2,
+         "low": 99.8, "close": 100.0, "atr": 1.0, "is_closed": True},
+    ])
+    frame.attrs["timeframe_ms"] = 60_000
+
+    assert same_side_anti_churn_problem(
+        Account(), "龙虾/USDT", frame, "LONG", quote=100.0,
+    ) is None
 
 
 def test_opposite_direction_bypasses_same_direction_cooldown():

@@ -309,7 +309,8 @@ def fast_cross_evidence(
             )
             candle_confirmed = quote > live_ma5 and quote > opening
             position_ready = quote > middle
-            room = (upper - quote) / width
+            half_upper_space = upper - middle
+            room = (upper - quote) / half_upper_space if half_upper_space > 0 else 0.0
         else:
             body = opening - quote
             directional_wick = min(opening, quote) - low
@@ -321,7 +322,8 @@ def fast_cross_evidence(
             )
             candle_confirmed = quote < live_ma5 and quote < opening
             position_ready = quote < middle
-            room = (quote - lower) / width
+            half_lower_space = middle - lower
+            room = (quote - lower) / half_lower_space if half_lower_space > 0 else 0.0
 
         # 【MA5 / MA15 交叉條件開倉鐵律】：不是一交叉就開倉，必須具備多重條件
         previous_middle = float(previous.get('kc_middle', middle)) if hasattr(previous, 'get') else middle

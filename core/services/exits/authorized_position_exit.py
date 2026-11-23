@@ -420,6 +420,17 @@ def dual_trend_exit_block_reason(
     if side not in ("LONG", "SHORT") or not isinstance(frame, pd.DataFrame):
         return "VETO_EXIT_TREND_DATA_UNAVAILABLE"
 
+    mtf_authority = (metadata or {}).get("mtf_kc_exit_authority", {})
+    mtf_authority_reason = (
+        mtf_authority.get("reason", "")
+        if isinstance(mtf_authority, Mapping) else ""
+    )
+    if "MTF_KC_" in str(mtf_authority_reason).upper():
+        from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+        if p3_midline_exit_evidence(frame, side) is None:
+            return "VETO_EXIT_P3_5M_15M_REVERSAL_NOT_CONFIRMED"
+        return None
+
     from core.services.candle_data import (
         closed_entry_candles, confirmed_kc_midline_slope,
     )

@@ -920,6 +920,12 @@ def get_trailing_pullback_pct(peak_profit_pct: float, position_opened_at: float)
 # 預留雙邊吃單手續費 0.10%、市價滑點與額外安全利潤，維持 0.35%。
 NET_PROFIT_GUARANTEE_BUFFER = float(os.getenv("NET_PROFIT_GUARANTEE_BUFFER", "0.006"))
 
+# Trend continuation re-entry and conservative reversal confirmation.
+REENTRY_COOLDOWN_BARS = max(0, int(os.getenv("REENTRY_COOLDOWN_BARS", "3")))
+MIN_CHANNEL_WIDTH_PCT = max(0.0, float(os.getenv("MIN_CHANNEL_WIDTH_PCT", "0.0015")))
+MID_SLOPE_LOOKBACK = max(2, int(os.getenv("MID_SLOPE_LOOKBACK", "2")))
+CONFIRM_CLOSE_BARS = max(2, int(os.getenv("CONFIRM_CLOSE_BARS", "2")))
+
 # --- 手續費與滑點預留設定 ---
 TAKER_FEE_RATE = float(os.getenv("TAKER_FEE_RATE", "0.0005")) # 0.05% 吃單手續費（Binance USDM 合約 VIP0 Taker 費率）
 SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.0001"))     # 0.01% 市價單估計滑點預留（單邊）

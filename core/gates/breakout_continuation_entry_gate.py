@@ -196,6 +196,104 @@ class BreakoutContinuationEntryGate:
                 candidate.get("price"), block_reason,
             )
             return None
+
+        # ══════════════════════════════════════════════════════════════════
+        # 【規格 2026-11-22】三道進場加嚴過濾（多空完全對稱）
+        # ══════════════════════════════════════════════════════════════════
+        import logging as _log_entry
+        _entry_logger = _log_entry.getLogger(__name__)
+
+        action = str(candidate.get("action", ""))
+        is_long_entry = (action == "OPEN_LONG")
+        is_short_entry = (action == "OPEN_SHORT")
+
+        # ── 過濾道 1：K 線實體強制同向 ──
+        # 做多必須當根為實體綠K（Close > Open）；做空必須當根為實體紅K（Close < Open）
+        entry_price = cls._number(candidate.get("price"))
+        _ref_candle = None
+        if closed_klines:
+            _ref_candle = closed_klines[-1]
+        # 如果有 live_candle 且 tick_price > 0，優先用 tick_price 判定
+        _c_open: Optional[float] = None
+        _c_close: Optional[float] = None
+        if live_candle is not None and tick_price is not None:
+            tick = cls._number(tick_price)
+            lo = cls._number(live_candle.get("open"))
+            if tick is not None and lo is not None:
+                _c_open = lo
+                _c_close = tick
+        elif _ref_candle is not None:
+            _c_open = cls._number(_ref_candle.get("open"))
+            _c_close = cls._number(_ref_candle.get("close"))
+        if _c_open is not None and _c_close is not None:
+            if is_long_entry and _c_close <= _c_open:
+                _entry_logger.info(
+                    "ENTRY_BLOCKED_BAR_COLOR_LONG: Close=%.6f <= Open=%.6f, 做多必須實體綠K",
+                    _c_close, _c_open,
+                )
+                return None
+            if is_short_entry and _c_close >= _c_open:
+                _entry_logger.info(
+                    "ENTRY_BLOCKED_BAR_COLOR_SHORT: Close=%.6f >= Open=%.6f, 做空必須實體紅K",
+                    _c_close, _c_open,
+                )
+                return None
+
+        # ── 過濾道 2：KC 通道空間過濾（25% 半通道空間防追高殺低）──
+        # 開多：(KC_upper - Close) / (KC_upper - KC_mid) >= 0.25
+        # 開空：(Close - KC_lower) / (KC_mid - KC_lower) >= 0.25
+        _kc_up = cls._number(candidate.get("kc_upper"))
+        _kc_lo = cls._number(candidate.get("kc_lower"))
+        _kc_mid = cls._number(candidate.get("kc_basis"))
+        _ep = entry_price
+        if _kc_up is not None and _kc_lo is not None and _kc_mid is not None and _ep is not None:
+            half_upper = _kc_up - _kc_mid
+            half_lower = _kc_mid - _kc_lo
+            if is_long_entry and half_upper > 0:
+                room_ratio = (_kc_up - _ep) / half_upper
+                if room_ratio < 0.25:
+                    _entry_logger.info(
+                        "ENTRY_BLOCKED_KC_SPACE_LONG: room_ratio=%.3f < 0.25, "
+                        "Close=%.6f 距 KC_upper=%.6f 不足 25%% 半通道，嚴禁追多",
+                        room_ratio, _ep, _kc_up,
+                    )
+                    return None
+            if is_short_entry and half_lower > 0:
+                room_ratio = (_ep - _kc_lo) / half_lower
+                if room_ratio < 0.25:
+                    _entry_logger.info(
+                        "ENTRY_BLOCKED_KC_SPACE_SHORT: room_ratio=%.3f < 0.25, "
+                        "Close=%.6f 距 KC_lower=%.6f 不足 25%% 半通道，嚴禁追空",
+                        room_ratio, _ep, _kc_lo,
+                    )
+                    return None
+
+        # ── 過濾道 3：MA 交叉時效限制（僅針對 MA_CROSSOVER 型觸發）──
+        # 交叉點必須發生在最近 1～3 根 K 線內，超過 3 根則放棄
+        if candidate.get("type") == MA_CROSSOVER and len(ma5_series) >= 2 and len(ma15_series) >= 2:
+            _cross_bars_ago = None
+            # 往回掃描找到最近一次交叉的位置
+            scan_len = min(len(ma5_series), len(ma15_series), len(closed_klines))
+            for _bi in range(1, scan_len):
+                _idx = -(1 + _bi)
+                _ma5_curr = cls._number(ma5_series[_idx])
+                _ma15_curr = cls._number(ma15_series[_idx])
+                _ma5_prev = cls._number(ma5_series[_idx - 1]) if abs(_idx) + 1 <= scan_len else None
+                _ma15_prev = cls._number(ma15_series[_idx - 1]) if abs(_idx) + 1 <= scan_len else None
+                if None in (_ma5_curr, _ma15_curr, _ma5_prev, _ma15_prev):
+                    break
+                gold_cross = (_ma5_prev <= _ma15_prev and _ma5_curr > _ma15_curr)
+                dead_cross = (_ma5_prev >= _ma15_prev and _ma5_curr < _ma15_curr)
+                if gold_cross or dead_cross:
+                    _cross_bars_ago = _bi
+                    break
+            if _cross_bars_ago is None or _cross_bars_ago > 3:
+                _entry_logger.info(
+                    "ENTRY_BLOCKED_MA_CROSS_STALE: cross_bars_ago=%s > 3，交叉已過時，放棄此波段等待回踩",
+                    _cross_bars_ago,
+                )
+                return None
+
         return candidate
 
     @classmethod

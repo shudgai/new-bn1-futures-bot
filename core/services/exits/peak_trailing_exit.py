@@ -1,5 +1,6 @@
 """Position-bound profit and structure exits; hard stops are account-level only."""
 import copy
+import logging
 import math
 import sys
 from decimal import Decimal, ROUND_HALF_UP
@@ -10,6 +11,8 @@ from core.symbol_aliases import (  # noqa: F401 - re-exported for callers
     PIVOT_ONLY_CHANNEL_SYMBOLS,
     is_pivot_only_channel_symbol,
 )
+
+logger = logging.getLogger(__name__)
 
 POLICY = 'profit_lock_verified_pivot_only_v5'
 ABNORMAL_BODY_ATR = 1.2
@@ -94,11 +97,17 @@ RETIRED_EXIT_TRIGGERS = frozenset({
 PROFIT_FLOOR_ENABLED = False
 LOCK_ARM_ATR = None
 TRAILING_DISTANCE_ATR = None
-GROSS_LOCK_RULE = 'ACCOUNT_BALANCE_GROSS_ROI_LADDER_V1'
-FEE_BUFFER_ROI_PCT = 0.8
-BREATH_SPACE_ROI_PCT = 1.6
-STEP_SIZE_ROI_PCT = 0.65
-START_THRESHOLD_ROI_PCT = 2.4
+GROSS_LOCK_RULE = 'ACCOUNT_BALANCE_GROSS_ROI_LADDER_V2'
+FEE_BUFFER_ROI_PCT = 2.0
+BREATH_SPACE_ROI_PCT = 3.0
+STEP_SIZE_ROI_PCT = 2.0
+START_THRESHOLD_ROI_PCT = 5.0
+logger.info(
+    "PEAK_TRAILING_ROI_LADDER_CONFIG fee_buffer_pct=%.1f breath_space_pct=%.1f "
+    "step_size_pct=%.1f start_threshold_pct=%.1f",
+    FEE_BUFFER_ROI_PCT, BREATH_SPACE_ROI_PCT,
+    STEP_SIZE_ROI_PCT, START_THRESHOLD_ROI_PCT,
+)
 
 
 def gross_lock_parameters(account_balance):
@@ -156,8 +165,8 @@ def update_gross_lock_state(position, price, *, peak_price=None):
         step = 0
         locked = 0.0
         locked_roi = 0.0
-        if peak_gross_roi_pct >= START_THRESHOLD_ROI_PCT:
-            step = math.floor((peak_gross_roi_pct - START_THRESHOLD_ROI_PCT + 1e-9) / STEP_SIZE_ROI_PCT) + 1
+        if peak_gross_roi_pct >= (START_THRESHOLD_ROI_PCT - 1e-7):
+            step = math.floor((peak_gross_roi_pct - START_THRESHOLD_ROI_PCT + 1e-7) / STEP_SIZE_ROI_PCT) + 1
             locked_roi = float(Decimal(str(FEE_BUFFER_ROI_PCT + (step - 1) * STEP_SIZE_ROI_PCT)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
             locked = float(Decimal(str(locked_roi * params['account_balance'] / 100.0)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
         state = position.get('peak_trailing_state')
@@ -167,6 +176,9 @@ def update_gross_lock_state(position, price, *, peak_price=None):
             state['locked_gross_pnl'] = 0.0
             state['locked_roi_pct'] = 0.0
             state['lock_step'] = 0
+            if state.get('pending') == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK':
+                state.pop('pending', None)
+                state.pop('trigger', None)
         locked = max(float(state.get('locked_gross_pnl') or 0.0), locked)
         locked_roi = max(float(state.get('locked_roi_pct') or 0.0), locked_roi)
         step = max(int(state.get('lock_step') or 0), step)
@@ -201,11 +213,11 @@ def update_gross_lock_state(position, price, *, peak_price=None):
         if locked > 0:
             position['profit_lock_display_label'] = (
                 f"已鎖定 +{locked_roi:.2f}% / {locked:.2f} USDT "
-                f"(第{step}階 | 步長 {STEP_SIZE_ROI_PCT:.2f}% | 回踩 {BREATH_SPACE_ROI_PCT:.2f}%)"
+                f"(第{step}階 | 步長 {STEP_SIZE_ROI_PCT:.2f}% | 回吐 {BREATH_SPACE_ROI_PCT:.2f}%)"
             )
         else:
             position['profit_lock_display_label'] = (
-                f"0.00 USDT (待啟動 | 門檻 +{START_THRESHOLD_ROI_PCT:.2f}%)"
+                f"0.00 USDT (待啟動 | 門檻 +{START_THRESHOLD_ROI_PCT:.2f}% | 成本回踩不平倉)"
             )
         return state
     except (AttributeError, TypeError, ValueError, OverflowError):
@@ -231,7 +243,7 @@ def channel_swing_exit_allowed(reason=None, trigger=None):
             )
         ):
             return True
-        if 'PROFIT_LOCK' in value.upper() or 'BREAKEVEN' in value.upper():
+        if 'PROFIT_LOCK' in value.upper():
             return True
         if (value in (
                 'EXIT_BY_MA3_KC_RAIL_TURN',

@@ -125,47 +125,61 @@ def ma3_kc_rail_turn(frame: Optional[pd.DataFrame], position: Optional[Dict[str,
             return None
 
         if side == "LONG":
-            # ── 真峰頂轉折：平多 ＋ 馬上反手開空 ──
-            # (1) KC 上軌由上轉下：KC_upper[t] < KC_upper[t-1] 且前一根呈現上漲或走平
-            rail_turned_down = (kc_upper_curr < kc_upper_prev) and (kc_upper_prev >= kc_upper_prev2)
-            # (2) 前置波段確認：前面確實經歷過一段有效上漲（價格曾觸及或貼近 KC_upper 區域）
-            recent_high = float(recent_window["high"].max())
-            had_prior_rally = (recent_high >= kc_upper_prev - 0.25 * atr) or (float(position.get("highest_price") or position.get("peak_price") or 0.0) >= kc_upper_prev - 0.25 * atr)
-            # (3) MA3 同步向下拐頭
-            ma3_turned_down = ma3_curr < ma3_prev
-            # (4) K線物理顏色鐵律：紅K（收盤價 < 開盤價）
+            # ── 加嚴 P3 常規波段終點平多：收盤實質跌破中軌與 MA5 ＋ KC 上軌轉向 ＋ MA5 拐頭 ＋ 實體紅 K ──
+            # (1) 沒跌破中軌嚴禁常規平多（只要 c_close >= kc_middle_curr，代表中軌支撐未破，嚴禁平多）
+            kc_middle_curr = float(current.get("kc_middle", current.get("kc_basis", 0.0)))
+            if kc_middle_curr > 0 and c_close >= kc_middle_curr:
+                return None
+
+            # (2) 收盤實質跌破中軌與 MA5（Close < KC_mid 且 Close < MA5）
+            ma5_curr = float(current["ma5"])
+            ma5_prev = float(previous["ma5"])
+            close_below_mid_and_ma5 = (c_close < kc_middle_curr) and (c_close < ma5_curr)
+
+            # (3) KC 上軌轉向向下：KC_upper[t] < KC_upper[t-1]
+            rail_turned_down = kc_upper_curr < kc_upper_prev
+
+            # (4) MA5 向下拐頭與實體紅 K：MA5[t] < MA5[t-1] 且 Close < Open
+            ma5_turned_down = ma5_curr < ma5_prev
             is_red_candle = c_close < c_open
 
-            if rail_turned_down and had_prior_rally and ma3_turned_down and is_red_candle:
+            if (close_below_mid_and_ma5 and rail_turned_down and ma5_turned_down and is_red_candle):
                 return {
                     "side": "SHORT",
                     "bar_id": float(current["timestamp"]),
                     "reason": "EXIT_BY_MA3_KC_RAIL_TURN",
-                    "flip_side": "SHORT",
-                    "allow_flip": True,
-                    "flip_code": "AUTHORIZED_BY_PEAK_FLIP_SHORT",
+                    "flip_side": None,
+                    "allow_flip": False,
+                    "flip_code": None,
                 }
 
         elif side == "SHORT":
-            # ── 真谷底轉折：平空 ＋ 馬上反手開多 ──
-            # (1) KC 下軌由下轉上：KC_lower[t] > KC_lower[t-1] 且前一根呈現下跌或走平
-            rail_turned_up = (kc_lower_curr > kc_lower_prev) and (kc_lower_prev <= kc_lower_prev2)
-            # (2) 前置波段確認：前面確實經歷過一段有效下跌（價格曾觸及或貼近 KC_lower 區域）
-            recent_low = float(recent_window["low"].min())
-            had_prior_drop = (recent_low <= kc_lower_prev + 0.25 * atr) or (float(position.get("lowest_price") or position.get("trough_price") or 999999999.0) <= kc_lower_prev + 0.25 * atr)
-            # (3) MA3 同步向上拐頭
-            ma3_turned_up = ma3_curr > ma3_prev
-            # (4) K線物理顏色鐵律：綠K（收盤價 > 開盤價）
+            # ── 加嚴 P3 常規波段終點平空：收盤實質突破中軌與 MA5 ＋ KC 下軌轉向 ＋ MA5 拐頭 ＋ 實體綠 K ──
+            # (1) 沒突破中軌嚴禁常規平空（只要 c_close <= kc_middle_curr，代表中軌壓力未破，嚴禁平空）
+            kc_middle_curr = float(current.get("kc_middle", current.get("kc_basis", 0.0)))
+            if kc_middle_curr > 0 and c_close <= kc_middle_curr:
+                return None
+
+            # (2) 收盤實質突破中軌與 MA5（Close > KC_mid 且 Close > MA5）
+            ma5_curr = float(current["ma5"])
+            ma5_prev = float(previous["ma5"])
+            close_above_mid_and_ma5 = (c_close > kc_middle_curr) and (c_close > ma5_curr)
+
+            # (3) KC 下軌轉向向上：KC_lower[t] > KC_lower[t-1]
+            rail_turned_up = kc_lower_curr > kc_lower_prev
+
+            # (4) MA5 向上拐頭與實體綠 K：MA5[t] > MA5[t-1] 且 Close > Open
+            ma5_turned_up = ma5_curr > ma5_prev
             is_green_candle = c_close > c_open
 
-            if rail_turned_up and had_prior_drop and ma3_turned_up and is_green_candle:
+            if (close_above_mid_and_ma5 and rail_turned_up and ma5_turned_up and is_green_candle):
                 return {
                     "side": "LONG",
                     "bar_id": float(current["timestamp"]),
                     "reason": "EXIT_BY_MA3_KC_RAIL_TURN",
-                    "flip_side": "LONG",
-                    "allow_flip": True,
-                    "flip_code": "AUTHORIZED_BY_VALLEY_REVERSAL_FLIP_LONG",
+                    "flip_side": None,
+                    "allow_flip": False,
+                    "flip_code": None,
                 }
 
         return None

@@ -37,3 +37,17 @@ Validation: `tests/test_dual_trend_exit_gate.py`, `tests/test_profit_pivot_exit.
 - **Modification Description**: Removed the unintended MA25 calculations and MA5/MA25 entry requirements. This strategy uses MA5 and MA15 only; crossover entries continue to require the existing MA5/MA15 confirmation and trend gates.
 - **Trigger Reason & Requirement**: User clarified MA25 is not part of the configured strategy.
 - **Verification & Test Status**: Pending final `py_compile` and `git diff --check`; automated tests were not run.
+
+### [2026-11-23 09:37:03 UTC+8] - Strategy Entry Reversal and Strict P3 Exit
+- **Author**: Codex / shudgai999
+- **Target Files & Lines**: `core/gates/ma5_ma15_cross_entry_gate.py`, `core/gates/p3_midline_exit_gate.py`, `core/gates/holding_protection_gate.py`, `core/services/exits/dual_track_exit_service.py`, `core/strategies/kc_ma_oi_meme_strategy.py`, `core/engine.py`
+- **Modification Description**: Entry now requires a recent KC outer-band swing, a fresh MA5/MA15 cross (within two closed bars), post-cross direction confirmation, a same-color candle, remaining channel room, and a chop veto. Ordinary P3 exits use one shared symmetric, closed-bar rule requiring a strict KC midline and MA5 cross, the corresponding outer rail turn, MA5 turn, and matching candle. P1 safety and verified P2 locks retain priority.
+- **Trigger Reason & Requirement**: Avoid chasing the swing extreme and prevent ordinary exits before a confirmed midline reversal; this strategy uses MA5/MA15 and no MA25.
+- **Verification & Test Status**: `py_compile` on modified Python modules and `git diff --check` passed; automated tests were not run.
+
+### [2026-11-23 09:44:39 UTC+8] - 5m/15m Trend Lock for P3 and Entry
+- **Author**: Codex / shudgai999
+- **Target Files & Lines**: `core/gates/htf_trend_lock.py`, `core/gates/p3_midline_exit_gate.py`, `core/gates/ma5_ma15_cross_entry_gate.py`, `core/gates/holding_protection_gate.py`, `core/services/exits/dual_track_exit_service.py`, `core/services/exits/authorized_position_exit.py`, `core/services/execution_manager.py`, `core/services/symbol_runner.py`
+- **Modification Description**: Carry closed 5m/15m indicator frames from the symbol runner into shared entry/exit snapshots. Automatic entry now requires at least one aligned or turning HTF without opposing aligned HTF evidence. Managed-position ordinary exits now require the shared 1m P3 reversal plus both 5m and 15m KC-mid/MA5-MA15 reversals; the live execution manager evaluates safety and verified profit locks first. Missing or unclosed HTF data fails closed for ordinary exits and entries.
+- **Trigger Reason & Requirement**: Prevent ordinary 1m exits while either higher timeframe still supports the held direction and avoid countertrend/top-bottom entries.
+- **Verification & Test Status**: `py_compile` for affected Python modules and `git diff --check` passed; automated tests were not run.

@@ -10,7 +10,8 @@ import pytest
 from core.engine import TradingEngine
 from core.services.exits.peak_trailing_exit import (
     STATE_KEY, RETIRED_KEYS, PEAK_REASON, HARD_REASON,
-    evaluate_peak_trailing, estimated_net_pnl,
+    evaluate_peak_trailing, estimated_net_pnl, gross_lock_parameters,
+    update_gross_lock_state,
     live_intraday_sell_pressure_trigger, LIVE_MA5_BREAKDOWN_TRIGGER,
     channel_momentum_stall_exit, channel_swing_exit_allowed,
     CHANNEL_MOMENTUM_STALL_TRIGGER, migrate_peak_state,
@@ -21,7 +22,7 @@ from core.services.symbol_runner import process_single_symbol_runner
 
 def position(side='LONG', atr=1., margin=100., qty=1.):
     return dict(side=side,entry_price=100.,qty=qty,open_timestamp=60.,entry_atr=atr,
-                margin=margin,entry_mode='CHANNEL_SWING',leverage=1.)
+                margin=margin,account_balance=200.,entry_mode='CHANNEL_SWING',leverage=1.)
 
 def observe(p, gain, stamp=61000, **kwargs):
     sign = 1 if p['side']=='LONG' else -1
@@ -31,6 +32,23 @@ def price_for_net(p, net, fee=.001, slip=.002):
     sign = 1 if p['side']=='LONG' else -1
     execution = (net/p['qty']+p['entry_price']*(sign+fee))/(sign-fee)
     return execution/(1-sign*slip)
+
+
+def test_account_roi_profit_lock_uses_35_percent_arm_and_one_percent_steps():
+    params = gross_lock_parameters(200.0)
+    assert params["fee_buffer_pct"] == 1.0
+    assert params["breath_space_pct"] == 2.5
+    assert params["step_size_pct"] == 1.0
+    assert params["start_threshold_pct"] == 3.5
+    assert params["start_threshold"] == 7.0
+
+    p = position(qty=1.0, margin=200.0)
+    p["account_balance"] = 200.0
+    state = update_gross_lock_state(p, 107.0, peak_price=107.0)
+    assert state["peak_gross_roi_pct"] == pytest.approx(3.5)
+    assert state["lock_step"] == 1
+    assert state["locked_roi_pct"] == 1.0
+    assert state["locked_gross_pnl"] == 2.0
 
 
 def test_live_ma5_breakdown_no_longer_authorizes_exit():

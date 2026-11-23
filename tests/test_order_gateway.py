@@ -288,7 +288,28 @@ def test_reconciliation_dry_run_sl_triggered(monkeypatch):
     # State machine should enter COOLDOWN and increment consecutive losses
     assert sm.status == PositionStatus.COOLDOWN
     assert sm.consecutive_losses == 1
+    assert sm.last_closed_reason == "STOP_LOSS"
     assert gateway.get_active_stop_loss("龙虾/USDT") is None
+
+
+def test_reconciliation_profit_lock_stop_uses_short_reentry_cooldown(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    from core.models.trading_types import PositionStateMachine, PositionStatus
+
+    gateway = OrderGateway()
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=2)
+    sm.on_entry(side=Side.SHORT, entry_price=100.0, qty=10.0, stop_loss_price=95.0)
+
+    result = asyncio.run(
+        gateway.reconcile_position("龙虾/USDT", sm, current_quote=96.0)
+    )
+
+    assert result["realized_pnl"] > 0
+    assert result["reason"] == "PROFIT_LOCK_STOP"
+    assert sm.last_closed_reason == "PROFIT_LOCK_STOP"
+    assert sm.cooldown_remaining_bars == 1
+    allowed, _ = sm.can_open(Side.SHORT)
+    assert allowed is True
 
 
 def test_reconciliation_dry_run_circuit_breaker(monkeypatch):

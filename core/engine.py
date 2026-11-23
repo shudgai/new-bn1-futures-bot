@@ -2875,27 +2875,15 @@ class TradingEngine:
             if not math.isfinite(price) or price <= 0:
                 log_entry_gate(self, symbol, side, 'EXECUTION', 'BLOCKED_INVALID_QUOTE_AT_SUBMIT', bar)
                 return False
-            from core.gates.ma5_ma15_cross_entry_gate import (
-                ma_cross_gate_exempt_for_entry,
-                validate_ma5_ma15_cross_entry,
+            from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
+            cross_allowed, cross_reason, _ = validate_ma5_ma15_cross_entry(
+                snapshot['frame'], side, price=price,
             )
-            if not ma_cross_gate_exempt_for_entry(
-                decision.get('type'),
-                decision.get('entry_phase'),
-                decision.get('strategy_type'),
-            ):
-                cross_allowed, cross_reason, _ = validate_ma5_ma15_cross_entry(
-                    snapshot['frame'], side, price=price,
-                    allow_ma3_cross=decision.get('type') in (
-                        'KC_GOLDEN_CROSS_FAST_LONG',
-                        'KC_DEATH_CROSS_FAST_SHORT',
-                    ),
+            if not cross_allowed:
+                log_entry_gate(
+                    self, symbol, side, 'EXECUTION', cross_reason, bar,
                 )
-                if not cross_allowed:
-                    log_entry_gate(
-                        self, symbol, side, 'EXECUTION', cross_reason, bar,
-                    )
-                    return False
+                return False
             from core.services.entry_contract import (
                 entry_direction_problem, evaluate_entry_contract,
             )
@@ -3416,82 +3404,17 @@ class TradingEngine:
                 or symbol in pending_orders
             ):
                 return False
-            is_wild_outer = str(
-                wild_signal.get("structure_confirmation")
-                or wild_signal.get("entry_pattern")
-                or ""
-            ).upper() in {
-                "CONFIRMED_2BAR_BREAKOUT",
-                "CONTINUATION_OUTSIDE_KC",
-                "BREAKOUT",
-                "CONTINUATION",
-                "DIP_SNIPER",
-                "MID_LINE_BREAKDOWN",
-                "MID_LINE_BREAKOUT",
-                "MA_CROSSOVER",
-                "MEME_PEAK_HUNTER",
-                "INSTANT_BREAKOUT_INSIDE",
-                "INSTANT_BURST_BREAKOUT",
-                "BREAK_STRONG",
-                "BREAK_CONFIRM",
-                "BREAK_CONFIRM_OPP",
-                "BREAK_STRONG_ADD",
-                "BREAK_SINGLE",
-            }
-            from core.gates.ma5_ma15_cross_entry_gate import (
-                ma_cross_gate_exempt_for_entry,
+            from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
+            cross_allowed, cross_reason, _ = validate_ma5_ma15_cross_entry(
+                frame, side, price=price,
             )
-            cross_confirmations = {
-                "MA_CROSSOVER", "MA5_MA15_1M_CROSS", "CROSSOVER",
-            }
-            is_ma_cross_entry = (
-                str(entry_metadata.get("structure_confirmation")
-                    or wild_signal.get("structure_confirmation") or "").upper()
-                in cross_confirmations
-                or str(entry_metadata.get("entry_pattern")
-                    or wild_signal.get("entry_pattern") or "").upper() == "MA_CROSSOVER"
-            )
-            entry_cross_exempt = not is_ma_cross_entry and (
-                is_authority_entry
-                or is_wild_outer
-                or ma_cross_gate_exempt_for_entry(
-                    entry_metadata.get("entry_type")
-                    or entry_metadata.get("signal_code")
-                    or entry_metadata.get("type"),
-                    entry_metadata.get("entry_phase")
-                    or (
-                        kc2bar_signal.get("entry_phase")
-                        if isinstance(kc2bar_signal, dict) else None
-                    ),
-                    entry_metadata.get("strategy_type"),
-                    entry_metadata.get("entry_pattern")
-                    or wild_signal.get("entry_pattern"),
-                    entry_metadata.get("structure_confirmation")
-                    or wild_signal.get("structure_confirmation"),
+            if not cross_allowed:
+                self.account.log(
+                    f"ENTRY_PIVOT_CROSS_GATE_BLOCK symbol={symbol} side={side} "
+                    f"reason={cross_reason}",
+                    "WARNING",
                 )
-            )
-            if not entry_cross_exempt:
-                from core.gates.ma5_ma15_cross_entry_gate import (
-                    validate_ma5_ma15_cross_entry,
-                )
-                cross_allowed, cross_reason, _ = validate_ma5_ma15_cross_entry(
-                    frame, side, price=price,
-                    allow_ma3_cross=(
-                        entry_metadata.get("entry_type")
-                        or entry_metadata.get("signal_code")
-                        or entry_metadata.get("type")
-                    ) in {
-                        "KC_GOLDEN_CROSS_FAST_LONG",
-                        "KC_DEATH_CROSS_FAST_SHORT",
-                    },
-                )
-                if not cross_allowed:
-                    self.account.log(
-                        f"ENTRY_CROSS_GATE_BLOCK symbol={symbol} side={side} "
-                        f"reason={cross_reason}",
-                        "WARNING",
-                    )
-                    return False
+                return False
             occupied_symbols = set(positions).union(pending_orders)
             authority = getattr(self, "wait_entry_authority", None)
             claim_id = (

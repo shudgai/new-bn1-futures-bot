@@ -72,9 +72,45 @@ def excel_text(value) -> str:
 
 app = FastAPI(title="Binance Futures Bot 2.0")
 
+def _step4_state_machines():
+    """Load persisted Step 4 positions before building API snapshots."""
+    state_machines = getattr(engine, "_step4_state_machines", None)
+    if not isinstance(state_machines, dict):
+        state_machines = {}
+        engine._step4_state_machines = state_machines
+    try:
+        import glob
+        from core.models.trading_types import PositionStateMachine
+
+        for path in glob.glob(os.path.join("data", "state_machine_*.json")):
+            loaded = PositionStateMachine.load_from_file(path)
+            if loaded is not None and loaded.symbol not in state_machines:
+                state_machines[loaded.symbol] = loaded
+    except (OSError, ValueError, TypeError):
+        logger.exception("STEP4_STATE_API_RESTORE_FAILED")
+    return state_machines
+
+
+def _paper_account_tracker():
+    """Return the resumed Step 4 ledger used by every account API response."""
+    tracker = getattr(engine, "_paper_tracker", None)
+    if tracker is None:
+        from core.models.paper_account_tracker import PaperAccountTracker
+        tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+    return tracker
+
+
 def visible_symbols():
-    """輪替牌面加上所有未平倉幣種；持倉平掉前不得從介面消失。"""
-    return list(dict.fromkeys([*DEFAULT_SYMBOLS, *engine.account.positions.keys()]))
+    """Include persisted Step 4 positions as well as account positions."""
+    step4_symbols = [
+        symbol for symbol, sm in _step4_state_machines().items()
+        if getattr(sm, "current_position", None) is not None
+    ]
+    return list(dict.fromkeys([
+        *DEFAULT_SYMBOLS,
+        *engine.account.positions.keys(),
+        *step4_symbols,
+    ]))
 
 
 def visible_tickers():
@@ -184,8 +220,16 @@ def current_unrealized_pnl() -> float:
         )[0]
         for symbol, position in engine.account.positions.items()
     )
-    if not engine.account.positions:
-        pnl += sum(p.get("unrealized_pnl", 0.0) for p in positions_with_triggers())
+    account_symbols = set(engine.account.positions)
+    for symbol, sm in _step4_state_machines().items():
+        pos = getattr(sm, "current_position", None)
+        if pos is None or symbol in account_symbols or not getattr(pos, "is_active", False):
+            continue
+        price = _position_current_price(
+            symbol, {"entry_price": pos.entry_price}, visible_tickers(),
+        )
+        diff = price - pos.entry_price if str(getattr(pos.side, "value", pos.side)) == "LONG" else pos.entry_price - price
+        pnl += diff * pos.qty
     return pnl
 
 
@@ -199,8 +243,18 @@ def estimated_net_unrealized_pnl() -> float:
         )[1]
         for symbol, position in engine.account.positions.items()
     )
-    if not engine.account.positions:
-        pnl += sum(p.get("estimated_net_unrealized_pnl", 0.0) for p in positions_with_triggers())
+    account_symbols = set(engine.account.positions)
+    for symbol, sm in _step4_state_machines().items():
+        pos = getattr(sm, "current_position", None)
+        if pos is None or symbol in account_symbols or not getattr(pos, "is_active", False):
+            continue
+        price = _position_current_price(
+            symbol, {"entry_price": pos.entry_price}, visible_tickers(),
+        )
+        side = str(getattr(pos.side, "value", pos.side)).upper()
+        pnl += _position_pnl(
+            {"side": side, "entry_price": pos.entry_price, "qty": pos.qty}, price,
+        )[1]
     return pnl
 
 
@@ -263,12 +317,14 @@ def positions_with_triggers():
 
         result.append(merged)
 
-    # 橋接新架構倉位狀態機 (Step 4+ KCMaOiMemeStrategy)
-    if not result:
-        step4_sms = getattr(engine, "_step4_state_machines", {})
-        if isinstance(step4_sms, dict):
-            for symbol, sm in step4_sms.items():
-                if (getattr(sm, "is_active", False) or (getattr(sm, "status", None) and getattr(sm.status, "value", None) == "OPEN")) and getattr(sm, "current_position", None):
+    # Merge persisted Step 4 positions even when the legacy account has other
+    # positions; prefer the account record if the same symbol exists in both.
+    account_symbols = {str(pos.get("symbol") or symbol) for symbol, pos in engine.account.positions.items()}
+    step4_sms = _step4_state_machines()
+    if isinstance(step4_sms, dict):
+        for symbol, sm in step4_sms.items():
+            if symbol not in account_symbols and getattr(sm, "current_position", None):
+                if getattr(sm, "status", None) and getattr(sm.status, "value", None) == "OPEN":
                     pos = sm.current_position
                     current_price = _position_current_price(symbol, {"entry_price": pos.entry_price}, tickers)
                     side_str = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
@@ -323,9 +379,10 @@ def positions_with_triggers():
 def all_historical_trades():
     """匯總歷史成交明細：優先橋接 PaperAccountTracker 的持久化交易記錄，相容傳統 engine.account.trades"""
     records = []
+    seen_open_events = set()
     # 1. 優先從 PaperAccountTracker (logs/paper_trades.jsonl) 載入真實的乾跑成交歷史
-    tracker = getattr(engine, "_paper_tracker", None)
-    log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
+    tracker = _paper_account_tracker()
+    log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl")
     target_path = os.path.abspath(log_file)
     if os.path.exists(target_path):
         try:
@@ -342,6 +399,30 @@ def all_historical_trades():
                     entry_p = float(data.get("entry_price") or 0.0)
                     exit_p = float(data.get("exit_price") or entry_p)
                     amt = round(entry_p * qty / 5.0, 2)
+                    extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+                    open_ts = int(extra.get("open_timestamp_ms") or max(0, ts - 60_000))
+                    open_key = (str(data.get("symbol") or ""), side, open_ts)
+                    if open_ts > 0 and open_key not in seen_open_events:
+                        seen_open_events.add(open_key)
+                        open_dt = datetime.fromtimestamp(open_ts / 1000, TAIPEI_TZ)
+                        records.append({
+                            "id": open_ts,
+                            "time": open_dt.strftime("%m/%d %H:%M:%S"),
+                            "symbol": str(data.get("symbol") or ""),
+                            "action": f"OPEN_{side}",
+                            "side": side,
+                            "price": entry_p,
+                            "qty": qty,
+                            "amount": amt,
+                            "fee": 0.0,
+                            "pnl": 0.0,
+                            "status": "OPENED",
+                            "leverage": 5.0,
+                            "signal_score": None,
+                            "reason": str(extra.get("entry_reason") or "開倉（舊成交紀錄時間推估）"),
+                            "sl": None,
+                            "tp": None,
+                        })
                     records.append({
                         "id": ts,
                         "time": dt.strftime("%m/%d %H:%M:%S"),
@@ -366,10 +447,64 @@ def all_historical_trades():
             logger.debug(f"[API] read paper_trades.jsonl error: {e}")
 
     # 2. 如果 JSONL 無記錄，退回使用 engine.account.trades
+    for symbol, sm in _step4_state_machines().items():
+        pos = getattr(sm, "current_position", None)
+        if pos is None or not getattr(pos, "is_active", False):
+            continue
+        side = str(getattr(pos.side, "value", pos.side)).upper()
+        open_ts = int(getattr(pos, "open_timestamp_ms", 0) or 0)
+        open_key = (symbol, side, open_ts)
+        if open_ts <= 0:
+            continue
+        if open_key in seen_open_events:
+            # A partial settlement already emitted this opening marker. Keep
+            # that row tied to the still-open remainder instead of showing a
+            # stale OPENED event as if the position had fully disappeared.
+            for record in records:
+                if (
+                    record.get("id") == open_ts
+                    and record.get("symbol") == symbol
+                    and record.get("action") == f"OPEN_{side}"
+                ):
+                    leverage = max(float(pos.leverage or 1.0), 1.0)
+                    record.update({
+                        "qty": float(pos.qty),
+                        "amount": round(float(pos.entry_price) * float(pos.qty) / leverage, 2),
+                        "status": "OPEN",
+                        "leverage": leverage,
+                        "sl": float(pos.stop_loss_price or 0.0),
+                        "tp": float(pos.take_profit_price or 0.0),
+                    })
+                    break
+            continue
+        seen_open_events.add(open_key)
+        open_dt = datetime.fromtimestamp(open_ts / 1000, TAIPEI_TZ)
+        leverage = max(float(pos.leverage or 1.0), 1.0)
+        records.append({
+            "id": open_ts,
+            "time": open_dt.strftime("%m/%d %H:%M:%S"),
+            "symbol": symbol,
+            "action": f"OPEN_{side}",
+            "side": side,
+            "price": float(pos.entry_price),
+            "qty": float(pos.qty),
+            "amount": round(float(pos.entry_price) * float(pos.qty) / leverage, 2),
+            "fee": 0.0,
+            "pnl": 0.0,
+            "status": "OPEN",
+            "leverage": leverage,
+            "signal_score": None,
+            "reason": str(pos.extra.get("entry_reason") or "順勢策略開倉"),
+            "sl": float(pos.stop_loss_price or 0.0),
+            "tp": float(pos.take_profit_price or 0.0),
+        })
+
     if not records:
         records = list(engine.account.trades)
     else:
         # 新到舊排序 (id 為 timestamp 毫秒)
+        records.sort(key=lambda x: x.get("id", 0), reverse=True)
+    if records:
         records.sort(key=lambda x: x.get("id", 0), reverse=True)
     return records
 
@@ -463,7 +598,8 @@ async def startup_event():
     from core.services.strategies.unified_entry_strategy import trend_continuation_reentry_ready
     logger.warning(
         "POSITION_EXIT_POLICY policy=%s scope=EXISTING_AND_NEW "
-        "price_atr_stops=%s ordinary_kc_reversal=DISABLED disaster_exits=MEME_VERIFIED_WATERFALL_ONLY "
+        "price_atr_stops=%s ordinary_kc_reversal=1M_P3_PLUS_5M_AND_15M_KC_MID_MA5_MA15_REVERSAL "
+        "htf_lock=FAIL_CLOSED_ON_MISSING_DATA disaster_exits=MEME_VERIFIED_WATERFALL_ONLY "
         "ordinary_pivot_net=STRICTLY_POSITIVE_AFTER_COSTS "
         "entry_candle_ordinary_exits=DISABLED entry_candle_disaster_exits=VERIFIED_ONLY "
         "meme_holding=MA5_050_ATR_BUFFER min_completed_held_bars=5",
@@ -471,8 +607,10 @@ async def startup_event():
         "DISABLED" if price_atr_stop_disabled({}) else "ENABLED",
     )
     logger.warning(
-        "ENTRY_REVERSAL_POLICY authority=KC_OUTER_PIVOT_REVERSAL "
-        "confirmation=THREE_CLOSED_BARS kc_direction=SHARED_MEME_FILTER account_safety=REQUIRED"
+        "ENTRY_REVERSAL_POLICY authority=KC_OUTER_TURN_THEN_MA5_MA15_CROSS "
+        "pivot_lookback=10_CLOSED_1M cross_age=0_TO_2_CLOSED_BARS "
+        "candle=CONFIRMATION_COLOR channel_room_pct=25 "
+        "htf=5M_AND_15M_TREND_OR_TURN account_safety=REQUIRED"
     )
     logger.warning(
         "PEAK_TRAILING_ROI_LADDER_CONFIG fee_buffer_pct=%.1f breath_space_pct=%.1f "
@@ -494,10 +632,10 @@ async def startup_event():
         "early_long=0.4_PRECEDING_ATR early_long_ma5_gte_ma15=YES ordinary_hold=FIVE_FULL_BARS "
         "top_pivot_short=0.4_PRECEDING_ATR short_new_ma5_ma15_cross=REQUIRED "
         "bottom_v_long=0.5_PRECEDING_ATR long_new_ma5_ma15_cross=REQUIRED "
-        "final_exit_gate=UltimateExitGatekeeper scope=MAIN_FULL_PARTIAL "
+        "final_entry_gate=OUTER_TURN_MA5_MA15_CROSS+5M_15M scope=MAIN_FULL_PARTIAL "
         "open_crossing_required=NO macro_opposite=VETO ma5_ma15_chop_8=3 "
         "ma15_extension=1_ATR short_lower_extension=0.8_ATR long_expansion_upper_extension=1.2_ATR "
-        "cooldown=TWO_FULL_POST_CLOSE_BARS ordinary_exit=BUFFER_BREAK_MA5_REVERSE_PIVOT_POSITIVE_NET "
+        "cooldown=TWO_FULL_POST_CLOSE_BARS ordinary_exit=1M_P3+5M_15M_REVERSE_LOCK "
         "disaster_exit=VERIFIED_LIVE_WATERFALL_1_5_PREVIOUS_ATR_AND_MIDDLE"
     )
     logger.warning(
@@ -727,12 +865,7 @@ async def get_status(response: Response):
     unrealized = current_unrealized_pnl()
     active_pos_list = positions_with_triggers()
     hist_trades = all_historical_trades()
-    tracker = getattr(engine, "_paper_tracker", None)
-    if tracker is None:
-        # Step 4 has its own persisted dry-run ledger. Load it even before the
-        # first strategy tick so the dashboard never reports the seed capital.
-        from core.models.paper_account_tracker import PaperAccountTracker
-        tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+    tracker = _paper_account_tracker()
     balance_val = round(tracker.current_balance, 2)
     available_bal = round(tracker.current_balance, 2)
     realized_val = round(tracker.total_realized_pnl, 4)
@@ -824,6 +957,7 @@ async def get_prices(response: Response):
     }
     await engine.account.update_positions(engine.tickers)
     unrealized = current_unrealized_pnl()
+    tracker = _paper_account_tracker()
     payload = numpy_safe({
         "symbols": visible_symbols(),
         "symbol_directions": {
@@ -839,8 +973,9 @@ async def get_prices(response: Response):
         "positions": positions_with_triggers(),
         "unrealized_pnl": round(unrealized, 2),
         "estimated_net_unrealized_pnl": round(estimated_net_unrealized_pnl(), 2),
-        "realized_pnl": round(engine.account.realized_pnl, 2),
-        "balance": round(engine.account.balance + sum(p.get("margin", 0.0) for p in engine.account.positions.values()), 2),
+        "realized_pnl": round(tracker.total_realized_pnl, 4),
+        "balance": round(tracker.current_balance, 2),
+        "available_balance": round(tracker.current_balance, 2),
     })
     return JSONResponse(content=payload, headers=headers)
 

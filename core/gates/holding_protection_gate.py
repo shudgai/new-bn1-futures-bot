@@ -1818,6 +1818,9 @@ class HoldingProtectionExitGate:
         side = str((position or {}).get('side', '')).upper()
         clean_reason = str(candidate_reason or '').replace('Channel Swing ', '').strip()
         candle_closed = _current_bar_is_closed(frame)
+        is_p3_candidate = any(token in clean_reason.upper() for token in (
+            'P3', 'CONFIRMED_TRUE_PEAK', 'CONFIRMED_TRUE_VALLEY',
+        ))
 
         import logging
         logger = logging.getLogger("uvicorn.error")
@@ -1855,7 +1858,7 @@ class HoldingProtectionExitGate:
             return _reject(reason=HOLDING_THROUGH_CHOP_REJECT)
 
         is_safety_exit = is_safety_exit_reason(clean_reason)
-        if (not is_safety_exit and 'MANUAL' not in clean_reason.upper()
+        if (not is_safety_exit and not is_p3_candidate and 'MANUAL' not in clean_reason.upper()
                 and 'GROSS_STAGED_PROFIT_LOCK' not in clean_reason.upper()):
             kc_hold = kc_midline_exit_hold_evidence(frame, side)
             details.update(kc_midline_hold_evidence=kc_hold)
@@ -1874,22 +1877,42 @@ class HoldingProtectionExitGate:
             if is_profit_lock else None
         )
 
-        # Wave-mode close authority is deliberately limited to a hard stop,
-        # the verified gross USDT floor, or the confirmed KC rail turn.
-        if hard_exit:
-            return _auth('EXIT_BY_CIRCUIT_BREAKER_HARD_SL')
-        if 'RAIL_TURN' in clean_reason.upper():
-            from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
-            if ma3_kc_rail_turn(frame, position) is not None:
-                details.update(reversal_type='TRUE_KC_RAIL_TURN_CONFIRMED')
-                return _auth('EXIT_BY_MA3_KC_RAIL_TURN')
-            return _reject(wait_for_close=True, reason='VETO_RAIL_TURN_EVIDENCE_INVALID')
-        if 'GROSS_STAGED_PROFIT_LOCK' in clean_reason.upper():
+        # Priority is unchanged: P1/safety and verified P2 locks are handled
+        # before P3. P3 itself must pass the shared completed-bar predicate.
+        if hard_exit or is_safety_exit:
+            return _auth(clean_reason)
+        if is_profit_lock:
             if verified_profit_lock is None:
                 return _reject(reason='VETO_PROFIT_LOCK_NOT_REACHED')
             details.update(verified_profit_lock)
-            return _auth('EXIT_BY_GROSS_STAGED_PROFIT_LOCK')
-        return _reject(reason='VETO_WAVE_HOLD_UNTIL_RAIL_TURN_OR_GROSS_LOCK')
+            return _auth(clean_reason)
+        if is_p3_candidate:
+            from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+            p3_evidence = p3_midline_exit_evidence(frame, side)
+            if p3_evidence is None:
+                return _reject(wait_for_close=True, reason='VETO_P3_MIDLINE_REVERSAL_NOT_CONFIRMED')
+            details.update(p3_evidence)
+            return _auth(clean_reason)
+
+        # Wave-mode close authority is deliberately limited to a hard stop,
+        # the verified gross USDT floor, or the confirmed KC rail turn.
+        wave_mode = (
+            channel_swing
+            or str((position or {}).get('entry_mode') or '').upper() == 'WAVE'
+        )
+        if wave_mode:
+            if 'RAIL_TURN' in clean_reason.upper():
+                from core.services.ma3_kc_rail_turn import ma3_kc_rail_turn
+                if ma3_kc_rail_turn(frame, position) is not None:
+                    details.update(reversal_type='TRUE_KC_RAIL_TURN_CONFIRMED')
+                    return _auth('EXIT_BY_MA3_KC_RAIL_TURN')
+                return _reject(wait_for_close=True, reason='VETO_RAIL_TURN_EVIDENCE_INVALID')
+            if 'GROSS_STAGED_PROFIT_LOCK' in clean_reason.upper():
+                if verified_profit_lock is None:
+                    return _reject(reason='VETO_PROFIT_LOCK_NOT_REACHED')
+                details.update(verified_profit_lock)
+                return _auth('EXIT_BY_GROSS_STAGED_PROFIT_LOCK')
+            return _reject(reason='VETO_WAVE_HOLD_UNTIL_RAIL_TURN_OR_GROSS_LOCK')
 
         if (side == 'SHORT' and not hard_exit and not is_closed_abnormal_exit
                 and verified_profit_lock is None):
@@ -2109,52 +2132,13 @@ class HoldingProtectionExitGate:
                 return _reject(reason="VETO_BREAKEVEN_BEFORE_5PCT: 未達+5.0%門檻嚴禁成本保本平倉，正常回踩抱單不平")
 
         if not hard_exit and not is_safety_exit and not is_profit_lock and not is_true_pivot_confirmed and current_profit_pct < 0.10:
-            # 1. 嚴禁使用每秒跳動的即時價平倉，改以「K 棒收盤確認 (Confirmed Bar Close)」為基準
             if not candle_closed:
                 return _reject(reason="VETO_HOLDING_UNTIL_BAR_CLOSED")
-
-            # 2. 雙線同時失守才平倉（多單 Close < KC_mid 且 Close < MA15；空單 Close > KC_mid 且 Close > MA15）
-            curr_bar = frame.iloc[-1] if frame is not None and len(frame) >= 1 else {}
-            bar_close_price = float(curr_bar.get('close', quote))
-            open_price = float(curr_bar.get('open', bar_close_price))
-            kc_middle_val = float(curr_bar.get('kc_middle', curr_bar.get('kc_basis', 0.0)))
-            ma15_val = float(curr_bar.get('ma15', kc_middle_val))
-            ma5_val = float(curr_bar.get('ma5', bar_close_price))
-            prev_bar = frame.iloc[-2] if frame is not None and len(frame) >= 2 else curr_bar
-            prev_ma5_val = float(prev_bar.get('ma5', ma5_val))
-            kc_upper = float(curr_bar.get('kc_upper', 0.0))
-            prev_kc_upper = float(prev_bar.get('kc_upper', kc_upper))
-            kc_lower = float(curr_bar.get('kc_lower', 0.0))
-            prev_kc_lower = float(prev_bar.get('kc_lower', kc_lower))
-            is_red = bar_close_price < open_price
-            is_green = bar_close_price > open_price
-
-            if side == 'LONG':
-                # 只要收盤價仍站在 KC_mid 之上，代表中軌支撐未破，100% 一票否決平多！
-                if kc_middle_val > 0 and bar_close_price >= kc_middle_val:
-                    return _reject(reason="VETO_HOLDING_ABOVE_KC_MID: 收盤未跌破中軌KC_mid支撐健康回踩嚴禁平多")
-                long_p3_ok = (
-                    bar_close_price < kc_middle_val
-                    and bar_close_price < ma5_val
-                    and kc_upper < prev_kc_upper
-                    and ma5_val < prev_ma5_val
-                    and is_red
-                )
-                if not long_p3_ok:
-                    return _reject(reason="VETO_HOLDING_P3_LONG_CONDITIONS_NOT_MET: 須收盤實質跌破中軌與MA5+KC上軌轉向向下+MA5向下拐頭+實體紅K")
-            elif side == 'SHORT':
-                # 只要收盤價仍壓在 KC_mid 之下，代表中軌壓力未破，100% 一票否決平空！
-                if kc_middle_val > 0 and bar_close_price <= kc_middle_val:
-                    return _reject(reason="VETO_HOLDING_BELOW_KC_MID: 收盤未突破中軌KC_mid壓力健康反彈嚴禁平空")
-                short_p3_ok = (
-                    bar_close_price > kc_middle_val
-                    and bar_close_price > ma5_val
-                    and kc_lower > prev_kc_lower
-                    and ma5_val > prev_ma5_val
-                    and is_green
-                )
-                if not short_p3_ok:
-                    return _reject(reason="VETO_HOLDING_P3_SHORT_CONDITIONS_NOT_MET: 須收盤實質突破中軌與MA5+KC下軌轉向向上+MA5向上拐頭+實體綠K")
+            from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+            p3_evidence = p3_midline_exit_evidence(frame, side)
+            if p3_evidence is None:
+                return _reject(reason="VETO_HOLDING_P3_MIDLINE_REVERSAL_NOT_CONFIRMED")
+            details.update(p3_evidence)
 
         # ──【單邊趨勢全程護航閘門：Gate: StrictEntryAndImmunityGate & TrendHoldingImmunityGate】──
         # 凡任何出場邏輯（包含階梯鎖利、利潤回吐平倉、指標平倉等）欲發出平倉訊號前，必須強制通過此 Gate 審查。

@@ -18,6 +18,22 @@ from core.symbol_aliases import to_binance_usdm_symbol
 logger = logging.getLogger("uvicorn.error")
 
 
+def _reconciled_stop_close_reason(position, realized_pnl: float) -> str:
+    """Distinguish a profitable trailing/lock stop from an adverse hard stop."""
+    try:
+        entry = float(position.entry_price)
+        stop = float(position.stop_loss_price)
+        side = position.side
+        is_profit_stop = (
+            realized_pnl > 0 and entry > 0 and stop > 0
+            and ((side == Side.LONG and stop >= entry)
+                 or (side == Side.SHORT and stop <= entry))
+        )
+        return "PROFIT_LOCK_STOP" if is_profit_stop else "STOP_LOSS"
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return "STOP_LOSS"
+
+
 @dataclass
 class OrderResult:
     """Standardized result returned by the Order Gateway."""
@@ -186,7 +202,10 @@ class OrderGateway:
                         if pos.side == Side.LONG
                         else (pos.entry_price - exit_price)
                     ) * pos.qty
-                    state_machine.on_close_completed(realized_pnl=pnl)
+                    close_reason = _reconciled_stop_close_reason(pos, pnl)
+                    state_machine.on_close_completed(
+                        realized_pnl=pnl, reason=close_reason,
+                    )
                     await self.cancel_active_stop_loss(symbol)
                     logger.warning(
                         "🛑 [ORDER_GATEWAY_DRY_RUN_SL_TRIGGERED] symbol=%s side=%s stop=%.6f quote=%.6f pnl=%.4f consecutive_losses=%d status=%s cooldown_left=%d",
@@ -197,6 +216,7 @@ class OrderGateway:
                         "reconciled": True,
                         "event": "STOP_LOSS_TRIGGERED",
                         "realized_pnl": pnl,
+                        "reason": close_reason,
                         "status": state_machine.status.value,
                         "entry_price": pos.entry_price,
                         "exit_price": exit_price,
@@ -233,7 +253,10 @@ class OrderGateway:
                     else (pos.entry_price - exit_price)
                 ) * pos.qty
 
-                state_machine.on_close_completed(realized_pnl=pnl)
+                close_reason = _reconciled_stop_close_reason(pos, pnl)
+                state_machine.on_close_completed(
+                    realized_pnl=pnl, reason=close_reason,
+                )
                 self._active_stop_losses.pop(symbol, None)
 
                 logger.warning(
@@ -245,6 +268,7 @@ class OrderGateway:
                     "reconciled": True,
                     "event": "EXTERNAL_OR_SL_CLOSED",
                     "realized_pnl": pnl,
+                    "reason": close_reason,
                     "status": state_machine.status.value,
                     "entry_price": pos.entry_price,
                     "exit_price": exit_price,

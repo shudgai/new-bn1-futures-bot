@@ -35,7 +35,7 @@ def test_confirmed_ma3_kc_rail_turn_closes_even_when_position_is_unprofitable(si
     rows[-3]["kc_upper"] = 106.0
     rows[-2]["kc_upper"] = 107.0
     rows[-1].update(kc_upper=106.5, open=100.0, close=99.0,
-                    ma3=99.5, high=108.0)
+                    ma3=99.5, ma5=99.5, high=108.0)
     if side == "SHORT":
         # Mirror to KC_lower turning up + MA3 turning up + green body.
         for row in rows:
@@ -45,7 +45,7 @@ def test_confirmed_ma3_kc_rail_turn_closes_even_when_position_is_unprofitable(si
         rows[-3]["kc_lower"] = 94.0
         rows[-2]["kc_lower"] = 93.0
         rows[-1].update(kc_lower=93.5, open=100.0, close=101.0,
-                        ma3=100.5, low=92.0)
+                        ma3=100.5, ma5=100.5, low=92.0)
 
     frame = pd.DataFrame(rows)
     frame.attrs.update(timeframe_ms=60_000, snapshot_ms=now * 1000)

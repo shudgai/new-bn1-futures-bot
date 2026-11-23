@@ -145,40 +145,36 @@ class StrictCrossAndKcTrendGate:
         # 一、 多單進場硬門檻（Long Gate Criteria）
         # ══════════════════════════════════════════════════════════════════════
         if side == 'LONG':
-            # 1. 通道大方向共振：kc_trend 必須明確為 'UP'（KC向上）。若 kc_trend == 'DOWN' 或非 'UP' 一票否決
+            c_open = float(curr.get('open', current_price))
+            # 1. K 線實體強制同向：做多必須當根為實體綠 K (Close > Open)
+            if current_price <= c_open:
+                return False, "REJECT_ENTRY: CANDLE_NOT_GREEN (VETO: 紅K回跌嚴禁開多)"
+
+            # 2. 通道大方向共振：kc_trend 必須明確為 'UP'（KC向上）。若 kc_trend == 'DOWN' 或非 'UP' 一票否決
             if (
                 (kc_trend != 'UP' and not (allow_flat_channel and kc_trend == 'FLAT'))
                 or curr_kc_mid < prev_kc_mid - 1e-6
             ):
                 return False, "REJECT_ENTRY: KC_TREND_NOT_UP"
 
-            # 2. 當前必須維持多頭排列：ma5_curr > ma15_curr
+            # 3. 當前必須維持多頭排列：ma5_curr > ma15_curr
             if curr_ma5 <= curr_ma15:
                 return False, "REJECT_ENTRY: NO_GOLDEN_CROSS_MA5_BELOW_MA15"
 
-            # 實質金叉驗證：在最近 1~6 根 K 棒內必須發生「實質向上穿越」
-            if not has_recent_golden_cross(frame, max_lookback=6, curr_ma5=curr_ma5, curr_ma15=curr_ma15):
-                return False, "REJECT_ENTRY: NO_VALID_GOLDEN_CROSS_FOUND"
+            # 實質金叉時效驗證：在最近 1~3 根 K 棒內必須發生「實質向上穿越」
+            if not has_recent_golden_cross(frame, max_lookback=3, curr_ma5=curr_ma5, curr_ma15=curr_ma15):
+                return False, "REJECT_ENTRY: NO_VALID_GOLDEN_CROSS_FOUND (VETO: 金叉已過3根，等待回踩KC中軌)"
 
-            # 3. MA5 即時斜率防向下彎折（軟化死區計算：微幅浮點波動視為順勢延續，明確反向才否決）
+            # 4. MA5 即時斜率防向下彎折
             if ma5_diff < -1e-5:
                 return False, "REJECT_ENTRY: MA5_HOOKING_DOWN_AFTER_CROSS"
 
-            # 4. 獲利空間與防貼軌追多：只在橫盤時攔截，單邊上衝時全力放行開多
-            if not bypass_spatial_check and curr_kc_mid > 0 and curr_kc_upper > curr_kc_mid:
-                from core.gates.rail_protection_filter import can_enter_long_near_band
-                candle_dict = {
-                    'open': float(curr.get('open', current_price)),
-                    'close': current_price,
-                    'high': float(curr.get('high', current_price)),
-                    'low': float(curr.get('low', current_price)),
-                }
-                kc_dict = {'upper': curr_kc_upper, 'lower': curr_kc_lower, 'mid': curr_kc_mid}
-                allowed, _ = can_enter_long_near_band(
-                    candle_dict, kc_dict, curr_ma5, curr_ma15, curr_kc_mid - prev_kc_mid,
-                )
-                if not allowed:
-                    return False, "REJECT_ENTRY: LONG_TOO_CLOSE_TO_UPPER_RAIL"
+            # 5. KC 通道空間過濾（嚴禁峰頂追多）：距離上軌至少保留 25% 半通道空間
+            half_upper_space = curr_kc_upper - curr_kc_mid
+            if half_upper_space > 0 and curr_kc_upper > 0:
+                kc_pos_ratio_long = (curr_kc_upper - current_price) / half_upper_space
+                if current_price <= curr_kc_mid or current_price >= curr_kc_upper or kc_pos_ratio_long < 0.25:
+                    return False, f"REJECT_ENTRY: LONG_INSUFFICIENT_KC_UPPER_SPACE ({kc_pos_ratio_long*100:.1f}% < 25%)"
 
             return True, "PASSED"
 
@@ -186,7 +182,12 @@ class StrictCrossAndKcTrendGate:
         # 二、 空單進場硬門檻（Short Gate Criteria）
         # ══════════════════════════════════════════════════════════════════════
         elif side == 'SHORT':
-            # 1. 通道大方向共振：kc_trend 必須明確為 'DOWN'（KC向下）。若 kc_trend == 'UP' 或非 'DOWN' 一票否決
+            c_open = float(curr.get('open', current_price))
+            # 1. K 線實體強制同向：做空必須當根為實體紅 K (Close < Open)
+            if current_price >= c_open:
+                return False, "REJECT_ENTRY: CANDLE_NOT_RED (VETO: 綠K反彈嚴禁開空)"
+
+            # 2. 通道大方向共振：kc_trend 必須明確為 'DOWN'（KC向下）。若 kc_trend == 'UP' 或非 'DOWN' 一票否決
             if (
                 (kc_trend != 'DOWN' and not (allow_flat_channel and kc_trend == 'FLAT'))
                 or curr_kc_mid > prev_kc_mid + 1e-6
@@ -197,33 +198,24 @@ class StrictCrossAndKcTrendGate:
             if curr_ma5 >= curr_ma15:
                 return False, "REJECT_ENTRY: NO_DEATH_CROSS_MA5_ABOVE_MA15"
 
-            # 2. 實質死叉驗證：在最近 1~6 根 K 棒內必須發生「實質向下貫穿」
-            if not has_recent_death_cross(frame, max_lookback=6, curr_ma5=curr_ma5, curr_ma15=curr_ma15):
-                return False, "REJECT_ENTRY: NO_VALID_DEATH_CROSS_FOUND"
+            # 實質死叉時效驗證：在最近 1~3 根 K 棒內必須發生「實質向下貫穿」
+            if not has_recent_death_cross(frame, max_lookback=3, curr_ma5=curr_ma5, curr_ma15=curr_ma15):
+                return False, "REJECT_ENTRY: NO_VALID_DEATH_CROSS_FOUND (VETO: 死叉已過3根，等待反彈KC中軌)"
 
             # 當前必須維持空頭排列：ma5_curr < ma15_curr 且 ma15_slope <= 0
             if ma15_diff > 1e-6:
                 return False, "REJECT_ENTRY: MA15_SLOPE_NOT_DOWN"
 
-            # 3. MA5 即時斜率防向上折起（軟化死區計算：微幅浮點波動視為順勢延續，明確反向才否決）
+            # 3. MA5 即時斜率防向上折起
             if ma5_diff > 1e-5:
                 return False, "REJECT_ENTRY: MA5_HOOKING_UP_AFTER_CROSS"
 
-            # 4. 獲利空間與防貼軌追空：只在橫盤時攔截，單邊下殺時全力放行開空
-            if not bypass_spatial_check and curr_kc_mid > 0 and curr_kc_lower > 0 and curr_kc_mid > curr_kc_lower:
-                from core.gates.rail_protection_filter import can_enter_short_near_band
-                candle_dict = {
-                    'open': float(curr.get('open', current_price)),
-                    'close': current_price,
-                    'high': float(curr.get('high', current_price)),
-                    'low': float(curr.get('low', current_price)),
-                }
-                kc_dict = {'upper': curr_kc_upper, 'lower': curr_kc_lower, 'mid': curr_kc_mid}
-                allowed, _ = can_enter_short_near_band(
-                    candle_dict, kc_dict, curr_ma5, curr_ma15, curr_kc_mid - prev_kc_mid,
-                )
-                if not allowed:
-                    return False, "REJECT_ENTRY: SHORT_TOO_CLOSE_TO_LOWER_RAIL"
+            # 4. KC 通道空間過濾（嚴禁谷底殺空）：距離下軌至少保留 25% 半通道空間
+            half_lower_space = curr_kc_mid - curr_kc_lower
+            if half_lower_space > 0 and curr_kc_lower > 0:
+                kc_pos_ratio_short = (current_price - curr_kc_lower) / half_lower_space
+                if current_price >= curr_kc_mid or current_price <= curr_kc_lower or kc_pos_ratio_short < 0.25:
+                    return False, f"REJECT_ENTRY: SHORT_INSUFFICIENT_KC_LOWER_SPACE ({kc_pos_ratio_short*100:.1f}% < 25%)"
 
             return True, "PASSED"
 

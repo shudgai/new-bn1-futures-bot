@@ -537,6 +537,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             )
             if persist_enabled:
                 sm.save()
+            # A stop fill is terminal for this runner pass; never evaluate a fresh
+            # entry against the same quote/bar that just closed the position.
+            return
     except Exception as rec_err:
         logger.error(f"[STEP4_RECONCILIATION_ERROR] {symbol} error={rec_err}", exc_info=True)
 
@@ -584,6 +587,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
     curr_row = decision_frame.iloc[-1]
     prev_row = decision_frame.iloc[-2] if len(decision_frame) >= 2 else curr_row
+    live_row = frame.iloc[-1]
+    live_bar_open = float(
+        live_row.get("open", curr_row.get("open", quote))
+        if not bool(live_row.get("is_closed", False))
+        else curr_row.get("open", quote)
+    )
+    last_closed_ts = int(getattr(sm, "last_closed_timestamp_ms", 0) or 0)
+    if last_closed_ts > 0 and last_closed_ts // 60_000 == int(time.time() * 1000) // 60_000:
+        logger.info(
+            "STEP4_POST_EXIT_SAME_BAR_BLOCK symbol=%s reason=%s",
+            symbol, getattr(sm, "last_closed_reason", ""),
+        )
+        return
 
     dynamic_notional = paper_tracker.calculate_order_notional()
 
@@ -591,6 +607,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         symbol=symbol,
         df=decision_frame,
         close=float(curr_row.get("close", 0.0)),
+        live_quote=float(quote),
+        live_bar_open=live_bar_open,
         high=float(curr_row.get("high", 0.0)),
         low=float(curr_row.get("low", 0.0)),
         open=float(curr_row.get("open", 0.0)),
@@ -609,7 +627,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     )
 
     # 4. 產生決策意圖 TradeIntent
+    position_before = sm.current_position
+    extrema_before = None
+    if position_before is not None:
+        extrema_before = (
+            float(position_before.extra.get("highest_price", 0.0) or 0.0),
+            float(position_before.extra.get("lowest_price", 0.0) or 0.0),
+        )
     intent = strategy.evaluate(strategy_input=inp)
+    if persist_enabled and position_before is sm.current_position and position_before is not None:
+        extrema_after = (
+            float(position_before.extra.get("highest_price", 0.0) or 0.0),
+            float(position_before.extra.get("lowest_price", 0.0) or 0.0),
+        )
+        if extrema_after != extrema_before:
+            sm.save()
 
     # Closed-candle signal, live-quote execution: recheck the 25% KC room at
     # the actual submission price so a valid close cannot become a late chase.
@@ -677,7 +709,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
             if result.success:
                 sl_order_id = result.raw_response.get("stop_loss_order_id")
-                extra = {"stop_loss_order_id": sl_order_id, "entry_reason": intent.reason} if sl_order_id else {"entry_reason": intent.reason}
+                extra = {
+                    "stop_loss_order_id": sl_order_id,
+                    "entry_reason": intent.reason,
+                    "entry_atr": float(inp.atr),
+                } if sl_order_id else {
+                    "entry_reason": intent.reason,
+                    "entry_atr": float(inp.atr),
+                }
                 sm.on_entry(
                     side=intent.side,
                     entry_price=intent.price,
@@ -708,6 +747,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         )
                         close_qty = sm.current_position.qty * intent.close_ratio
                         partial_pnl = diff * close_qty
+                        entry_extra = sm.current_position.extra or {}
                         paper_tracker.on_realized_pnl(
                             symbol=symbol,
                             side=sm.current_position.side.value,
@@ -716,7 +756,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             qty=close_qty,
                             realized_pnl=partial_pnl,
                             reason=intent.reason,
-                            extra={"action": "CLOSE_PARTIAL", "close_ratio": intent.close_ratio},
+                            extra={
+                                "action": "CLOSE_PARTIAL",
+                                "close_ratio": intent.close_ratio,
+                                "open_timestamp_ms": sm.current_position.open_timestamp_ms,
+                                "entry_reason": entry_extra.get("entry_reason", ""),
+                            },
                         )
                         sm.current_position.qty *= (1.0 - intent.close_ratio)
                         sm.current_position.extra["outer_tp_hit"] = True
@@ -738,6 +783,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             else (sm.current_position.entry_price - intent.price)
                         )
                         realized_pnl = diff * sm.current_position.qty
+                        entry_extra = sm.current_position.extra or {}
                         paper_tracker.on_realized_pnl(
                             symbol=symbol,
                             side=sm.current_position.side.value,
@@ -746,7 +792,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             qty=sm.current_position.qty,
                             realized_pnl=realized_pnl,
                             reason=intent.reason,
-                            extra={"action": "CLOSE_ALL"},
+                            extra={
+                                "action": "CLOSE_ALL",
+                                "open_timestamp_ms": sm.current_position.open_timestamp_ms,
+                                "entry_reason": entry_extra.get("entry_reason", ""),
+                            },
                         )
                     sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason)
                     if persist_enabled:
@@ -815,6 +865,19 @@ async def _process_wild_swing_symbol(
                 frame_5m = engine.strategy.compute_indicators(frame_5m.copy())
         except Exception as e:
             logger.debug(f"[{symbol}] fetch 5m klines exception: {e}")
+
+    # Preserve the exact higher-timeframe snapshots on the 1m decision frame so
+    # scan-time gates and final send-time revalidation consume identical data.
+    if isinstance(frame, pd.DataFrame):
+        frame.attrs["htf_frames"] = {
+            "5m": frame_5m.copy() if isinstance(frame_5m, pd.DataFrame) else None,
+            "15m": frame_15m.copy() if isinstance(frame_15m, pd.DataFrame) else None,
+        }
+    if isinstance(frame_5m, pd.DataFrame) and hasattr(engine, "account"):
+        cache = getattr(engine.account, "_macro_trend_frame_5m", None)
+        if not isinstance(cache, dict):
+            cache = engine.account._macro_trend_frame_5m = {}
+        cache[symbol] = frame_5m.copy()
 
     from core.services.execution_manager import ExecutionManager
     await ExecutionManager.process_symbol_pipeline(

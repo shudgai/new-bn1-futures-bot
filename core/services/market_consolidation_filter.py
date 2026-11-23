@@ -25,7 +25,7 @@ LOW_ADX = 20.0
 LOW_ATR_PCT = 0.003
 MIN_VOLUME_RATIO = 0.8
 MAX_WICK_BODY_RATIO = 2.0
-COOLDOWN_BARS = 3
+COOLDOWN_BARS = 0
 MEME_STRUCTURAL_BODY_ATR = 0.4
 
 
@@ -197,32 +197,10 @@ def evaluate_market_blacklist(
         ):
             return True, "VETO_LONG_WICK_DOJI", checks
 
-        # Rule G: Caller-supplied HTF KC slope or completed KC direction.
+        # Rule G: 徹底清除會阻擋 1m 順勢訊號的 MTF 逆勢封鎖閘門
+        # 1m 順勢訊號不因 macro_kc_middle_slope 逆勢被阻擋
         if side and not independent_kc_direction:
-            direction = str(side).upper()
-            kc_slope = float(mid.iloc[-1] - mid.iloc[-2])
-            htf_slope = _num(current, "macro_kc_middle_slope")
-            if htf_slope is None and isinstance(df.attrs, dict) and df.attrs.get("macro_kc_middle_slope") is not None:
-                try:
-                    val = float(df.attrs["macro_kc_middle_slope"])
-                    if math.isfinite(val):
-                        htf_slope = val
-                except (TypeError, ValueError, OverflowError):
-                    htf_slope = None
-            htf_conflict = bool(
-                htf_slope is not None
-                and ((direction == "LONG" and htf_slope < 0) or (direction == "SHORT" and htf_slope > 0))
-            )
-            if (
-                htf_conflict
-                or (direction == "LONG" and (kc_slope < 0 or kc_slope == 0 and not expansion))
-                or (direction == "SHORT" and (kc_slope > 0 or kc_slope == 0 and not expansion))
-            ):
-                return True, "VETO_MACRO_TREND_CONFLICT", {
-                    **checks,
-                    "kc_middle_slope": kc_slope,
-                    "macro_kc_middle_slope": htf_slope,
-                }
+            pass
         # Rule H: Cooldown supports direct bars_since_last_exit, bar-index based trade records, and timestamps.
         if bars_since_last_exit is None and isinstance(df.attrs, dict) and df.attrs.get("bars_since_last_exit") is not None:
             try:

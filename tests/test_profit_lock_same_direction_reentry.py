@@ -196,7 +196,7 @@ def test_master_gate_funnel_profit_lock_reentry_long_and_short():
     priority_trigger_long = MasterGateFunnel.priority_channel(m_long, "LONG")
     assert priority_trigger_long == "TRIGGER_PROFIT_LOCK_REENTRY_LONG"
 
-    # 2. 防追高防護：若價格過度貼近 KC 上軌（貼軌不追）
+    # 2. 外軌距離不再阻擋已確認的多頭延續接回
     m_long_too_high = MarketSnapshot(
         symbol="BTC/USDT",
         quote=10.59,  # 超出 kc_upper - 0.15*atr (10.57)
@@ -218,7 +218,7 @@ def test_master_gate_funnel_profit_lock_reentry_long_and_short():
         macro_trend="BULLISH",
         ma_cross_count_8=0,
     )
-    assert MasterGateFunnel.is_profit_lock_reentry(m_long_too_high, "LONG") is False
+    assert MasterGateFunnel.is_profit_lock_reentry(m_long_too_high, "LONG") is True
 
     # 3. 滿足條件的空單重進場
     # KC 中軌向下: 9.9 < 10.0
@@ -250,7 +250,7 @@ def test_master_gate_funnel_profit_lock_reentry_long_and_short():
     priority_trigger_short = MasterGateFunnel.priority_channel(m_short, "SHORT")
     assert priority_trigger_short == "TRIGGER_PROFIT_LOCK_REENTRY_SHORT"
 
-    # 4. 防追低防護：若價格過度貼近 KC 下軌（貼軌不追）
+    # 4. 外軌距離不再阻擋已確認的空頭延續接回
     m_short_too_low = MarketSnapshot(
         symbol="BTC/USDT",
         quote=9.41,  # 低於 kc_lower + 0.15*atr (9.43)
@@ -272,4 +272,4 @@ def test_master_gate_funnel_profit_lock_reentry_long_and_short():
         macro_trend="BEARISH",
         ma_cross_count_8=0,
     )
-    assert MasterGateFunnel.is_profit_lock_reentry(m_short_too_low, "SHORT") is False
+    assert MasterGateFunnel.is_profit_lock_reentry(m_short_too_low, "SHORT") is True

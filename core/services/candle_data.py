@@ -135,7 +135,7 @@ def closed_ma_cross_count(frame: Optional[pd.DataFrame], lookback: int = 10) -> 
 
 
 CONSOLIDATION_LOOKBACK = 12
-CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO = 0.0015
+CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO = 0.0005
 CONSOLIDATION_MA_GAP_CHANNEL_FRACTION = 0.25
 CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS = 0.20
 CONSOLIDATION_MA5_WAVE_MIN_TURNS = 3
@@ -228,20 +228,31 @@ def closed_consolidation_evidence(
             (diff_curr > 0 and diff_curr > diff_prev)
         )
 
-        # 明確開口（>= 0.15%）優先解除歷史交叉計數造成的盤整鎖。
-        # 只有均線仍收窄時，12 根交叉次數才可觸發鎖定。
-        ma_spread_unlocked = gap_ratio >= CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO
+        close_curr = float(recent['close'].iloc[-1]) if 'close' in recent else float('nan')
+        mid_curr = float(middle[-1])
+        ma5_curr = float(ma5[-1])
+        ma15_curr = float(ma15[-1])
+        ma5_prev = float(ma5[-2])
+        ma15_prev = float(ma15[-2])
+
+        # 即時開口解鎖（優先權高於歷史交叉計數）：
+        # ma_spread_pct >= 0.0005 (0.05% 以上) 或 收盤價突破 KC_mid 且 MA5 剛完成金叉/死叉
+        just_golden_crossed = (ma5_prev <= ma15_prev and ma5_curr > ma15_curr)
+        just_death_crossed = (ma5_prev >= ma15_prev and ma5_curr < ma15_curr)
+        mid_breakout = (
+            (just_golden_crossed and math.isfinite(close_curr) and close_curr > mid_curr) or
+            (just_death_crossed and math.isfinite(close_curr) and close_curr < mid_curr)
+        )
+
+        ma_spread_unlocked = gap_ratio >= CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO or mid_breakout
+
+        # 盤整鎖定條件：僅當 ma_spread_pct < 0.0005（高度粘合）且最近 12 根 K 線內交叉次數 >= 3 次
         is_chopping = (
-            cross_count >= 2
+            gap_ratio < CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO
+            and cross_count >= 3
             and not ma_spread_unlocked
-            and not is_diverging
         )
-        is_tightly_bonded = gap_ratio < CONSOLIDATION_MA_SPREAD_UNLOCK_RATIO and not is_diverging
-        reason = (
-            "VETO_MA5_MA15_CHOP" if is_chopping
-            else "VETO_MA5_MA15_TIGHT_GAP" if is_tightly_bonded
-            else None
-        )
+        reason = "VETO_MA5_MA15_CHOP" if is_chopping else None
         return {
             "is_consolidation": reason is not None,
             "reason": reason,

@@ -7,6 +7,96 @@ import pandas as pd
 
 from core.services.candle_data import closed_entry_candles
 
+REVERSAL_LOOKBACK_BARS = 10
+MAX_CROSS_AGE_BARS = 2
+MIN_KC_HALF_CHANNEL_ROOM_RATIO = 0.25
+
+
+def _turning_point_confirmation(closed: pd.DataFrame, side: str, cross_index: int, quote: float):
+    """Require an outer-rail swing extreme before the MA5/MA15 cross."""
+    if cross_index <= 0 or len(closed) < 3:
+        return False, "BLOCKED_OUTER_TURN_DATA_INSUFFICIENT", {}
+    start = max(0, cross_index - REVERSAL_LOOKBACK_BARS)
+    prior = closed.iloc[start:cross_index]
+    current = closed.iloc[-1]
+    previous = closed.iloc[-2]
+    if prior.empty:
+        return False, "BLOCKED_OUTER_TURN_NOT_BEFORE_CROSS", {}
+
+    try:
+        atr = float(current["atr"])
+        middle = float(current["kc_middle"])
+        ma5 = float(current.get("ma5", current.get("_wild_ma5")))
+        ma15 = float(current.get("ma15", current.get("_wild_ma15")))
+        prev_ma5 = float(previous.get("ma5", previous.get("_wild_ma5")))
+        opening = float(current["open"])
+        close = float(current["close"])
+        prev_middle = float(previous["kc_middle"])
+        if not all(math.isfinite(v) and v > 0 for v in (atr, middle, ma5, ma15, prev_ma5, opening, close, prev_middle)):
+            raise ValueError("invalid turning-point indicators")
+
+        if side == "SHORT":
+            pivot_idx = prior["high"].astype(float).idxmax()
+            pivot = prior.loc[pivot_idx]
+            pivot_high = float(pivot["high"])
+            pivot_close = float(pivot["close"])
+            pivot_upper = float(pivot["kc_upper"])
+            upper = float(current["kc_upper"])
+            prev_upper = float(previous["kc_upper"])
+            lower = float(current["kc_lower"])
+            remaining_room = min(
+                (close - lower) / (middle - lower) if middle > lower else -1.0,
+                (quote - lower) / (middle - lower) if middle > lower else -1.0,
+            )
+            valid = (
+                pivot_high >= pivot_upper
+                and float(current["high"]) < pivot_high
+                and close < pivot_close
+                and upper <= prev_upper
+                and ma5 < ma15 and ma5 < prev_ma5
+                and close < opening
+                and remaining_room >= MIN_KC_HALF_CHANNEL_ROOM_RATIO
+            )
+            reason = "BLOCKED_SHORT_OUTER_TOP_TURN_NOT_CONFIRMED"
+        else:
+            pivot_idx = prior["low"].astype(float).idxmin()
+            pivot = prior.loc[pivot_idx]
+            pivot_low = float(pivot["low"])
+            pivot_close = float(pivot["close"])
+            pivot_lower = float(pivot["kc_lower"])
+            lower = float(current["kc_lower"])
+            prev_lower = float(previous["kc_lower"])
+            upper = float(current["kc_upper"])
+            remaining_room = min(
+                (upper - close) / (upper - middle) if upper > middle else -1.0,
+                (upper - quote) / (upper - middle) if upper > middle else -1.0,
+            )
+            valid = (
+                pivot_low <= pivot_lower
+                and float(current["low"]) > pivot_low
+                and close > pivot_close
+                and lower >= prev_lower
+                and ma5 > ma15 and ma5 > prev_ma5
+                and close > opening
+                and remaining_room >= MIN_KC_HALF_CHANNEL_ROOM_RATIO
+            )
+            reason = "BLOCKED_LONG_OUTER_BOTTOM_TURN_NOT_CONFIRMED"
+
+        details = {
+            "turning_point_index": int(closed.index.get_loc(pivot_idx)),
+            "turning_point_price": pivot_high if side == "SHORT" else pivot_low,
+            "kc_outer_current": upper if side == "SHORT" else lower,
+            "remaining_channel_room_ratio": remaining_room,
+            "ma_gap_atr": abs(ma5 - ma15) / atr,
+            "kc_mid_slope_atr": abs(middle - prev_middle) / atr,
+            "lookback_bars": REVERSAL_LOOKBACK_BARS,
+        }
+        if details["ma_gap_atr"] < 0.15 and details["kc_mid_slope_atr"] < 0.05:
+            return False, "BLOCKED_MA_CROSS_AND_KC_MIDLINE_CHOP", details
+        return valid, "PERMIT_OUTER_TURN_MA_CROSS" if valid else reason, details
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return False, "BLOCKED_OUTER_TURN_DATA_INVALID", {}
+
 
 def _kc_direction(row: pd.Series) -> str:
     value = str(row.get("kc_trend") or row.get("channel_state") or "").strip().upper()
@@ -142,6 +232,13 @@ def validate_ma5_ma15_cross_entry(
     if not math.isfinite(quote) or quote <= 0:
         return False, "BLOCKED_MA_CROSS_MARKET_DATA_INVALID", {}
 
+    from core.gates.htf_trend_lock import validate_htf_entry_trend
+    htf_allowed, htf_reason, htf_details = validate_htf_entry_trend(
+        frame, side,
+    )
+    if not htf_allowed:
+        return False, htf_reason, {"side": side, "htf": htf_details}
+
     direction = _kc_direction(current)
     explicit_direction = str(
         current.get("kc_trend") or current.get("channel_state") or ""
@@ -173,6 +270,7 @@ def validate_ma5_ma15_cross_entry(
         "close": close,
         "confirmation_bar_id": current.get("timestamp"),
         "quote": quote,
+        "htf": htf_details,
     }
     if side == "LONG":
         cross_events = []
@@ -208,18 +306,9 @@ def validate_ma5_ma15_cross_entry(
         cross = (
             last_cross is not None
             and last_cross[1] == "LONG"
-            and cross_age in (1, 2)
+            and cross_age in range(MAX_CROSS_AGE_BARS + 1)
         )
         if not cross:
-            # MA3/MA15 is the canonical live cross for the fast lane. Its
-            # evaluator also enforces MA5 momentum, candle, KC, and room gates.
-            from core.gates.pipeline import fast_cross_evidence
-            if allow_ma3_cross and fast_cross_evidence(frame, quote, side) is not None:
-                details["cross_source"] = "MA3_MA15"
-                return True, (
-                    "PERMIT_MA3_MA15_GOLDEN_CROSS"
-                    if side == "LONG" else "PERMIT_MA3_MA15_DEATH_CROSS"
-                ), details
             return False, (
                 "BLOCKED_MA5_MA15_CROSS_TOO_OLD"
                 if last_cross is not None and last_cross[1] == "LONG"
@@ -258,10 +347,16 @@ def validate_ma5_ma15_cross_entry(
             return False, "BLOCKED_LONG_ABOVE_KC_UPPER", details
         if long_bias_atr > 0.5:
             return False, "BLOCKED_LONG_MA15_BIAS", details
-        valid = (
-            cross and (direction == "UP" or current_middle >= previous_middle) and close > opening
+        turn_ok, turn_reason, turn_details = _turning_point_confirmation(
+            closed, side, last_cross[0], quote,
         )
-        failure_reason = "BLOCKED_MA5_MA15_GOLDEN_CROSS_REQUIRED"
+        details.update(turn_details)
+        valid = (
+            cross and (direction == "UP" or current_middle >= previous_middle)
+            and close > opening and ma5_curr > ma15_curr
+            and ma5_curr > ma5_prev and turn_ok
+        )
+        failure_reason = turn_reason if not turn_ok else "BLOCKED_MA5_MA15_GOLDEN_CROSS_REQUIRED"
     else:
         try:
             kc_lower = float(observed["kc_lower"])
@@ -329,13 +424,24 @@ def validate_ma5_ma15_cross_entry(
         cross = (
             last_cross is not None
             and last_cross[1] == "SHORT"
-            and cross_age in (1, 2)
+            and cross_age in range(MAX_CROSS_AGE_BARS + 1)
         )
+        if not cross:
+            return False, (
+                "BLOCKED_MA5_MA15_CROSS_TOO_OLD"
+                if last_cross is not None and last_cross[1] == "SHORT"
+                else "BLOCKED_MA5_MA15_DEATH_CROSS_REQUIRED"
+            ), details
+        turn_ok, turn_reason, turn_details = _turning_point_confirmation(
+            closed, side, last_cross[0], quote,
+        )
+        details.update(turn_details)
         valid = (
-            cross and ma5_curr < ma5_prev
+            cross and ma5_curr < ma15_curr and ma5_curr < ma5_prev
             and (direction == "DOWN" or current_middle <= previous_middle) and close < opening
+            and turn_ok
         )
-        failure_reason = "BLOCKED_MA5_MA15_DEATH_CROSS_REQUIRED"
+        failure_reason = turn_reason if not turn_ok else "BLOCKED_MA5_MA15_DEATH_CROSS_REQUIRED"
     if not valid:
         return False, failure_reason, details
 

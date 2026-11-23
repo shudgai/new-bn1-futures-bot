@@ -10,6 +10,12 @@ from typing import Dict, Any, Optional, Tuple, NamedTuple
 
 import pandas as pd
 
+from core.config import (
+    CONFIRM_CLOSE_BARS,
+    MID_SLOPE_LOOKBACK,
+    MIN_CHANNEL_WIDTH_PCT,
+)
+
 from core.services.entry_methods import MEME_SHORT_CONTINUATION_TRIGGERS
 from core.services.candle_data import (
     CONSOLIDATION_MA_GAP_CHANNEL_FRACTION,
@@ -165,6 +171,16 @@ class MarketSnapshot(NamedTuple):
     ma_cross_count_12: Optional[int] = None
     consolidation_reason: Optional[str] = None
     consolidation_data_valid: Optional[bool] = None
+    recent_kc_upper: Tuple[float, ...] = ()
+    recent_kc_middle: Tuple[float, ...] = ()
+    recent_kc_lower: Tuple[float, ...] = ()
+    recent_closes: Tuple[float, ...] = ()
+    recent_ma15: Tuple[float, ...] = ()
+    channel_width_pct: Optional[float] = None
+    current_swing_high: Optional[float] = None
+    previous_swing_high: Optional[float] = None
+    current_swing_low: Optional[float] = None
+    previous_swing_low: Optional[float] = None
 
 
 # Owner 2026-11-03: use the latest completed KC middle slope for entry direction.
@@ -295,6 +311,11 @@ def market_snapshot_from_frame(frame, symbol, quote, macro_trend=None) -> Market
             cross_ages["LONG"] = len(spreads) - 1 - index
         elif spreads[index - 1] >= 0 > spreads[index]:
             cross_ages["SHORT"] = len(spreads) - 1 - index
+    structure_lookback = max(MID_SLOPE_LOOKBACK, CONFIRM_CLOSE_BARS) + 2
+    structure_rows = closed.tail(structure_lookback)
+    swing_lookback = max(2, MID_SLOPE_LOOKBACK)
+    previous_swing_rows = closed.iloc[-2 * swing_lookback:-swing_lookback]
+    current_swing_rows = closed.iloc[-swing_lookback:]
     return MarketSnapshot(
         symbol=symbol, quote=float(quote), open_price=float(current["open"]),
         close_price=float(current["close"]), high_price=float(current["high"]),
@@ -318,6 +339,32 @@ def market_snapshot_from_frame(frame, symbol, quote, macro_trend=None) -> Market
         ma_cross_age_short=cross_ages["SHORT"],
         kc_lower_prev=float(previous["kc_lower"]),
         kc_upper_prev=float(previous["kc_upper"]),
+        recent_kc_upper=tuple(structure_rows["kc_upper"].astype(float)),
+        recent_kc_middle=tuple(structure_rows["kc_middle"].astype(float)),
+        recent_kc_lower=tuple(structure_rows["kc_lower"].astype(float)),
+        recent_closes=tuple(structure_rows["close"].astype(float)),
+        recent_ma15=tuple(structure_rows["ma15"].astype(float)),
+        channel_width_pct=(
+            float(current["kc_upper"] - current["kc_lower"])
+            / float(current["kc_middle"])
+            if float(current["kc_middle"]) > 0 else None
+        ),
+        current_swing_high=(
+            float(current_swing_rows["high"].max())
+            if len(current_swing_rows) >= swing_lookback else None
+        ),
+        previous_swing_high=(
+            float(previous_swing_rows["high"].max())
+            if len(previous_swing_rows) >= swing_lookback else None
+        ),
+        current_swing_low=(
+            float(current_swing_rows["low"].min())
+            if len(current_swing_rows) >= swing_lookback else None
+        ),
+        previous_swing_low=(
+            float(previous_swing_rows["low"].min())
+            if len(previous_swing_rows) >= swing_lookback else None
+        ),
     )
 
 
@@ -757,7 +804,79 @@ class MasterGateFunnel:
         )
 
     @staticmethod
-    def is_top_pivot_short(m: MarketSnapshot) -> bool:
+    def _turned_down(values: Tuple[float, ...]) -> bool:
+        lookback = max(2, MID_SLOPE_LOOKBACK)
+        if len(values) < lookback + 2 or not all(math.isfinite(v) for v in values):
+            return False
+        prior_slope = values[-lookback - 1] - values[-lookback - 2]
+        recent_slopes = [b - a for a, b in zip(values[-lookback - 1:-1], values[-lookback:])]
+        return prior_slope > 0 and len(recent_slopes) == lookback and all(slope < 0 for slope in recent_slopes)
+
+    @staticmethod
+    def _turned_up(values: Tuple[float, ...]) -> bool:
+        lookback = max(2, MID_SLOPE_LOOKBACK)
+        if len(values) < lookback + 2 or not all(math.isfinite(v) for v in values):
+            return False
+        prior_slope = values[-lookback - 1] - values[-lookback - 2]
+        recent_slopes = [b - a for a, b in zip(values[-lookback - 1:-1], values[-lookback:])]
+        return prior_slope < 0 and len(recent_slopes) == lookback and all(slope > 0 for slope in recent_slopes)
+
+    @classmethod
+    def is_confirmed_reversal(cls, m: MarketSnapshot, side: str) -> bool:
+        """Closed-bar, two-sided conservative KC/MA/structure reversal confirmation."""
+        side = str(side or "").upper()
+        if (
+            side not in ("LONG", "SHORT")
+            or not m.is_closed
+            or m.timeframe_ms != 60_000.0
+            or not math.isfinite(m.atr)
+            or m.atr <= 0
+            or m.channel_width_pct is None
+            or not math.isfinite(m.channel_width_pct)
+            or m.channel_width_pct < MIN_CHANNEL_WIDTH_PCT
+        ):
+            return False
+
+        count = max(2, CONFIRM_CLOSE_BARS)
+        closes = m.recent_closes[-count:]
+        middles = m.recent_kc_middle[-count:]
+        ma15 = m.recent_ma15[-count:]
+        if not (len(closes) == len(middles) == len(ma15) == count):
+            return False
+        if not all(math.isfinite(v) for v in (*closes, *middles, *ma15)):
+            return False
+
+        if side == "SHORT":
+            confirmed_below_mid = all(close < middle for close, middle in zip(closes, middles))
+            ma15_down = len(ma15) >= 2 and all(b < a for a, b in zip(ma15, ma15[1:]))
+            return bool(
+                cls._turned_down(m.recent_kc_upper)
+                and cls._turned_down(m.recent_kc_middle)
+                and confirmed_below_mid
+                and ma15_down
+                and m.ma15_curr < m.kc_middle
+                and m.close_price < m.open_price
+                and m.current_swing_high is not None
+                and m.previous_swing_high is not None
+                and m.current_swing_high < m.previous_swing_high
+            )
+
+        confirmed_above_mid = all(close > middle for close, middle in zip(closes, middles))
+        ma15_up = len(ma15) >= 2 and all(b > a for a, b in zip(ma15, ma15[1:]))
+        return bool(
+            cls._turned_up(m.recent_kc_lower)
+            and cls._turned_up(m.recent_kc_middle)
+            and confirmed_above_mid
+            and ma15_up
+            and m.ma15_curr > m.kc_middle
+            and m.close_price > m.open_price
+            and m.current_swing_low is not None
+            and m.previous_swing_low is not None
+            and m.current_swing_low > m.previous_swing_low
+        )
+
+    @classmethod
+    def is_top_pivot_short(cls, m: MarketSnapshot) -> bool:
         body = m.open_price - m.close_price
         kc_width = m.kc_upper - m.kc_lower
         kc_position = (
@@ -768,21 +887,13 @@ class MasterGateFunnel:
             is_kc_middle_flat(m.kc_middle, m.kc_middle_prev, m.atr)
             and str(m.macro_trend).upper() == "BEARISH"
         )
-        return (
-            m.is_closed
-            and body > 0
-            and math.isfinite(kc_position)
-            and kc_position >= short_min
-            and (m.kc_middle < m.kc_middle_prev or flat_macro_aligned)
-            and m.close_price < m.kc_middle
-            and m.close_price < m.ma15_curr
-            and m.ma5_curr < m.ma5_prev
-            and m.ma5_prev >= m.ma15_prev
-            and m.ma5_curr < m.ma15_curr
+        return bool(
+            body > 0 and math.isfinite(kc_position) and kc_position >= short_min
+            and cls.is_confirmed_reversal(m, "SHORT")
         )
 
-    @staticmethod
-    def is_bottom_pivot_long(m: MarketSnapshot) -> bool:
+    @classmethod
+    def is_bottom_pivot_long(cls, m: MarketSnapshot) -> bool:
         """LONG mirror of the top-pivot death-cross channel."""
         body = m.close_price - m.open_price
         kc_width = m.kc_upper - m.kc_lower
@@ -807,16 +918,9 @@ class MasterGateFunnel:
                 )
             )
         )
-        return (
-            m.is_closed
-            and body > 0
-            and in_bottom_zone
-            and (m.kc_middle > m.kc_middle_prev or flat_macro_aligned)
-            and m.close_price > m.kc_middle
-            and m.close_price > m.ma15_curr
-            and m.ma5_curr > m.ma5_prev
-            and m.ma5_prev <= m.ma15_prev
-            and m.ma5_curr > m.ma15_curr
+        return bool(
+            body > 0 and in_bottom_zone
+            and cls.is_confirmed_reversal(m, "LONG")
         )
 
     @classmethod
@@ -830,107 +934,14 @@ class MasterGateFunnel:
     def evaluate_top_bottom_flip(
         cls, m: MarketSnapshot, position_side: Optional[str] = None,
     ) -> Optional[Tuple[str, str]]:
-        """
-        ⚡ 一、 核心極速通道：斷頭級「真峰頂 / 真谷底」瞬間平倉＋反手開倉 (Zero-Delay Position Flip)
-        當 1m K 棒確定收線 (is_bar_closed == True) 當下，一旦識別出斷頭級轉向，
-        100% 繞過平倉緩衝區、100% 秒解 Cooldown。
-
-        2026-11-22 重構授權：以「KC 外軌轉向」為核心，豁免 KC 中軌滯後與 macro_trend 單向限制：
-
-        1. 真峰頂轉折 (KC 上軌由上轉下 -> 平多+開空)：
-           (1) KC 上軌開始收口下彎：kc_upper_prev (若可取) 存在且大於 kc_upper 或 kc_middle 走平/下行
-           (2) 實體紅 K (close < open)
-           (3) MA3 向下拐頭 (ma3_curr < ma3_prev)
-           (4) 豁免 KC 中軌尚未下彎的滯後延遲；不強制要求 macro_trend == "BEARISH"
-
-        2. 真谷底轉折 (KC 下軌由下轉上 -> 平空+開多)：
-           (1) KC 下軌開始收口上彎：kc_lower_prev (若可取) 存在且小於 kc_lower 或 kc_middle 走平/上行
-           (2) 實體綠 K (close > open)
-           (3) MA3 向上拐頭 (ma3_curr > ma3_prev)
-           (4) 豁免 KC 中軌尚未上彎的滯後延遲；不強制要求 macro_trend == "BULLISH"
-        """
-        if not m.is_closed or m.timeframe_ms != 60_000.0 or not math.isfinite(m.atr) or m.atr <= 0:
+        """Return a reversal only after both rails, midline, closes and structure confirm."""
+        if not m.is_closed or m.timeframe_ms != 60_000.0:
             return None
-
         side = str(position_side or "").upper() if position_side else None
-
-        # ── 2026-11-22 新版：KC 外軌轉向核心判定 ──
-        # 取 kc_upper_prev / kc_lower_prev（若 MarketSnapshot 有欄位）
-        kc_upper_prev = getattr(m, "kc_upper_prev", None)
-        kc_lower_prev_val = getattr(m, "kc_lower_prev", None)
-
-        # 真峰頂轉折：KC 上軌由上轉下（kc_upper_prev > kc_upper）或中軌下行，+紅K +MA3 下拐
-        # 豁免 kc_middle 方向與 macro_trend == BULLISH 限制
-        is_top_flip_new = (
-            m.close_price < m.open_price
-            and m.ma3_curr < m.ma3_prev
-            and (
-                # 優先：KC 上軌轉向確認
-                (kc_upper_prev is not None and math.isfinite(kc_upper_prev) and m.kc_upper < kc_upper_prev)
-                # 備選：KC 中軌已開始下行
-                or m.kc_middle < m.kc_middle_prev
-                # 備選：既有峰頂樞紐判定
-                or cls.is_top_pivot_short(m)
-            )
-        )
-
-        # 真谷底轉折：KC 下軌由下轉上（kc_lower_prev < kc_lower）或中軌上行，+綠K +MA3 上拐
-        # 豁免 kc_middle 方向與 macro_trend == BEARISH 限制
-        is_bottom_flip_new = (
-            m.close_price > m.open_price
-            and m.ma3_curr > m.ma3_prev
-            and (
-                # 優先：KC 下軌轉向確認
-                (kc_lower_prev_val is not None and math.isfinite(kc_lower_prev_val) and m.kc_lower > kc_lower_prev_val)
-                # 備選：KC 中軌已開始上行
-                or m.kc_middle > m.kc_middle_prev
-                # 備選：既有谷底樞紐判定
-                or cls.is_bottom_pivot_long(m)
-            )
-        )
-
-        # ── 保留舊版邏輯作為備援（KC 中軌向下且非多頭大勢）──
-        is_top_flip = is_top_flip_new or (
-            m.kc_middle <= m.kc_middle_prev
-            and str(m.macro_trend).upper() != "BULLISH"
-            and (
-                cls.is_top_pivot_short(m)
-                or (
-                    m.close_price < m.open_price
-                    and (m.open_price - m.close_price) >= 0.35 * m.atr
-                    and m.close_price < m.ma15_curr
-                    and m.close_price < m.kc_middle
-                    and m.ma5_curr < m.ma15_curr
-                    and m.ma5_curr < m.ma5_prev
-                    and m.ma5_prev >= m.ma15_prev
-                )
-            )
-        )
-        if is_top_flip:
-            if side is None or side in ("LONG", "FLAT", ""):
-                return "SHORT", "TRIGGER_TOP_PIVOT_CROSS"
-
-        # 底部V轉反彈 -> 開多（2026-11-22 重構：豁免 KC 中軌滯後與 macro_trend 限制）
-        is_bottom_flip = is_bottom_flip_new or (
-            m.kc_middle >= m.kc_middle_prev
-            and str(m.macro_trend).upper() != "BEARISH"
-            and (
-                cls.is_bottom_pivot_long(m)
-                or (
-                    m.close_price > m.open_price
-                    and (m.close_price - m.open_price) >= 0.35 * m.atr
-                    and m.close_price > m.ma15_curr
-                    and m.close_price > m.kc_middle
-                    and m.ma5_curr > m.ma15_curr
-                    and m.ma5_curr > m.ma5_prev
-                    and m.ma5_prev <= m.ma15_prev
-                )
-            )
-        )
-        if is_bottom_flip:
-            if side is None or side in ("SHORT", "FLAT", ""):
-                return "LONG", "TRIGGER_BOTTOM_PIVOT_CROSS"
-
+        if cls.is_confirmed_reversal(m, "SHORT") and (side is None or side in ("LONG", "FLAT", "")):
+            return "SHORT", "TRIGGER_TOP_PIVOT_CROSS"
+        if cls.is_confirmed_reversal(m, "LONG") and (side is None or side in ("SHORT", "FLAT", "")):
+            return "LONG", "TRIGGER_BOTTOM_PIVOT_CROSS"
         return None
 
     @classmethod
@@ -1829,12 +1840,7 @@ class MasterGateFunnel:
         trigger_hit = None
         if cls.is_ma_cross_slope_entry(m, "SHORT"):
             trigger_hit = "TRIGGER_B_MA_CROSS"
-        is_top_reversal = (
-            ((m.ma5_prev >= m.kc_middle_prev and m.ma5_curr < m.kc_middle)
-             or (m.ma5_prev >= m.ma15_prev and m.ma5_curr < m.ma15_curr))
-            and (m.close_price < m.open_price)
-            and (kc_slope < 0)
-        )
+        is_top_reversal = cls.is_confirmed_reversal(m, "SHORT")
         if trigger_hit is None:
             if flat_early_base_authorized:
                 trigger_hit = "EARLY_BASE_SHORT"

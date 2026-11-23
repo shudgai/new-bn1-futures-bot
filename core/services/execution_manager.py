@@ -934,6 +934,7 @@ class ExecutionManager:
         account: Any,
         engine_or_account: Any,
         frame_1m: Any,
+        frame_5m: Any,
         frame_15m: Any,
         quote: float,
         position: Optional[Dict[str, Any]],
@@ -1087,6 +1088,53 @@ class ExecutionManager:
             if frame_15m is not None
             else {"valid": False, "reason": "BLOCKED_HTF_KC_FRAME_UNAVAILABLE"}
         )
+        if isinstance(frame_1m, pd.DataFrame):
+            frame_1m.attrs["htf_frames"] = {
+                "5m": frame_5m, "15m": frame_15m,
+            }
+
+        # P1/waterfall and verified P2 locks run above this point. Every other
+        # ordinary exit for managed positions requires synchronized 1m/5m/15m P3.
+        if managed_position and position is not None:
+            from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
+            side = str(position.get("side") or "").upper()
+            p3_evidence = p3_midline_exit_evidence(
+                frame_1m, side, frame_5m=frame_5m, frame_15m=frame_15m,
+            )
+            if p3_evidence is None:
+                logger.info(
+                    "HTF_TREND_LOCK_HOLD symbol=%s side=%s 5m_and_15m_reversal_required=true",
+                    symbol, side,
+                )
+                return {
+                    "status": "HOLD", "symbol": symbol,
+                    "reason": "VETO_HTF_TREND_LOCK_OR_P3_NOT_CONFIRMED",
+                    "success": False,
+                }
+            exit_reason = (
+                f"{MTF_KC_EXIT_REASON_PREFIX}"
+                f"{'DOWNTREND' if side == 'LONG' else 'UPTREND'}_REVERSAL_EXIT"
+            )
+            if not authorize_mtf_exit(
+                account, symbol, exit_reason, quote,
+                {**p3_evidence, "exit_layer": "P3_HTF_TREND_LOCK"},
+                allow_direction_mismatch=True,
+            ):
+                return {
+                    "status": "HOLD", "symbol": symbol,
+                    "reason": "BLOCKED_MTF_P3_EXIT_AUTHORITY_PERSISTENCE",
+                    "success": False,
+                }
+            closed = await cls.close_position(
+                account, symbol, quote, exit_reason,
+                meta={"raw_df": frame_1m, "is_bar_closed": True,
+                      "p3_evidence": p3_evidence},
+            )
+            return {
+                "status": "EXIT_EXECUTED" if closed else "HOLD",
+                "symbol": symbol, "reason": exit_reason,
+                "success": bool(closed),
+            }
 
         def persist_exit_confirmation() -> bool:
             save_state = getattr(account, "save_state", None)
@@ -1880,6 +1928,17 @@ class ExecutionManager:
             else:
                 return {"status": "NO_KLINES", "symbol": symbol}
 
+        if isinstance(klines_df, pd.DataFrame):
+            klines_df.attrs["htf_frames"] = {
+                "5m": frame_5m.copy() if isinstance(frame_5m, pd.DataFrame) else None,
+                "15m": frame_15m.copy() if isinstance(frame_15m, pd.DataFrame) else None,
+            }
+            if isinstance(frame_5m, pd.DataFrame):
+                cache_5m = getattr(account, "_macro_trend_frame_5m", None)
+                if not isinstance(cache_5m, dict):
+                    cache_5m = account._macro_trend_frame_5m = {}
+                cache_5m[symbol] = frame_5m.copy()
+
         market_data: Optional[MarketDataSnapshot] = DataPipeline.calculate_snapshot(
             symbol=symbol,
             df=klines_df,
@@ -1949,11 +2008,17 @@ class ExecutionManager:
             if not isinstance(macro_frames, dict):
                 macro_frames = account._macro_trend_frame_15m = {}
             macro_frames[symbol] = frame_15m
+        if isinstance(frame_5m, pd.DataFrame):
+            macro_frames_5m = getattr(account, "_macro_trend_frame_5m", None)
+            if not isinstance(macro_frames_5m, dict):
+                macro_frames_5m = account._macro_trend_frame_5m = {}
+            macro_frames_5m[symbol] = frame_5m.copy()
         mtf_result = await cls._process_mtf_kc_state_machine(
             symbol=symbol,
             account=account,
             engine_or_account=engine_or_account,
             frame_1m=raw_df if isinstance(raw_df, pd.DataFrame) else klines_df,
+            frame_5m=frame_5m,
             frame_15m=frame_15m,
             quote=curr_quote,
             position=current_position if has_position else None,
@@ -6843,6 +6908,19 @@ class ExecutionManager:
         if candidate is None:
             return None
         target_side, trigger = candidate
+        # All reversal sources (including legacy sharp/angle/rail-turn triggers) must
+        # satisfy the same closed-bar confirmation and post-exit bar boundary.
+        try:
+            from core.services.post_exit_reentry_guard import post_exit_reentry_problem
+            post_exit_problem = post_exit_reentry_problem(
+                account, symbol, target_side, frame, float(quote),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError):
+            post_exit_problem = "REVERSAL_CONFIRMATION_DATA_INVALID"
+        if post_exit_problem:
+            return {"success": False, "side": target_side, "reason": post_exit_problem}
+        if not MasterGateFunnel.is_confirmed_reversal(snapshot, target_side):
+            return {"success": False, "side": target_side, "reason": "REVERSAL_CONFIRMATION_PENDING"}
         is_dual_trend_location = bool(
             dual_trend_reversal and trigger == "TRIGGER_DUAL_TREND_REVERSAL"
         )
@@ -6891,7 +6969,7 @@ class ExecutionManager:
                 symbol=symbol,
                 last_exit_timestamp=last_closed_at,
                 expected_method=KC_DUAL_TREND_LOCATION,
-                allow_same_bar_after_close=True,
+                allow_same_bar_after_close=False,
             )
             if signal is None or signal.get("side") != target_side:
                 return {
@@ -6905,7 +6983,7 @@ class ExecutionManager:
                 "entry_method_bar_id": signal["confirmation_bar_id"],
                 "entry_method_event_id": signal["event_id"],
                 "entry_method_last_exit_timestamp": last_closed_at,
-                "entry_method_allow_same_bar_after_close": True,
+                "entry_method_allow_same_bar_after_close": False,
                 "entry_type": "STRUCTURE_REVERSAL",
                 "is_flip": True,
                 "trigger": trigger,
@@ -7382,6 +7460,30 @@ class ExecutionManager:
                 frames = getattr(account, "_channel_exit_frames", {})
                 if isinstance(frames, dict):
                     entry_frame = frames.get(symbol)
+            if not manual_entry:
+                frame_5m = (meta or {}).get("frame_5m")
+                if not isinstance(frame_5m, pd.DataFrame):
+                    frames_5m = getattr(account, "_macro_trend_frame_5m", {})
+                    frame_5m = frames_5m.get(symbol) if isinstance(frames_5m, dict) else None
+                frame_15m = (meta or {}).get("frame_15m")
+                if not isinstance(frame_15m, pd.DataFrame):
+                    frames_15m = getattr(account, "_macro_trend_frame_15m", {})
+                    frame_15m = frames_15m.get(symbol) if isinstance(frames_15m, dict) else None
+                if isinstance(entry_frame, pd.DataFrame):
+                    entry_frame.attrs["htf_frames"] = {
+                        "5m": frame_5m, "15m": frame_15m,
+                    }
+                from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
+                cross_ok, cross_reason, _ = validate_ma5_ma15_cross_entry(
+                    entry_frame, side, price=price,
+                )
+                if not cross_ok:
+                    cls._last_open_error[symbol] = cross_reason
+                    logger.warning(
+                        "ENTRY_FINAL_TURN_CROSS_VETO symbol=%s side=%s reason=%s",
+                        symbol, side, cross_reason,
+                    )
+                    return False
             structure_problem = automatic_entry_kc_structure_problem(
                 side, entry_frame, meta, reason,
                 account=account, symbol=symbol,

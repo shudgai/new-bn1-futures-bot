@@ -1170,18 +1170,24 @@
                             }
                         }
                         
-                        // 1. 取得階梯鎖利與保本價位 (優先使用 staged_profit_lock_state.trigger_price)
-                        const stagedState = pos.staged_profit_lock_state || {};
-                        const stagedTrigPrice = parseFloat(stagedState.trigger_price || 0);
-                        const bePrice = stagedTrigPrice > 0 
-                            ? stagedTrigPrice 
-                            : parseFloat(pos.breakeven_price || (pos.channel_profit_protection && pos.channel_profit_protection.breakeven_price) || 0);
+                        // 1. 取得階梯鎖利價位 (未達 +5% 鎖利門檻前拔除保本線，不顯示誤導的保本砍單線)
+                        const grossLock = pos.gross_profit_lock_state || {};
+                        const lockedAmt = parseFloat(pos.locked_profit_usdt || grossLock.locked_gross_pnl || 0);
+                        const lockedRoi = parseFloat(pos.locked_roi_pct || grossLock.locked_roi_pct || 0);
+                        let bePrice = 0;
+                        if (lockedRoi > 0 && lockedAmt > 0 && entryPrice > 0) {
+                            const accBal = parseFloat(grossLock.account_balance || 150.0);
+                            const posQty = parseFloat(pos.qty || 1000.0);
+                            if (posQty > 0) {
+                                const targetGross = lockedRoi * accBal / 100.0;
+                                bePrice = pos.side === 'LONG' ? (entryPrice + targetGross / posQty) : (entryPrice - targetGross / posQty);
+                            }
+                        }
 
                         // 2. 止損防線 (SL / 初始止損防線，嚴格與鎖利防線區隔)
                         const tp = parseFloat(pos.tp || 0);
                         const sl = parseFloat(pos.sl || 0);
                         let stopLossPrice = tp > 0 ? tp : (sl > 0 ? sl : null);
-                        // 若止損價位與鎖利保本線重疊或在獲利側，由鎖利防線獨立接管，避免重疊混淆
                         if (stopLossPrice && bePrice > 0 && Math.abs(stopLossPrice - bePrice) < 1e-7) {
                             stopLossPrice = null;
                         }
@@ -1207,13 +1213,9 @@
                             ctx.stopPriceLine = null;
                         }
 
-                        // 3. ★ 鎖利保本線 (綠色虛線，顯示確切鎖利/保本觸發價位)
-                        if (bePrice > 0) {
-                            const lockedAmt = parseFloat(pos.locked_profit_usdt || stagedState.lock_floor_net_pnl || (pos.channel_profit_protection && pos.channel_profit_protection.locked_net) || 0);
-                            const isProfitable = (pos.side === 'LONG' && bePrice > entryPrice) || (pos.side === 'SHORT' && bePrice < entryPrice);
-                            const titleStr = (isProfitable && lockedAmt > 0) 
-                                ? `🔒 鎖利防線 (+${lockedAmt.toFixed(2)}U)` 
-                                : '🛡️ 成本保本線';
+                        // 3. ★ 階梯鎖利防線 (只有在已達成鎖利門檻且 lockedAmt > 0 時才繪製綠色虛線；未達門檻前不顯示保本線)
+                        if (bePrice > 0 && lockedAmt > 0) {
+                            const titleStr = `🔒 鎖利防線 (+${lockedAmt.toFixed(2)}U / +${lockedRoi.toFixed(2)}%)`;
                             if (!ctx.lockedProfitLine) {
                                 ctx.lockedProfitLine = ctx.candlestickSeries.createPriceLine({
                                     price: bePrice,
@@ -1612,14 +1614,14 @@
                 },
                 getLockedProfitDisplay(pos) {
                     if (!pos) {
-                        return '0.00 USDT (待啟動 | 門檻 +2.40%)';
+                        return '0.00 USDT (待啟動 | 門檻 +5.00%)';
                     }
                     if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const state = pos.staged_profit_lock_state || {};
                     if (state.display_label) return state.display_label;
                     const amt = this.getLockedProfitAmount(pos) || 0;
                     if (amt > 0) return `+${amt.toFixed(2)} USDT 🛡️已保本`;
-                    return '0.00 USDT (待啟動 | 門檻 +2.40%)';
+                    return '0.00 USDT (待啟動 | 門檻 +5.00%)';
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';

@@ -61,7 +61,7 @@ def test_strategy_long_signal_on_streamlined_criteria():
     assert intent.intent_type == IntentType.OPEN_LONG
     assert intent.side == Side.LONG
     assert intent.amount_usdt == 25.0
-    assert intent.suggested_sl_price > 0.0
+    assert 0.0 < intent.suggested_sl_price < intent.price
     assert intent.suggested_tp_price > intent.price
 
 

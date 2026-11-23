@@ -168,6 +168,11 @@ class PositionStateMachine:
         self.last_closed_timestamp_ms: int = 0
         self.last_closed_reason: str = ""
 
+    @property
+    def is_active(self) -> bool:
+        """Returns True if position is active (OPEN with a non-null current_position)."""
+        return self.status == PositionStatus.OPEN and self.current_position is not None and self.current_position.is_active
+
     def can_open(self, side: Side) -> Tuple[bool, str]:
         """Check whether opening a new position for the given side is authorized."""
         if self.status == PositionStatus.CIRCUIT_BREAKER:
@@ -179,15 +184,8 @@ class PositionStateMachine:
         if self.status == PositionStatus.CLOSING:
             return False, "POSITION_CLOSING_IN_PROGRESS: 平倉處理中，禁止直接反手"
 
-        if self.status == PositionStatus.COOLDOWN or self.cooldown_remaining_bars > 0:
-            # 2026-11-21 最新授權：打通真谷底轉上開多與真峰頂轉下開空！反向轉折開倉豁免冷卻
-            if self.last_closed_side is not None and side != self.last_closed_side:
-                pass
-            # 鎖利平倉後同向快速重進場豁免：降為 0 或 1 根
-            elif self._is_last_closed_profit_lock() and self.cooldown_remaining_bars <= 1:
-                pass
-            else:
-                return False, f"COOLDOWN_ACTIVE: 平倉後防洗冷卻中 (剩餘 {self.cooldown_remaining_bars} 根 K 棒)"
+        if self.status in (PositionStatus.COOLDOWN, PositionStatus.CIRCUIT_BREAKER) or self.cooldown_remaining_bars > 0:
+            return False, f"STATE_COOLDOWN_ACTIVE (Remaining: {self.cooldown_remaining_bars} K-lines)"
 
         return True, "AUTHORIZED"
 
@@ -289,13 +287,10 @@ class PositionStateMachine:
             self.status = PositionStatus.CIRCUIT_BREAKER
             self.cooldown_remaining_bars = self.chop_cooldown_bars
         elif self.cooldown_bars_config > 0:
-            if self._is_last_closed_profit_lock():
-                # 鎖利平倉同向快速重進場豁免：同向冷卻從 2 根 K 棒降為 0 或 1 根
-                self.cooldown_remaining_bars = 0 if self.cooldown_bars_config <= 1 else 1
-                self.status = PositionStatus.COOLDOWN if self.cooldown_remaining_bars > 0 else PositionStatus.NONE
-            else:
-                self.status = PositionStatus.COOLDOWN
-                self.cooldown_remaining_bars = self.cooldown_bars_config
+            # 2026-11-22 最新授權：P2 鎖利平倉 / P3 常規波段平倉後強制冷卻 2 根 K 線
+            # 避免頻繁開倉；P1 秒級熔斷由上方 CIRCUIT_BREAKER 路徑管理（chop_cooldown_bars 根）
+            self.cooldown_remaining_bars = max(2, self.cooldown_bars_config)
+            self.status = PositionStatus.COOLDOWN
         else:
             self.status = PositionStatus.NONE
             self.cooldown_remaining_bars = 0

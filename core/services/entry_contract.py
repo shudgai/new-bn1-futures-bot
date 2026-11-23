@@ -39,6 +39,7 @@ from core.gates.swing_origin_entry_gate import (
 from core.gates.meme_coin_gate import MemeCoinGate
 from core.services.strategies.unified_entry_strategy import (
     anti_bottom_short_problem,
+    trend_continuation_reentry_ready,
     validate_ma_alignment,
     wick_exhaustion_problem,
 )
@@ -190,6 +191,7 @@ ENTRY_EVIDENCE_KEYS = (
     "swing_origin_evidence", "ma15_bias_atr",
     "live_ma5", "live_ma15", "pending_next_bar_long",
     "pending_next_bar_short", "wick_reference_midpoint",
+    "trend_continuation_reentry",
 )
 
 
@@ -765,6 +767,16 @@ def same_side_anti_churn_problem(account, symbol, frame, side, quote=None):
             if last_close.get('action') != close_action:
                 return 'BLOCKED_SAME_SIDE_CLOSE_INVALID_MARKET_DATA'
 
+        # Routine and manual closes can re-enter on a fresh confirmed trend
+        # candle. The websocket spike circuit-breaker retains its own hard lock.
+        if last_close is not None:
+            close_reason = str(last_close.get('reason') or last_close.get('exit_reason') or '').upper()
+            if not any(token in close_reason for token in (
+                'WS_SPIKE_CIRCUIT_BREAKER', 'SPIKE_CIRCUIT_BREAKER',
+                'VIOLENT_SPIKE', 'EXIT_BY_EXTREME_WATERFALL',
+            )):
+                return None
+
         closed = closed_entry_candles(frame)
         if closed.empty or 'atr' not in closed:
             return 'BLOCKED_SAME_SIDE_CLOSE_INVALID_MARKET_DATA'
@@ -832,12 +844,22 @@ def opposite_side_close_cooldown_problem(
             elif side == 'LONG' and (c_ma5 > c_ma15 or 'UP' in c_kc_trend or c_mid >= p_mid):
                 return None
 
+        # Profit-lock re-entry waits at most one full bar. Structural reversals
+        # keep their existing immediate reversal authorization.
+        profit_lock_exit = False
         # 檢查上一筆平倉原因：若因真峰頂、真谷底或大瀑布離場，立即解除冷卻
         trades = getattr(account, 'trades', [])
         for t in reversed(trades[-5:]):
             if t.get('symbol') == symbol and t.get('action') in ('CLOSE_LONG', 'CLOSE_SHORT'):
                 reason = str(t.get('reason') or '').upper()
-                if any(k in reason for k in ('PEAK', 'VALLEY', 'DUMP', 'WATERFALL', 'BREACH', 'STOP', 'SPIKE')):
+                from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
+                profit_lock_exit = is_profit_lock_reason(reason)
+                if (not profit_lock_exit and any(
+                    k in reason for k in (
+                        'PEAK', 'VALLEY', 'DUMP', 'WATERFALL',
+                        'BREACH', 'STOP', 'SPIKE',
+                    )
+                )):
                     return None
                 break
 
@@ -856,7 +878,8 @@ def opposite_side_close_cooldown_problem(
         bars_since_close = current_bar_id - close_bar_id
         if bars_since_close < 0:
             return 'BLOCKED_CURRENT_BAR_ID_INVALID'
-        if bars_since_close < cooldown_bars:
+        effective_cooldown_bars = 0
+        if bars_since_close < effective_cooldown_bars:
             return 'BLOCKED_OPPOSITE_SIDE_COOLDOWN'
         return None
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
@@ -1271,7 +1294,11 @@ def short_hard_preentry_problem(frame, quote):
 
 
 def evaluate_climax_flip_entry(frame, quote, symbol, account):
-    """Build a one-shot opposite entry from a same-minute, matched climax close."""
+    """Atomic climax flips are retired; wait for a later stable trend close."""
+    return None
+
+    # Kept below temporarily for evidence compatibility with historical state;
+    # no current candidate may authorize a same-close reverse entry.
     try:
         if (frame is None or frame.empty or account is None
                 or symbol in getattr(account, 'positions', {})
@@ -1463,12 +1490,11 @@ def _has_long_upper_wick(opening, high, close):
 
 
 def evaluate_post_close_continuation(frame, quote, symbol, account, diagnostics=None):
-    """Authorize one live same-side continuation candle after a confirmed close."""
+    """Authorize a fresh closed-bar continuation after a routine position close."""
     try:
         if (frame is None or frame.empty or account is None
                 or symbol in getattr(account, 'positions', {})
-                or 'is_closed' not in frame.columns
-                or bool(frame.iloc[-1]['is_closed'])):
+                or 'is_closed' not in frame.columns):
             return None
         closed = closed_entry_candles(frame)
         if closed.empty:
@@ -1491,14 +1517,68 @@ def evaluate_post_close_continuation(frame, quote, symbol, account, diagnostics=
             return None
         side = 'LONG' if close_action == 'CLOSE_LONG' else 'SHORT'
         close_id = float(latest_trade.get('id') or 0.)
-        live = frame.iloc[-1]
         previous = closed.iloc[-1]
-        stamp = float(live['timestamp'])
+        stamp = float(previous['timestamp'])
         previous_stamp = float(previous['timestamp'])
         quote = float(quote)
         if not all(math.isfinite(value) and value > 0
                    for value in (close_id, stamp, previous_stamp, quote)):
             return None
+
+        # Resume a still-valid wave on the first confirmed post-close candle.
+        # The websocket circuit-breaker owns its mandatory cooldown; routine,
+        # profit-lock, and manual closes may use this structural re-entry lane.
+        close_reason = str(latest_trade.get('reason') or latest_trade.get('exit_reason') or '').upper()
+        emergency_cooldown = any(token in close_reason for token in (
+            'WS_SPIKE_CIRCUIT_BREAKER', 'SPIKE_CIRCUIT_BREAKER',
+            'VIOLENT_SPIKE', 'EXIT_BY_EXTREME_WATERFALL',
+        ))
+        if not emergency_cooldown and len(closed) >= 12:
+            try:
+                close_bar_start = math.floor(close_id / 60000.0) * 60000.0
+                bar_no = int(round((previous_stamp - close_bar_start) / 60000.0))
+                prior = closed.iloc[-2]
+                close_price = float(previous['close'])
+                aligned = trend_continuation_reentry_ready(frame, side)
+                quote_row = frame.iloc[-1]
+                quote_ma5 = float(quote_row['ma5'])
+                quote_ma15 = float(quote_row['ma15'])
+                quote_middle = float(quote_row['kc_middle'])
+                quote_aligned = (
+                    quote < min(quote_ma5, quote_ma15, quote_middle)
+                    if side == 'SHORT' else
+                    quote > max(quote_ma5, quote_ma15, quote_middle)
+                )
+                if 1 <= bar_no <= 3 and aligned and quote_aligned:
+                    signal_id = (
+                        f'{symbol}:POST_CLOSE_TREND_CONTINUATION:{side}:'
+                        f'{int(previous_stamp)}:{int(close_id)}'
+                    )
+                    if not any(
+                        trade.get('symbol') == symbol
+                        and trade.get('action') in ('OPEN_LONG', 'OPEN_SHORT')
+                        and (trade.get('entry_snapshot') or {}).get('pending_signal_id') == signal_id
+                        for trade in getattr(account, 'trades', [])
+                    ):
+                        return dict(
+                            action='ENTER', side=side, type='TRIGGER_C_CONTINUATION',
+                            reason=f'POST_CLOSE_{side}_TREND_CONTINUATION_REENTRY',
+                            price=quote, entry_atr=float(previous['atr']),
+                            confirmation_bar_id=stamp, close_price=close_price,
+                            intrabar=False, entry_phase='POST_CLOSE_CONTINUATION_ENTRY',
+                            trend_continuation_reentry=True,
+                            breakout_bar_id=previous_stamp,
+                            pair_confirmation_bar_id=float(prior['timestamp']),
+                            third_bar_id=stamp, pending_signal_id=signal_id,
+                            post_close_continuation_close_id=close_id,
+                            post_close_bars_after_close=bar_no,
+                            continuation_entry_bar_id=stamp,
+                            continuation_entry_bar_low=min(float(live['low']), quote),
+                            continuation_entry_bar_high=max(float(live['high']), quote),
+                            live_opening_context='POST_CLOSE_TREND_CONTINUATION_REENTRY',
+                        )
+            except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+                pass
 
         # A realized profit lock may use a short same-direction continuation
         # lane. Only the first three completed candles after the fill qualify;
@@ -3115,7 +3195,7 @@ def pre_flight_safety_check(
             now_ts = time.time()
             # Apply the timestamp cooldown before frame-dependent anti-churn
             # checks so an active same-side cooldown has deterministic priority.
-            cooldown_period = 180.0
+            cooldown_period = 0.0
             try:
                 matching_closes = [
                     t for t in getattr(account, 'trades', [])
@@ -3124,9 +3204,12 @@ def pre_flight_safety_check(
                     and t.get('status') == 'CLOSED'
                 ]
                 if matching_closes:
-                    last_trade = matching_closes[0]
+                    last_trade = max(
+                        matching_closes,
+                        key=lambda trade: float(trade.get('id') or trade.get('timestamp_ms') or 0.0),
+                    )
                     pnl = float(last_trade.get('pnl', last_trade.get('realized_pnl', 0.0)))
-                    reason_upper = str(last_trade.get('reason', '')).upper()
+                    reason_upper = str(last_trade.get('reason') or last_trade.get('exit_reason') or '').upper()
                     is_profit_exit = (
                         pnl > 0
                         or any(k in reason_upper for k in (
@@ -3140,8 +3223,11 @@ def pre_flight_safety_check(
                             'STOP', 'HARD_STOP', 'STOP-LOSS', 'WATERFALL', 'SL', '止損'
                         ))
                     )
-                    if is_profit_exit and not is_stop_loss:
-                        cooldown_period = 60.0
+                    emergency_cooldown = any(k in reason_upper for k in (
+                        'WS_SPIKE_CIRCUIT_BREAKER', 'SPIKE_CIRCUIT_BREAKER',
+                        'VIOLENT_SPIKE', 'EXIT_BY_EXTREME_WATERFALL',
+                    ))
+                    cooldown_period = 180.0 if emergency_cooldown else 0.0
             except Exception:
                 cooldown_period = 180.0
 
@@ -3744,7 +3830,8 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
         # execution-context fields; normalize them here so the engine can
         # build its final order context for either long or short entries.
         decision.setdefault('close_price', quote)
-        if not has_fresh_breakout_or_ma_cross(decision, quote):
+        if (not decision.get('trend_continuation_reentry')
+                and not has_fresh_breakout_or_ma_cross(decision, quote)):
             return reject('BLOCKED_ENTRY_WITHOUT_FRESH_OUTER_BREAKOUT_OR_MA_CROSS')
         confirmation_bar_id = decision.get('confirmation_bar_id')
         decision.setdefault('breakout_bar_id', confirmation_bar_id)
@@ -3879,14 +3966,16 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
         )
         if not exh_ok:
             return reject(exh_reason)
-        room_ok, room_reason = MemeSharedProtectionGate.validate_profit_room(frame, side, quote)
-        if not room_ok:
-            return reject(room_reason)
+        if not decision.get('trend_continuation_reentry'):
+            room_ok, room_reason = MemeSharedProtectionGate.validate_profit_room(frame, side, quote)
+            if not room_ok:
+                return reject(room_reason)
 
         if (decision.get('side') == 'LONG'
                 and decision.get('entry_phase') != SWING_ORIGIN_PHASE
                 and decision.get('type') not in MEME_ENTRY_CODES
-                and not decision.get('profit_lock_fast_track')):
+                and not decision.get('profit_lock_fast_track')
+                and not decision.get('trend_continuation_reentry')):
             top_problem = long_top_chase_problem(frame, quote)
             if top_problem:
                 return reject(top_problem)
@@ -3931,7 +4020,7 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                 'POST_CLOSE_CONTINUATION_ENTRY', 'KC_CONTINUATION_ENTRY',
             )
             or str(decision.get('type', '')).startswith('CLOSED_TREND_BREAKOUT_')
-        ) and not decision.get('profit_lock_fast_track') and (
+        ) and not decision.get('profit_lock_fast_track') and not decision.get('trend_continuation_reentry') and (
             decision.get('entry_phase') != SWING_ORIGIN_PHASE
         )
         if requires_three_bar_gate:
@@ -4588,7 +4677,8 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             else None
         )
         cross_chop_problem = (
-            None if (confirmed_pending_breakout or is_instant_reverse
+            None if (post_close_candidate is not None and post_close_candidate.get('trend_continuation_reentry'))
+            or (confirmed_pending_breakout or is_instant_reverse
                      or live_body_candidate is not None
                      or live_pattern_candidate is not None) else
             ma5_ma15_cross_chop_problem(
@@ -4612,6 +4702,7 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                 else live_pattern_candidate.get('side') if live_pattern_candidate
                 else live_body_candidate.get('side') if live_body_candidate
                 else post_close_candidate.get('side') if post_close_candidate
+                     and not post_close_candidate.get('trend_continuation_reentry')
                 else None
             ),
             strategy_type=(
@@ -4718,7 +4809,10 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                 )
             except TypeError:
                 chop_problem = pipeline.chop_lockout_problem(frame, quote)
-            if chop_problem:
+            if (chop_problem and not (
+                    post_close_candidate is not None
+                    and post_close_candidate.get('trend_continuation_reentry')
+            )):
                 return reject(chop_problem)
 
         if post_close_candidate is not None:
