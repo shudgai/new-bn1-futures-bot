@@ -668,6 +668,10 @@ class ExecutionManager:
 
         block_reason = dual_trend_exit_block_reason(position, frame, metadata)
         if block_reason:
+            logger.info(
+                "DUAL_TREND_EXIT_WAIT symbol=%s side=%s reason=%s",
+                position.get("symbol", ""), position.get("side", ""), block_reason,
+            )
             return None
         return "ACTIVE_EXIT_DUAL_TREND_REVERSAL"
 
@@ -7280,7 +7284,9 @@ class ExecutionManager:
             )
             return {
                 "success": bool(opened), "side": target_side,
-                "reason": trigger if opened else "POSITION_FLIP_ENTRY_REJECTED",
+                "reason": trigger if opened else cls._last_open_error.get(
+                    symbol, "POSITION_FLIP_ENTRY_REJECTED",
+                ),
             }
 
     @classmethod
@@ -7565,45 +7571,65 @@ class ExecutionManager:
                     entry_frame.attrs["htf_trend_summary"] = summarize_htf_frames(
                         frame_5m, frame_15m,
                     )
-                from core.gates.ma5_ma15_cross_entry_gate import (
-                    evaluate_pending_retest_entry,
-                    store_pending_retest_ticket,
-                    validate_ma5_ma15_cross_entry,
+                dual_trend_flip = bool(
+                    (meta or {}).get("entry_method_authority") == "KC_DUAL_TREND_LOCATION"
+                    and (meta or {}).get("is_flip") is True
+                    and (meta or {}).get("trigger") == "TRIGGER_DUAL_TREND_REVERSAL"
+                    and isinstance((meta or {}).get("entry_method_signal"), dict)
                 )
-                pending_ticket = (meta or {}).get("pending_retest_ticket")
-                pending_root = getattr(account, "entry_filter_last", None)
-                pending_map = (
-                    pending_root.get("pending_retest_entries")
-                    if isinstance(pending_root, dict) else None
-                )
-                persisted_ticket = (
-                    pending_map.get(symbol) if isinstance(pending_map, dict) else None
-                )
-                if (
-                    isinstance(pending_ticket, dict)
-                    and isinstance(persisted_ticket, dict)
-                    and pending_ticket.get("state") == "PENDING_RETEST"
-                    and pending_ticket.get("side") == str(side).upper()
-                    and pending_ticket.get("origin_cross_bar_id")
-                    == persisted_ticket.get("origin_cross_bar_id")
-                ):
-                    cross_ok, cross_reason, cross_details = evaluate_pending_retest_entry(
-                        entry_frame, side, price, persisted_ticket,
+                if dual_trend_flip:
+                    from core.services.entry_methods import revalidate_entry_method
+                    cross_ok, cross_reason = revalidate_entry_method(
+                        entry_frame,
+                        symbol=symbol,
+                        side=side,
+                        quote=price,
+                        context=meta or {},
+                        final_submission=True,
                     )
+                    cross_details = {"authority": "KC_DUAL_TREND_LOCATION"}
+                    if not cross_ok:
+                        cross_reason = "BLOCKED_DUAL_TREND_REVERSAL:" + cross_reason
                 else:
-                    cross_ok, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
-                        entry_frame, side, price=price,
+                    from core.gates.ma5_ma15_cross_entry_gate import (
+                        evaluate_pending_retest_entry,
+                        store_pending_retest_ticket,
+                        validate_ma5_ma15_cross_entry,
                     )
-                    if not cross_ok and cross_details.get("pending_retest_eligible"):
-                        stored = store_pending_retest_ticket(
-                            account, symbol, side, entry_frame, cross_details,
+                    pending_ticket = (meta or {}).get("pending_retest_ticket")
+                    pending_root = getattr(account, "entry_filter_last", None)
+                    pending_map = (
+                        pending_root.get("pending_retest_entries")
+                        if isinstance(pending_root, dict) else None
+                    )
+                    persisted_ticket = (
+                        pending_map.get(symbol) if isinstance(pending_map, dict) else None
+                    )
+                    if (
+                        isinstance(pending_ticket, dict)
+                        and isinstance(persisted_ticket, dict)
+                        and pending_ticket.get("state") == "PENDING_RETEST"
+                        and pending_ticket.get("side") == str(side).upper()
+                        and pending_ticket.get("origin_cross_bar_id")
+                        == persisted_ticket.get("origin_cross_bar_id")
+                    ):
+                        cross_ok, cross_reason, cross_details = evaluate_pending_retest_entry(
+                            entry_frame, side, price, persisted_ticket,
                         )
-                        if stored is not None:
-                            logger.info(
-                                "PENDING_RETEST_CREATED symbol=%s side=%s origin_bar=%s window=%s reason=%s details=%s",
-                                symbol, side, stored.get("origin_cross_bar_id"),
-                                stored.get("window_bars"), cross_reason, cross_details,
+                    else:
+                        cross_ok, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
+                            entry_frame, side, price=price,
+                        )
+                        if not cross_ok and cross_details.get("pending_retest_eligible"):
+                            stored = store_pending_retest_ticket(
+                                account, symbol, side, entry_frame, cross_details,
                             )
+                            if stored is not None:
+                                logger.info(
+                                    "PENDING_RETEST_CREATED symbol=%s side=%s origin_bar=%s window=%s reason=%s details=%s",
+                                    symbol, side, stored.get("origin_cross_bar_id"),
+                                    stored.get("window_bars"), cross_reason, cross_details,
+                                )
                 if not cross_ok:
                     cls._last_open_error[symbol] = cross_reason
                     logger.warning(

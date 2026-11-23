@@ -608,8 +608,8 @@ async def startup_event():
     )
     logger.warning(
         "ENTRY_REVERSAL_POLICY authority=KC_OUTER_TURN_THEN_MA5_MA15_CROSS "
-        "pivot_lookback=10_CLOSED_1M cross_age=0_TO_2_CLOSED_BARS "
-        "candle=CONFIRMATION_COLOR channel_room_pct=25 "
+        "pivot_lookback=10_CLOSED_1M cross_age=0_TO_3_CLOSED_BARS "
+        "candle=CONFIRMATION_COLOR channel_room_pct=12_IF_5M_AND_15M_CONFLUENT_ELSE_25 "
         "htf=5M_AND_15M_TREND_OR_TURN account_safety=REQUIRED"
     )
     logger.warning(

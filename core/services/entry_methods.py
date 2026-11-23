@@ -655,6 +655,7 @@ def evaluate_entry_method(
             kc_slope = float(current["kc_middle"]) - float(previous["kc_middle"])
             for side, expected_macro, aligned in (
                 ("LONG", "BULLISH", kc_slope > 0),
+                ("SHORT", "BEARISH", kc_slope < 0),
             ):
                 if (
                     macro_trend == expected_macro

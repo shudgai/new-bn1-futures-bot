@@ -85,18 +85,11 @@ def validate_htf_entry_trend(
     for label, data in pairs.items():
         up = data["mid"] > data["prev_mid"] and data["ma5"] > data["ma15"]
         down = data["mid"] < data["prev_mid"] and data["ma5"] < data["ma15"]
-        turn_up = (
-            data["lower"] >= data["prev_lower"]
-            and data["ma5"] >= data["ma15"]
-            and data["ma5"] > data["ma15"]
-            and data["close"] > data["open"]
-        )
-        turn_down = (
-            data["upper"] <= data["prev_upper"]
-            and data["ma5"] <= data["ma15"]
-            and data["ma5"] < data["ma15"]
-            and data["close"] < data["open"]
-        )
+        # Reversal confirmation is based on the closed HTF middle-band slope
+        # and MA5/MA15 alignment. Requiring the HTF candle color or outer rail
+        # to turn as well delayed exits after both HTF midlines had reversed.
+        turn_up = data["mid"] >= data["prev_mid"] and data["ma5"] >= data["ma15"]
+        turn_down = data["mid"] <= data["prev_mid"] and data["ma5"] <= data["ma15"]
         supports = (up or turn_up) if want_up else (down or turn_down)
         opposes = down if want_up else up
         (aligned if supports else []).append(label)
