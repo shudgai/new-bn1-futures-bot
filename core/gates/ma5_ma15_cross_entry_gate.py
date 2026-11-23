@@ -1,18 +1,25 @@
 """Fail-closed completed-bar MA5/MA15 crossover entry authorization."""
 
 import math
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Tuple, Optional
 
 import pandas as pd
 
 from core.services.candle_data import closed_entry_candles
 
 REVERSAL_LOOKBACK_BARS = 10
-MAX_CROSS_AGE_BARS = 2
+MAX_CROSS_AGE_BARS = 3
 MIN_KC_HALF_CHANNEL_ROOM_RATIO = 0.25
+CONFLUENT_KC_HALF_CHANNEL_ROOM_RATIO = 0.12
+PENDING_RETEST_MIN_ROOM_RATIO = 0.15
+PENDING_RETEST_EXPANSION_ROOM_RATIO = 0.08
+PENDING_RETEST_WINDOW_BARS = 7
 
 
-def _turning_point_confirmation(closed: pd.DataFrame, side: str, cross_index: int, quote: float):
+def _turning_point_confirmation(
+    closed: pd.DataFrame, side: str, cross_index: int, quote: float,
+    min_room_ratio: float,
+):
     """Require an outer-rail swing extreme before the MA5/MA15 cross."""
     if cross_index <= 0 or len(closed) < 3:
         return False, "BLOCKED_OUTER_TURN_DATA_INSUFFICIENT", {}
@@ -48,14 +55,13 @@ def _turning_point_confirmation(closed: pd.DataFrame, side: str, cross_index: in
                 (close - lower) / (middle - lower) if middle > lower else -1.0,
                 (quote - lower) / (middle - lower) if middle > lower else -1.0,
             )
-            valid = (
+            structure_valid = (
                 pivot_high >= pivot_upper
                 and float(current["high"]) < pivot_high
                 and close < pivot_close
                 and upper <= prev_upper
                 and ma5 < ma15 and ma5 < prev_ma5
                 and close < opening
-                and remaining_room >= MIN_KC_HALF_CHANNEL_ROOM_RATIO
             )
             reason = "BLOCKED_SHORT_OUTER_TOP_TURN_NOT_CONFIRMED"
         else:
@@ -71,14 +77,13 @@ def _turning_point_confirmation(closed: pd.DataFrame, side: str, cross_index: in
                 (upper - close) / (upper - middle) if upper > middle else -1.0,
                 (upper - quote) / (upper - middle) if upper > middle else -1.0,
             )
-            valid = (
+            structure_valid = (
                 pivot_low <= pivot_lower
                 and float(current["low"]) > pivot_low
                 and close > pivot_close
                 and lower >= prev_lower
                 and ma5 > ma15 and ma5 > prev_ma5
                 and close > opening
-                and remaining_room >= MIN_KC_HALF_CHANNEL_ROOM_RATIO
             )
             reason = "BLOCKED_LONG_OUTER_BOTTOM_TURN_NOT_CONFIRMED"
 
@@ -90,10 +95,22 @@ def _turning_point_confirmation(closed: pd.DataFrame, side: str, cross_index: in
             "ma_gap_atr": abs(ma5 - ma15) / atr,
             "kc_mid_slope_atr": abs(middle - prev_middle) / atr,
             "lookback_bars": REVERSAL_LOOKBACK_BARS,
+            "structural_turn_confirmed": structure_valid,
+            "required_room_ratio": min_room_ratio,
         }
         if details["ma_gap_atr"] < 0.15 and details["kc_mid_slope_atr"] < 0.05:
             return False, "BLOCKED_MA_CROSS_AND_KC_MIDLINE_CHOP", details
-        return valid, "PERMIT_OUTER_TURN_MA_CROSS" if valid else reason, details
+        if structure_valid and remaining_room < min_room_ratio:
+            details["pending_retest_eligible"] = (
+                remaining_room >= 0.0
+                and remaining_room < CONFLUENT_KC_HALF_CHANNEL_ROOM_RATIO
+            )
+            return False, (
+                f"BLOCKED_{side}_KC_ROOM_PENDING_RETEST"
+                if details["pending_retest_eligible"]
+                else f"BLOCKED_{side}_KC_ROOM_INSUFFICIENT"
+            ), details
+        return structure_valid, "PERMIT_OUTER_TURN_MA_CROSS" if structure_valid else reason, details
     except (KeyError, TypeError, ValueError, IndexError, OverflowError):
         return False, "BLOCKED_OUTER_TURN_DATA_INVALID", {}
 
@@ -190,6 +207,167 @@ def ma_cross_gate_exempt_for_entry(
     return False
 
 
+def store_pending_retest_ticket(
+    account: Any, symbol: str, side: str, frame: Any, details: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Persist an otherwise valid fresh cross that failed only the <12% room gate."""
+    if not details.get("pending_retest_eligible"):
+        return None
+    try:
+        closed = closed_entry_candles(frame)
+        if closed.empty or "timestamp" not in closed.columns:
+            return None
+        cross_bar_id = int(float(details.get("confirmation_bar_id") or closed.iloc[-1]["timestamp"]))
+        bar_ids = pd.to_numeric(closed["timestamp"], errors="coerce")
+        if not (bar_ids == cross_bar_id).any():
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    root = getattr(account, "entry_filter_last", None)
+    if not isinstance(root, dict):
+        root = {}
+        account.entry_filter_last = root
+    pending = root.setdefault("pending_retest_entries", {})
+    if not isinstance(pending, dict):
+        return None
+    existing = pending.get(symbol)
+    if (isinstance(existing, dict)
+            and existing.get("side") == str(side).upper()
+            and int(existing.get("origin_cross_bar_id", -1)) == cross_bar_id):
+        return existing
+    ticket = {
+        "state": "PENDING_RETEST",
+        "side": str(side).upper(),
+        "origin_cross_bar_id": cross_bar_id,
+        "created_bar_id": int(float(closed.iloc[-1]["timestamp"])),
+        "last_seen_bar_id": int(float(closed.iloc[-1]["timestamp"])),
+        "window_bars": PENDING_RETEST_WINDOW_BARS,
+        "created_at": __import__("time").time(),
+    }
+    pending[symbol] = ticket
+    save = getattr(account, "save_state", None)
+    if callable(save):
+        try:
+            save()
+        except Exception:
+            pending.pop(symbol, None)
+            return None
+    return ticket
+
+
+def evaluate_pending_retest_entry(
+    frame: Any, side: str, price: Any, ticket: Dict[str, Any],
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Validate pullback recovery or two-bar outer-rail acceleration in a pending window."""
+    side = str(side or "").upper()
+    if side not in {"LONG", "SHORT"} or not isinstance(ticket, dict):
+        return False, "BLOCKED_PENDING_RETEST_STATE_INVALID", {"invalidate": True}
+    closed = closed_entry_candles(frame)
+    required = {
+        "timestamp", "open", "high", "low", "close", "ma5", "ma15",
+        "atr", "kc_middle", "kc_upper", "kc_lower",
+    }
+    if len(closed) < 3 or not required.issubset(closed.columns):
+        return False, "BLOCKED_PENDING_RETEST_DATA_INVALID", {}
+    try:
+        bar_ids = pd.to_numeric(closed["timestamp"], errors="coerce")
+        matches = bar_ids[bar_ids == int(ticket["origin_cross_bar_id"])].index
+        if len(matches) != 1:
+            return False, "BLOCKED_PENDING_RETEST_ORIGIN_MISSING", {"invalidate": True}
+        origin_pos = int(closed.index.get_loc(matches[0]))
+        bars_elapsed = len(closed) - 1 - origin_pos
+        limit = min(PENDING_RETEST_WINDOW_BARS, int(ticket.get("window_bars", PENDING_RETEST_WINDOW_BARS)))
+        if bars_elapsed < 1:
+            return False, "WAIT_PENDING_RETEST_NEXT_CLOSED_BAR", {"bars_elapsed": bars_elapsed}
+        if bars_elapsed > limit:
+            return False, "EXPIRED_PENDING_RETEST_WINDOW", {"bars_elapsed": bars_elapsed, "invalidate": True}
+        prev, current = closed.iloc[-2], closed.iloc[-1]
+        close, opening = float(current["close"]), float(current["open"])
+        high, low = float(current["high"]), float(current["low"])
+        ma5, ma15 = float(current["ma5"]), float(current["ma15"])
+        prev_ma5 = float(prev["ma5"])
+        atr = float(current["atr"])
+        middle, prev_middle = float(current["kc_middle"]), float(prev["kc_middle"])
+        upper, prev_upper = float(current["kc_upper"]), float(prev["kc_upper"])
+        lower, prev_lower = float(current["kc_lower"]), float(prev["kc_lower"])
+        quote = float(price)
+        vals = (close, opening, high, low, ma5, ma15, prev_ma5, atr,
+                middle, prev_middle, upper, prev_upper, lower, prev_lower, quote)
+        if not all(math.isfinite(v) and v > 0 for v in vals) or atr <= 0:
+            raise ValueError("non-finite pending retest data")
+        ma_side_ok = ma5 < ma15 if side == "SHORT" else ma5 > ma15
+        mid_slope_ok = middle <= prev_middle if side == "SHORT" else middle >= prev_middle
+        structure_ok = (
+            close < middle and ma_side_ok and mid_slope_ok
+            if side == "SHORT" else
+            close > middle and ma_side_ok and mid_slope_ok
+        )
+        if not structure_ok:
+            return False, "CANCEL_PENDING_RETEST_STRUCTURE_BROKEN", {
+                "bars_elapsed": bars_elapsed, "invalidate": True,
+            }
+
+        from core.gates.htf_trend_lock import validate_htf_entry_trend
+        htf_ok, htf_reason, htf_details = validate_htf_entry_trend(frame, side)
+        htf_confluent = bool(
+            htf_ok and all(
+                isinstance(htf_details.get(tf), dict)
+                and htf_details[tf].get("supports_entry") is True
+                for tf in ("5m", "15m")
+            )
+        )
+        if not htf_ok:
+            return False, htf_reason, {
+                "bars_elapsed": bars_elapsed,
+                "htf": htf_details,
+                "invalidate": not htf_ok,
+            }
+
+        room = min(
+            (close - lower) / (middle - lower) if middle > lower else -1.0,
+            (quote - lower) / (middle - lower) if middle > lower else -1.0,
+        ) if side == "SHORT" else min(
+            (upper - close) / (upper - middle) if upper > middle else -1.0,
+            (upper - quote) / (upper - middle) if upper > middle else -1.0,
+        )
+        if side == "SHORT":
+            candle_ok = close < opening and close < ma5 and ma5 < prev_ma5
+            retest = high >= ma5 or abs(middle - high) <= 0.15 * atr
+            delta_prev = float(prev["kc_lower"]) - float(closed.iloc[-3]["kc_lower"])
+            delta_now = lower - float(prev["kc_lower"])
+            accelerating = delta_prev < 0 and delta_now < delta_prev and abs(delta_now - delta_prev) >= 0.05 * atr
+        else:
+            candle_ok = close > opening and close > ma5 and ma5 > prev_ma5
+            retest = low <= ma5 or abs(low - middle) <= 0.15 * atr
+            delta_prev = float(prev["kc_upper"]) - float(closed.iloc[-3]["kc_upper"])
+            delta_now = upper - float(prev["kc_upper"])
+            accelerating = delta_prev > 0 and delta_now > delta_prev and abs(delta_now - delta_prev) >= 0.05 * atr
+
+        details = {
+            "bars_elapsed": bars_elapsed,
+            "remaining_channel_room_ratio": room,
+            "htf_confluent": htf_confluent,
+            "retest_confirmed": bool(retest),
+            "outer_rail_accelerating": bool(accelerating),
+            "kc_outer_delta_prev": delta_prev,
+            "kc_outer_delta_now": delta_now,
+            "confirmation_bar_id": int(float(current["timestamp"])),
+        }
+        pullback_ready = room >= PENDING_RETEST_MIN_ROOM_RATIO and retest and candle_ok
+        expansion_ready = (
+            htf_confluent
+            and room >= PENDING_RETEST_EXPANSION_ROOM_RATIO
+            and accelerating and candle_ok
+        )
+        if pullback_ready or expansion_ready:
+            details["entry_path"] = "PENDING_RETEST_PULLBACK" if pullback_ready else "PENDING_RETEST_RAIL_ACCELERATION"
+            details["entry_reason"] = "PENDING_RETEST_CONFIRMED"
+            return True, "PERMIT_PENDING_RETEST_ENTRY", details
+        return False, "WAIT_PENDING_RETEST_CONFIRMATION", details
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return False, "BLOCKED_PENDING_RETEST_DATA_INVALID", {"invalidate": True}
+
+
 def validate_ma5_ma15_cross_entry(
     frame: Any,
     side: str,
@@ -238,6 +416,18 @@ def validate_ma5_ma15_cross_entry(
     )
     if not htf_allowed:
         return False, htf_reason, {"side": side, "htf": htf_details}
+    htf_confluent = bool(
+        isinstance(htf_details, dict)
+        and all(
+            isinstance(htf_details.get(tf), dict)
+            and htf_details[tf].get("supports_entry") is True
+            for tf in ("5m", "15m")
+        )
+    )
+    required_room_ratio = (
+        CONFLUENT_KC_HALF_CHANNEL_ROOM_RATIO
+        if htf_confluent else MIN_KC_HALF_CHANNEL_ROOM_RATIO
+    )
 
     direction = _kc_direction(current)
     explicit_direction = str(
@@ -271,6 +461,8 @@ def validate_ma5_ma15_cross_entry(
         "confirmation_bar_id": current.get("timestamp"),
         "quote": quote,
         "htf": htf_details,
+        "htf_confluent": htf_confluent,
+        "required_room_ratio": required_room_ratio,
     }
     if side == "LONG":
         cross_events = []
@@ -348,7 +540,7 @@ def validate_ma5_ma15_cross_entry(
         if long_bias_atr > 0.5:
             return False, "BLOCKED_LONG_MA15_BIAS", details
         turn_ok, turn_reason, turn_details = _turning_point_confirmation(
-            closed, side, last_cross[0], quote,
+            closed, side, last_cross[0], quote, required_room_ratio,
         )
         details.update(turn_details)
         valid = (
@@ -433,7 +625,7 @@ def validate_ma5_ma15_cross_entry(
                 else "BLOCKED_MA5_MA15_DEATH_CROSS_REQUIRED"
             ), details
         turn_ok, turn_reason, turn_details = _turning_point_confirmation(
-            closed, side, last_cross[0], quote,
+            closed, side, last_cross[0], quote, required_room_ratio,
         )
         details.update(turn_details)
         valid = (

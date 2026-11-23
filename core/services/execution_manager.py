@@ -672,6 +672,84 @@ class ExecutionManager:
         return "ACTIVE_EXIT_DUAL_TREND_REVERSAL"
 
     @classmethod
+    async def _process_pending_retest_entry(
+        cls, *, symbol: str, account: Any, engine_or_account: Any,
+        frame: pd.DataFrame, frame_5m: Any, frame_15m: Any, quote: float,
+    ) -> Optional[Dict[str, Any]]:
+        root = getattr(account, "entry_filter_last", None)
+        pending = root.get("pending_retest_entries") if isinstance(root, dict) else None
+        ticket = pending.get(symbol) if isinstance(pending, dict) else None
+        if not isinstance(ticket, dict) or ticket.get("state") != "PENDING_RETEST":
+            return None
+        from core.services.candle_data import closed_entry_candles
+        closed = closed_entry_candles(frame)
+        if closed.empty or "timestamp" not in closed:
+            return None
+        try:
+            bar_id = int(float(closed.iloc[-1]["timestamp"]))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if bar_id == int(ticket.get("last_seen_bar_id", -1)):
+            return None
+        ticket["last_seen_bar_id"] = bar_id
+        from core.gates.ma5_ma15_cross_entry_gate import evaluate_pending_retest_entry
+        ready, reason, evidence = evaluate_pending_retest_entry(
+            frame, str(ticket.get("side") or ""), quote, ticket,
+        )
+        save = getattr(account, "save_state", None)
+        if evidence.get("invalidate"):
+            pending.pop(symbol, None)
+            if callable(save):
+                save()
+            logger.info(
+                "PENDING_RETEST_CANCEL symbol=%s side=%s reason=%s evidence=%s",
+                symbol, ticket.get("side"), reason, evidence,
+            )
+            return None
+        if callable(save):
+            save()
+        if not ready:
+            logger.info(
+                "PENDING_RETEST_WAIT symbol=%s side=%s reason=%s evidence=%s",
+                symbol, ticket.get("side"), reason, evidence,
+            )
+            return None
+
+        ticket_copy = dict(ticket)
+        ticket_copy["last_confirmation_bar_id"] = bar_id
+        metadata = {
+            "raw_df": frame,
+            "frame_5m": frame_5m,
+            "frame_15m": frame_15m,
+            "current_price": quote,
+            "pending_retest_ticket": ticket_copy,
+            "pending_retest_evidence": evidence,
+            "entry_mode": "WILD_SWING",
+            "entry_pattern": "CROSSOVER",
+            "structure_confirmation": "MA5_MA15_1M_CROSS",
+            "structure_confirmed": True,
+            "entry_method_authority": "PENDING_RETEST_ENTRY",
+            "channel_confirmation_bar_id": bar_id,
+        }
+        success = await cls.open_position(
+            engine_or_account, symbol, str(ticket["side"]), quote,
+            "PENDING_RETEST_CONFIRMED", meta=metadata,
+        )
+        if success:
+            pending.pop(symbol, None)
+            if callable(save):
+                save()
+            return {
+                "status": "ENTRY_EXECUTED", "symbol": symbol,
+                "side": ticket["side"], "reason": reason, "success": True,
+            }
+        return {
+            "status": "VETO", "symbol": symbol,
+            "reason": cls._last_open_error.get(symbol, "PENDING_RETEST_FINAL_GATE_VETO"),
+            "success": False,
+        }
+
+    @classmethod
     async def _evaluate_closed_entry_methods(
         cls,
         *,
@@ -2026,6 +2104,18 @@ class ExecutionManager:
         )
         if mtf_result is not None:
             return mtf_result
+        if not has_position and isinstance(raw_df, pd.DataFrame):
+            pending_result = await cls._process_pending_retest_entry(
+                symbol=symbol,
+                account=account,
+                engine_or_account=engine_or_account,
+                frame=raw_df,
+                frame_5m=frame_5m,
+                frame_15m=frame_15m,
+                quote=curr_quote,
+            )
+            if pending_result is not None:
+                return pending_result
         c_k = market_data.curr_k if market_data.curr_k else (raw_df.iloc[-1] if raw_df is not None and len(raw_df) >= 1 else {})
         p_k = market_data.prev_k if market_data.prev_k else (raw_df.iloc[-2] if raw_df is not None and len(raw_df) >= 2 else c_k)
         c_c = float(c_k.get("close", curr_quote))
@@ -7475,10 +7565,45 @@ class ExecutionManager:
                     entry_frame.attrs["htf_trend_summary"] = summarize_htf_frames(
                         frame_5m, frame_15m,
                     )
-                from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
-                cross_ok, cross_reason, _ = validate_ma5_ma15_cross_entry(
-                    entry_frame, side, price=price,
+                from core.gates.ma5_ma15_cross_entry_gate import (
+                    evaluate_pending_retest_entry,
+                    store_pending_retest_ticket,
+                    validate_ma5_ma15_cross_entry,
                 )
+                pending_ticket = (meta or {}).get("pending_retest_ticket")
+                pending_root = getattr(account, "entry_filter_last", None)
+                pending_map = (
+                    pending_root.get("pending_retest_entries")
+                    if isinstance(pending_root, dict) else None
+                )
+                persisted_ticket = (
+                    pending_map.get(symbol) if isinstance(pending_map, dict) else None
+                )
+                if (
+                    isinstance(pending_ticket, dict)
+                    and isinstance(persisted_ticket, dict)
+                    and pending_ticket.get("state") == "PENDING_RETEST"
+                    and pending_ticket.get("side") == str(side).upper()
+                    and pending_ticket.get("origin_cross_bar_id")
+                    == persisted_ticket.get("origin_cross_bar_id")
+                ):
+                    cross_ok, cross_reason, cross_details = evaluate_pending_retest_entry(
+                        entry_frame, side, price, persisted_ticket,
+                    )
+                else:
+                    cross_ok, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
+                        entry_frame, side, price=price,
+                    )
+                    if not cross_ok and cross_details.get("pending_retest_eligible"):
+                        stored = store_pending_retest_ticket(
+                            account, symbol, side, entry_frame, cross_details,
+                        )
+                        if stored is not None:
+                            logger.info(
+                                "PENDING_RETEST_CREATED symbol=%s side=%s origin_bar=%s window=%s reason=%s details=%s",
+                                symbol, side, stored.get("origin_cross_bar_id"),
+                                stored.get("window_bars"), cross_reason, cross_details,
+                            )
                 if not cross_ok:
                     cls._last_open_error[symbol] = cross_reason
                     logger.warning(
@@ -8013,6 +8138,15 @@ class ExecutionManager:
                     entry_context=entry_context,
                 )
                 if opened:
+                    pending_root = getattr(account, "entry_filter_last", None)
+                    pending_entries = (
+                        pending_root.get("pending_retest_entries")
+                        if isinstance(pending_root, dict) else None
+                    )
+                    if isinstance(pending_entries, dict) and pending_entries.pop(symbol, None) is not None:
+                        save_pending = getattr(account, "save_state", None)
+                        if callable(save_pending):
+                            save_pending()
                     from core.services.strategies.wave_start_entry import (
                         clear_wave_start_setup,
                     )

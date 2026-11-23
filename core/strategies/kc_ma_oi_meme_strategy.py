@@ -727,14 +727,6 @@ class KCMaOIStrategy:
         # 做空：必須為實體紅 K (Close < Open)，嚴禁在綠 K 反彈時開空
         is_red_k = price < open_price
 
-        # 2. KC 通道空間過濾（嚴禁峰頂追多、谷底殺空）：
-        # 做多：收盤價必須在 KC 中軌之上，且距離 KC 上軌仍有至少 25% 通道上半部空間
-        # 若價格已貼近、觸及或突破 KC 上軌 (kc_pos_ratio_long < 0.25 或 price >= kc_upper)，絕對禁止開多
-        kc_space_ok_long = (price > kc_mid) and (price < kc_upper) and (kc_pos_ratio_long >= 0.25)
-        # 做空：收盤價必須在 KC 中軌之下，且距離 KC 下軌仍有至少 25% 通道下半部空間
-        # 若價格已貼近、觸及或跌破 KC 下軌 (kc_pos_ratio_short < 0.25 或 price <= kc_lower)，絕對禁止開空
-        kc_space_ok_short = (price < kc_mid) and (price > kc_lower) and (kc_pos_ratio_short >= 0.25)
-
         # 3. 均線動能與交叉時效（防滯後追單）：
         # 多頭動能：MA3 > MA5 > MA15 呈多頭發散，且 MA5 具備明顯向上斜率
         # MA5 上穿 MA15 必須發生在最近 1～3 根 K 線內 (0 <= bars_since_golden_cross <= 3)；若交叉已久且價格遠離中軌，等待回踩 KC 中軌不破再進場
@@ -756,6 +748,20 @@ class KCMaOIStrategy:
         cross_short_ok, cross_short_reason, cross_short_details = validate_ma5_ma15_cross_entry(
             df, "SHORT", price=price,
         )
+        long_room_required = float(cross_long_details.get("required_room_ratio", 0.25))
+        short_room_required = float(cross_short_details.get("required_room_ratio", 0.25))
+        kc_space_ok_long = (
+            (price > kc_mid) and (price < kc_upper)
+            and kc_pos_ratio_long >= long_room_required
+        )
+        kc_space_ok_short = (
+            (price < kc_mid) and (price > kc_lower)
+            and kc_pos_ratio_short >= short_room_required
+        )
+        indicator_meta.update({
+            "min_kc_room_ratio_long": long_room_required,
+            "min_kc_room_ratio_short": short_room_required,
+        })
 
         # 雙根發散與冷卻期檢查
         is_in_cooldown = (getattr(strategy_input, "cooldown_remaining_bars", 0) > 0)
@@ -874,7 +880,7 @@ class KCMaOIStrategy:
             if not is_green_k:
                 hold_reason = "位於KC中軌之上但為實體紅K回跌，嚴禁接刀做多 (HOLD)"
             elif not kc_space_ok_long:
-                hold_reason = f"KC上半部剩餘空間不足 ({kc_pos_ratio_long * 100:.1f}% < 25%)，貼近上軌嚴禁峰頂追多 (HOLD)"
+                hold_reason = f"KC上半部剩餘空間不足 ({kc_pos_ratio_long * 100:.1f}% < {long_room_required * 100:.0f}%)，等待回抽或空間恢復 (HOLD)"
             elif not (ma3 > ma5 > ma15):
                 hold_reason = "均線未呈MA3>MA5>MA15多頭發散排列，保持觀望 (HOLD)"
             elif not (ma5 > prev_ma5):
@@ -888,7 +894,7 @@ class KCMaOIStrategy:
             if not is_red_k:
                 hold_reason = "位於KC中軌之下但為實體綠K反彈，嚴禁摸頂開空 (HOLD)"
             elif not kc_space_ok_short:
-                hold_reason = f"KC下半部剩餘空間不足 ({kc_pos_ratio_short * 100:.1f}% < 25%)，貼近下軌嚴禁谷底殺空 (HOLD)"
+                hold_reason = f"KC下半部剩餘空間不足 ({kc_pos_ratio_short * 100:.1f}% < {short_room_required * 100:.0f}%)，等待回抽或空間恢復 (HOLD)"
             elif not (ma3 < ma5 < ma15):
                 hold_reason = "均線未呈MA3<MA5<MA15空頭發散排列，保持觀望 (HOLD)"
             elif not (ma5 < prev_ma5):

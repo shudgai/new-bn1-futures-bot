@@ -644,26 +644,30 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         if extrema_after != extrema_before:
             sm.save()
 
-    # Closed-candle signal, live-quote execution: recheck the 25% KC room at
+    # Closed-candle signal, live-quote execution: recheck the selected KC room at
     # the actual submission price so a valid close cannot become a late chase.
     if intent.is_open:
         kc_mid = float(intent.indicators.get("kc_mid", curr_row.get("kc_middle", 0.0)))
         kc_upper = float(intent.indicators.get("kc_upper_out", curr_row.get("kc_upper", 0.0)))
         kc_lower = float(intent.indicators.get("kc_lower_out", curr_row.get("kc_lower", 0.0)))
+        min_room_ratio = float(intent.indicators.get(
+            "min_kc_room_ratio_long" if intent.side == Side.LONG else "min_kc_room_ratio_short",
+            0.25,
+        ))
         half_width = kc_upper - kc_mid
         if intent.side == Side.LONG:
             room_ratio = (
                 (kc_upper - quote) / half_width
                 if half_width > 0 else -1.0
             )
-            quote_valid = quote > kc_mid and room_ratio >= 0.25
+            quote_valid = quote > kc_mid and room_ratio >= min_room_ratio
         else:
             half_width = kc_mid - kc_lower
             room_ratio = (
                 (quote - kc_lower) / half_width
                 if half_width > 0 else -1.0
             )
-            quote_valid = quote < kc_mid and room_ratio >= 0.25
+            quote_valid = quote < kc_mid and room_ratio >= min_room_ratio
         if not quote_valid:
             logger.info(
                 "🛡️ [STEP4_DRY_RUN_ENTRY_REJECTED] symbol=%s side=%s quote=%.8f kc_room=%.3f reason=LIVE_QUOTE_CHASE",
@@ -1366,10 +1370,24 @@ async def _process_wild_swing_symbol(
 
     signal = winner["signal"]
     if signal.get("structure_confirmation") in {"MA_CROSSOVER", "MA5_MA15_1M_CROSS", "CROSSOVER"}:
-        from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
-        cross_ok, cross_reason, _ = validate_ma5_ma15_cross_entry(
+        from core.gates.ma5_ma15_cross_entry_gate import (
+            store_pending_retest_ticket,
+            validate_ma5_ma15_cross_entry,
+        )
+        cross_ok, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
             frame, signal["side"], price=quote,
         )
+        if not cross_ok and cross_details.get("pending_retest_eligible"):
+            account = getattr(engine, "account", None)
+            ticket = store_pending_retest_ticket(
+                account, symbol, signal["side"], frame, cross_details,
+            ) if account is not None else None
+            if ticket is not None:
+                logger.info(
+                    "PENDING_RETEST_CREATED symbol=%s side=%s origin_bar=%s window=%s source=symbol_runner",
+                    symbol, signal["side"], ticket.get("origin_cross_bar_id"),
+                    ticket.get("window_bars"),
+                )
         if not cross_ok:
             log_entry_gate(
                 engine, symbol, signal["side"], "GATE", cross_reason,

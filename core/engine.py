@@ -2875,10 +2875,17 @@ class TradingEngine:
             if not math.isfinite(price) or price <= 0:
                 log_entry_gate(self, symbol, side, 'EXECUTION', 'BLOCKED_INVALID_QUOTE_AT_SUBMIT', bar)
                 return False
-            from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
-            cross_allowed, cross_reason, _ = validate_ma5_ma15_cross_entry(
+            from core.gates.ma5_ma15_cross_entry_gate import (
+                store_pending_retest_ticket,
+                validate_ma5_ma15_cross_entry,
+            )
+            cross_allowed, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
                 snapshot['frame'], side, price=price,
             )
+            if not cross_allowed and cross_details.get("pending_retest_eligible"):
+                store_pending_retest_ticket(
+                    self.account, symbol, side, snapshot['frame'], cross_details,
+                )
             if not cross_allowed:
                 log_entry_gate(
                     self, symbol, side, 'EXECUTION', cross_reason, bar,
@@ -3404,10 +3411,17 @@ class TradingEngine:
                 or symbol in pending_orders
             ):
                 return False
-            from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
-            cross_allowed, cross_reason, _ = validate_ma5_ma15_cross_entry(
+            from core.gates.ma5_ma15_cross_entry_gate import (
+                store_pending_retest_ticket,
+                validate_ma5_ma15_cross_entry,
+            )
+            cross_allowed, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
                 frame, side, price=price,
             )
+            if not cross_allowed and cross_details.get("pending_retest_eligible"):
+                store_pending_retest_ticket(
+                    self.account, symbol, side, frame, cross_details,
+                )
             if not cross_allowed:
                 self.account.log(
                     f"ENTRY_PIVOT_CROSS_GATE_BLOCK symbol={symbol} side={side} "
