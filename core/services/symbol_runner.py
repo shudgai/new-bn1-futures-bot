@@ -667,6 +667,33 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     # Closed-candle signal, live-quote execution: recheck the selected KC room at
     # the actual submission price so a valid close cannot become a late chase.
     if intent.is_open:
+        # The strategy signal is based on a completed candle, but submission
+        # happens at the live quote. Revalidate side, MA ordering, MA5 slope,
+        # and the live candle color together so a stale SHORT cannot be sent
+        # after momentum has turned bullish (or vice versa).
+        live_ma5 = float(inp.ma5)
+        live_ma15 = float(inp.ma15)
+        previous_ma5 = float(inp.prev_ma5)
+        if intent.side == Side.LONG:
+            direction_valid = (
+                quote > live_bar_open
+                and live_ma5 > live_ma15
+                and live_ma5 > previous_ma5
+            )
+        else:
+            direction_valid = (
+                quote < live_bar_open
+                and live_ma5 < live_ma15
+                and live_ma5 < previous_ma5
+            )
+        if not direction_valid:
+            logger.warning(
+                "🛡️ [STEP4_DRY_RUN_DIRECTION_VETO] symbol=%s side=%s quote=%.8f live_open=%.8f ma5=%.8f ma15=%.8f prev_ma5=%.8f reason=LIVE_SIDE_MISMATCH",
+                symbol, intent.side.value if intent.side else "", quote,
+                live_bar_open, live_ma5, live_ma15, previous_ma5,
+            )
+            return
+
         is_non_chop_cross = intent.reason in (
             "非盤整黃金交叉+實體綠K",
             "非盤整死亡交叉+實體紅K",
