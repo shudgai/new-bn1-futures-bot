@@ -1307,7 +1307,18 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
 
         # 2. 補充當前持倉的即時開倉標記
         step4_sms = getattr(engine, "_step4_state_machines", {})
-        if isinstance(step4_sms, dict) and symbol in step4_sms:
+        from core.symbol_aliases import to_canonical_display_symbol
+        account_has_symbol_position = any(
+            to_canonical_display_symbol(
+                pos.get("symbol") or account_symbol
+            ) == to_canonical_display_symbol(symbol)
+            for account_symbol, pos in getattr(engine.account, "positions", {}).items()
+        )
+        if (
+            not account_has_symbol_position
+            and isinstance(step4_sms, dict)
+            and symbol in step4_sms
+        ):
             cur_sm = step4_sms[symbol]
             if getattr(cur_sm, "is_active", False) and getattr(cur_sm, "current_position", None):
                 pos = cur_sm.current_position
