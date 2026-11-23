@@ -1,23 +1,11 @@
-"""Staged Profit Lock Service (三階段階梯式移動鎖利引擎)
+"""Compatibility layer for legacy net-ROE helpers and the active gross lock.
 
-依據 2026-10 最新授權規範實作：
-1. 三階段規則：
-   - 階段 0（歷史最高淨利率 < 10%）：鎖利不啟動，忽略 MA3 交叉、中軌回踩及短線震盪反轉訊號（VETO_HOLD）。
-     絕對安全出口（3 ATR 硬止損、1.5 ATR 瀑布、反側 KC 擊穿）不受阻擋。
-   - 階段 1（歷史最高淨利率 >= 10% 且 < 20%）：鎖利底線為最高淨利的 70%（回吐 30%）。
-     當即時淨利 <= 鎖利底線時觸發 EXIT_BY_STAGED_PROFIT_LOCK_TIER1。
-   - 階段 2（歷史最高淨利率 >= 20%）：升級為最高淨利的 85%（回吐 15%）。
-     當即時淨利 <= 鎖利底線時觸發 EXIT_BY_STAGED_PROFIT_LOCK_TIER2。
-2. 不可降級鐵律（Monotonic Stage Progression）：
-   - 一旦進入階段 2，縱使行情回吐使淨利率跌回 20% 以下，stage 嚴格鎖定在 2，底線維持 Highest Net PnL * 0.85，絕不降回階段 1。
-3. 歷史極值單調遞增（Monotonic Peak Profit）：
-   - 歷史最高淨利只能隨行情破新高而向上更新，任何 K 棒切換、行情回踩均不可向下調整。
-4. 真實淨利與費用精確計算：
-   - 扣除開倉與平倉手續費（TAKER_FEE_RATE）、預估滑價（SLIPPAGE_PCT）及累計資金費率（accumulated_funding_fee）。
-   - 保證金依據真實槓桿 Initial Margin = (entry_price * qty) / leverage 計算。
-5. LONG 與 SHORT 雙向完全鏡像對稱。
-6. 防前視偏誤（Anti-Lookahead Bias）：
-   - 回測若 K 棒開盤價跳空穿透鎖利線，成交價以開盤價（或更差價）計算，絕不虛構在理想鎖利線上成交。
+The production adapter ``evaluate_staged_profit_lock`` delegates to
+``peak_trailing_exit``. Its active ladder is normalized to the account balance:
+peak gross ROI +5% arms a +2% floor, then each additional +2% peak ROI raises
+the floor by +2%; a +3 percentage-point peak-to-current giveback also exits.
+The older net-ROE functions below remain for compatibility and are not the
+active staged-lock authority. They must not be described as live 10%/20% tiers.
 """
 from dataclasses import dataclass, asdict
 import math
@@ -26,11 +14,11 @@ from typing import Optional, Tuple, Dict, Any
 
 from core.config import TAKER_FEE_RATE, SLIPPAGE_PCT
 
-# 階梯門檻：依目前策略規格，淨 ROE 達 +10% 啟動第一階段，達 +20% 升級第二階段。
-TIER1_START_ROE_PCT = 10.0  # 階段 1 啟動門檻：淨 ROE +10%
-TIER1_RETAIN_RATIO = 0.70    # 階段 1 鎖利保留率：70% (允許回吐 30%)
-TIER2_START_ROE_PCT = 20.0  # 階段 2 啟動門檻：淨 ROE +20%
-TIER2_RETAIN_RATIO = 0.85    # 階段 2 鎖利保留率：85% (允許回吐 15%)
+# Legacy net-ROE helper parameters only; the active adapter uses gross account ROI.
+TIER1_START_ROE_PCT = 10.0
+TIER1_RETAIN_RATIO = 0.70
+TIER2_START_ROE_PCT = 20.0
+TIER2_RETAIN_RATIO = 0.85
 
 EXIT_REASON_TIER1 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER1"
 EXIT_REASON_TIER2 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER2"

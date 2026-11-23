@@ -2057,6 +2057,14 @@ class PaperAccount:
             return False
         position = self.positions[symbol]
         meta = self.position_meta.get(symbol, {})
+        state = str(position.get("state") or meta.get("state") or "").upper()
+        if state in ("MANUAL_REVIEW", "RECONCILIATION_REQUIRED", "HALT") or position.get("manual_review") or meta.get("manual_review"):
+            self.log(
+                f"POSITION_EXIT_BLOCK symbol={symbol} reason={close_reason} "
+                f"state={state or 'MANUAL_REVIEW'} requires_position_reconciliation",
+                "CRITICAL",
+            )
+            return False
         from core.services.math_execution_gate import (
             is_emergency_exit, validate_exit_at_execution,
         )

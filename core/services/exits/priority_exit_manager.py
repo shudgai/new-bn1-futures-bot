@@ -558,29 +558,31 @@ def evaluate_priority_exit(
     # 一旦即時報價/淨利跌破鎖利底線（如跌破 28.59U / 觸發價），不等收線、不等反轉，
     # 立即以最高優先級 P0 市價平倉鎖利落袋，絕不坐過山車吐回利潤！
     # ═════════════════════════════════════════════════════════════════════
-    if not pivot_cycle:
-        try:
-            from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
-            should_lock_exit, lock_reason, lock_meta = evaluate_staged_profit_lock(
-                position=dict(position),
-                current_price=price,
-                side=side,
-            )
-            if should_lock_exit and lock_reason:
-                return {
-                    "priority": 0,
-                    "reason": "PRIORITY_EXIT_P0_PROFIT_LOCK",
-                    "state_changed": state_changed,
-                    "evidence": {
-                        "trigger": "STAGED_PROFIT_LOCK_FLOOR_BREACH",
-                        "side": side,
-                        "quote": price,
-                        "original_reason": lock_reason,
-                        **lock_meta,
-                    },
-                }
-        except Exception as exc:
-            logging.getLogger(__name__).warning("PRIORITY_STAGED_PROFIT_LOCK_EVAL_ERROR error=%s", exc)
+    try:
+        from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
+        should_lock_exit, lock_reason, lock_meta = evaluate_staged_profit_lock(
+            # evaluate_staged_profit_lock advances the persistent peak/floor
+            # tracker. The caller supplies the live position mapping; do not
+            # evaluate against a throwaway copy or skip pivot-cycle positions.
+            position=position,
+            current_price=price,
+            side=side,
+        )
+        if should_lock_exit and lock_reason:
+            return {
+                "priority": 0,
+                "reason": "PRIORITY_EXIT_P0_PROFIT_LOCK",
+                "state_changed": state_changed,
+                "evidence": {
+                    "trigger": "STAGED_PROFIT_LOCK_FLOOR_BREACH",
+                    "side": side,
+                    "quote": price,
+                    "original_reason": lock_reason,
+                    **lock_meta,
+                },
+            }
+    except Exception as exc:
+        logging.getLogger(__name__).warning("PRIORITY_STAGED_PROFIT_LOCK_EVAL_ERROR error=%s", exc)
 
     live_pair = _live_ltf_pair(frame_1m, current_time)
     live, previous = live_pair if live_pair is not None else (None, None)
@@ -1115,7 +1117,8 @@ async def evaluate_and_execute_exit(
         metadata = {}
         metadata_map[symbol] = metadata
 
-    position_context = dict(position)
+    position_state_before = dict(position.get("gross_profit_lock_state") or {})
+    position_context = position if isinstance(position, dict) else dict(position)
     position_context.setdefault("symbol", symbol)
     decision = evaluate_priority_exit(
         position_context, frame_1m, frame_15m, quote, metadata, now=current_time,
@@ -1124,7 +1127,10 @@ async def evaluate_and_execute_exit(
         "mtf_pending_closed_bar_exit", None,
     ) is not None:
         decision["state_changed"] = True
-    if decision.get("state_changed"):
+    lock_state_changed = position_state_before != dict(
+        position_context.get("gross_profit_lock_state") or {}
+    )
+    if decision.get("state_changed") or lock_state_changed:
         _persist_account_state(account, symbol, "PRIORITY_EXIT_TRACKER")
     reason = decision.get("reason")
     if not reason:

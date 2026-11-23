@@ -2374,7 +2374,8 @@ class ExecutionManager:
             # ExitGate 內部使用比例制 (0.05 = 5% ROE)，因此傳遞給 ExitGate 的 peak_roe 統一儲存為比例制
             current_position["peak_roe"] = peak_roe_pct / 100.0
 
-            # 🎯 Phase S2 階梯動態鎖利：Stage 1 (Peak Net ROE >= 10% -> 鎖 70%)、Stage 2 (Peak Net ROE >= 20% -> 鎖 85%)
+            # Track the existing gross account-ROI ladder here. The net-ROE
+            # compatibility helper below is retired and does not set live floors.
             from core.services.exits.staged_profit_lock import (
                 check_exit_conditions,
                 evaluate_staged_profit_lock,
@@ -2409,8 +2410,8 @@ class ExecutionManager:
                     current_ma15=m15_c,
                     highest_roe_pct=peak_roe_pct,
                     current_roe_pct=cur_roe_pct,
-                    tier1_start_roe_pct=10.0,
-                    tier1_drawback_pct=0.20,
+                    tier1_start_roe_pct=10.0,  # ignored by retired compatibility helper
+                    tier1_drawback_pct=0.20,   # ignored by retired compatibility helper
                 )
 
             pv_pos_meta = getattr(account, "position_meta", {}).get(symbol, {})
@@ -7557,6 +7558,24 @@ class ExecutionManager:
                 frames = getattr(account, "_channel_exit_frames", {})
                 if isinstance(frames, dict):
                     entry_frame = frames.get(symbol)
+            # Peak/valley reversal entries use their own closed-bar evidence
+            # lane. Revalidate that evidence here so a lagging 15m trend label
+            # cannot veto a confirmed turn, while all shared risk/account gates
+            # remain in force.
+            outer_pivot_authorized = False
+            entry_phase = (meta or {}).get("entry_phase")
+            if not manual_entry and isinstance(entry_frame, pd.DataFrame):
+                from core.gates.swing_origin_entry_gate import (
+                    OUTER_PIVOT_CODES,
+                    outer_pivot_evidence,
+                )
+                if entry_phase in OUTER_PIVOT_CODES:
+                    outer_pivot_authorized = outer_pivot_evidence(
+                        entry_frame, price, str(side).upper(),
+                    ) is not None
+                    if not outer_pivot_authorized:
+                        cls._last_open_error[symbol] = "BLOCKED_OUTER_PIVOT_FINAL_REVALIDATION"
+                        return False
             if not manual_entry:
                 frame_5m = (meta or {}).get("frame_5m")
                 if not isinstance(frame_5m, pd.DataFrame):
@@ -7718,7 +7737,10 @@ class ExecutionManager:
                 if (
                     normalized_side not in ("LONG", "SHORT")
                     or not trend.get("valid")
-                    or trend_direction != expected_entry_trend
+                    or (
+                        trend_direction != expected_entry_trend
+                        and not outer_pivot_authorized
+                    )
                 ):
                     cls._last_open_error[symbol] = (
                         f"BLOCKED_15M_KC_TREND_{trend_direction or 'UNKNOWN'}"
@@ -7757,29 +7779,31 @@ class ExecutionManager:
                     )
                     return False
 
-            # 檢查持倉與鎖定 (反手開倉豁免平倉鎖並清理舊倉殘留)
+            # A reversal may only open after the close path has confirmed the
+            # old position is gone and released its close lock. Never repair a
+            # position mismatch by deleting local state or clearing a lock.
             is_flip = (
                 "FLIP" in str(reason).upper()
                 or "FLIP" in str((meta or {}).get("entry_type", "")).upper()
                 or (meta or {}).get("is_flip") is True
             )
-            if is_flip:
-                # 🔄 反手開倉 (Flip Position)：強制釋放平倉鎖與舊倉殘留，確保秒級開出反手單！
-                closing_lock = getattr(account, "closing_lock", None)
-                if isinstance(closing_lock, set):
-                    closing_lock.discard(symbol)
-                positions = getattr(account, "positions", None)
-                if isinstance(positions, dict) and symbol in positions:
-                    old_pos = positions.get(symbol)
-                    if old_pos and str(old_pos.get("side", "")).upper() != str(side).upper():
-                        positions.pop(symbol, None)
-            else:
-                if symbol in getattr(account, "positions", {}):
-                    logger.info(f"[EXECUTION] {symbol} 已有持倉，跳過開倉")
-                    return False
-                if symbol in getattr(account, "closing_lock", set()):
-                    logger.info(f"[EXECUTION] {symbol} 平倉鎖定中，跳過開倉")
-                    return False
+            existing_position = getattr(account, "positions", {}).get(symbol)
+            if existing_position:
+                existing_side = str(existing_position.get("side", "")).upper()
+                cls._last_open_error[symbol] = (
+                    "BLOCKED_FLIP_UNCONFIRMED_FLAT" if is_flip
+                    else "BLOCKED_POSITION_ALREADY_OPEN"
+                )
+                logger.warning(
+                    "ENTRY_BLOCKED_POSITION_NOT_FLAT symbol=%s requested_side=%s "
+                    "existing_side=%s flip=%s",
+                    symbol, str(side).upper(), existing_side, is_flip,
+                )
+                return False
+            if symbol in getattr(account, "closing_lock", set()):
+                cls._last_open_error[symbol] = "BLOCKED_CLOSE_IN_PROGRESS"
+                logger.info("[EXECUTION] %s 平倉尚未確認完成，拒絕反手/開倉", symbol)
+                return False
 
             # 計算保證金與槓桿
             wallet = float(getattr(account, "get_wallet_balance", lambda: 100.0)())
