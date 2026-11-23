@@ -595,7 +595,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         else curr_row.get("open", quote)
     )
     last_closed_ts = int(getattr(sm, "last_closed_timestamp_ms", 0) or 0)
-    if last_closed_ts > 0 and last_closed_ts // 60_000 == int(time.time() * 1000) // 60_000:
+    same_bar_pivot_flip = bool(
+        last_closed_ts > 0
+        and last_closed_ts // 60_000 == int(time.time() * 1000) // 60_000
+        and "TRUE_PIVOT_MIDLINE_REVERSAL" in str(
+            getattr(sm, "last_closed_reason", ""),
+        )
+    )
+    if (last_closed_ts > 0
+            and last_closed_ts // 60_000 == int(time.time() * 1000) // 60_000
+            and not same_bar_pivot_flip):
         logger.info(
             "STEP4_POST_EXIT_SAME_BAR_BLOCK symbol=%s reason=%s",
             symbol, getattr(sm, "last_closed_reason", ""),
@@ -622,7 +631,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         oi_change_pct=oi_chg,
         funding_rate=fr,
         consecutive_losses=getattr(sm, "consecutive_losses", 0),
-        cooldown_remaining_bars=getattr(sm, "cooldown_remaining_bars", 0),
+        cooldown_remaining_bars=(
+            0 if same_bar_pivot_flip
+            else getattr(sm, "cooldown_remaining_bars", 0)
+        ),
         current_position=sm.current_position,
         amount_usdt=dynamic_notional,
     )
@@ -636,6 +648,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             float(position_before.extra.get("lowest_price", 0.0) or 0.0),
         )
     intent = strategy.evaluate(strategy_input=inp)
+    if same_bar_pivot_flip and intent.is_open:
+        last_side = getattr(sm, "last_closed_side", None)
+        if intent.side == last_side:
+            logger.info(
+                "STEP4_PIVOT_FLIP_REJECT_SAME_SIDE symbol=%s side=%s",
+                symbol, intent.side.value if intent.side else "",
+            )
+            return
     if persist_enabled and position_before is sm.current_position and position_before is not None:
         extrema_after = (
             float(position_before.extra.get("highest_price", 0.0) or 0.0),
@@ -647,6 +667,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     # Closed-candle signal, live-quote execution: recheck the selected KC room at
     # the actual submission price so a valid close cannot become a late chase.
     if intent.is_open:
+        is_non_chop_cross = intent.reason in (
+            "非盤整黃金交叉+實體綠K",
+            "非盤整死亡交叉+實體紅K",
+        )
         kc_mid = float(intent.indicators.get("kc_mid", curr_row.get("kc_middle", 0.0)))
         kc_upper = float(intent.indicators.get("kc_upper_out", curr_row.get("kc_upper", 0.0)))
         kc_lower = float(intent.indicators.get("kc_lower_out", curr_row.get("kc_lower", 0.0)))
@@ -655,7 +679,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             0.25,
         ))
         half_width = kc_upper - kc_mid
-        if intent.side == Side.LONG:
+        if is_non_chop_cross:
+            live_color_ok = (
+                quote > live_bar_open and quote > inp.ma5
+                if intent.side == Side.LONG
+                else quote < live_bar_open and quote < inp.ma5
+            )
+            quote_valid = live_color_ok
+            room_ratio = -1.0
+        elif intent.side == Side.LONG:
             room_ratio = (
                 (kc_upper - quote) / half_width
                 if half_width > 0 else -1.0
@@ -697,13 +729,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     if intent.intent_type != IntentType.NONE:
         if intent.is_open:
             # 冷卻期明確日誌（與 STATE_COOLDOWN_ACTIVE 格式對齊）
-            if sm.cooldown_remaining_bars > 0:
+            if sm.cooldown_remaining_bars > 0 and not (
+                same_bar_pivot_flip
+                and intent.side != getattr(sm, "last_closed_side", None)
+            ):
                 logger.info(
                     "⏳ [STATE_COOLDOWN_ACTIVE (Remaining: %d K-lines)] symbol=%s side=%s — 平倉後降溫冷卻中，拒絕開倉",
                     sm.cooldown_remaining_bars, symbol,
                     intent.side.value if intent.side else "",
                 )
-            allowed, block_reason = sm.can_open(intent.side)
+            if same_bar_pivot_flip and intent.side != getattr(sm, "last_closed_side", None):
+                sm.cooldown_remaining_bars = 0
+                sm.status = PositionStatus.NONE
+                allowed, block_reason = True, "AUTHORIZED_TRUE_PIVOT_OPPOSITE_FLIP"
+            else:
+                allowed, block_reason = sm.can_open(intent.side)
             if not allowed:
                 logger.info(
                     "🛡️ [STEP4_DRY_RUN_BLOCKED] symbol=%s side=%s reason=%s block=%s",
