@@ -24,9 +24,16 @@ Validation: `tests/test_dual_trend_exit_gate.py`, `tests/test_profit_pivot_exit.
 - **Trigger Reason & Requirement**: The prices poll overwrote the dashboard's paper-ledger balance with a separate legacy account fixed at 150 USDT; positions and opening rows could vanish when the legacy account was non-empty or after an API restart.
 - **Verification & Test Status**: `python3 -m py_compile services/api.py core/services/symbol_runner.py` and `git diff --check` passed; automated tests were not run.
 
-### [2026-11-23 08:39:06 UTC+8] - Modification Phase: MA Cross Long-Term Trend Filter
+### [2026-11-23 08:39:06 UTC+8] - Modification Phase: MA Cross Gate Enforcement
 - **Author**: Codex / shudgai999
-- **Target Files & Lines**: `core/services/ema_cross_entry_service.py`, `core/gates/ma5_ma15_cross_entry_gate.py` (closed-bar MA25 alignment); `core/services/symbol_runner.py` (wild-swing crossover checks and Macro/trend gate enforcement); `core/engine.py` (prevent authority-entry bypass of crossover checks)
-- **Modification Description**: Require MA5 above MA25 for cross-based LONG entries and below MA25 for SHORT entries, computing the 25-period average from the same closed candles when no MA25 column is provided. EMA crossover candidates now obey both the MacroCandleStructureGate and trend-riding gate; MA-cross authority candidates cannot bypass the MA5/MA15 cross validation.
-- **Trigger Reason & Requirement**: A short-term golden cross could authorize a countertrend long while MA5 remained below the longer MA25 structure because the crossover module did not check MA25 and downstream trend gates explicitly exempted EMA_CROSS candidates.
-- **Verification & Test Status**: `python3 -m py_compile core/services/ema_cross_entry_service.py core/gates/ma5_ma15_cross_entry_gate.py core/services/symbol_runner.py core/engine.py` and `git diff --check` passed; automated tests were not run.
+- **Target Files & Lines**: `core/services/ema_cross_entry_service.py`, `core/gates/ma5_ma15_cross_entry_gate.py`, `core/services/symbol_runner.py`, `core/engine.py`
+- **Modification Description**: MA5/MA15 crossover candidates are revalidated and cannot bypass the existing MacroCandleStructureGate, trend-riding gate, or MA5/MA15 cross validation.
+- **Trigger Reason & Requirement**: Ensure crossover signals use the configured MA5/MA15 strategy filters and remain subject to the existing trend authorization.
+- **Verification & Test Status**: Python compilation and `git diff --check` passed; automated tests were not run.
+
+### [2026-11-23 08:44:00 UTC+8] - Correction: Remove Unconfigured MA25 Filter
+- **Author**: Codex / shudgai999
+- **Target Files & Lines**: `core/services/ema_cross_entry_service.py`, `core/gates/ma5_ma15_cross_entry_gate.py`
+- **Modification Description**: Removed the unintended MA25 calculations and MA5/MA25 entry requirements. This strategy uses MA5 and MA15 only; crossover entries continue to require the existing MA5/MA15 confirmation and trend gates.
+- **Trigger Reason & Requirement**: User clarified MA25 is not part of the configured strategy.
+- **Verification & Test Status**: Pending final `py_compile` and `git diff --check`; automated tests were not run.
