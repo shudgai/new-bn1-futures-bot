@@ -134,6 +134,22 @@ def validate_ma5_ma15_cross_entry(
     if not all(math.isfinite(value) and value > 0 for value in values):
         return False, "BLOCKED_MA_CROSS_MARKET_DATA_INVALID", {}
 
+    # A fresh 5/15 cross is only a trigger; keep longs above the 25-period
+    # structure and shorts below it. Prefer the supplied MA25 series, otherwise
+    # derive the simple moving average from the same closed candles.
+    try:
+        ma25_curr = float(current.get("ma25", float("nan")))
+        if not math.isfinite(ma25_curr) or ma25_curr <= 0:
+            ma25_curr = float(closed["close"].rolling(window=25).mean().iloc[-1])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False, "BLOCKED_MA25_ALIGNMENT_DATA_INVALID", {}
+    if not math.isfinite(ma25_curr) or ma25_curr <= 0:
+        return False, "BLOCKED_MA25_ALIGNMENT_DATA_INVALID", {}
+    if side == "LONG" and ma5_curr <= ma25_curr:
+        return False, "BLOCKED_LONG_MA5_NOT_ABOVE_MA25", {"ma5": ma5_curr, "ma25": ma25_curr}
+    if side == "SHORT" and ma5_curr >= ma25_curr:
+        return False, "BLOCKED_SHORT_MA5_NOT_BELOW_MA25", {"ma5": ma5_curr, "ma25": ma25_curr}
+
     try:
         observed = frame.iloc[-1]
         quote = float(price if price is not None else observed["close"])

@@ -1303,6 +1303,21 @@ async def _process_wild_swing_symbol(
         return [], []
 
     signal = winner["signal"]
+    if signal.get("structure_confirmation") in {"MA_CROSSOVER", "MA5_MA15_1M_CROSS", "CROSSOVER"}:
+        from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
+        cross_ok, cross_reason, _ = validate_ma5_ma15_cross_entry(
+            frame, signal["side"], price=quote,
+        )
+        if not cross_ok:
+            log_entry_gate(
+                engine, symbol, signal["side"], "GATE", cross_reason,
+                float(frame.iloc[-1].get("timestamp", 0.0)),
+            )
+            logger.info(
+                "WILD_SWING_CROSS_TREND_BLOCK symbol=%s side=%s reason=%s",
+                symbol, signal["side"], cross_reason,
+            )
+            return [], []
     if signal.get("structure_confirmation") not in {
         CONFIRMED_2BAR_BREAKOUT,
         INSTANT_BREAKOUT_INSIDE,
@@ -1407,18 +1422,12 @@ async def _process_wild_swing_symbol(
                     channel_expanding=signal.get("channel_expanding") is True,
                 )
     if not macro_allowed:
-        if signal.get("entry_source", "").startswith("EMA_CROSS"):
-            logger.info(
-                "【EMA交叉豁免 Macro Gate 否決】symbol=%s side=%s reason=%s (依使用者規則只調整倉位，最低保底 30%%)",
-                symbol, signal["side"], macro_reason,
-            )
-        else:
-            logger.info(
-                "【純數學 Gate 拒絕】symbol=%s side=%s pattern=%s bar=%s signal=%s reason=%s",
-                symbol, signal["side"], signal["entry_pattern"],
-                signal_bar_id, signal["reason"], macro_reason,
-            )
-            return [], []
+        logger.info(
+            "【純數學 Gate 拒絕】symbol=%s side=%s pattern=%s bar=%s signal=%s reason=%s",
+            symbol, signal["side"], signal["entry_pattern"],
+            signal_bar_id, signal["reason"], macro_reason,
+        )
+        return [], []
     logger.info(
         "【純數學 Gate 通過: %s】symbol=%s side=%s mode=%s bar=%s",
         signal["entry_pattern"], symbol, signal["side"],
@@ -1445,16 +1454,10 @@ async def _process_wild_swing_symbol(
         entry_confirmation=signal.get("structure_confirmation"),
     )
     if not gate_ok:
-        if signal.get("entry_source", "").startswith("EMA_CROSS"):
-            logger.info(
-                "【EMA交叉豁免趨勢門禁否決】symbol=%s side=%s reason=%s (依使用者規則只調整倉位)",
-                symbol, signal["side"], gate_reason,
-            )
-        else:
-            log_entry_gate(engine, symbol, signal['side'], 'GATE', gate_reason, float(frame.iloc[-1].get('timestamp', 0)))
-            logger.warning(f"[{symbol}] CRITICAL_BLOCK: Gatekeeper rejected {signal['side']}: {gate_reason}")
-            print(f"[{symbol}] [進場攔截 VETO] 防禦門禁一票否決: {gate_reason}", flush=True)
-            return [], []
+        log_entry_gate(engine, symbol, signal['side'], 'GATE', gate_reason, float(frame.iloc[-1].get('timestamp', 0)))
+        logger.warning(f"[{symbol}] CRITICAL_BLOCK: Gatekeeper rejected {signal['side']}: {gate_reason}")
+        print(f"[{symbol}] [進場攔截 VETO] 防禦門禁一票否決: {gate_reason}", flush=True)
+        return [], []
 
     from core.config import TRADING_ENABLED
     if not TRADING_ENABLED:

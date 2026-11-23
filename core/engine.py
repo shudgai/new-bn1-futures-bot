@@ -3441,7 +3441,17 @@ class TradingEngine:
             from core.gates.ma5_ma15_cross_entry_gate import (
                 ma_cross_gate_exempt_for_entry,
             )
-            entry_cross_exempt = (
+            cross_confirmations = {
+                "MA_CROSSOVER", "MA5_MA15_1M_CROSS", "CROSSOVER",
+            }
+            is_ma_cross_entry = (
+                str(entry_metadata.get("structure_confirmation")
+                    or wild_signal.get("structure_confirmation") or "").upper()
+                in cross_confirmations
+                or str(entry_metadata.get("entry_pattern")
+                    or wild_signal.get("entry_pattern") or "").upper() == "MA_CROSSOVER"
+            )
+            entry_cross_exempt = not is_ma_cross_entry and (
                 is_authority_entry
                 or is_wild_outer
                 or ma_cross_gate_exempt_for_entry(

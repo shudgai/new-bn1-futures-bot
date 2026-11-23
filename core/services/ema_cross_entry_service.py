@@ -77,6 +77,19 @@ class EmaCrossEntryService:
         p_ma5 = float(prev_bar.get("ema5") or prev_bar.get("ma5") or prev_bar.get("_wild_ma5") or 0.0)
         p_ma13 = float(prev_bar.get("ema13") or prev_bar.get("ma15") or prev_bar.get("kc_middle") or 0.0)
 
+        # The cross is a short-term trigger. Require matching 5/25 structure
+        # (EMA with EMA, SMA with SMA) so it cannot buy below the longer trend.
+        ema_mode = bool(float(current_bar.get("ema5") or 0.0) > 0)
+        ma25_col = "ema25" if ema_mode and "ema25" in bars.columns else "ma25"
+        c_ma25 = float(current_bar.get(ma25_col) or 0.0) if ma25_col in bars.columns else 0.0
+        if (not math.isfinite(c_ma25) or c_ma25 <= 0) and "close" in bars.columns and len(bars) >= 25:
+            ma25_series = (
+                bars["close"].ewm(span=25, adjust=False).mean()
+                if ema_mode
+                else bars["close"].rolling(window=25).mean()
+            )
+            c_ma25 = float(ma25_series.iloc[-1])
+
         if c_ma5 <= 0 or c_ma13 <= 0 or p_ma5 <= 0 or p_ma13 <= 0:
             if "close" in bars.columns and len(bars) >= 13:
                 calc_ema5 = bars["close"].ewm(span=5, adjust=False).mean()
@@ -93,6 +106,8 @@ class EmaCrossEntryService:
 
         if min(c_close, c_ma5, c_ma13, p_ma5, p_ma13) <= 0:
             return None, "INVALID_INDICATOR_VALUES"
+        if not math.isfinite(c_ma25) or c_ma25 <= 0:
+            return None, "MA25_WARMUP_NOT_READY"
 
         # ── 1. 必要條件：同一根 K 棒只開一次 ──
         tracker = _ema_cross_tracker.setdefault(symbol, {
@@ -148,6 +163,17 @@ class EmaCrossEntryService:
 
         if not is_fresh_cross and not is_delayed_cross:
             return None, "NO_CROSS"
+
+        # MA5/MA15 crossing is only a trigger, never a long-term trend veto
+        # bypass. Keep the filter symmetric for both directions.
+        if side == "LONG" and c_ma5 <= c_ma25:
+            reason = f"LONG_MA5_NOT_ABOVE_MA25({c_ma5:.8g}<={c_ma25:.8g})"
+            logger.info("[EMA交叉攔截] %s %s", symbol, reason)
+            return None, reason
+        if side == "SHORT" and c_ma5 >= c_ma25:
+            reason = f"SHORT_MA5_NOT_BELOW_MA25({c_ma5:.8g}>={c_ma25:.8g})"
+            logger.info("[EMA交叉攔截] %s %s", symbol, reason)
+            return None, reason
 
         # ── 2. 最低限度過濾 (Minimum Viable Filters) ──
         # (a) EMA 距離 >= 0.07 * ATR (僅針對延遲補開；新鮮交叉當根兩線剛交錯，不予阻斷)
