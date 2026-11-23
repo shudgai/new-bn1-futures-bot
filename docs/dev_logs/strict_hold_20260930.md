@@ -51,3 +51,10 @@ Validation: `tests/test_dual_trend_exit_gate.py`, `tests/test_profit_pivot_exit.
 - **Modification Description**: Carry closed 5m/15m indicator frames from the symbol runner into shared entry/exit snapshots. Automatic entry now requires at least one aligned or turning HTF without opposing aligned HTF evidence. Managed-position ordinary exits now require the shared 1m P3 reversal plus both 5m and 15m KC-mid/MA5-MA15 reversals; the live execution manager evaluates safety and verified profit locks first. Missing or unclosed HTF data fails closed for ordinary exits and entries.
 - **Trigger Reason & Requirement**: Prevent ordinary 1m exits while either higher timeframe still supports the held direction and avoid countertrend/top-bottom entries.
 - **Verification & Test Status**: `py_compile` for affected Python modules and `git diff --check` passed; automated tests were not run.
+
+### [2026-11-23 10:55:04 UTC+8] - Restore Symbol Scan After HTF Snapshot Wiring
+- **Author**: Codex / shudgai999
+- **Target Files & Lines**: `core/services/symbol_runner.py`
+- **Modification Description**: Imported pandas for the newly added DataFrame checks used to attach/cache 5m and 15m snapshots. The missing import raised `NameError: pd is not defined` on every symbol scan before strategy evaluation.
+- **Trigger Reason & Requirement**: The user reported that the bot was not opening positions; live API logs showed repeated scan exceptions and empty-slot observations.
+- **Verification & Test Status**: `python3 -m py_compile core/services/symbol_runner.py` and `git diff --check` passed; service restart and live scan verification pending.
