@@ -616,6 +616,8 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
         is_mode_cross_hit = False
         if not is_mode1_hit:
             from core.gates.strict_cross_kc_gate import has_recent_golden_cross, has_recent_death_cross, StrictCrossAndKcTrendGate
+            from core.symbol_aliases import is_lobster_symbol
+            lobster_cross_policy = is_lobster_symbol(symbol)
             kc_trend_str = str(c.get('kc_trend', '')).strip().upper()
             if side == 'LONG':
                 kc_up = (kc_trend_str == 'UP') or (not kc_trend_str and kc_middle > prev_kc_middle)
@@ -629,11 +631,11 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
                 ma5_rising = curr_ma5 > ma5_prev_c
                 price_above_ma5 = (c_close > curr_ma5)
                 if (
-                    kc_up
+                    (kc_up or lobster_cross_policy)
                     and recent_gc
                     and curr_ma5 > curr_ma15
-                    and ma5_rising
-                    and price_above_ma5
+                    and (ma5_rising or lobster_cross_policy)
+                    and (price_above_ma5 or lobster_cross_policy)
                 ):
                     is_mode_cross_hit = True
                     selected_rule = 'MA_CROSS_FAST'
@@ -651,11 +653,11 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
                 ma5_falling = curr_ma5 < ma5_prev_c
                 price_below_ma5 = (c_close < curr_ma5)
                 if (
-                    kc_down
+                    (kc_down or lobster_cross_policy)
                     and recent_dc
                     and curr_ma5 < curr_ma15
-                    and ma5_falling
-                    and price_below_ma5
+                    and (ma5_falling or lobster_cross_policy)
+                    and (price_below_ma5 or lobster_cross_policy)
                 ):
                     is_mode_cross_hit = True
                     selected_rule = 'MA_CROSS_FAST'
@@ -702,15 +704,19 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
     # ══════════════════════════════════════════════════════════════════════
     from core.gates.strict_cross_kc_gate import StrictCrossAndKcTrendGate, MemeSharedProtectionGate
     is_breakout_mode = selected_rule in ('TREND_BREAKOUT', 'MOMENTUM_GUILLOTINE')
+    from core.symbol_aliases import is_lobster_symbol
+    is_lobster_cross = is_lobster_symbol(symbol) and selected_rule == 'MA_CROSS_FAST'
     shared_ok, shared_reason = MemeSharedProtectionGate.evaluate(
-        frame, side, price, symbol=symbol, bypass_spatial_check=is_breakout_mode
+        frame, side, price, symbol=symbol,
+        bypass_spatial_check=is_breakout_mode or is_lobster_cross,
     )
     if not shared_ok:
         return wait(shared_reason)
 
     if selected_rule == 'MA_CROSS_FAST':
         gate_ok, gate_reason = StrictCrossAndKcTrendGate.evaluate(
-            frame, side, price, bypass_spatial_check=False, symbol=symbol
+            frame, side, price, bypass_spatial_check=is_lobster_cross,
+            symbol=symbol, allow_flat_channel=is_lobster_cross,
         )
         if not gate_ok:
             return wait(gate_reason)

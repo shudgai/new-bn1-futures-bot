@@ -2389,7 +2389,7 @@ async def validate_account_entry(account, symbol, side, context):
     from core.gates.pipeline import entry_market_structure_problem
     market_structure_problem = entry_market_structure_problem(
         frame, float(frame.iloc[-1]['close']), side,
-        entry_phase=decision.get('entry_phase'),
+        entry_phase=decision.get('entry_phase'), symbol=symbol,
     )
     if market_structure_problem:
         raise ValueError('[FORBIDDEN_ENTRY] ' + market_structure_problem)

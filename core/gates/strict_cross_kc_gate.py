@@ -135,6 +135,24 @@ class StrictCrossAndKcTrendGate:
 
         curr_kc_upper = float(curr.get('kc_upper', 0.0))
         curr_kc_lower = float(curr.get('kc_lower', 0.0))
+        from core.symbol_aliases import is_lobster_symbol
+        if allow_flat_channel and is_lobster_symbol(symbol or frame.attrs.get('symbol')):
+            from core.services.candle_data import closed_consolidation_evidence
+            chop = closed_consolidation_evidence(frame, lookback=12)
+            if chop is None:
+                return False, "REJECT_ENTRY: CONSOLIDATION_DATA_INVALID"
+            if chop.get("is_consolidation"):
+                return False, "REJECT_ENTRY: BLOCKED_MA5_MA15_CROSS_CHOP"
+            crossed = (
+                has_recent_golden_cross(frame, max_lookback=3, curr_ma5=curr_ma5, curr_ma15=curr_ma15)
+                if side == 'LONG' else
+                has_recent_death_cross(frame, max_lookback=3, curr_ma5=curr_ma5, curr_ma15=curr_ma15)
+            )
+            aligned = curr_ma5 > curr_ma15 if side == 'LONG' else curr_ma5 < curr_ma15
+            price_aligned = current_price >= curr_ma5 if side == 'LONG' else current_price <= curr_ma5
+            if crossed and aligned and price_aligned:
+                return True, 'PASSED_NON_CHOP_MA_CROSS'
+            return False, 'REJECT_ENTRY: MA_CROSS_NOT_CONFIRMED'
         # 通道帶寬與死水震盪過濾：帶寬小於 1.2% 或方向不明，嚴禁開倉
         if curr_kc_upper > 0 and curr_kc_lower > 0 and curr_kc_mid > 0:
             kc_width_ratio = ((curr_kc_upper - curr_kc_lower) / curr_kc_mid) * 100.0

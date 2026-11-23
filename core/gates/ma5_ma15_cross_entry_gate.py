@@ -412,6 +412,48 @@ def validate_ma5_ma15_cross_entry(
     if not math.isfinite(quote) or quote <= 0:
         return False, "BLOCKED_MA_CROSS_MARKET_DATA_INVALID", {}
 
+    from core.symbol_aliases import is_lobster_symbol
+    if is_lobster_symbol(symbol or frame.attrs.get("symbol")):
+        pairs = []
+        try:
+            pairs = [
+                (
+                    float(row.get("ma5", row.get("_wild_ma5"))),
+                    float(row["ma15"]),
+                )
+                for _, row in closed.iterrows()
+            ]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False, "BLOCKED_MA_CROSS_MARKET_DATA_INVALID", {}
+        cross_index = None
+        for index in range(1, len(pairs)):
+            before = pairs[index - 1][0] - pairs[index - 1][1]
+            after = pairs[index][0] - pairs[index][1]
+            if ((side == "LONG" and before <= 0 < after)
+                    or (side == "SHORT" and before >= 0 > after)):
+                cross_index = index
+        age = len(pairs) - 1 - cross_index if cross_index is not None else None
+        current_ma5, current_ma15 = pairs[-1]
+        aligned = current_ma5 > current_ma15 if side == "LONG" else current_ma5 < current_ma15
+        price_aligned = quote >= current_ma5 if side == "LONG" else quote <= current_ma5
+        cross_details = {
+            "side": side,
+            "cross_age_bars": age,
+            "current_ma5": current_ma5,
+            "current_ma15": current_ma15,
+            "quote": quote,
+            "entry_trigger": "NON_CHOP_MA5_MA15_CROSS",
+        }
+        if cross_index is None or age not in range(4) or not aligned or not price_aligned:
+            return False, "BLOCKED_MA5_MA15_CROSS_NOT_CONFIRMED", cross_details
+        from core.gates.pipeline import ma5_ma15_cross_chop_problem
+        chop_problem = ma5_ma15_cross_chop_problem(
+            frame, quote, symbol=symbol or "", log_result=True, side=side,
+        )
+        if chop_problem:
+            return False, chop_problem, cross_details
+        return True, "PERMIT_NON_CHOP_MA5_MA15_CROSS", cross_details
+
     from core.gates.htf_trend_lock import validate_htf_entry_trend
     htf_allowed, htf_reason, htf_details = validate_htf_entry_trend(
         frame, side,

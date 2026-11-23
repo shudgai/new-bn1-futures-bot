@@ -182,6 +182,25 @@ def _midline_reversal_evidence(
     }
 
 
+def _kc_midline_direction_reversed(
+    position: Mapping[str, Any], frame: Any,
+) -> bool:
+    """Return true only after closed KC midline slope turns against the wave."""
+    side = str(position.get("side") or "").upper()
+    closed = _post_entry_closed_bars(position, frame)
+    if side not in ("LONG", "SHORT") or len(closed) < 3:
+        return False
+    try:
+        middles = [float(value) for value in closed.tail(3)["kc_middle"]]
+        if not all(math.isfinite(value) and value > 0 for value in middles):
+            return False
+        if side == "LONG":
+            return middles[1] >= middles[0] and middles[2] < middles[1]
+        return middles[1] <= middles[0] and middles[2] > middles[1]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _wave_end_evidence(
     position: Mapping[str, Any], frame: Any,
 ) -> dict[str, Any] | None:
@@ -542,6 +561,8 @@ def evaluate_priority_exit(
     side = str(position.get("side") or "").upper()
     if side not in ("LONG", "SHORT"):
         return {"priority": None, "reason": None, "evidence": {}, "state_changed": False}
+    from core.symbol_aliases import is_lobster_symbol
+    lobster_midline_policy = is_lobster_symbol(position.get("symbol"))
     from core.services.swing_pivot_rules import is_pivot_cycle_position
 
     pivot_cycle = is_pivot_cycle_position(position)
@@ -568,7 +589,9 @@ def evaluate_priority_exit(
             current_price=price,
             side=side,
         )
-        if should_lock_exit and lock_reason:
+        if (should_lock_exit and lock_reason
+                and (not lobster_midline_policy
+                     or _kc_midline_direction_reversed(position, frame_1m))):
             return {
                 "priority": 0,
                 "reason": "PRIORITY_EXIT_P0_PROFIT_LOCK",
@@ -840,13 +863,18 @@ def evaluate_priority_exit(
             opening, close = values["open"], values["close"]
             ma5, ma15, middle = values["ma5"], values["ma15"], values["kc_middle"]
             if (
-                side == "SHORT" and close > middle and close > ma15
-                and ma5 > ma15 and previous_ma5 is not None
-                and ma5 > previous_ma5 and close > opening
-            ) or (
-                side == "LONG" and close < middle and close < ma15
-                and ma5 < ma15 and previous_ma5 is not None
-                and ma5 < previous_ma5 and close < opening
+                (
+                    side == "SHORT" and close > middle and close > ma15
+                    and ma5 > ma15 and previous_ma5 is not None
+                    and ma5 > previous_ma5 and close > opening
+                ) or (
+                    side == "LONG" and close < middle and close < ma15
+                    and ma5 < ma15 and previous_ma5 is not None
+                    and ma5 < previous_ma5 and close < opening
+                )
+            ) and (
+                not lobster_midline_policy
+                or _kc_midline_direction_reversed(position, frame_1m)
             ):
                 return {
                     "priority": 1,
@@ -864,7 +892,11 @@ def evaluate_priority_exit(
     # 🚨【真峰谷最高優先獲利平倉鐵律】：
     # 只要已收線確認真峰頂（多單）或真谷底（空單），立即授權 PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY 平倉獲利了結！
     # 絕不用等跌回/漲回 KC 中軌，一票否決任何「中軌結構續抱」！
-    if pivot_confirmed:
+    midline_turned = (
+        _kc_midline_direction_reversed(position, frame_1m)
+        if lobster_midline_policy else True
+    )
+    if pivot_confirmed and midline_turned:
         return {
             "priority": 1,
             "reason": "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
@@ -876,7 +908,10 @@ def evaluate_priority_exit(
             },
         }
 
-    if pivot_cycle:
+    if pivot_confirmed and lobster_midline_policy and not midline_turned:
+        trend_hold_reason = "HOLD_KC_MIDLINE_DIRECTION_UNCHANGED"
+
+    if pivot_cycle and not is_wave_symbol:
         return {
             "priority": None,
             "reason": None,
@@ -898,21 +933,27 @@ def evaluate_priority_exit(
 
     if is_wave_symbol:
         wave_end = _wave_end_evidence(position, frame_1m)
-        if wave_end is not None:
+        if not lobster_midline_policy:
+            midline_turned = True
+        if wave_end is not None and midline_turned:
             return {
                 "priority": 1,
                 "reason": "PRIORITY_EXIT_P1_WAVE_END",
                 "state_changed": state_changed,
                 "evidence": wave_end,
             }
+        if wave_end is not None and not midline_turned:
+            trend_hold_reason = "HOLD_KC_MIDLINE_DIRECTION_UNCHANGED"
         midline_reversal = _midline_reversal_evidence(position, frame_1m)
-        if midline_reversal is not None:
+        if midline_reversal is not None and midline_turned:
             return {
                 "priority": 1,
                 "reason": "PRIORITY_EXIT_P1_KC_MIDLINE_REVERSAL",
                 "state_changed": state_changed,
                 "evidence": midline_reversal,
             }
+        if midline_reversal is not None and lobster_midline_policy:
+            trend_hold_reason = "HOLD_KC_MIDLINE_DIRECTION_UNCHANGED"
         return {
             "priority": None,
             "reason": None,
@@ -1010,14 +1051,14 @@ def evaluate_priority_exit(
                 last_upper = float(last_closed.get("kc_upper") or 0.0)
                 if last_mid > 0 and prev_mid > 0 and math.isfinite(last_mid) and math.isfinite(prev_mid):
                     if side == "LONG":
-                        kc_mid_trending_up = last_mid > prev_mid and ltf_direction != "DOWNTREND"
+                        kc_mid_not_reversed = last_mid >= prev_mid
                         not_breached_opposite = last_lower <= 0 or price >= last_lower
-                        if kc_mid_trending_up and not_breached_opposite:
+                        if kc_mid_not_reversed and not_breached_opposite:
                             kc_mid_protective_hold = True
                     elif side == "SHORT":
-                        kc_mid_trending_down = last_mid < prev_mid and ltf_direction != "UPTREND"
+                        kc_mid_not_reversed = last_mid <= prev_mid
                         not_breached_opposite = last_upper <= 0 or price <= last_upper
-                        if kc_mid_trending_down and not_breached_opposite:
+                        if kc_mid_not_reversed and not_breached_opposite:
                             kc_mid_protective_hold = True
 
             if kc_mid_protective_hold:

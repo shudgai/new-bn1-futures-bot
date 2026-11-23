@@ -19,6 +19,7 @@ from core.services.strategies.outer_strategy import (
 from core.symbol_aliases import (  # noqa: F401 - re-exported for callers
     MEME_BREAKOUT_SYMBOLS,
     is_chop_filter_symbol,
+    is_lobster_symbol,
     is_meme_breakout_symbol,
 )
 from core.gates.swing_origin_entry_gate import SWING_ORIGIN_CODES, OUTER_PIVOT_CODES
@@ -134,6 +135,7 @@ def has_consecutive_momentum_breakout(
         return False
 STRATEGY_TYPE_BREAKOUT = 'BREAKOUT'
 STRATEGY_TYPE_TREND_CONTINUATION = 'TREND_CONTINUATION'
+STRATEGY_TYPE_MA_CROSS = 'MA_CROSS'
 BREAKOUT_ENTRY_PHASES = frozenset((
     'ATOMIC_LONG_REVERSE',
     'ATOMIC_SHORT_REVERSE',
@@ -267,6 +269,63 @@ def fast_cross_evidence(
         closed = closed_entry_candles(frame)
         if len(closed) < 12:
             return None
+        from core.symbol_aliases import is_lobster_symbol
+        if is_lobster_symbol(symbol or frame.attrs.get('symbol')):
+            # Lobster's non-chop cross lane treats a confirmed MA5/MA15 cross
+            # as the trigger; KC slope, candle body size, rail room and wick
+            # geometry are not extra entry requirements.
+            pairs = [
+                (float(row['ma5']), float(row['ma15']))
+                for _, row in closed.iterrows()
+            ]
+            expected = 'LONG' if side == 'LONG' else 'SHORT'
+            cross_index = None
+            for index in range(1, len(pairs)):
+                before = pairs[index - 1][0] - pairs[index - 1][1]
+                after = pairs[index][0] - pairs[index][1]
+                if ((expected == 'LONG' and before <= 0 < after)
+                        or (expected == 'SHORT' and before >= 0 > after)):
+                    cross_index = index
+            age = len(pairs) - 1 - cross_index if cross_index is not None else None
+            latest = closed.iloc[-1]
+            current_ma5, current_ma15 = pairs[-1]
+            live = frame.iloc[-1]
+            live_close = float(live['close'])
+            quote = float(quote)
+            if not bool(live.get('is_closed', True)):
+                adjustment = quote - live_close
+                current_ma5 += adjustment / 5.0
+                current_ma15 += adjustment / 15.0
+            atr = float(latest['atr'])
+            upper = float(live['kc_upper'])
+            middle = float(live['kc_middle'])
+            lower = float(live['kc_lower'])
+            values = (quote, current_ma5, current_ma15, atr, upper, middle, lower)
+            if (cross_index is None or age not in range(4)
+                    or not all(math.isfinite(value) and value > 0 for value in values)
+                    or not lower < middle < upper
+                    or (side == 'LONG' and (current_ma5 <= current_ma15 or quote < current_ma5))
+                    or (side == 'SHORT' and (current_ma5 >= current_ma15 or quote > current_ma5))):
+                return None
+            opening = float(live['open'])
+            return {
+                'stamp': float(live['timestamp']),
+                'previous_stamp': float(closed.iloc[-1]['timestamp']),
+                'opening': opening,
+                'quote': quote,
+                'atr': atr,
+                'middle': middle,
+                'upper': upper,
+                'lower': lower,
+                'live_ma5': current_ma5,
+                'live_ma15': current_ma15,
+                'previous_ma5': pairs[-2][0],
+                'previous_ma15': pairs[-2][1],
+                'ma15_slope_atr': (current_ma15 - pairs[-2][1]) / atr,
+                'body_atr': abs(quote - opening) / atr,
+                'directional_space_ratio': 0.5,
+                'cross_age_bars': float(age),
+            }
         previous = closed.iloc[-1]
         live = frame.iloc[-1]
         stamp = float(live['timestamp'])
@@ -511,6 +570,7 @@ def strict_kc_entry_problem(
                 and strategy_type not in (
                     STRATEGY_TYPE_BREAKOUT,
                     STRATEGY_TYPE_TREND_CONTINUATION,
+                    STRATEGY_TYPE_MA_CROSS,
                 )):
             remaining = (
                 (upper - quote) / width
@@ -674,6 +734,8 @@ def entry_strategy_type(
     """Classify breakout and authorized post-close continuation phases."""
     if strategy_type == STRATEGY_TYPE_BREAKOUT:
         return STRATEGY_TYPE_BREAKOUT
+    if entry_phase in ('MA_GOLDEN_CROSS_FAST_LANE', 'MA_DEATH_CROSS_FAST_LANE'):
+        return STRATEGY_TYPE_MA_CROSS
     if entry_phase == 'POST_CLOSE_CONTINUATION_ENTRY':
         return STRATEGY_TYPE_TREND_CONTINUATION
     if entry_phase == 'POST_CLOSE_PEAK_FLIP':
@@ -730,7 +792,8 @@ def long_large_bearish_candle_problem(frame: pd.DataFrame, quote: float) -> Opti
 def entry_market_structure_problem(frame: pd.DataFrame, quote: float,
                                    side: str,
                                    entry_phase: Optional[str] = None,
-                                   strategy_type: Optional[str] = None) -> Optional[str]:
+                                   strategy_type: Optional[str] = None,
+                                   symbol: Optional[str] = None) -> Optional[str]:
     """Require valid KC structure and the room rule for the selected entry phase."""
     try:
         if side not in ('LONG', 'SHORT') or frame is None or frame.empty:
@@ -804,7 +867,7 @@ def entry_market_structure_problem(frame: pd.DataFrame, quote: float,
             slope_problem = fast_cross_ma15_slope_problem(frame, quote, side)
             if slope_problem:
                 return slope_problem
-            if fast_cross_evidence(frame, quote, side) is None:
+            if fast_cross_evidence(frame, quote, side, symbol=symbol) is None:
                 return 'BLOCKED_INVALID_FAST_CROSS_STRUCTURE'
             return None
         momentum_side = {
@@ -855,7 +918,7 @@ def entry_market_structure_problem(frame: pd.DataFrame, quote: float,
 
         if side == 'LONG':
             remaining = (upper - quote) / width
-            if (resolved_strategy_type != STRATEGY_TYPE_BREAKOUT
+            if (resolved_strategy_type not in (STRATEGY_TYPE_BREAKOUT, STRATEGY_TYPE_MA_CROSS)
                     and remaining < min_space
                     and not math.isclose(remaining, min_space, rel_tol=1e-12, abs_tol=0.0)):
                 return 'INSUFFICIENT_UPPER_SPACE'
@@ -871,7 +934,7 @@ def entry_market_structure_problem(frame: pd.DataFrame, quote: float,
                 return 'LONG_NOT_CONFIRMED_ABOVE_KC_MIDDLE'
         else:
             remaining = (quote - lower) / width
-            if (resolved_strategy_type != STRATEGY_TYPE_BREAKOUT
+            if (resolved_strategy_type not in (STRATEGY_TYPE_BREAKOUT, STRATEGY_TYPE_MA_CROSS)
                     and remaining < min_space
                     and not math.isclose(remaining, min_space, rel_tol=1e-12, abs_tol=0.0)):
                 return 'INSUFFICIENT_LOWER_SPACE'
@@ -2463,7 +2526,11 @@ class EntryGatePipeline:
                     diagnostics['reason'] = slope_problem
                 return None
         strategy_type = (
-            entry_strategy_type(decision.get('entry_phase'))
+            STRATEGY_TYPE_MA_CROSS
+            if isinstance(decision, dict)
+            and decision.get('type') == 'TRIGGER_B_MA_CROSS'
+            and is_lobster_symbol(symbol)
+            else entry_strategy_type(decision.get('entry_phase'))
             if isinstance(decision, dict) else None
         )
         kc_problem = strict_kc_entry_problem(
@@ -2484,6 +2551,15 @@ class EntryGatePipeline:
             requested_close_side = (
                 decision.get('side') if isinstance(decision, dict) else requested_side
             )
+            lobster_cross_decision = bool(
+                is_lobster_symbol(symbol)
+                and isinstance(decision, dict)
+                and decision.get('type') in (
+                    GOLDEN_CROSS_FAST_LONG_CODE,
+                    DEATH_CROSS_FAST_SHORT_CODE,
+                    'TRIGGER_B_MA_CROSS',
+                )
+            )
             if requested_close_side in ('LONG', 'SHORT'):
                 churn_problem = same_side_anti_churn_problem(
                     account, symbol, frame, requested_close_side, quote,
@@ -2492,15 +2568,21 @@ class EntryGatePipeline:
                     if diagnostics is not None:
                         diagnostics['reason'] = churn_problem
                     return None
-                close_problem = same_bar_close_entry_problem(
-                    account, symbol, frame, requested_close_side,
+                close_problem = (
+                    None if lobster_cross_decision else
+                    same_bar_close_entry_problem(
+                        account, symbol, frame, requested_close_side,
+                    )
                 )
                 if close_problem:
                     if diagnostics is not None:
                         diagnostics['reason'] = close_problem
                     return None
-                cooldown_problem = opposite_side_close_cooldown_problem(
-                    account, symbol, frame, requested_close_side,
+                cooldown_problem = (
+                    None if lobster_cross_decision else
+                    opposite_side_close_cooldown_problem(
+                        account, symbol, frame, requested_close_side,
+                    )
                 )
                 if cooldown_problem:
                     if diagnostics is not None:
@@ -2806,7 +2888,7 @@ class EntryGatePipeline:
                 diagnostics['reason'] = direction_problem
             return None
         market_structure_problem = entry_market_structure_problem(
-            frame, quote, side, entry_phase=decision.get('entry_phase'),
+            frame, quote, side, entry_phase=decision.get('entry_phase'), symbol=symbol,
         )
         if market_structure_problem:
             if diagnostics is not None:
@@ -2825,13 +2907,27 @@ class EntryGatePipeline:
                 if diagnostics is not None:
                     diagnostics['reason'] = churn_problem
                 return None
-            close_problem = same_bar_close_entry_problem(account, symbol, frame, side)
+            lobster_cross_decision = bool(
+                is_lobster_symbol(symbol)
+                and decision.get('type') in (
+                    GOLDEN_CROSS_FAST_LONG_CODE,
+                    DEATH_CROSS_FAST_SHORT_CODE,
+                    'TRIGGER_B_MA_CROSS',
+                )
+            )
+            close_problem = (
+                None if lobster_cross_decision else
+                same_bar_close_entry_problem(account, symbol, frame, side)
+            )
             if close_problem:
                 if diagnostics is not None:
                     diagnostics['reason'] = close_problem
                 return None
-            cooldown_problem = opposite_side_close_cooldown_problem(
-                account, symbol, frame, side,
+            cooldown_problem = (
+                None if lobster_cross_decision else
+                opposite_side_close_cooldown_problem(
+                    account, symbol, frame, side,
+                )
             )
             if cooldown_problem:
                 if diagnostics is not None:

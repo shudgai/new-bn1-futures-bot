@@ -2813,6 +2813,8 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
     kc_up_val = float(curr.get('kc_upper', c_close))
     kc_low_val = float(curr.get('kc_lower', c_close))
     kc_trend = str(curr.get('kc_trend', '')).upper()
+    from core.symbol_aliases import is_lobster_symbol
+    lobster_cross_policy = is_lobster_symbol(symbol)
 
     # ══════════════════════════════════════════════════════════════════════
     # 【移至適合 K 線的延續開倉（Eligible Re-entry Conditions）】
@@ -2848,17 +2850,21 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
                     _PENDING_WICK_REENTRY_STATE.pop(sym_key, None)
                     return "SHORT", "TRIGGER_PENDING_RETEST_ENTRY"
 
-    # 防天花板與影線過濾
-    # 1. 實體佔振幅低於 25%（body_ratio < 0.25）之極端十字星形態，強制禁止開倉（放行一般波動 K 棒）
-    if body_ratio < 0.25:
-        return None, None
-
     from core.gates.strict_cross_kc_gate import (
         StrictCrossAndKcTrendGate,
         MemeSharedProtectionGate,
         has_recent_golden_cross,
         has_recent_death_cross,
     )
+    lobster_cross_present = bool(
+        lobster_cross_policy and (
+            has_recent_golden_cross(closed_frame, max_lookback=6)
+            or has_recent_death_cross(closed_frame, max_lookback=6)
+        )
+    )
+    # A confirmed non-chop Lobster cross is allowed even on a small body.
+    if body_ratio < 0.25 and not lobster_cross_present:
+        return None, None
 
     # ══════════════════════════════════════════════════════════════════════
     # 【模式一：一般 KC 收線破軌開倉（Breakout Close Entry）】
@@ -2890,19 +2896,19 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
     # ══════════════════════════════════════════════════════════════════════
     ma5_prev_val = float(prev.get('ma5', ma5_val))
     long_cross = (
-        kc_up_ok and
+        (lobster_cross_policy or kc_up_ok) and
         has_recent_golden_cross(closed_frame, max_lookback=6, curr_ma5=ma5_val, curr_ma15=ma15_val) and
         ma5_val > ma15_val and
-        ma5_val >= ma5_prev_val - 1e-5 and
-        c_close > ma5_val
+        (lobster_cross_policy or ma5_val >= ma5_prev_val - 1e-5) and
+        (lobster_cross_policy or c_close > ma5_val)
     )
 
     short_cross = (
-        kc_down_ok and
+        (lobster_cross_policy or kc_down_ok) and
         has_recent_death_cross(closed_frame, max_lookback=6, curr_ma5=ma5_val, curr_ma15=ma15_val) and
         ma5_val < ma15_val and
-        ma5_val <= ma5_prev_val + 1e-5 and
-        c_close < ma5_val
+        (lobster_cross_policy or ma5_val <= ma5_prev_val + 1e-5) and
+        (lobster_cross_policy or c_close < ma5_val)
     )
 
     # ══════════════════════════════════════════════════════════════════════
@@ -2938,7 +2944,8 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
     if long_breakout or long_cross or long_guillotine:
         is_breakout = bool(long_breakout or long_guillotine)
         shared_ok, shared_reason = MemeSharedProtectionGate.evaluate(
-            closed_frame, 'LONG', c_close, symbol=symbol, bypass_spatial_check=is_breakout
+            closed_frame, 'LONG', c_close, symbol=symbol,
+            bypass_spatial_check=is_breakout or (lobster_cross_policy and long_cross),
         )
         if not shared_ok:
             if "EXCESSIVE_UPPER_WICK" in shared_reason:
@@ -2951,7 +2958,8 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
             return None, shared_reason
 
         long_gate_ok, long_gate_reason = StrictCrossAndKcTrendGate.evaluate(
-            closed_frame, 'LONG', bypass_spatial_check=is_breakout, symbol=symbol
+            closed_frame, 'LONG', bypass_spatial_check=is_breakout or (lobster_cross_policy and long_cross),
+            symbol=symbol, allow_flat_channel=lobster_cross_policy and long_cross,
         )
         if not long_gate_ok:
             return None, long_gate_reason
@@ -2966,7 +2974,8 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
     if short_breakout or short_cross or short_guillotine:
         is_breakout = bool(short_breakout or short_guillotine)
         shared_ok, shared_reason = MemeSharedProtectionGate.evaluate(
-            closed_frame, 'SHORT', c_close, symbol=symbol, bypass_spatial_check=is_breakout
+            closed_frame, 'SHORT', c_close, symbol=symbol,
+            bypass_spatial_check=is_breakout or (lobster_cross_policy and short_cross),
         )
         if not shared_ok:
             if "EXCESSIVE_LOWER_WICK" in shared_reason:
@@ -2979,7 +2988,8 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
             return None, shared_reason
 
         short_gate_ok, short_gate_reason = StrictCrossAndKcTrendGate.evaluate(
-            closed_frame, 'SHORT', bypass_spatial_check=is_breakout, symbol=symbol
+            closed_frame, 'SHORT', bypass_spatial_check=is_breakout or (lobster_cross_policy and short_cross),
+            symbol=symbol, allow_flat_channel=lobster_cross_policy and short_cross,
         )
         if not short_gate_ok:
             return None, short_gate_reason
@@ -3005,9 +3015,18 @@ def check_entry_gates(
     # ══════════════════════════════════════════════════════════════════════
     from core.gates.strict_entry_and_immunity_gate import resolve_kc_trend, check_kc_flat_or_squeezing
     kc_trend = resolve_kc_trend(closed_frame)
-    if side == 'LONG' and kc_trend == 'DOWN':
+    from core.symbol_aliases import is_lobster_symbol
+    lobster_cross = (
+        is_lobster_symbol(symbol)
+        and trigger_type in (
+            GOLDEN_CROSS_FAST_LONG_CODE,
+            DEATH_CROSS_FAST_SHORT_CODE,
+            "TRIGGER_B_MA_CROSS",
+        )
+    )
+    if not lobster_cross and side == 'LONG' and kc_trend == 'DOWN':
         return False, "VETO_CANNOT_LONG_WHEN_KC_DOWN"
-    if side == 'SHORT' and kc_trend == 'UP':
+    if not lobster_cross and side == 'SHORT' and kc_trend == 'UP':
         return False, "VETO_CANNOT_SHORT_WHEN_KC_UP"
 
     if check_kc_flat_or_squeezing(closed_frame):
@@ -3039,7 +3058,7 @@ def check_entry_gates(
             symbol=symbol,
             allow_flat_channel=trigger_type in (
                 GOLDEN_CROSS_FAST_LONG_CODE, DEATH_CROSS_FAST_SHORT_CODE,
-            ),
+            ) or lobster_cross,
         )
         if not gate_ok:
             return False, gate_reason
@@ -3190,6 +3209,14 @@ def pre_flight_safety_check(
             BEARISH_INSTANT_BREAKOUT_CODE,
             BULLISH_INSTANT_BREAKOUT_CODE,
         )
+        from core.symbol_aliases import is_lobster_symbol
+        is_lobster_cross = (
+            is_lobster_symbol(symbol)
+            and decision_type in (
+                GOLDEN_CROSS_FAST_LONG_CODE, DEATH_CROSS_FAST_SHORT_CODE,
+                'TRIGGER_B_MA_CROSS',
+            )
+        )
         if account is not None and symbol:
             last_closed_ts = float(getattr(account, 'last_closed_at', {}).get(symbol, 0.0))
             last_side = str(getattr(account, 'last_closed_side', {}).get(symbol, '')).upper()
@@ -3243,13 +3270,13 @@ def pre_flight_safety_check(
             # closed long exit plus a new decisive bearish candle. It is the
             # narrowly authorized same-bar reversal path.
             same_bar_problem = (
-                None if decision_type == 'AUTHORIZED_BY_PEAK_FLIP_SHORT'
+                None if decision_type == 'AUTHORIZED_BY_PEAK_FLIP_SHORT' or is_lobster_cross
                 else same_bar_close_entry_problem(account, symbol, frame, side)
             )
             if same_bar_problem:
                 return False, same_bar_problem
             opposite_cooldown_problem = (
-                None if decision_type in (
+                None if is_lobster_cross or decision_type in (
                     BEARISH_INSTANT_BREAKOUT_CODE,
                     BULLISH_INSTANT_BREAKOUT_CODE,
                     'AUTHORIZED_BY_PEAK_FLIP_SHORT',
@@ -3278,7 +3305,7 @@ def pre_flight_safety_check(
         # the caller has no candle frame available yet.
         is_peak_flip = decision_type == 'AUTHORIZED_BY_PEAK_FLIP_SHORT'
         direction_problem = (
-            None if is_peak_flip
+            None if is_peak_flip or is_lobster_cross
             else live_ma5_entry_direction_problem(frame, quote, side)
         )
         if direction_problem:
@@ -3293,7 +3320,7 @@ def pre_flight_safety_check(
         prev = frame.iloc[-2]
         quote = float(quote)
         market_structure_problem = entry_market_structure_problem(
-            frame, quote, side, entry_phase=entry_phase,
+            frame, quote, side, entry_phase=entry_phase, symbol=symbol,
         )
         if market_structure_problem:
             return False, market_structure_problem
@@ -3319,7 +3346,7 @@ def pre_flight_safety_check(
         slope_flip_exempt = decision_type in (
             CLIMAX_REVERSAL_FLIP_CODE, TOP_WATERFALL_FLIP_CODE, "TOP_WATERFALL_FLIP",
             'AUTHORIZED_BY_PEAK_FLIP_SHORT',
-        )
+        ) or is_lobster_cross
         is_midline_break = (
             decision_type in (
                 'AUTHORIZED_BY_MIDLINE_BREAK_SHORT',
@@ -3330,6 +3357,7 @@ def pre_flight_safety_check(
                 MOMENTUM_BURST_SHORT_CODE,
                 GOLDEN_CROSS_FAST_LONG_CODE,
                 DEATH_CROSS_FAST_SHORT_CODE,
+                'TRIGGER_B_MA_CROSS',
             )
             or entry_phase in (
                 'MA_GOLDEN_CROSS_FAST_LANE',
@@ -3406,7 +3434,7 @@ def pre_flight_safety_check(
 
         if side == "LONG":
             # 1. 【MA5 向下，100% 絕對禁止開多（向下不開多）】
-            if not is_shadow_retest:
+            if not is_shadow_retest and not is_lobster_cross:
                 if ma5_slope < 0:
                     return False, "BLOCKED_BY_MA5_SLOPE_DOWN"
                 
@@ -3471,7 +3499,8 @@ def pre_flight_safety_check(
                 
         elif side == "SHORT":
             # 1. 【MA5 向上，100% 絕對禁止開空（向上不開空）】
-            if ma5_slope > 0 and decision_type != 'AUTHORIZED_BY_PEAK_FLIP_SHORT':
+            if (ma5_slope > 0 and decision_type != 'AUTHORIZED_BY_PEAK_FLIP_SHORT'
+                    and not is_lobster_cross):
                 return False, "BLOCKED_BY_MA5_SLOPE_UP"
                 
             # 2. 獲利空間審核：ALLOW_EXPLOSIVE_BREAKOUT / is_flip / is_midline_break / fast_cross / breakout / is_meme 100% 豁免下軌空間限制
@@ -3498,7 +3527,8 @@ def pre_flight_safety_check(
                 channel_st in ('KC向上', 'KC_TREND_UP', 'UP', 'UPTREND', 'BULLISH', 'LONG')
                 or (len(closed_candles) >= 2 and float(closed_candles.iloc[-1].get('kc_middle', 0.0)) > float(closed_candles.iloc[-2].get('kc_middle', 0.0)))
             )
-            if is_kc_up and decision_type != 'AUTHORIZED_BY_PEAK_FLIP_SHORT':
+            if (is_kc_up and decision_type != 'AUTHORIZED_BY_PEAK_FLIP_SHORT'
+                    and not is_lobster_cross):
                 return False, "BLOCKED_BY_KC_TREND_UP"
                 
         return True, None
@@ -4044,6 +4074,7 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             frame, quote, decision.get('side'),
             entry_phase=decision.get('entry_phase'),
             strategy_type=decision.get('strategy_type'),
+            symbol=symbol,
         )
         if market_structure_problem:
             return reject(market_structure_problem)

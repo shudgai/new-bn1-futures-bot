@@ -525,11 +525,15 @@ class ExecutionManager:
         reason = str(exit_result.get("reason") or "")
         priority = exit_result.get("priority")
         from core.services.swing_pivot_rules import is_pivot_cycle_position
+        from core.symbol_aliases import is_lobster_symbol
 
         if is_pivot_cycle_position(position):
             if reason != "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY":
                 return {"status": "NOT_APPLICABLE"}
         elif not (
+            is_lobster_symbol(symbol)
+            and reason == "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY"
+        ) and not (
             priority in (0, 2)
             or reason == "PRIORITY_EXIT_P3_MA5_DIRECTION_REVERSAL"
         ):
@@ -5550,14 +5554,18 @@ class ExecutionManager:
 
             is_macro_bull = entry_kc_up
             is_macro_bear = entry_kc_down
+            from core.symbol_aliases import is_lobster_symbol
+            is_lobster_contract = is_lobster_symbol(symbol)
+            lobster_cross_long = bool(is_lobster_contract and live_cross_long is not None)
+            lobster_cross_short = bool(is_lobster_contract and live_cross_short is not None)
 
-            is_ma_cross_long = (
+            is_ma_cross_long = lobster_cross_long or (
                 entry_ma5_cross_long_ok
                 and not is_macro_bear
                 and kc_slope >= -0.000005
                 and market_data.curr_k["close"] >= market_data.kc_middle
             )
-            is_ma_cross_short = (
+            is_ma_cross_short = lobster_cross_short or (
                 entry_ma5_cross_short_ok
                 and not is_macro_bull
                 and kc_slope <= 0.000005
@@ -5725,13 +5733,13 @@ class ExecutionManager:
             is_candle_bearish = (curr_close < curr_open)
             hard_short_allowed = is_entry_ma5_trending_down and is_entry_ma5_below_slow and is_candle_bearish
 
-            if not hard_long_allowed:
+            if not hard_long_allowed and not lobster_cross_long:
                 is_breakout_long = False
                 is_continuation_long = False
                 three_bar_long = False
                 is_ma_cross_long = False
 
-            if not hard_short_allowed:
+            if not hard_short_allowed and not lobster_cross_short:
                 is_breakdown_short = False
                 is_continuation_short = False
                 three_bar_short = False
@@ -5754,16 +5762,16 @@ class ExecutionManager:
             # 順勢鐵律：KC 中軌下行或價格在 KC 中軌之下時，100% 絕對禁止開多！
             #           KC 中軌上行或價格在 KC 中軌之上時，100% 絕對禁止開空！
             can_long = (
-                hard_long_allowed
+                (hard_long_allowed or lobster_cross_long)
                 and allow_long_defense
-                and (not is_entry_ma5_midline_adhered)
+                and (not is_entry_ma5_midline_adhered or lobster_cross_long)
                 and (not is_chop_zone or range_breakout_side == "LONG")
                 and (market_regime != "RANGE" or range_breakout_side == "LONG")
                 and (is_breakout_long or is_continuation_long or is_meme_contract or direction_long_ok)
-                and (not is_macro_bear)
-                and (kc_slope >= 0)
-                and (curr_close > kc_mid_val)
-                and (entry_ma5_curr > kc_mid_val)
+                and (not is_macro_bear or lobster_cross_long)
+                and (kc_slope >= 0 or lobster_cross_long)
+                and (curr_close > kc_mid_val or lobster_cross_long)
+                and (entry_ma5_curr > kc_mid_val or lobster_cross_long)
                 and (not is_sqz_now)
                 and (
                     is_breakout_long or is_continuation_long or is_ma_cross_long or (
@@ -5776,16 +5784,16 @@ class ExecutionManager:
                 )
             )
             can_short = (
-                hard_short_allowed
+                (hard_short_allowed or lobster_cross_short)
                 and allow_short_defense
-                and (not is_entry_ma5_midline_adhered)
+                and (not is_entry_ma5_midline_adhered or lobster_cross_short)
                 and (not is_chop_zone or range_breakout_side == "SHORT")
                 and (market_regime != "RANGE" or range_breakout_side == "SHORT")
                 and (is_breakdown_short or is_continuation_short or is_meme_contract or direction_short_ok)
-                and (not is_macro_bull)
-                and (kc_slope <= 0)
-                and (curr_close < kc_mid_val)
-                and (entry_ma5_curr < kc_mid_val)
+                and (not is_macro_bull or lobster_cross_short)
+                and (kc_slope <= 0 or lobster_cross_short)
+                and (curr_close < kc_mid_val or lobster_cross_short)
+                and (entry_ma5_curr < kc_mid_val or lobster_cross_short)
                 and (not is_sqz_now)
                 and (
                     is_breakdown_short or is_continuation_short or is_ma_cross_short or (
@@ -6229,7 +6237,7 @@ class ExecutionManager:
                 candidate_signal = "CONTINUATION_OUTSIDE_KC_SHORT" if (p_close < p_low or is_continuation_short) else "BREAKDOWN_SHORT"
             elif is_swing_pivot and ((swing_pivot['side'] == "LONG" and can_long and not is_zoomed_out_bearish) or (swing_pivot['side'] == "SHORT" and can_short and not is_zoomed_out_bullish)):
                 candidate_signal = f"SWING_PIVOT_{swing_pivot['side']}"
-            elif can_long and not is_zoomed_out_bearish:
+            elif can_long and (not is_zoomed_out_bearish or lobster_cross_long):
                 if is_ma_cross_long:
                     candidate_signal = "ENTRY_LONG_MA5_MA15_CROSS_MID"
                 elif is_pullback_long:
@@ -6240,7 +6248,7 @@ class ExecutionManager:
                     else:
                         candidate_signal = "ENTRY_LONG_EMA_CROSS_MID"
 
-            elif can_short and not is_zoomed_out_bullish:
+            elif can_short and (not is_zoomed_out_bullish or lobster_cross_short):
                 if is_ma_cross_short:
                     candidate_signal = "ENTRY_SHORT_MA5_MA15_CROSS_MID"
                 elif is_pullback_short:
@@ -6258,6 +6266,11 @@ class ExecutionManager:
                 from core.services.strict_ma3_ma15_entry_gate import evaluate_ma5_ma15_entry
 
                 candidate_side = "LONG" if "LONG" in candidate_signal else "SHORT"
+                is_lobster_cross_candidate = bool(
+                    is_lobster_contract
+                    and ((candidate_side == "LONG" and lobster_cross_long)
+                         or (candidate_side == "SHORT" and lobster_cross_short))
+                )
 
                 # ── 🛡️ 全域順勢鐵律 + 拉遠視角防逆勢閘門 (Master KC & Zoomed-Out Trend Isolation Gate) ──
                 # 0. 綠 K 實體開多、紅 K 實體開空鐵律（最高準則：嚴禁收陰開多、嚴禁收陽開空）
@@ -6281,7 +6294,7 @@ class ExecutionManager:
                     return {"status": "VETO", "symbol": symbol, "reason": "BLOCKED_RANGE_MONKEY_MARKET", "details": "猴市震盪市場，嚴格等待突破才開倉！"}
 
                 # 0.05 🚫 【使用者最高鐵律：震盪區不要開倉、MA5中軌貼合不開倉】
-                if is_entry_ma5_midline_adhered:
+                if is_entry_ma5_midline_adhered and not is_lobster_cross_candidate:
                     logger.info(
                         f"🚫 [BLOCKED_MA5_MIDLINE_ADHERED] {symbol} MA5 與 KC 中軌/MA15 貼合 (entry_ma5={entry_ma5_curr:.6f}, kc_mid={kc_mid_val:.6f}, "
                         f"dist_ratio={ma_dist_now:.5f}, m5_m15_spread={entry_ma5_ma15_spread_ratio:.5f})，嚴格禁止在貼合區開倉！"
@@ -6306,7 +6319,7 @@ class ExecutionManager:
 
                 # 0.1 ⚖️ 【使用者最高鐵律】：MA5 必須在 MA15 上方 (entry_ma5_curr > ma15_curr) 才准開多單；MA5 必須在 MA15 下方 (entry_ma5_curr < ma15_curr) 才准開空單！
                 # 轉折特例 (is_swing_pivot) 豁免慢線限制，搶佔谷底/峰頂先機
-                if not is_swing_pivot:
+                if not is_swing_pivot and not is_lobster_cross_candidate:
                     if candidate_side == "LONG" and entry_ma5_curr <= ma15_curr:
                         logger.info(
                             f"🚫 [BLOCKED_MA5_MA15_RULE] {symbol} 開多但 MA5 ({entry_ma5_curr:.6f}) <= MA15 ({ma15_curr:.6f})，嚴格一票否決！"
@@ -6320,15 +6333,17 @@ class ExecutionManager:
 
                 # 0.12 🛑 【使用者最高鐵律：中軌走平、MA5走平、KC變小、KC喇叭口過度擴張一律不開倉】
                 is_kc_mid_flat = bool((atr_v > 0 and abs(kc_slope) < 0.03 * atr_v) or abs(kc_slope) < 1e-6)
-                if is_kc_mid_flat:
+                if is_kc_mid_flat and not is_lobster_cross_candidate:
                     logger.info(f"🚫 [BLOCKED_KC_MIDDLE_FLAT] {symbol} KC 中軌斜率走平 ({kc_slope:.8f})，缺乏主趨勢傾角，100% 一票否決開倉！")
                     return {"status": "VETO", "symbol": symbol, "reason": "BLOCKED_KC_MIDDLE_FLAT", "details": "中軌走平，嚴禁開倉！"}
 
-                if candidate_side == "LONG" and entry_ma5_curr <= entry_ma5_prev:
+                if (candidate_side == "LONG" and entry_ma5_curr <= entry_ma5_prev
+                        and not is_lobster_cross_candidate):
                     logger.info(f"🚫 [BLOCKED_MA5_FLAT_LONG] {symbol} 開多但 MA5 走平或下拐 ({entry_ma5_curr:.6f} <= {entry_ma5_prev:.6f})，動能衰竭一票否決！")
                     return {"status": "VETO", "symbol": symbol, "reason": "BLOCKED_MA5_FLAT_LONG", "details": "MA5 走平或下拐，嚴禁開多！"}
 
-                if candidate_side == "SHORT" and entry_ma5_curr >= entry_ma5_prev:
+                if (candidate_side == "SHORT" and entry_ma5_curr >= entry_ma5_prev
+                        and not is_lobster_cross_candidate):
                     logger.info(f"🚫 [BLOCKED_MA5_FLAT_SHORT] {symbol} 開空但 MA5 走平或上拐 ({entry_ma5_curr:.6f} >= {entry_ma5_prev:.6f})，動能減弱一票否決！")
                     return {"status": "VETO", "symbol": symbol, "reason": "BLOCKED_MA5_FLAT_SHORT", "details": "MA5 走平或上拐，嚴禁開空！"}
 
@@ -6390,7 +6405,7 @@ class ExecutionManager:
                 #    🚨【轉折特例豁免】：妖幣轉折開多 (is_swing_pivot) 或 谷底轉折 100% 豁免逆向中軌，立即搶進谷底！
                 # 2. 多頭趨勢嚴禁開空：常規開空拉遠看是多頭 (is_zoomed_out_bullish) 或 KC 單棒中軌上行 (kc_slope >= 0)，100% 一票否決！
                 #    🚨【轉折特例豁免】：妖幣轉折開空 (is_swing_pivot) 或 頂部轉折 100% 豁免逆向中軌，立即搶進頂部！
-                if not is_swing_pivot:
+                if not is_swing_pivot and not is_lobster_cross_candidate:
                     if candidate_side == "LONG" and (is_zoomed_out_bearish or macro_trend == "BEARISH" or kc_slope <= 0):
                         logger.info(
                             f"🚫 [BLOCKED_LONG_ON_BEARISH_TREND] {symbol} KC 中軌下行或空頭趨勢 "
@@ -6403,7 +6418,7 @@ class ExecutionManager:
                             f"(zoomed_bull={is_zoomed_out_bullish}, macro={macro_trend}, kc_slope={kc_slope:.8f})，100% 絕對禁止在多頭上升通道中開空！"
                         )
                         return {"status": "VETO", "symbol": symbol, "reason": "BLOCKED_SHORT_ON_BULLISH_TREND", "details": "KC 中軌向上走多頭趨勢，強制阻斷賣空！"}
-                if not is_swing_pivot:
+                if not is_swing_pivot and not is_lobster_cross_candidate:
                     if candidate_side == "LONG" and (
                         is_zoomed_out_bearish
                         or is_macro_htf_bearish
@@ -6448,7 +6463,8 @@ class ExecutionManager:
                     or (candidate_side == "SHORT" and kc_slope < 0 and curr_close < kc_mid_val and entry_ma5_curr < kc_mid_val and curr_close < curr_open)
                 )
                 passed_cd, cd_msg = DemonCoinDefenseController.check_entry_cooldown(symbol, candidate_side)
-                if not passed_cd and not is_trend_confirmed_break and not meme_priority_entry:
+                if (not passed_cd and not is_trend_confirmed_break
+                        and not meme_priority_entry and not is_lobster_cross_candidate):
                     logger.info(f"⏳ [DEMON_DEFENSE_COOLDOWN] {symbol} {candidate_side} 開倉遭攔截: {cd_msg}")
                     return {"status": "VETO", "symbol": symbol, "reason": "VETO_COOLDOWN_FROZEN", "details": cd_msg}
 
@@ -6458,7 +6474,8 @@ class ExecutionManager:
                 if vol_ma20_ref <= 0 and raw_df is not None and "volume" in raw_df.columns:
                     vol_ma20_ref = float(raw_df["volume"].rolling(20, min_periods=1).mean().iloc[-1])
                 passed_vol, vol_msg = DemonCoinDefenseController.check_volume_confirmation(candidate_side, curr_volume, vol_ma20_ref)
-                if not passed_vol and not (is_agile_trigger or is_breakout_long or is_continuation_long):
+                if (not passed_vol and not (is_agile_trigger or is_breakout_long or is_continuation_long)
+                        and not is_lobster_cross_candidate):
                     logger.info(f"📊 [DEMON_DEFENSE_VOLUME] {symbol} {candidate_side} 開倉遭攔截: {vol_msg}")
                     return {"status": "VETO", "symbol": symbol, "reason": "VETO_LONG_INSUFFICIENT_VOLUME", "details": vol_msg}
 
@@ -6473,7 +6490,7 @@ class ExecutionManager:
                 if candidate_side == "LONG":
                     # 🛑 2026-11-01 使用者鐵律：entry_ma5 沒在 ma15 上方且方向向上不可以開多，向上只能開多！
                     # 轉折特例 (is_swing_pivot) 豁免慢線限制，搶佔谷底先機
-                    if not is_swing_pivot:
+                    if not is_swing_pivot and not is_lobster_cross_candidate:
                         if not hard_long_allowed:
                             logger.warning(
                                 f"🛑 [HARD_LONG_VETO] {symbol} {candidate_signal} 違反開多絕對門檻 "
@@ -6489,7 +6506,7 @@ class ExecutionManager:
                 elif candidate_side == "SHORT":
                     # 🛑 2026-11-01 使用者鐵律：entry_ma5 沒在 ma15 下方且方向沒向下不要開空，向下只能開空！
                     # 轉折特例 (is_swing_pivot) 豁免慢線限制，搶佔峰頂先機
-                    if not is_swing_pivot:
+                    if not is_swing_pivot and not is_lobster_cross_candidate:
                         if not hard_short_allowed:
                             logger.warning(
                                 f"🛑 [HARD_SHORT_VETO] {symbol} {candidate_signal} 違反開空絕對門檻 "
