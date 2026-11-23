@@ -831,7 +831,10 @@ def evaluate_priority_exit(
         band_hit = (
             band is not None and (price < band if side == "LONG" else price > band)
         )
-        if band_hit:
+        if band_hit and (
+            not lobster_midline_policy
+            or _kc_midline_direction_reversed(position, frame_1m)
+        ):
             return {
                 "priority": 2,
                 "reason": "PRIORITY_EXIT_P2_OPPOSITE_HTF_KC_BAND",
@@ -1077,7 +1080,11 @@ def evaluate_priority_exit(
 
     reversal_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
     if htf.get("valid") and htf_state == reversal_direction:
-        if ltf_direction == reversal_direction:
+        midline_reversed_for_exit = (
+            not lobster_midline_policy
+            or _kc_midline_direction_reversed(position, frame_1m)
+        )
+        if ltf_direction == reversal_direction and midline_reversed_for_exit:
             return {
                 "priority": 1,
                 "reason": "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
@@ -1093,7 +1100,11 @@ def evaluate_priority_exit(
                     "bar_timestamp": htf.get("bar_timestamp"),
                 },
             }
-        trend_hold_reason = "VETO_MTF_LTF_MIDLINE_DIRECTION_UNCONFIRMED"
+        trend_hold_reason = (
+            "HOLD_KC_MIDLINE_DIRECTION_UNCHANGED"
+            if not midline_reversed_for_exit
+            else "VETO_MTF_LTF_MIDLINE_DIRECTION_UNCONFIRMED"
+        )
 
     if htf.get("valid"):
         flat_key = "flat_exit_armed_side"

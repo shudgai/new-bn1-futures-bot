@@ -1,7 +1,6 @@
 """Symmetric, tick-time liquidation guard for violent one-minute spikes."""
 import math
 
-SPIKE_BAND_BREAK_PCT = 0.004
 SPIKE_CANDLE_MOVE_PCT = 0.012
 SPIKE_COOLDOWN_BARS = 3
 
@@ -16,7 +15,6 @@ def spike_circuit_evidence(position, frame, price, quote_ms=None):
         if side not in ('LONG', 'SHORT') or not math.isfinite(price) or price <= 0:
             return None
         row = frame.iloc[-1]
-        upper, lower = float(row['kc_upper']), float(row['kc_lower'])
         bar_ms = float(row['timestamp'])
         now_ms = stamp if stamp is not None else bar_ms
         minute_ms = math.floor(now_ms / 60000) * 60000
@@ -28,13 +26,17 @@ def spike_circuit_evidence(position, frame, price, quote_ms=None):
             minute_open = float(row['close'])
         else:
             return None
-        if not all(math.isfinite(v) and v > 0 for v in (upper, lower, minute_open)):
+        upper = float(row.get('kc_upper') or 0.0)
+        lower = float(row.get('kc_lower') or 0.0)
+        if not math.isfinite(minute_open) or minute_open <= 0:
             return None
         if side == 'SHORT':
-            band_hit = price >= upper * (1.0 + SPIKE_BAND_BREAK_PCT)
+            # KC outer-band excursions alone do not end a wave while its
+            # midline direction is unchanged. Keep only true shock/loss trips.
+            band_hit = False
             minute_move = (price - minute_open) / minute_open
         else:
-            band_hit = price <= lower * (1.0 - SPIKE_BAND_BREAK_PCT)
+            band_hit = False
             minute_move = (minute_open - price) / minute_open
         entry = float(position.get('entry_price') or 0.0)
         qty = abs(float(position.get('qty') or position.get('quantity') or 0.0))

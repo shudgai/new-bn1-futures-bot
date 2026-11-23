@@ -302,15 +302,14 @@ class KCMaOIStrategy:
                 candle_swing_pct = (live_bar_open - live_quote) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # 貫穿外軌 >= 0.4% 或 單根波動 >= 1.2% 或 單筆浮虧達帳戶本金 2.5%
+                # KC 外軌觸及不單獨平倉；硬止損、巨型反向棒及帳戶風險仍有效。
                 is_p1_breach = (
                     live_quote <= hard_stop_price
-                    or breach_lower_pct >= 0.4
                     or candle_swing_pct >= 1.2
                     or current_loss_pct >= 2.5
                 )
                 if is_p1_breach:
-                    reason_msg = f"P1秒級暴力反向插針熔斷平多 (貫穿外軌={breach_lower_pct:.2f}%, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
+                    reason_msg = f"P1秒級暴力反向插針熔斷平多 (KC外軌={breach_lower_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
                     dec = self._create_decision_json("CLOSE_LONG", 0.99, kc_pos_ratio_long, reason_msg)
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(
@@ -489,15 +488,14 @@ class KCMaOIStrategy:
                 candle_swing_pct = (live_quote - live_bar_open) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # 貫穿外軌 >= 0.4% 或 單根波動 >= 1.2% 或 單筆浮虧達帳戶本金 2.5%
+                # KC 外軌觸及不單獨平倉；硬止損、巨型反向棒及帳戶風險仍有效。
                 is_p1_breach = (
                     live_quote >= hard_stop_price
-                    or breach_upper_pct >= 0.4
                     or candle_swing_pct >= 1.2
                     or current_loss_pct >= 2.5
                 )
                 if is_p1_breach:
-                    reason_msg = f"P1秒級暴力反向插針熔斷平空 (貫穿外軌={breach_upper_pct:.2f}%, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
+                    reason_msg = f"P1秒級暴力反向插針熔斷平空 (KC外軌={breach_upper_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
                     dec = self._create_decision_json("CLOSE_SHORT", 0.99, kc_pos_ratio_short, reason_msg)
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(

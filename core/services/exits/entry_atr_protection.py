@@ -68,12 +68,32 @@ def check_trend_lock_exit_permission(position, frame, price) -> bool:
     大週期不變一單到底總鎖定 (Trend Lock Master Permission):
     只要大週期順勢未變（空單 KC向下且價格在 KC中軌下方；多單 KC向上且價格在 KC中軌上方），
     entry_atr_protection 輪詢通道一律禁止因短線小反彈、回踩中軌或 MA3 金叉/死叉平倉！
-    唯有已收線實體突破反側 KC 外軌，或自峰頂/谷底實質獲利展開後大幅回撤 >= 1.8% 並貫穿 KC 中軌時才放行。
+    唯有中軌已確認反轉，且價格離開趨勢區後才放行一般結構出場；緊急硬風控另行處理。
     """
     if frame is None or len(frame) < 2:
         return False
 
     side = str(position.get("side", "")).upper()
+    try:
+        from core.services.candle_data import closed_entry_candles
+        closed_for_turn = closed_entry_candles(frame)
+        if len(closed_for_turn) < 3:
+            return False
+        mids = [float(value) for value in closed_for_turn.tail(3)["kc_middle"]]
+        if not all(math.isfinite(value) and value > 0 for value in mids):
+            return False
+        midline_reversed = (
+            mids[1] >= mids[0] and mids[2] < mids[1]
+            if side == "LONG"
+            else mids[1] <= mids[0] and mids[2] > mids[1]
+            if side == "SHORT"
+            else False
+        )
+        if not midline_reversed:
+            return False
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
     df = frame.copy()
     last_closed = bool(df.iloc[-1].get("is_closed", True))
     closed_k = df.iloc[-2] if (not last_closed and len(df) >= 2) else df.iloc[-1]
@@ -88,10 +108,7 @@ def check_trend_lock_exit_permission(position, frame, price) -> bool:
     entry_p = float(position.get("entry_price") or 0.0)
 
     if side == "SHORT":
-        # 1. 反側外軌突破：收盤與報價雙雙突破 KC 上軌
-        if kc_u > 0 and c_close > kc_u and c_close > c_open and price > kc_u:
-            return True
-        # 2. 只要大週期仍向下或價格仍在 KC 中軌下方，一票否決平空！
+        # 中軌已轉向後，仍須離開趨勢區才允許普通結構出場。
         if kc_mid <= prev_kc_mid + 1e-9 or c_close <= kc_mid or price <= kc_mid:
             return False
         # 3. 突破中軌且自最低價反彈 >= 1.8%
@@ -101,10 +118,7 @@ def check_trend_lock_exit_permission(position, frame, price) -> bool:
         return False
 
     elif side == "LONG":
-        # 1. 反側外軌跌破：收盤與報價雙雙跌破 KC 下軌
-        if kc_lo > 0 and c_close < kc_lo and c_close < c_open and price < kc_lo:
-            return True
-        # 2. 只要大週期仍向上或價格仍在 KC 中軌上方，一票否決平多！
+        # 中軌已轉向後，仍須離開趨勢區才允許普通結構出場。
         if kc_mid >= prev_kc_mid - 1e-9 or c_close >= kc_mid or price >= kc_mid:
             return False
         # 3. 跌破中軌且自最高價回撤 >= 1.8%
@@ -191,9 +205,22 @@ async def enforce_atr_protection(account, symbol, price):
                 account.save_state()
             if lock_or_stop is not None:
                 reason = lock_or_stop["type"]
-                if reason in ("EXIT_INITIAL_ATR_HARD_STOP", "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"):
+                if reason == "EXIT_INITIAL_ATR_HARD_STOP":
                     return await account.close_position(
                         symbol, price, reason, is_manual=True,
+                    )
+                if reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK":
+                    from core.services.exits.priority_exit_manager import (
+                        _kc_midline_direction_reversed,
+                    )
+                    if _kc_midline_direction_reversed(position, frame):
+                        return await account.close_position(
+                            symbol, price, reason, is_manual=True,
+                        )
+                    account.log(
+                        f"HOLD_KC_MIDLINE_DIRECTION_UNCHANGED symbol={symbol} "
+                        f"side={position.get('side')} reason={reason}",
+                        "INFO",
                     )
 
             from core.gates.holding_protection_gate import has_confirmed_true_pivot
@@ -234,6 +261,26 @@ async def enforce_atr_protection(account, symbol, price):
         kc_exit, state_changed = evaluate_kc_true_extreme_exit(
             position, frame, price, stamp_ms, meta,
         )
+        if kc_exit is not None and kc_exit[0] in (
+            "EXIT_BY_TRUE_PEAK_EXTREME_REVERSAL",
+            "EXIT_BY_TRUE_VALLEY_EXTREME_REVERSAL",
+        ):
+            from core.services.exits.priority_exit_manager import (
+                _kc_midline_direction_reversed,
+            )
+            if not _kc_midline_direction_reversed(position, frame):
+                account.log(
+                    f"HOLD_KC_MIDLINE_DIRECTION_UNCHANGED symbol={symbol} "
+                    f"side={position.get('side')} reason={kc_exit[0]}",
+                    "INFO",
+                )
+                state = position.get("kc_true_extreme_exit_state")
+                if isinstance(state, dict):
+                    state["pending"] = None
+                meta_state = meta.get("kc_true_extreme_exit_state")
+                if isinstance(meta_state, dict):
+                    meta_state["pending"] = None
+                kc_exit = None
         if state_changed:
             account.save_state()
         if kc_exit is not None and kc_exit[0] == "EXIT_BY_MA3_KC_RAIL_TURN":
