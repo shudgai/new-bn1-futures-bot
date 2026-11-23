@@ -300,16 +300,24 @@ class KCMaOIStrategy:
                 current_loss_pct = (entry_price - live_quote) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
                 breach_lower_pct = (kc_lower_in - live_quote) / kc_lower_in * 100.0 if (live_quote < kc_lower_in and kc_lower_in > 0) else 0.0
                 candle_swing_pct = (live_bar_open - live_quote) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
+                live_waterfall_body = live_bar_open - live_quote
+                live_waterfall = (
+                    atr > 0 and kc_mid > 0
+                    and live_waterfall_body >= 1.5 * atr
+                    and live_bar_open >= kc_mid and live_quote < kc_mid
+                )
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # KC 外軌觸及不單獨平倉；硬止損、巨型反向棒及帳戶風險仍有效。
+                # 大瀑布按即時開盤至報價判定，不等待 1m 收線。
                 is_p1_breach = (
-                    live_quote <= hard_stop_price
+                    live_waterfall
+                    or live_quote <= hard_stop_price
                     or candle_swing_pct >= 1.2
                     or current_loss_pct >= 2.5
                 )
                 if is_p1_breach:
-                    reason_msg = f"P1秒級暴力反向插針熔斷平多 (KC外軌={breach_lower_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
+                    reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平多 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
+                                  if live_waterfall else f"P1秒級暴力反向插針熔斷平多 (KC外軌={breach_lower_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)")
                     dec = self._create_decision_json("CLOSE_LONG", 0.99, kc_pos_ratio_long, reason_msg)
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(
@@ -486,16 +494,24 @@ class KCMaOIStrategy:
                 current_loss_pct = (live_quote - entry_price) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
                 breach_upper_pct = (live_quote - kc_upper_in) / kc_upper_in * 100.0 if (live_quote > kc_upper_in and kc_upper_in > 0) else 0.0
                 candle_swing_pct = (live_quote - live_bar_open) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
+                live_waterfall_body = live_quote - live_bar_open
+                live_waterfall = (
+                    atr > 0 and kc_mid > 0
+                    and live_waterfall_body >= 1.5 * atr
+                    and live_bar_open <= kc_mid and live_quote > kc_mid
+                )
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # KC 外軌觸及不單獨平倉；硬止損、巨型反向棒及帳戶風險仍有效。
+                # 大瀑布按即時開盤至報價判定，不等待 1m 收線。
                 is_p1_breach = (
-                    live_quote >= hard_stop_price
+                    live_waterfall
+                    or live_quote >= hard_stop_price
                     or candle_swing_pct >= 1.2
                     or current_loss_pct >= 2.5
                 )
                 if is_p1_breach:
-                    reason_msg = f"P1秒級暴力反向插針熔斷平空 (KC外軌={breach_upper_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)"
+                    reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平空 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
+                                  if live_waterfall else f"P1秒級暴力反向插針熔斷平空 (KC外軌={breach_upper_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)")
                     dec = self._create_decision_json("CLOSE_SHORT", 0.99, kc_pos_ratio_short, reason_msg)
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(
