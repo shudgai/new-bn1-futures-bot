@@ -3261,22 +3261,28 @@ def pre_flight_safety_check(
 
             if now_ts - last_closed_ts < cooldown_period and last_side == side:
                 return False, "BLOCKED_BY_COOLDOWN_SAME_SIDE"
-            churn_problem = same_side_anti_churn_problem(
-                account, symbol, frame, side, quote,
+            churn_problem = (
+                None if is_true_pivot_entry else same_side_anti_churn_problem(
+                    account, symbol, frame, side, quote,
+                )
             )
             if churn_problem:
                 return False, churn_problem
             # A peak-flip candidate is generated only from the matched, freshly
             # closed long exit plus a new decisive bearish candle. It is the
             # narrowly authorized same-bar reversal path.
+            is_true_pivot_entry = decision_type in (
+                'AUTHORIZED_BY_PEAK_REVERSAL_FLIP_SHORT',
+                'AUTHORIZED_BY_VALLEY_REVERSAL_FLIP_LONG',
+            )
             same_bar_problem = (
-                None if decision_type == 'AUTHORIZED_BY_PEAK_FLIP_SHORT' or is_lobster_cross
+                None if is_true_pivot_entry or decision_type == 'AUTHORIZED_BY_PEAK_FLIP_SHORT' or is_lobster_cross
                 else same_bar_close_entry_problem(account, symbol, frame, side)
             )
             if same_bar_problem:
                 return False, same_bar_problem
             opposite_cooldown_problem = (
-                None if is_lobster_cross or decision_type in (
+                None if is_true_pivot_entry or is_lobster_cross or decision_type in (
                     BEARISH_INSTANT_BREAKOUT_CODE,
                     BULLISH_INSTANT_BREAKOUT_CODE,
                     'AUTHORIZED_BY_PEAK_FLIP_SHORT',
@@ -3290,6 +3296,7 @@ def pre_flight_safety_check(
             if opposite_cooldown_problem:
                 return False, opposite_cooldown_problem
             if (side == 'SHORT' and is_flip and last_side == 'LONG'
+                    and not is_true_pivot_entry
                     and decision_type not in (
                         BEARISH_INSTANT_BREAKOUT_CODE,
                         'AUTHORIZED_BY_PEAK_FLIP_SHORT',
@@ -3866,7 +3873,17 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
         # execution-context fields; normalize them here so the engine can
         # build its final order context for either long or short entries.
         decision.setdefault('close_price', quote)
-        if (not decision.get('trend_continuation_reentry')
+        is_true_pivot_entry = decision.get('is_true_pivot_entry') is True
+        if is_true_pivot_entry:
+            refreshed_pivot = pipeline.detect_reversal_flip(
+                frame, quote, side=decision.get('side'), symbol=symbol,
+            )
+            if (refreshed_pivot is None
+                    or refreshed_pivot.get('pending_signal_id')
+                    != decision.get('pending_signal_id')):
+                return reject('BLOCKED_TRUE_PIVOT_SIGNAL_CHANGED')
+        if (not is_true_pivot_entry
+                and not decision.get('trend_continuation_reentry')
                 and not has_fresh_breakout_or_ma_cross(decision, quote)):
             return reject('BLOCKED_ENTRY_WITHOUT_FRESH_OUTER_BREAKOUT_OR_MA_CROSS')
         confirmation_bar_id = decision.get('confirmation_bar_id')
@@ -3884,7 +3901,7 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                 return reject('BLOCKED_KC_OUTER_PIVOT_REVALIDATION')
             decision['outer_pivot_evidence'] = origin
             decision['entry_atr'] = origin['atr']
-        elif (not is_meme
+        elif (not is_true_pivot_entry and not is_meme
               and decision.get('type') != 'AUTHORIZED_BY_PEAK_FLIP_SHORT'):
             extension_problem = late_entry_problem(frame, quote, side)
             if extension_problem:
@@ -3905,7 +3922,7 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                 'swing_origin_evidence': origin,
                 'ma15_bias_atr': origin['ma15_bias_atr'],
             })
-        if (side in ('LONG', 'SHORT')
+        if (not is_true_pivot_entry and side in ('LONG', 'SHORT')
                 and decision.get('entry_phase') != 'WICK_NEXT_BAR_CONFIRM'):
             try:
                 wick_bar_id = (
@@ -3980,16 +3997,16 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
                 return reject('BLOCKED_INVALID_WICK_SIGNAL_CANDLE')
         passed, reason = validate_ma_alignment(frame, decision.get('side'), quote)
-        if not passed:
+        if not passed and not is_true_pivot_entry:
             return reject(reason)
 
         # ──【順勢交易鐵律】趨勢是空頭不要開多，趨勢是多頭不要開空──
         market_trend = MemeCoinGate.get_market_trend(frame, quote)
         side = decision.get('side')
         is_confirmed_outer_pivot = decision.get('entry_phase') in OUTER_PIVOT_CODES
-        if side == 'LONG' and market_trend == 'BEARISH' and not is_confirmed_outer_pivot:
+        if side == 'LONG' and market_trend == 'BEARISH' and not (is_confirmed_outer_pivot or is_true_pivot_entry):
             return reject('BLOCKED_LONG_ON_BEARISH_TREND')
-        if side == 'SHORT' and market_trend == 'BULLISH' and not is_confirmed_outer_pivot:
+        if side == 'SHORT' and market_trend == 'BULLISH' and not (is_confirmed_outer_pivot or is_true_pivot_entry):
             return reject('BLOCKED_SHORT_ON_BULLISH_TREND')
         # ──【若已在漲勢末端就不要再開倉 / 跌勢末端同理】──
         from core.gates.meme_shared_protection_gate import MemeSharedProtectionGate
@@ -4000,14 +4017,15 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             strong_bullish_trend=(market_trend == 'BULLISH'),
             strong_bearish_trend=(market_trend == 'BEARISH'),
         )
-        if not exh_ok:
+        if not exh_ok and not is_true_pivot_entry:
             return reject(exh_reason)
-        if not decision.get('trend_continuation_reentry'):
+        if not is_true_pivot_entry and not decision.get('trend_continuation_reentry'):
             room_ok, room_reason = MemeSharedProtectionGate.validate_profit_room(frame, side, quote)
             if not room_ok:
                 return reject(room_reason)
 
-        if (decision.get('side') == 'LONG'
+        if (not is_true_pivot_entry
+                and decision.get('side') == 'LONG'
                 and decision.get('entry_phase') != SWING_ORIGIN_PHASE
                 and decision.get('type') not in MEME_ENTRY_CODES
                 and not decision.get('profit_lock_fast_track')
@@ -4021,7 +4039,8 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                 reentry_problem = long_post_impulse_reentry_problem(frame, quote)
                 if reentry_problem:
                     return reject(reentry_problem)
-        is_peak_flip = decision.get('type') == 'AUTHORIZED_BY_PEAK_FLIP_SHORT'
+        is_peak_flip = (decision.get('type') == 'AUTHORIZED_BY_PEAK_FLIP_SHORT'
+                        or is_true_pivot_entry)
         direction_problem = (
             None if is_peak_flip else live_ma5_entry_direction_problem(
                 frame, quote, decision.get('side'),
@@ -4066,11 +4085,14 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             if rail_problem:
                 return reject(rail_problem)
 
-        shape_problem = entry_candle_shape_problem(frame, quote, decision)
+        shape_problem = (
+            None if is_true_pivot_entry
+            else entry_candle_shape_problem(frame, quote, decision)
+        )
         if shape_problem:
             return reject(shape_problem)
 
-        market_structure_problem = entry_market_structure_problem(
+        market_structure_problem = None if is_true_pivot_entry else entry_market_structure_problem(
             frame, quote, decision.get('side'),
             entry_phase=decision.get('entry_phase'),
             strategy_type=decision.get('strategy_type'),
@@ -4080,7 +4102,7 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             return reject(market_structure_problem)
 
         cross_chop_problem = (
-            None if decision.get('entry_phase') in (
+            None if is_true_pivot_entry or decision.get('entry_phase') in (
                 'KC_2BAR_CLOSED_CONFIRM', 'KC_LIVE_OUTER_BREAKOUT',
                 'KC_LIVE_PATTERN_BREAKOUT', 'MEME_BREAKOUT_ENTRY',
                 'MEME_AMBUSH_ENTRY', 'MEME_PYRAMID_ADDITION',
@@ -4161,6 +4183,26 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
             "SHORT" if isinstance(code, str) and "SHORT" in code else
             None
         )
+        if account is None or symbol not in getattr(account, "positions", {}):
+            pivot_candidate = pipeline.detect_reversal_flip(
+                frame,
+                price if price is not None else float(frame.iloc[-1].get("close", 0.0)),
+                side=requested_side,
+                symbol=symbol,
+            )
+            if pivot_candidate is not None:
+                pivot_decision = pipeline.authorize(
+                    pivot_candidate,
+                    frame,
+                    price if price is not None else float(frame.iloc[-1].get("close", 0.0)),
+                    symbol=symbol,
+                    account=account,
+                    requested_side=pivot_candidate["side"],
+                    diagnostics=diagnostics,
+                )
+                if pivot_decision is None:
+                    return reject((diagnostics or {}).get("reason", "BLOCKED_TRUE_PIVOT_ENTRY"))
+                return authorize(pivot_decision, pivot_decision["price"])
         from core.services.strategies.wave_start_entry import (
             evaluate_wave_start_entry,
         )

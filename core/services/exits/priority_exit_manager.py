@@ -676,12 +676,6 @@ def evaluate_priority_exit(
         if pivot_evidence is not None:
             pivot_evidence = {**pivot_evidence, "pivot_veto": "CONSOLIDATION"}
     pivot_cycle_waiting_for_minimum_bars = False
-    if pivot_cycle and pivot_confirmed:
-        pivot_cycle_waiting_for_minimum_bars = len(
-            _post_entry_closed_bars(position, frame_1m)
-        ) < 3
-        if pivot_cycle_waiting_for_minimum_bars:
-            pivot_confirmed = False
 
     if live is not None and live_atr is not None and live_atr > 0:
         interval_ms = 60_000.0

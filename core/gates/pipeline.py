@@ -2577,8 +2577,10 @@ class EntryGatePipeline:
                 )
             )
             if requested_close_side in ('LONG', 'SHORT'):
-                churn_problem = same_side_anti_churn_problem(
-                    account, symbol, frame, requested_close_side, quote,
+                churn_problem = (
+                    None if is_true_pivot_entry else same_side_anti_churn_problem(
+                        account, symbol, frame, requested_close_side, quote,
+                    )
                 )
                 if churn_problem:
                     if diagnostics is not None:
@@ -2925,7 +2927,7 @@ class EntryGatePipeline:
             )
             churn_problem = same_side_anti_churn_problem(
                 account, symbol, frame, side, quote,
-            )
+            ) if not is_true_pivot_entry else None
             if churn_problem:
                 if diagnostics is not None:
                     diagnostics['reason'] = churn_problem
@@ -3091,6 +3093,7 @@ class EntryGatePipeline:
         )
         is_bypass_spatial = bool(
             decision.get('bypass_spatial_check')
+            or is_true_pivot_entry
             or is_rt_breakout
             or decision.get('type') in (
                 'TRIGGER_A_KC_BREAKOUT', 'KC_LIVE_BODY_BREAKOUT_LONG',
