@@ -751,8 +751,8 @@ class KCMaOIStrategy:
         cross_short_ok, cross_short_reason, cross_short_details = validate_ma5_ma15_cross_entry(
             df, "SHORT", price=price, symbol=symbol,
         )
-        long_room_required = float(cross_long_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(data.symbol)))
-        short_room_required = float(cross_short_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(data.symbol)))
+        long_room_required = float(cross_long_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(symbol)))
+        short_room_required = float(cross_short_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(symbol)))
         kc_space_ok_long = (
             (price < kc_upper)
             and kc_pos_ratio_long >= long_room_required
