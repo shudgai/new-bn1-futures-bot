@@ -28,6 +28,7 @@ from core.services.market_consolidation_filter import (
     is_market_in_consolidation,
 )
 from core.symbol_aliases import is_lobster_symbol, is_pepe_symbol
+from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
 
 logger = logging.getLogger("MasterGateFunnel")
 
@@ -1301,15 +1302,17 @@ class MasterGateFunnel:
                 if half_channel <= 0:
                     return block("VETO_ENTRY_KC_SPACE_DATA_INVALID")
                 remaining_room = (kc_upper - close_price) / half_channel
-                if remaining_room < 0.25:
-                    return block("BLOCKED_LONG_KC_25PCT_ROOM_ANTI_CHASE")
+                min_room = minimum_kc_half_channel_room_ratio(m.symbol)
+                if remaining_room < min_room:
+                    return block(f"BLOCKED_LONG_KC_{int(min_room * 100)}PCT_ROOM_ANTI_CHASE")
             else:
                 half_channel = kc_middle - kc_lower
                 if half_channel <= 0:
                     return block("VETO_ENTRY_KC_SPACE_DATA_INVALID")
                 remaining_room = (close_price - kc_lower) / half_channel
-                if remaining_room < 0.25:
-                    return block("BLOCKED_SHORT_KC_25PCT_ROOM_ANTI_CHASE")
+                min_room = minimum_kc_half_channel_room_ratio(m.symbol)
+                if remaining_room < min_room:
+                    return block(f"BLOCKED_SHORT_KC_{int(min_room * 100)}PCT_ROOM_ANTI_CHASE")
         except (TypeError, ValueError, OverflowError):
             return block("VETO_ENTRY_KC_SPACE_DATA_INVALID")
         macro_direction = str(m.macro_trend).upper()
@@ -2362,9 +2365,10 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             half_lower_space = m.kc_middle - m.kc_lower
             if half_lower_space > 0 and not is_true_peak_rail_turn_short:
                 kc_pos_ratio_short = (m.close_price - m.kc_lower) / half_lower_space
-                if m.close_price >= m.kc_middle or m.close_price <= m.kc_lower or kc_pos_ratio_short < 0.25:
+                min_room = minimum_kc_half_channel_room_ratio(m.symbol)
+                if m.close_price >= m.kc_middle or m.close_price <= m.kc_lower or kc_pos_ratio_short < min_room:
                     return GateDecision(
-                        False, "HOLD", "BLOCKED_SHORT_INSUFFICIENT_KC_LOWER_SPACE_OVERHEAT_VALLEY",
+                        False, "HOLD", f"BLOCKED_SHORT_INSUFFICIENT_KC_LOWER_SPACE_{int(min_room * 100)}PCT",
                         {**details, "kc_position_ratio": f"{kc_pos_ratio_short * 100:.1f}%"}
                     )
 
@@ -2576,9 +2580,10 @@ class MasterOpenGatekeeper(MasterGateFunnel):
             half_upper_space = m.kc_upper - m.kc_middle
             if half_upper_space > 0 and not is_true_valley_rail_turn_long:
                 kc_pos_ratio_long = (m.kc_upper - m.close_price) / half_upper_space
-                if m.close_price <= m.kc_middle or m.close_price >= m.kc_upper or kc_pos_ratio_long < 0.25:
+                min_room = minimum_kc_half_channel_room_ratio(m.symbol)
+                if m.close_price <= m.kc_middle or m.close_price >= m.kc_upper or kc_pos_ratio_long < min_room:
                     return GateDecision(
-                        False, "HOLD", "BLOCKED_LONG_INSUFFICIENT_KC_UPPER_SPACE_OVERHEAT_PEAK",
+                        False, "HOLD", f"BLOCKED_LONG_INSUFFICIENT_KC_UPPER_SPACE_{int(min_room * 100)}PCT",
                         {**details, "kc_position_ratio": f"{kc_pos_ratio_long * 100:.1f}%"}
                     )
 

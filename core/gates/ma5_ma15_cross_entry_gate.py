@@ -6,6 +6,7 @@ from typing import Any, Dict, Tuple, Optional
 import pandas as pd
 
 from core.services.candle_data import closed_entry_candles
+from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
 
 REVERSAL_LOOKBACK_BARS = 10
 MAX_CROSS_AGE_BARS = 3
@@ -374,6 +375,7 @@ def validate_ma5_ma15_cross_entry(
     price: Any = None,
     *,
     allow_ma3_cross: bool = False,
+    symbol: Optional[str] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """Validate fresh, symmetric MA crosses and veto late, extended entries."""
     side = str(side).upper()
@@ -424,9 +426,9 @@ def validate_ma5_ma15_cross_entry(
             for tf in ("5m", "15m")
         )
     )
-    required_room_ratio = (
-        CONFLUENT_KC_HALF_CHANNEL_ROOM_RATIO
-        if htf_confluent else MIN_KC_HALF_CHANNEL_ROOM_RATIO
+    frame_symbol = symbol or frame.attrs.get("symbol")
+    required_room_ratio = minimum_kc_half_channel_room_ratio(
+        frame_symbol, htf_confluent=htf_confluent,
     )
 
     direction = _kc_direction(current)

@@ -32,6 +32,7 @@ from core.services.market_structure_break import (
     find_htf_key_pivot,
     calculate_htf_ma15,
 )
+from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
 
 logger = logging.getLogger("ExecutionManager")
 TRANSIENT_ENTRY_DATA_ERRORS = (
@@ -4686,8 +4687,9 @@ class ExecutionManager:
             upper_half_w = max(kc_u - kc_mid, 1e-12)
             lower_half_w = max(kc_mid - kc_lo, 1e-12)
             # 使用者核心指令：離中軌太遠不開倉的規定已全面去除，不再限制 (c_c - kc_mid) <= 1.25 * atr_v
-            has_room_to_upper_rail = bool((kc_u - c_c) >= 0.25 * upper_half_w)
-            has_room_to_lower_rail = bool((c_c - kc_lo) >= 0.25 * lower_half_w)
+            min_kc_room_ratio = minimum_kc_half_channel_room_ratio(symbol)
+            has_room_to_upper_rail = bool((kc_u - c_c) >= min_kc_room_ratio * upper_half_w)
+            has_room_to_lower_rail = bool((c_c - kc_lo) >= min_kc_room_ratio * lower_half_w)
             is_closed_bar_bull_confirmed = bool(
                 (closed_c_entry >= closed_kcm_entry and closed_c_entry >= closed_m15_entry and closed_c_entry >= closed_o_entry)
                 or (
@@ -7647,7 +7649,7 @@ class ExecutionManager:
                         )
                     else:
                         cross_ok, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
-                            entry_frame, side, price=price,
+                            entry_frame, side, price=price, symbol=symbol,
                         )
                         if not cross_ok and cross_details.get("pending_retest_eligible"):
                             stored = store_pending_retest_ticket(

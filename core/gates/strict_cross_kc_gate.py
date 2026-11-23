@@ -34,6 +34,7 @@
 import math
 from typing import Optional
 import pandas as pd
+from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
 
 
 def has_recent_golden_cross(
@@ -93,6 +94,7 @@ class StrictCrossAndKcTrendGate:
     def evaluate(
         cls, frame: pd.DataFrame, side: str, quote: float = None,
         bypass_spatial_check: bool = False, allow_flat_channel: bool = False,
+        symbol: Optional[str] = None,
     ) -> tuple[bool, str]:
         if frame is None or len(frame) < 2:
             return False, "REJECT_ENTRY: INSUFFICIENT_DATA"
@@ -173,8 +175,9 @@ class StrictCrossAndKcTrendGate:
             half_upper_space = curr_kc_upper - curr_kc_mid
             if half_upper_space > 0 and curr_kc_upper > 0:
                 kc_pos_ratio_long = (curr_kc_upper - current_price) / half_upper_space
-                if current_price <= curr_kc_mid or current_price >= curr_kc_upper or kc_pos_ratio_long < 0.25:
-                    return False, f"REJECT_ENTRY: LONG_INSUFFICIENT_KC_UPPER_SPACE ({kc_pos_ratio_long*100:.1f}% < 25%)"
+                min_room = minimum_kc_half_channel_room_ratio(symbol or frame.attrs.get("symbol"))
+                if current_price <= curr_kc_mid or current_price >= curr_kc_upper or kc_pos_ratio_long < min_room:
+                    return False, f"REJECT_ENTRY: LONG_INSUFFICIENT_KC_UPPER_SPACE ({kc_pos_ratio_long*100:.1f}% < {min_room*100:.0f}%)"
 
             return True, "PASSED"
 
@@ -214,8 +217,9 @@ class StrictCrossAndKcTrendGate:
             half_lower_space = curr_kc_mid - curr_kc_lower
             if half_lower_space > 0 and curr_kc_lower > 0:
                 kc_pos_ratio_short = (current_price - curr_kc_lower) / half_lower_space
-                if current_price >= curr_kc_mid or current_price <= curr_kc_lower or kc_pos_ratio_short < 0.25:
-                    return False, f"REJECT_ENTRY: SHORT_INSUFFICIENT_KC_LOWER_SPACE ({kc_pos_ratio_short*100:.1f}% < 25%)"
+                min_room = minimum_kc_half_channel_room_ratio(symbol or frame.attrs.get("symbol"))
+                if current_price >= curr_kc_mid or current_price <= curr_kc_lower or kc_pos_ratio_short < min_room:
+                    return False, f"REJECT_ENTRY: SHORT_INSUFFICIENT_KC_LOWER_SPACE ({kc_pos_ratio_short*100:.1f}% < {min_room*100:.0f}%)"
 
             return True, "PASSED"
 

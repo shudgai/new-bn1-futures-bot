@@ -710,7 +710,7 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
 
     if selected_rule == 'MA_CROSS_FAST':
         gate_ok, gate_reason = StrictCrossAndKcTrendGate.evaluate(
-            frame, side, price, bypass_spatial_check=False
+            frame, side, price, bypass_spatial_check=False, symbol=symbol
         )
         if not gate_ok:
             return wait(gate_reason)

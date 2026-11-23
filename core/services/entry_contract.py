@@ -2951,7 +2951,7 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
             return None, shared_reason
 
         long_gate_ok, long_gate_reason = StrictCrossAndKcTrendGate.evaluate(
-            closed_frame, 'LONG', bypass_spatial_check=is_breakout
+            closed_frame, 'LONG', bypass_spatial_check=is_breakout, symbol=symbol
         )
         if not long_gate_ok:
             return None, long_gate_reason
@@ -2979,7 +2979,7 @@ def detect_raw_triggers(closed_frame, account=None, symbol=None):
             return None, shared_reason
 
         short_gate_ok, short_gate_reason = StrictCrossAndKcTrendGate.evaluate(
-            closed_frame, 'SHORT', bypass_spatial_check=is_breakout
+            closed_frame, 'SHORT', bypass_spatial_check=is_breakout, symbol=symbol
         )
         if not short_gate_ok:
             return None, short_gate_reason
@@ -3036,6 +3036,7 @@ def check_entry_gates(
             cross_frame = live_frame
         gate_ok, gate_reason = StrictCrossAndKcTrendGate.evaluate(
             cross_frame, side, quote=quote, bypass_spatial_check=spatial_bypass,
+            symbol=symbol,
             allow_flat_channel=trigger_type in (
                 GOLDEN_CROSS_FAST_LONG_CODE, DEATH_CROSS_FAST_SHORT_CODE,
             ),

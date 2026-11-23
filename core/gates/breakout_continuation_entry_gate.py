@@ -6,6 +6,7 @@ from typing import Any, Optional
 from core.gates.meme_entry_policy import (
     MAX_CONTINUATION_BARS, MAX_EXTENSION_ATR, uses_relaxed_entry_limits,
 )
+from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
 
 
 INITIAL_2BAR_BREAKOUT = "INITIAL_2BAR_BREAKOUT"
@@ -246,25 +247,26 @@ class BreakoutContinuationEntryGate:
         _kc_lo = cls._number(candidate.get("kc_lower"))
         _kc_mid = cls._number(candidate.get("kc_basis"))
         _ep = entry_price
+        min_room = minimum_kc_half_channel_room_ratio(symbol)
         if _kc_up is not None and _kc_lo is not None and _kc_mid is not None and _ep is not None:
             half_upper = _kc_up - _kc_mid
             half_lower = _kc_mid - _kc_lo
             if is_long_entry and half_upper > 0:
                 room_ratio = (_kc_up - _ep) / half_upper
-                if room_ratio < 0.25:
+                if room_ratio < min_room:
                     _entry_logger.info(
-                        "ENTRY_BLOCKED_KC_SPACE_LONG: room_ratio=%.3f < 0.25, "
-                        "Close=%.6f 距 KC_upper=%.6f 不足 25%% 半通道，嚴禁追多",
-                        room_ratio, _ep, _kc_up,
+                        "ENTRY_BLOCKED_KC_SPACE_LONG: room_ratio=%.3f < %.2f, "
+                        "Close=%.6f 距 KC_upper=%.6f 不足 %.0f%% 半通道，嚴禁追多",
+                        room_ratio, min_room, _ep, _kc_up, min_room * 100,
                     )
                     return None
             if is_short_entry and half_lower > 0:
                 room_ratio = (_ep - _kc_lo) / half_lower
-                if room_ratio < 0.25:
+                if room_ratio < min_room:
                     _entry_logger.info(
-                        "ENTRY_BLOCKED_KC_SPACE_SHORT: room_ratio=%.3f < 0.25, "
-                        "Close=%.6f 距 KC_lower=%.6f 不足 25%% 半通道，嚴禁追空",
-                        room_ratio, _ep, _kc_lo,
+                        "ENTRY_BLOCKED_KC_SPACE_SHORT: room_ratio=%.3f < %.2f, "
+                        "Close=%.6f 距 KC_lower=%.6f 不足 %.0f%% 半通道，嚴禁追空",
+                        room_ratio, min_room, _ep, _kc_lo, min_room * 100,
                     )
                     return None
 

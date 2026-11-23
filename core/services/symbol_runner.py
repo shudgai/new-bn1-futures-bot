@@ -1375,7 +1375,7 @@ async def _process_wild_swing_symbol(
             validate_ma5_ma15_cross_entry,
         )
         cross_ok, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
-            frame, signal["side"], price=quote,
+            frame, signal["side"], price=quote, symbol=symbol,
         )
         if not cross_ok and cross_details.get("pending_retest_eligible"):
             account = getattr(engine, "account", None)

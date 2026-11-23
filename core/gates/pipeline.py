@@ -22,6 +22,10 @@ from core.symbol_aliases import (  # noqa: F401 - re-exported for callers
     is_meme_breakout_symbol,
 )
 from core.gates.swing_origin_entry_gate import SWING_ORIGIN_CODES, OUTER_PIVOT_CODES
+from core.gates.kc_room_policy import (
+    minimum_kc_half_channel_room_ratio,
+    minimum_kc_full_channel_room_ratio,
+)
 
 MAX_MA15_ENTRY_BIAS_ATR = 1.8
 CHOP_KC_SLOPE_EPSILON_ATR = 0.10
@@ -349,9 +353,13 @@ def fast_cross_evidence(
             or math.isclose(body, FAST_CROSS_BODY_ATR * atr, rel_tol=1e-12, abs_tol=0.0)
         )
         min_space = (
-            MIN_DIRECTIONAL_KC_SPACE_HIGH_MOMENTUM
+            minimum_kc_half_channel_room_ratio(
+                symbol or frame.attrs.get('symbol'), htf_confluent=True,
+            )
             if (atr > 0 and (body > HIGH_MOMENTUM_BODY_ATR * atr or math.isclose(body, HIGH_MOMENTUM_BODY_ATR * atr, rel_tol=1e-12, abs_tol=0.0)))
-            else MIN_DIRECTIONAL_KC_SPACE
+            else minimum_kc_half_channel_room_ratio(
+                symbol or frame.attrs.get('symbol'),
+            )
         )
         room_ready = (
             room >= min_space
@@ -470,7 +478,7 @@ def fast_cross_ma15_slope_problem(
 
 def strict_kc_entry_problem(
     frame: pd.DataFrame, quote: float, side: Optional[str] = None, *,
-    strategy_type: Optional[str] = None,
+    strategy_type: Optional[str] = None, symbol: Optional[str] = None,
 ) -> Optional[str]:
     """Apply KC validity/squeeze checks and applicable directional room vetoes."""
     try:
@@ -510,7 +518,8 @@ def strict_kc_entry_problem(
                 else (quote - lower) / width
             )
             # 動能強勁（實體 >= 0.7 ATR）時，通道留白門檻放寬至 15%
-            min_space = MIN_DIRECTIONAL_KC_SPACE
+            frame_symbol = symbol or frame.attrs.get('symbol')
+            min_space = minimum_kc_full_channel_room_ratio(frame_symbol)
             try:
                 opening = float(current['open'])
                 atr = float(current.get('atr', float('nan')))
@@ -522,9 +531,11 @@ def strict_kc_entry_problem(
                 if (math.isfinite(atr) and atr > 0
                         and (body > HIGH_MOMENTUM_BODY_ATR * atr
                              or math.isclose(body, HIGH_MOMENTUM_BODY_ATR * atr, rel_tol=1e-12, abs_tol=0.0))):
-                    min_space = MIN_DIRECTIONAL_KC_SPACE_HIGH_MOMENTUM
+                    min_space = minimum_kc_full_channel_room_ratio(
+                        frame_symbol, high_momentum=True,
+                    )
             except Exception:
-                min_space = MIN_DIRECTIONAL_KC_SPACE
+                min_space = minimum_kc_full_channel_room_ratio(frame_symbol)
 
             if (remaining < min_space
                     and not math.isclose(
@@ -745,7 +756,7 @@ def entry_market_structure_problem(frame: pd.DataFrame, quote: float,
                     else 'BLOCKED_REALTIME_SHORT_RAIL_REVALIDATION')
         resolved_strategy_type = strategy_type or entry_strategy_type(entry_phase)
         kc_problem = strict_kc_entry_problem(
-            frame, quote, side, strategy_type=resolved_strategy_type,
+            frame, quote, side, strategy_type=resolved_strategy_type, symbol=symbol,
         )
         if kc_problem:
             return kc_problem
@@ -825,7 +836,7 @@ def entry_market_structure_problem(frame: pd.DataFrame, quote: float,
         ma15 += adjustment / 15.0
 
         width = upper - lower
-        min_space = MIN_DIRECTIONAL_KC_SPACE
+        min_space = minimum_kc_full_channel_room_ratio(symbol or frame.attrs.get('symbol'))
         try:
             atr = float(current.get('atr', float('nan')))
             if not math.isfinite(atr) or atr <= 0:
@@ -836,9 +847,11 @@ def entry_market_structure_problem(frame: pd.DataFrame, quote: float,
             if (math.isfinite(atr) and atr > 0
                     and (body > HIGH_MOMENTUM_BODY_ATR * atr
                          or math.isclose(body, HIGH_MOMENTUM_BODY_ATR * atr, rel_tol=1e-12, abs_tol=0.0))):
-                min_space = MIN_DIRECTIONAL_KC_SPACE_HIGH_MOMENTUM
+                min_space = minimum_kc_full_channel_room_ratio(
+                    symbol or frame.attrs.get('symbol'), high_momentum=True,
+                )
         except Exception:
-            min_space = MIN_DIRECTIONAL_KC_SPACE
+            min_space = minimum_kc_full_channel_room_ratio(symbol or frame.attrs.get('symbol'))
 
         if side == 'LONG':
             remaining = (upper - quote) / width
@@ -1737,7 +1750,8 @@ class EntryGatePipeline:
 
     @staticmethod
     def detect_reversal_flip(frame: pd.DataFrame, quote: float,
-                             side: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                             side: Optional[str] = None,
+                             symbol: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Detect a confirmed 5-left/3-right fractal and 1.5 ATR reversal."""
         try:
             from core.services.candle_data import closed_entry_candles
@@ -1918,9 +1932,11 @@ class EntryGatePipeline:
             channel_width = upper - lower
             body = abs(quote - opening)
             min_midline_space = (
-                MIN_DIRECTIONAL_KC_SPACE_HIGH_MOMENTUM
+                minimum_kc_full_channel_room_ratio(
+                    frame.attrs.get('symbol'), high_momentum=True,
+                )
                 if (atr > 0 and (body > HIGH_MOMENTUM_BODY_ATR * atr or math.isclose(body, HIGH_MOMENTUM_BODY_ATR * atr, rel_tol=1e-12, abs_tol=0.0)))
-                else MIN_DIRECTIONAL_KC_SPACE
+                else minimum_kc_full_channel_room_ratio(frame.attrs.get('symbol'))
             )
             if (channel_width <= 0 or quote <= lower or quote >= upper
                     or (remaining_space < min_midline_space * channel_width
@@ -2077,7 +2093,10 @@ class EntryGatePipeline:
 
             if not is_v_reversal_long:
                 if (ma5_ma15_cross_chop_problem(frame, quote, side=side) is not None
-                        or strict_kc_entry_problem(frame, quote, side) is not None):
+                        or strict_kc_entry_problem(
+                            frame, quote, side,
+                            symbol=symbol or frame.attrs.get('symbol'),
+                        ) is not None):
                     return None
 
             midpoint_distance = (
@@ -2388,7 +2407,9 @@ class EntryGatePipeline:
         if decision is None:
             held = getattr(account, 'positions', {}).get(symbol) if account is not None and symbol else None
             if not held:
-                decision = self.detect_reversal_flip(frame, quote, side=requested_side)
+                decision = self.detect_reversal_flip(
+                    frame, quote, side=requested_side, symbol=symbol,
+                )
         if decision is not None:
             from core.services.entry_contract import entry_consolidation_problem
             problem = entry_consolidation_problem(frame, quote)
@@ -2448,7 +2469,7 @@ class EntryGatePipeline:
         kc_problem = strict_kc_entry_problem(
             frame, quote,
             side=(decision.get('side') if isinstance(decision, dict) else requested_side),
-            strategy_type=strategy_type,
+            strategy_type=strategy_type, symbol=symbol,
         )
         if kc_problem:
             if diagnostics is not None:

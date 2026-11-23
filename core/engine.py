@@ -2880,7 +2880,7 @@ class TradingEngine:
                 validate_ma5_ma15_cross_entry,
             )
             cross_allowed, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
-                snapshot['frame'], side, price=price,
+                snapshot['frame'], side, price=price, symbol=symbol,
             )
             if not cross_allowed and cross_details.get("pending_retest_eligible"):
                 store_pending_retest_ticket(
@@ -3416,7 +3416,7 @@ class TradingEngine:
                 validate_ma5_ma15_cross_entry,
             )
             cross_allowed, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
-                frame, side, price=price,
+                frame, side, price=price, symbol=symbol,
             )
             if not cross_allowed and cross_details.get("pending_retest_eligible"):
                 store_pending_retest_ticket(

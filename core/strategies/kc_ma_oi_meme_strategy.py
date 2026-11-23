@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from core.models.trading_types import IntentType, PositionSnapshot, Side, TradeIntent
+from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
 
 logger = logging.getLogger("strategy.kc_ma_meme")
 
@@ -745,13 +746,13 @@ class KCMaOIStrategy:
         # 使用共用的「外軌轉折 → MA5/MA15 交叉 → 同向收線」入口檢查。
         from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
         cross_long_ok, cross_long_reason, cross_long_details = validate_ma5_ma15_cross_entry(
-            df, "LONG", price=price,
+            df, "LONG", price=price, symbol=symbol,
         )
         cross_short_ok, cross_short_reason, cross_short_details = validate_ma5_ma15_cross_entry(
-            df, "SHORT", price=price,
+            df, "SHORT", price=price, symbol=symbol,
         )
-        long_room_required = float(cross_long_details.get("required_room_ratio", 0.25))
-        short_room_required = float(cross_short_details.get("required_room_ratio", 0.25))
+        long_room_required = float(cross_long_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(data.symbol)))
+        short_room_required = float(cross_short_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(data.symbol)))
         kc_space_ok_long = (
             (price < kc_upper)
             and kc_pos_ratio_long >= long_room_required
