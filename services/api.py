@@ -361,6 +361,7 @@ def positions_with_triggers():
                         "highest_price": getattr(pos, "highest_price", getattr(pos, "extra", {}).get("highest_price")),
                         "lowest_price": getattr(pos, "lowest_price", getattr(pos, "extra", {}).get("lowest_price")),
                     }
+                    _, estimated_net_pnl = _position_pnl(pos_dict, current_price)
                     gross_lock_state = update_gross_lock_state(pos_dict, current_price)
                     display_lbl = pos_dict.get("profit_lock_display_label") or (gross_lock_state.get("display_label") if gross_lock_state else "")
 
@@ -374,7 +375,7 @@ def positions_with_triggers():
                         "sl": getattr(pos, "stop_loss_price", 0.0),
                         "tp": getattr(pos, "take_profit_price", 0.0),
                         "unrealized_pnl": round(gross_pnl, 4),
-                        "estimated_net_unrealized_pnl": round(gross_pnl * 0.998, 4),
+                        "estimated_net_unrealized_pnl": round(estimated_net_pnl, 4),
                         "roe_pct": round(roe_pct, 2),
                         "pnl_price": current_price,
                         "entry_reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
