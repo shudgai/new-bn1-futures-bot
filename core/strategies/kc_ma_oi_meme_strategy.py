@@ -19,29 +19,21 @@ logger = logging.getLogger("strategy.kc_ma_meme")
 
 
 def _true_pivot_and_midline_turn(position: PositionSnapshot, frame: pd.DataFrame) -> bool:
-    """Require a fresh confirmed post-entry fractal and KC midline turn."""
+    """Require a fresh confirmed post-entry pivot outside consolidation."""
     try:
         from core.gates.holding_protection_gate import has_confirmed_true_pivot
+        from core.services.candle_data import closed_consolidation_evidence
+
+        chop = closed_consolidation_evidence(frame, 12)
+        if chop is None or chop.get("is_consolidation"):
+            return False
 
         position_data = position.to_dict()
         position_data["open_timestamp"] = position.open_timestamp_ms
         has_pivot, _, _ = has_confirmed_true_pivot(
             position_data, frame, float(frame.iloc[-1]["close"]),
         )
-        if not has_pivot:
-            return False
-
-        closed = frame
-        if len(closed) and not bool(closed.iloc[-1].get("is_closed", True)):
-            closed = closed.iloc[:-1]
-        if len(closed) < 3:
-            return False
-        middle = [float(value) for value in closed.tail(3)["kc_middle"]]
-        if not all(math.isfinite(value) and value > 0 for value in middle):
-            return False
-        if position.side == Side.LONG:
-            return middle[1] >= middle[0] and middle[2] < middle[1]
-        return middle[1] <= middle[0] and middle[2] > middle[1]
+        return bool(has_pivot)
     except (KeyError, TypeError, ValueError, IndexError, OverflowError):
         return False
 
@@ -105,6 +97,7 @@ class StrategyInput:
     cooldown_remaining_bars: int = 0
     current_position: Optional[PositionSnapshot] = None
     amount_usdt: Optional[float] = None
+    pivot_flip_side: Optional[Side] = None
 
 
 class KCMaOIStrategy:
@@ -330,6 +323,17 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
+                if pivot_midline_exit:
+                    reason_msg = "TRUE_PIVOT_MIDLINE_REVERSAL 真峰頂確認，立即平多並評估反手"
+                    indicator_meta["decision_json"] = self._create_decision_json(
+                        "CLOSE_LONG", 0.99, kc_pos_ratio_long, reason_msg,
+                    )
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                        side=Side.LONG, price=live_quote, close_ratio=1.0,
+                        reason=reason_msg, indicators=indicator_meta,
+                    )
+
                 # 【P2 次高優先級】移動鎖利機制（Profit Locking）
                 # 當未實現淨利率達到 +5.0% 啟動保底鎖利；之後每上漲 +2.0% 階梯式上移鎖利線，若從最高獲利點回撤達 3.0%，無條件市價平倉落袋
                 current_gross = (live_quote - entry_price) * qty
@@ -524,6 +528,17 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
+                if pivot_midline_exit:
+                    reason_msg = "TRUE_PIVOT_MIDLINE_REVERSAL 真谷底確認，立即平空並評估反手"
+                    indicator_meta["decision_json"] = self._create_decision_json(
+                        "CLOSE_SHORT", 0.99, kc_pos_ratio_short, reason_msg,
+                    )
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                        side=Side.SHORT, price=live_quote, close_ratio=1.0,
+                        reason=reason_msg, indicators=indicator_meta,
+                    )
+
                 # 【P2 次高優先級】移動鎖利機制（Profit Locking）
                 # 當未實現淨利率達到 +5.0% 啟動保底鎖利；之後每上漲 +2.0% 階梯式上移鎖利線，若從最高獲利點回撤達 3.0%，無條件市價平倉落袋
                 current_gross = (entry_price - live_quote) * qty
@@ -664,6 +679,45 @@ class KCMaOIStrategy:
         # ═════════════════════════════════════════════════════════════════════
         # 【情境 B：空手狀態評估進場 —— 嚴格執行進場硬性過濾 Entry Gates】
         # ═════════════════════════════════════════════════════════════════════
+
+        pivot_flip_side = strategy_input.pivot_flip_side if strategy_input else None
+        if pivot_flip_side in (Side.LONG, Side.SHORT):
+            from core.services.candle_data import closed_consolidation_evidence
+
+            chop = closed_consolidation_evidence(df, 12)
+            green = live_quote > live_bar_open and ma5 > prev_ma5 and live_quote > ma5
+            red = live_quote < live_bar_open and ma5 < prev_ma5 and live_quote < ma5
+            if chop is None or chop.get("is_consolidation"):
+                reason_msg = "[SKIP] 真峰谷反手遇盤整，禁止開倉"
+                return TradeIntent(
+                    intent_type=IntentType.NONE, symbol=symbol,
+                    reason=reason_msg, indicators=indicator_meta,
+                )
+            direction_ok = green if pivot_flip_side == Side.LONG else red
+            if direction_ok:
+                side_name = pivot_flip_side.value
+                reason_msg = f"TRUE_PIVOT_FLIP_{side_name} 峰谷確認同向，立即反手"
+                sl_price = (
+                    price - 3.0 * atr if pivot_flip_side == Side.LONG
+                    else price + 3.0 * atr
+                ) if atr > 0 else (price * (0.995 if pivot_flip_side == Side.LONG else 1.005))
+                tp_price = (
+                    max(kc_upper_out, price + 1.5 * atr)
+                    if pivot_flip_side == Side.LONG
+                    else min(kc_lower_out, price - 1.5 * atr)
+                ) if atr > 0 else (price * (1.02 if pivot_flip_side == Side.LONG else 0.98))
+                intent_type = IntentType.OPEN_LONG if pivot_flip_side == Side.LONG else IntentType.OPEN_SHORT
+                indicator_meta["decision_json"] = self._create_decision_json(
+                    side_name, 0.99,
+                    kc_pos_ratio_long if pivot_flip_side == Side.LONG else kc_pos_ratio_short,
+                    reason_msg,
+                )
+                return TradeIntent(
+                    intent_type=intent_type, symbol=symbol, side=pivot_flip_side,
+                    price=live_quote, amount_usdt=trade_amount,
+                    suggested_sl_price=sl_price, suggested_tp_price=tp_price,
+                    reason=reason_msg, indicators=indicator_meta,
+                )
 
         # ─────────────────────────────────────────────────────────────────
         # 【連續 2 根前棒數據】：用於雙根斜率確認（2026-11-22 新增）
@@ -807,6 +861,14 @@ class KCMaOIStrategy:
         channel_b_short = (ma5 < ma15) and (kc_upper < prev_kc_upper) and (prev_kc_upper < prev2_kc_upper)
         channel_a_long = (kc_mid > prev_kc_mid) and (prev_kc_mid > prev2_kc_mid)
         channel_b_long = (ma5 > ma15) and (kc_lower > prev_kc_lower) and (prev_kc_lower > prev2_kc_lower)
+
+        from core.services.candle_data import closed_consolidation_evidence
+        chop_evidence = closed_consolidation_evidence(df, 12)
+        is_consolidation_chop = (
+            is_consolidation_chop
+            or chop_evidence is None
+            or bool(chop_evidence.get("is_consolidation"))
+        )
 
         # ─────────────────────────────────────────────────────────────────
         # 【做空進場條件（OPEN_SHORT）】

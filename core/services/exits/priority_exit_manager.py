@@ -668,6 +668,13 @@ def evaluate_priority_exit(
     pivot_confirmed, pivot_evidence = _confirmed_true_pivot(
         position, frame_1m, price,
     )
+    from core.services.candle_data import closed_consolidation_evidence
+    pivot_chop = closed_consolidation_evidence(frame_1m, 12)
+    in_consolidation = pivot_chop is None or bool(pivot_chop.get("is_consolidation"))
+    if in_consolidation:
+        pivot_confirmed = False
+        if pivot_evidence is not None:
+            pivot_evidence = {**pivot_evidence, "pivot_veto": "CONSOLIDATION"}
     pivot_cycle_waiting_for_minimum_bars = False
     if pivot_cycle and pivot_confirmed:
         pivot_cycle_waiting_for_minimum_bars = len(
@@ -848,6 +855,20 @@ def evaluate_priority_exit(
                 },
             }
 
+    if in_consolidation:
+        return {
+            "priority": None,
+            "reason": None,
+            "state_changed": state_changed,
+            "htf_valid": bool(htf.get("valid")),
+            "htf_reason": htf.get("reason"),
+            "hold_reason": "HOLD_CONSOLIDATION_NO_PIVOT_EXIT",
+            "evidence": {
+                "side": side,
+                "consolidation_reason": (pivot_chop or {}).get("reason", "DATA_UNAVAILABLE"),
+            },
+        }
+
     from core.services.candle_data import closed_entry_candles
     closed_1m = closed_entry_candles(frame_1m)
     post_entry_closed = _post_entry_closed_bars(position, frame_1m)
@@ -895,11 +916,7 @@ def evaluate_priority_exit(
     # 🚨【真峰谷最高優先獲利平倉鐵律】：
     # 只要已收線確認真峰頂（多單）或真谷底（空單），立即授權 PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY 平倉獲利了結！
     # 絕不用等跌回/漲回 KC 中軌，一票否決任何「中軌結構續抱」！
-    midline_turned = (
-        _kc_midline_direction_reversed(position, frame_1m)
-        if lobster_midline_policy else True
-    )
-    if pivot_confirmed and midline_turned:
+    if pivot_confirmed:
         return {
             "priority": 1,
             "reason": "PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY",
@@ -910,9 +927,6 @@ def evaluate_priority_exit(
                 "quote": price,
             },
         }
-
-    if pivot_confirmed and lobster_midline_policy and not midline_turned:
-        trend_hold_reason = "HOLD_KC_MIDLINE_DIRECTION_UNCHANGED"
 
     if pivot_cycle and not is_wave_symbol:
         return {

@@ -1815,23 +1815,21 @@ class EntryGatePipeline:
     def detect_reversal_flip(frame: pd.DataFrame, quote: float,
                              side: Optional[str] = None,
                              symbol: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Detect a confirmed 5-left/3-right fractal and 1.5 ATR reversal."""
+        """Detect a one-bar confirmed true pivot for immediate directional reversal."""
         try:
             from core.services.candle_data import closed_entry_candles
 
-            if frame is None or len(frame) < 9 or side not in (None, 'LONG', 'SHORT'):
+            if frame is None or len(frame) < 3 or side not in (None, 'LONG', 'SHORT'):
                 return None
             closed = closed_entry_candles(frame)
-            if len(closed) < 9:
+            if len(closed) < 3:
                 return None
             quote = float(quote)
             if not math.isfinite(quote) or quote <= 0:
                 return None
 
-            # Only pivots with all three right-hand bars closed are eligible.
-            first = max(5, len(closed) - 40)
-            last = len(closed) - 4
-            for pivot_idx in range(last, first - 1, -1):
+            # The latest closed candle confirms the immediately prior pivot.
+            for pivot_idx in (len(closed) - 2,):
                 pivot = closed.iloc[pivot_idx]
                 atr = float(pivot.get('atr') or 0.0)
                 high = float(pivot['high'])
@@ -1843,12 +1841,30 @@ class EntryGatePipeline:
                         or confirm_stamp <= stamp):
                     continue
 
-                left = closed.iloc[pivot_idx - 5:pivot_idx]
-                right = closed.iloc[pivot_idx + 1:pivot_idx + 4]
-                is_peak = high > float(left['high'].max()) and high > float(right['high'].max())
-                is_valley = low < float(left['low'].min()) and low < float(right['low'].min())
-                short_ready = is_peak and quote <= high - 1.5 * atr
-                long_ready = is_valley and quote >= low + 1.5 * atr
+                before = closed.iloc[pivot_idx - 1]
+                confirm = closed.iloc[-1]
+                pivot_mid = (float(pivot['open']) + float(pivot['close'])) / 2.0
+                confirm_open = float(confirm['open'])
+                confirm_close = float(confirm['close'])
+                confirm_atr = float(confirm.get('atr') or atr)
+                body_floor = 0.35 * confirm_atr
+                move_floor = 0.45 * atr
+                is_peak = high > float(before['high']) and high > float(confirm['high'])
+                is_valley = low < float(before['low']) and low < float(confirm['low'])
+                short_ready = (
+                    is_peak and confirm_close < confirm_open
+                    and confirm_close < pivot_mid
+                    and confirm_open - confirm_close >= body_floor
+                    and high - confirm_close >= move_floor
+                    and quote < confirm_open
+                )
+                long_ready = (
+                    is_valley and confirm_close > confirm_open
+                    and confirm_close > pivot_mid
+                    and confirm_close - confirm_open >= body_floor
+                    and confirm_close - low >= move_floor
+                    and quote > confirm_open
+                )
                 if side == 'SHORT':
                     long_ready = False
                 elif side == 'LONG':
@@ -2473,6 +2489,9 @@ class EntryGatePipeline:
                 decision = self.detect_reversal_flip(
                     frame, quote, side=requested_side, symbol=symbol,
                 )
+        is_true_pivot_entry = bool(
+            isinstance(decision, dict) and decision.get('is_true_pivot_entry') is True
+        )
         if decision is not None:
             from core.services.entry_contract import entry_consolidation_problem
             problem = entry_consolidation_problem(frame, quote)
@@ -2487,9 +2506,6 @@ class EntryGatePipeline:
                     if diagnostics is not None:
                         diagnostics['reason'] = blocked
                     return None
-        is_true_pivot_entry = bool(
-            isinstance(decision, dict) and decision.get('is_true_pivot_entry') is True
-        )
         candidate_type = (
             decision.get('type') if isinstance(decision, dict)
             else None
@@ -2503,7 +2519,7 @@ class EntryGatePipeline:
             or (symbol and is_meme_breakout_symbol(symbol))
         )
         cross_chop_problem = (
-            None if (is_meme_entry and not is_fast_cross)
+            None if (is_true_pivot_entry or (is_meme_entry and not is_fast_cross))
             else ma5_ma15_cross_chop_problem(
                 frame, quote, symbol=symbol or '', log_result=True,
                 side=(
@@ -2533,7 +2549,7 @@ class EntryGatePipeline:
             else entry_strategy_type(decision.get('entry_phase'))
             if isinstance(decision, dict) else None
         )
-        kc_problem = strict_kc_entry_problem(
+        kc_problem = None if is_true_pivot_entry else strict_kc_entry_problem(
             frame, quote,
             side=(decision.get('side') if isinstance(decision, dict) else requested_side),
             strategy_type=strategy_type, symbol=symbol,
@@ -2569,7 +2585,7 @@ class EntryGatePipeline:
                         diagnostics['reason'] = churn_problem
                     return None
                 close_problem = (
-                    None if lobster_cross_decision else
+                None if (lobster_cross_decision or is_true_pivot_entry) else
                     same_bar_close_entry_problem(
                         account, symbol, frame, requested_close_side,
                     )
@@ -2579,7 +2595,7 @@ class EntryGatePipeline:
                         diagnostics['reason'] = close_problem
                     return None
                 cooldown_problem = (
-                    None if lobster_cross_decision else
+                    None if (lobster_cross_decision or is_true_pivot_entry) else
                     opposite_side_close_cooldown_problem(
                         account, symbol, frame, requested_close_side,
                     )
@@ -2642,7 +2658,7 @@ class EntryGatePipeline:
                 return None
 
         is_verified_live_breakout = bool(
-            candidate and (
+            is_true_pivot_entry or (candidate and (
                 (candidate.get('type') == 'AUTHORIZED_REALTIME_BREAKOUT'
                  and candidate.get('ma5_direction_aligned') is True)
                 or candidate.get('type') in (
@@ -2659,7 +2675,7 @@ class EntryGatePipeline:
                     GOLDEN_CROSS_FAST_LONG_CODE,
                     DEATH_CROSS_FAST_SHORT_CODE,
                 )
-            )
+            ))
         )
         regime_problem = self.market_regime_problem(symbol, frame, quote)
         if regime_problem:
@@ -2850,9 +2866,13 @@ class EntryGatePipeline:
                 return None
             decision = refreshed
 
+        is_true_pivot_entry = bool(
+            isinstance(decision, dict) and decision.get('is_true_pivot_entry') is True
+        )
         cross_chop_problem = (
             None if (
-                decision.get('type') in MEME_ENTRY_CODES
+                is_true_pivot_entry
+                or decision.get('type') in MEME_ENTRY_CODES
                 or (symbol and is_meme_breakout_symbol(symbol))
             )
             else ma5_ma15_cross_chop_problem(
@@ -2882,12 +2902,15 @@ class EntryGatePipeline:
         from core.services.ma5_entry_slope import (
             live_ma5_entry_direction_problem,
         )
-        direction_problem = live_ma5_entry_direction_problem(frame, quote, side)
+        direction_problem = (
+            None if is_true_pivot_entry
+            else live_ma5_entry_direction_problem(frame, quote, side)
+        )
         if direction_problem:
             if diagnostics is not None:
                 diagnostics['reason'] = direction_problem
             return None
-        market_structure_problem = entry_market_structure_problem(
+        market_structure_problem = None if is_true_pivot_entry else entry_market_structure_problem(
             frame, quote, side, entry_phase=decision.get('entry_phase'), symbol=symbol,
         )
         if market_structure_problem:
@@ -2908,11 +2931,13 @@ class EntryGatePipeline:
                     diagnostics['reason'] = churn_problem
                 return None
             lobster_cross_decision = bool(
+                is_true_pivot_entry or (
                 is_lobster_symbol(symbol)
                 and decision.get('type') in (
                     GOLDEN_CROSS_FAST_LONG_CODE,
                     DEATH_CROSS_FAST_SHORT_CODE,
                     'TRIGGER_B_MA_CROSS',
+                )
                 )
             )
             close_problem = (
@@ -2961,6 +2986,7 @@ class EntryGatePipeline:
                 'TOP_WATERFALL_FLIP',
                 'CLIMAX_REVERSAL_FLIP',
             ) or decision.get('is_reversal_flip') is True
+            or is_true_pivot_entry
         )
         is_confirmed_rail_breakout = (
             decision.get('type') in ('KC_2BAR_CONFIRM_LONG', 'KC_2BAR_CONFIRM_SHORT')
@@ -2974,7 +3000,7 @@ class EntryGatePipeline:
                     'AUTHORIZED_BY_TOP_WATERFALL_FLIP_SHORT',
                     'TOP_WATERFALL_FLIP',
                     'CLIMAX_REVERSAL_FLIP',
-                )
+                ) or is_true_pivot_entry
                 is_shadow_entry = (decision.get('type') == 'AUTHORIZED_SHADOW_RETEST_ENTRY')
                 slope_problem = live_ma5_slope_problem(frame, quote, side)
                 if (slope_problem and not is_midline_break and not is_shadow_entry and not (
@@ -3004,6 +3030,7 @@ class EntryGatePipeline:
         )
         is_reversal_flip = bool(
             decision.get('is_reversal_flip')
+            or is_true_pivot_entry
             or is_midline_break
             or decision.get('type') in (
                 'AUTHORIZED_BY_PEAK_FLIP_SHORT',

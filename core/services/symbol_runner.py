@@ -637,6 +637,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         ),
         current_position=sm.current_position,
         amount_usdt=dynamic_notional,
+        pivot_flip_side=(
+            Side.SHORT if getattr(sm, "last_closed_side", None) in (Side.LONG, "LONG")
+            else Side.LONG if getattr(sm, "last_closed_side", None) in (Side.SHORT, "SHORT")
+            else None
+        ) if same_bar_pivot_flip else None,
     )
 
     # 4. 產生決策意圖 TradeIntent
@@ -681,16 +686,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             )
             return
         live_ma5, previous_ma5, live_ma15 = live_mas
+        is_pivot_flip_intent = intent.reason.startswith("TRUE_PIVOT_FLIP_")
         if intent.side == Side.LONG:
             direction_valid = (
                 quote > live_bar_open
-                and live_ma5 > live_ma15
+                and (is_pivot_flip_intent or live_ma5 > live_ma15)
                 and live_ma5 > previous_ma5
             )
         else:
             direction_valid = (
                 quote < live_bar_open
-                and live_ma5 < live_ma15
+                and (is_pivot_flip_intent or live_ma5 < live_ma15)
                 and live_ma5 < previous_ma5
             )
         if not direction_valid:
@@ -704,7 +710,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         is_non_chop_cross = intent.reason in (
             "非盤整黃金交叉+實體綠K",
             "非盤整死亡交叉+實體紅K",
-        )
+        ) or is_pivot_flip_intent
         kc_mid = float(intent.indicators.get("kc_mid", curr_row.get("kc_middle", 0.0)))
         kc_upper = float(intent.indicators.get("kc_upper_out", curr_row.get("kc_upper", 0.0)))
         kc_lower = float(intent.indicators.get("kc_lower_out", curr_row.get("kc_lower", 0.0)))
