@@ -732,13 +732,15 @@ class KCMaOIStrategy:
         # MA5 上穿 MA15 必須發生在最近 1～3 根 K 線內 (0 <= bars_since_golden_cross <= 3)；若交叉已久且價格遠離中軌，等待回踩 KC 中軌不破再進場
         pullback_mid_held_long = was_below_or_at_kc_long or (low_price <= kc_mid + 0.25 * atr)
         timing_or_pullback_ok_long = (0 <= bars_since_golden_cross <= 3) or (pullback_mid_held_long and price > kc_mid)
-        long_momentum_ok = (ma5 > ma15) and (ma5 > prev_ma5)
+        # Enter on the first confirmed outer-turn candle; do not wait for the
+        # lagging MA5/MA15 ordering. MA5 must already be turning with price.
+        long_momentum_ok = (ma5 > prev_ma5) and (price > ma5)
 
         # 空頭動能：MA3 < MA5 < MA15 呈空頭發散，且 MA5 具備明顯向下斜率
         # MA5 下穿 MA15 必須發生在最近 1～3 根 K 線內 (0 <= bars_since_death_cross <= 3)；若交叉已久且價格遠離中軌，等待反彈 KC 中軌受阻再進場
         bounce_mid_resisted_short = was_above_or_at_kc_short or (high_price >= kc_mid - 0.25 * atr)
         timing_or_bounce_ok_short = (0 <= bars_since_death_cross <= 3) or (bounce_mid_resisted_short and price < kc_mid)
-        short_momentum_ok = (ma5 < ma15) and (ma5 < prev_ma5)
+        short_momentum_ok = (ma5 < prev_ma5) and (price < ma5)
 
         # 使用共用的「外軌轉折 → MA5/MA15 交叉 → 同向收線」入口檢查。
         from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
@@ -751,11 +753,11 @@ class KCMaOIStrategy:
         long_room_required = float(cross_long_details.get("required_room_ratio", 0.25))
         short_room_required = float(cross_short_details.get("required_room_ratio", 0.25))
         kc_space_ok_long = (
-            (price > kc_mid) and (price < kc_upper)
+            (price < kc_upper)
             and kc_pos_ratio_long >= long_room_required
         )
         kc_space_ok_short = (
-            (price < kc_mid) and (price > kc_lower)
+            (price > kc_lower)
             and kc_pos_ratio_short >= short_room_required
         )
         indicator_meta.update({
@@ -881,10 +883,8 @@ class KCMaOIStrategy:
                 hold_reason = "位於KC中軌之上但為實體紅K回跌，嚴禁接刀做多 (HOLD)"
             elif not kc_space_ok_long:
                 hold_reason = f"KC上半部剩餘空間不足 ({kc_pos_ratio_long * 100:.1f}% < {long_room_required * 100:.0f}%)，等待回抽或空間恢復 (HOLD)"
-            elif not (ma3 > ma5 > ma15):
-                hold_reason = "均線未呈MA3>MA5>MA15多頭發散排列，保持觀望 (HOLD)"
-            elif not (ma5 > prev_ma5):
-                hold_reason = "MA5均線未向上拐頭發散，斜率不足 (HOLD)"
+            elif not long_momentum_ok:
+                hold_reason = "MA5尚未向上拐頭並站穩，等待谷底轉向確認 (HOLD)"
             elif not timing_or_pullback_ok_long:
                 hold_reason = f"金叉已過{bars_since_golden_cross}根且未回踩中軌，拒絕追高，等待回踩KC中軌 (HOLD)"
             else:
@@ -895,10 +895,8 @@ class KCMaOIStrategy:
                 hold_reason = "位於KC中軌之下但為實體綠K反彈，嚴禁摸頂開空 (HOLD)"
             elif not kc_space_ok_short:
                 hold_reason = f"KC下半部剩餘空間不足 ({kc_pos_ratio_short * 100:.1f}% < {short_room_required * 100:.0f}%)，等待回抽或空間恢復 (HOLD)"
-            elif not (ma3 < ma5 < ma15):
-                hold_reason = "均線未呈MA3<MA5<MA15空頭發散排列，保持觀望 (HOLD)"
-            elif not (ma5 < prev_ma5):
-                hold_reason = "MA5均線未向下拐頭發散，斜率不足 (HOLD)"
+            elif not short_momentum_ok:
+                hold_reason = "MA5尚未向下拐頭並壓制價格，等待峰頂轉向確認 (HOLD)"
             elif not timing_or_bounce_ok_short:
                 hold_reason = f"死叉已過{bars_since_death_cross}根且未反彈中軌，拒絕殺低，等待反彈KC中軌 (HOLD)"
             else:

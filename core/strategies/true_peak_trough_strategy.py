@@ -149,12 +149,22 @@ class TruePeakTroughStrategy:
         prev_body = abs(prev_close - prev_open)
 
         # 2. 震盪總開關
-        freeze_result = self._chop_gate(adx, bandwidth)
+        freeze_result = self._chop_gate(adx, bandwidth, metrics)
         if freeze_result:
             return freeze_result.to_dict()
+        confirmed_turn = self._outer_turn_entry(metrics)
 
         # ─── 3. 無持倉：尋找新開倉機會 ───
         if current_position == PositionState.NONE:
+            early_turn = self._outer_turn_entry(metrics)
+            if early_turn:
+                return SignalResult(
+                    early_turn["action"], early_turn["reason"],
+                    rsi=rsi, macd_hist=macd_hist, adx=adx,
+                    bandwidth=bandwidth, kc_slope=kc_slope,
+                    details={"entry_setup": early_turn["setup"]},
+                ).to_dict()
+
             # 1. 首選：首波真峰谷轉折開倉
             peak_signal = self._check_true_peak(
                 curr_close, curr_open, curr_high, curr_body,
@@ -217,6 +227,12 @@ class TruePeakTroughStrategy:
 
         # ─── 4. 持有多單：等真峰頂平倉 / 反手開空 ───
         elif current_position == PositionState.LONG:
+            if confirmed_turn and confirmed_turn["setup"] == "OUTER_TOP_MA_CROSS":
+                return SignalResult(
+                    "FLIP_TO_SHORT", f"FLIP_LONG_TO_SHORT|{confirmed_turn['reason']}",
+                    rsi=rsi, macd_hist=macd_hist, adx=adx,
+                    bandwidth=bandwidth, kc_slope=kc_slope,
+                ).to_dict()
             peak_signal = self._check_true_peak(
                 curr_close, curr_open, curr_high, curr_body,
                 prev_close, prev_open, prev_high, prev_body,
@@ -245,6 +261,12 @@ class TruePeakTroughStrategy:
 
         # ─── 5. 持有空單：等真谷底平倉 / 反手開多 ───
         elif current_position == PositionState.SHORT:
+            if confirmed_turn and confirmed_turn["setup"] == "OUTER_BOTTOM_MA_CROSS":
+                return SignalResult(
+                    "FLIP_TO_LONG", f"FLIP_SHORT_TO_LONG|{confirmed_turn['reason']}",
+                    rsi=rsi, macd_hist=macd_hist, adx=adx,
+                    bandwidth=bandwidth, kc_slope=kc_slope,
+                ).to_dict()
             trough_signal = self._check_true_trough(
                 curr_close, curr_open, curr_low, curr_body,
                 prev_close, prev_open, prev_low, prev_body,
@@ -325,6 +347,12 @@ class TruePeakTroughStrategy:
             "macd_hist": macd_hist,
             "prev_macd_hist": prev_macd_hist,
             "curr_ma5": curr_ma5,
+            "curr_ma15": _safe(curr.get("ma15")),
+            "prev_ma5": _safe(prev.get("ma5")),
+            "prev_ma15": _safe(prev.get("ma15")),
+            "curr_kc_upper": _safe(curr.get("kc_upper")),
+            "curr_kc_lower": _safe(curr.get("kc_lower")),
+            "prev_kc_middle": kc_mid_prev,
             "curr_bb_upper": curr_bb_upper,
             "curr_bb_lower": curr_bb_lower,
             "kc_mid": kc_mid_curr,
@@ -337,9 +365,59 @@ class TruePeakTroughStrategy:
             "prev_open": _safe(prev.get("open")) or kc_mid_prev,
             "prev_high": _safe(prev.get("high")) or kc_mid_prev,
             "prev_low": _safe(prev.get("low")) or kc_mid_prev,
+            "frame": df,
         }
 
-    def _chop_gate(self, adx: Optional[float], bandwidth: Optional[float]) -> Optional[SignalResult]:
+    @staticmethod
+    def _outer_turn_entry(metrics: dict) -> Optional[dict]:
+        """Authorize the first confirmed reversal or fresh 2–3 bar trend leg."""
+        ma5, ma15 = metrics.get("curr_ma5"), metrics.get("curr_ma15")
+        prev_ma5, prev_ma15 = metrics.get("prev_ma5"), metrics.get("prev_ma15")
+        upper, lower = metrics.get("curr_kc_upper"), metrics.get("curr_kc_lower")
+        frame = metrics.get("frame")
+        if any(value is None for value in (ma5, ma15, prev_ma5, prev_ma15, upper, lower)):
+            return None
+        opening, close = metrics["curr_open"], metrics["curr_close"]
+        if not lower < upper or not opening > 0:
+            return None
+        bars = frame.tail(4)
+        if len(bars) < 3:
+            return None
+        top_seen = bool((bars["high"].astype(float) >= bars["kc_upper"].astype(float)).any())
+        bottom_seen = bool((bars["low"].astype(float) <= bars["kc_lower"].astype(float)).any())
+        red = close < opening
+        green = close > opening
+        bearish_cross = prev_ma5 >= prev_ma15 and ma5 < ma15
+        bullish_cross = prev_ma5 <= prev_ma15 and ma5 > ma15
+        if (top_seen and bearish_cross and red and close < ma5 and close < ma15):
+            return {"action": "OPEN_SHORT", "setup": "OUTER_TOP_MA_CROSS", "reason": "外軌峰頂轉弱：MA5死叉MA15，紅K實體收於雙均線下方"}
+        if (bottom_seen and bullish_cross and green and close > ma5 and close > ma15):
+            return {"action": "OPEN_LONG", "setup": "OUTER_BOTTOM_MA_CROSS", "reason": "外軌谷底轉強：MA5金叉MA15，綠K實體收於雙均線上方"}
+
+        recent = bars.tail(3)
+        try:
+            closes = recent["close"].astype(float).to_numpy()
+            opens = recent["open"].astype(float).to_numpy()
+            ma5s = recent["ma5"].astype(float).to_numpy()
+            ma15s = recent["ma15"].astype(float).to_numpy()
+            mids = recent["kc_middle"].astype(float).to_numpy()
+        except (KeyError, TypeError, ValueError):
+            return None
+        bear_count = int((closes[-2:] < opens[-2:]).all())
+        bull_count = int((closes[-2:] > opens[-2:]).all())
+        if (bear_count and ma5 < ma15 and ma5s[-1] < ma5s[0]
+                and ma15s[-1] < ma15s[0] and mids[-1] < mids[0]
+                and (ma15s[-1] - ma5s[-1]) > (ma15s[0] - ma5s[0])
+                and red and close < ma5):
+            return {"action": "OPEN_SHORT", "setup": "FRESH_DOWNTREND_REENTRY", "reason": "空手順勢補空：連續紅K、均線空頭發散且KC中軌翻下"}
+        if (bull_count and ma5 > ma15 and ma5s[-1] > ma5s[0]
+                and ma15s[-1] > ma15s[0] and mids[-1] > mids[0]
+                and (ma5s[-1] - ma15s[-1]) > (ma5s[0] - ma15s[0])
+                and green and close > ma5):
+            return {"action": "OPEN_LONG", "setup": "FRESH_UPTREND_REENTRY", "reason": "空手順勢補多：連續綠K、均線多頭發散且KC中軌翻上"}
+        return None
+
+    def _chop_gate(self, adx: Optional[float], bandwidth: Optional[float], metrics: Optional[dict] = None) -> Optional[SignalResult]:
         """
         震盪總開關：針對妖幣/小幣進行動態微調。
         回傳 SignalResult("FREEZE", ...) 或 None（代表通過）。
@@ -354,10 +432,13 @@ class TruePeakTroughStrategy:
         curr_bw = bandwidth if bandwidth is not None else 0.05
         is_strong_trend = curr_adx >= 35.0
 
-        if is_meme_coin:
-            is_choppy = (curr_bw < bw_threshold) and not is_strong_trend
-        else:
-            is_choppy = (curr_adx < adx_threshold) or (curr_bw < bw_threshold)
+        metrics = metrics or {}
+        ma5, ma15 = metrics.get("curr_ma5"), metrics.get("curr_ma15")
+        kc_slope = abs(float(metrics.get("kc_slope") or 0.0))
+        tangled = ma5 is None or ma15 is None or abs(ma5 - ma15) / max(abs(ma15 or 0.0), 1e-12) < 0.0015
+        flat_mid = kc_slope / max(abs(float(metrics.get("kc_mid") or 0.0)), 1e-12) < 0.0002
+        narrow = curr_bw < bw_threshold
+        is_choppy = narrow and tangled and flat_mid and not is_strong_trend
 
         if is_choppy:
             return SignalResult(
@@ -507,10 +588,18 @@ class TruePeakTroughStrategy:
         metrics: dict,
     ) -> SignalResult:
         """
-        中途持倉防洗邏輯：KC 中軌仍維持同向則一律 VETO_HOLD，不提早平倉。
-        持倉方向與 KC 中軌已明確背離時，才允許 HOLD（後續由 exit gate 接管）。
+        Hold through ordinary pullbacks; exit only on a confirmed KC/MA15
+        cross with the KC midline turning against the position.
         """
+        ma15 = metrics.get("curr_ma15")
+        prev_ma15 = metrics.get("prev_ma15")
+        prev_close = metrics.get("prev_close")
+        prev_mid = metrics.get("prev_kc_middle")
         if side == "LONG":
+            if (ma15 is not None and prev_ma15 is not None and prev_mid is not None
+                    and kc_slope < 0 and curr_close < kc_mid and curr_close < ma15
+                    and prev_close >= prev_mid and prev_close >= prev_ma15):
+                return SignalResult("CLOSE_LONG", "KC中軌轉下，收盤確認跌破KC中軌與MA15")
             # 多單：只要 KC 中軌仍向上或走平，且收盤在中軌以上，繼續抱
             if kc_slope >= 0 and curr_close >= kc_mid:
                 return SignalResult(
@@ -525,6 +614,10 @@ class TruePeakTroughStrategy:
                 kc_slope=kc_slope, rsi=rsi,
             )
         else:  # SHORT
+            if (ma15 is not None and prev_ma15 is not None and prev_mid is not None
+                    and kc_slope > 0 and curr_close > kc_mid and curr_close > ma15
+                    and prev_close <= prev_mid and prev_close <= prev_ma15):
+                return SignalResult("CLOSE_SHORT", "KC中軌轉上，收盤確認突破KC中軌與MA15")
             # 空單：只要 KC 中軌仍向下或走平，且收盤在中軌以下，繼續抱
             if kc_slope <= 0 and curr_close <= kc_mid:
                 return SignalResult(

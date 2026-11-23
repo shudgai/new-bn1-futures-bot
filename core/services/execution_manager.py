@@ -7609,6 +7609,16 @@ class ExecutionManager:
                     cross_details = {"authority": "KC_DUAL_TREND_LOCATION"}
                     if not cross_ok:
                         cross_reason = "BLOCKED_DUAL_TREND_REVERSAL:" + cross_reason
+                elif outer_pivot_authorized:
+                    # The freshly revalidated KC outer-turn candle is the
+                    # entry trigger for this lane; requiring MA5/MA15 to cross
+                    # too would reintroduce the late-entry delay.
+                    cross_ok = True
+                    cross_reason = "PERMIT_CONFIRMED_OUTER_TURN_EARLY_ENTRY"
+                    cross_details = {
+                        "authority": "KC_OUTER_PIVOT_TURN",
+                        "entry_phase": entry_phase,
+                    }
                 else:
                     from core.gates.ma5_ma15_cross_entry_gate import (
                         evaluate_pending_retest_entry,

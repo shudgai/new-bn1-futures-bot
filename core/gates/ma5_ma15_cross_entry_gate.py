@@ -464,6 +464,37 @@ def validate_ma5_ma15_cross_entry(
         "htf_confluent": htf_confluent,
         "required_room_ratio": required_room_ratio,
     }
+
+    # Enter on the first fully closed outer-rail reversal candle when price,
+    # MA5 slope and the higher-timeframe filter already confirm the turn. Do
+    # not additionally wait for the slower MA5/MA15 cross.
+    from core.gates.swing_origin_entry_gate import outer_pivot_evidence
+    turn_evidence = outer_pivot_evidence(frame, quote, side)
+    if turn_evidence is not None:
+        try:
+            lower = float(current["kc_lower"])
+            upper = float(current["kc_upper"])
+            middle = float(current["kc_middle"])
+            room = (
+                (upper - quote) / (upper - middle)
+                if side == "LONG" and upper > middle else
+                (quote - lower) / (middle - lower)
+                if side == "SHORT" and middle > lower else -1.0
+            )
+            if not all(math.isfinite(value) and value > 0 for value in
+                       (lower, middle, upper, quote)) or not lower < quote < upper:
+                return False, "BLOCKED_OUTER_TURN_QUOTE_OUTSIDE_KC", details
+            details.update({
+                "entry_trigger": "CONFIRMED_OUTER_TURN_BEFORE_MA_CROSS",
+                "outer_turn_evidence": turn_evidence,
+                "remaining_room_ratio": room,
+            })
+            if room >= required_room_ratio:
+                return True, "PERMIT_CONFIRMED_OUTER_TURN_EARLY_ENTRY", details
+            return False, "BLOCKED_OUTER_TURN_ROOM_INSUFFICIENT", details
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False, "BLOCKED_OUTER_TURN_DATA_INVALID", details
+
     if side == "LONG":
         cross_events = []
         try:

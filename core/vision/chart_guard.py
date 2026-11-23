@@ -35,18 +35,21 @@ LOCAL_READ_TIMEOUT_SEC = float(os.getenv("LOCAL_READ_TIMEOUT_SEC", "15.0"))
 
 PROMPT = (
     "你是一名專精於高波動妖幣（MEME / Altcoins）動能突破的量化交易審核員。"
-    "請檢視 1M K 線圖中的 K 棒、KC 通道、MA5 與 MA15。\n"
+    "請檢視 1M K 線圖中的 K 棒、KC 通道、MA3、MA5 與 MA15；MA3 用於短線動能確認，MA5/MA15 用於交叉與趨勢結構。\n"
     "系統候選方向為【{side}】，進場模式為【{signal_desc}】。"
     "數值 Gate 已確認動能；盤中訊號不代表 K 棒已收線。\n"
     "【妖幣審核原則：預設順勢放行 (Bias towards Approve)】\n"
     "妖幣天生波動極大且伴隨劇烈影線換手，切勿因微小的肉眼誤差或正常影線否決突破訊號。\n"
     "【本模式視覺審核標準】\n{mode_criteria}\n"
+    "同向 K 棒必須以已收線實體判定：LONG 為 close > open 的綠 K，SHORT 為 close < open 的紅 K；未收線的 K 棒不可當作收線確認。\n"
     "【不可放寬的極端否決條件；任一成立才判 TRAP】\n"
-    "1. 嚴重逆勢：嚴禁多單逆著暴跌主浪摸底，或空單逆著暴漲主浪摸頂。\n"
+    "1. 一般趨勢單不得嚴重逆勢；但 REVERSAL 模式中已確認的外軌峰谷、MA5/MA15交叉及同向收線，"
+    "屬於有效轉折，不可再以舊趨勢方向否決。\n"
     "2. 極端 MA15 乖離：abs(close-ma15)/ATR > 3.5 時才拒絕追單（高波動妖幣放寬至 3.5 ATR）。\n"
     "3. 極端天地針反轉：多單出現極端長上影天線（upper_wick > body * 2.5 且佔整根 K 棒 > 75%），或空單陰線出現極端探底長下影線（佔整根 K 棒 > 75%），才判定為衰竭誘單。\n"
-    "4. 若未觸發上述極端否決條件、且圖表符合順勢動能推進，一律予以核准 (allow_trade: true)。\n"
-    "只回傳純 JSON：{{\"allow_trade\": true 或 false, \"reason\": \"簡述核准或否決理由\", \"confidence\": 0.0 到 1.0}}。"
+    "4. 盤整只在 KC 極窄、MA5/MA15 糾纏且中軌走平、又沒有清楚峰谷結構時拒絕；"
+    "若未觸發極端否決且圖表符合所選模式的轉折或延續條件，予以核准 (allow_trade: true)。\n"
+    "只回傳純 JSON：{{\"action\": \"APPROVE\" 或 \"REJECT\", \"reason\": \"簡短原因\"}}。"
 )
 
 SIGNAL_DESC = {
@@ -96,8 +99,13 @@ MODE_CRITERIA = {
         "允許順勢動能發起位，僅在出現反向極端長影線（>65%）時拒絕。"
     ),
     "REVERSAL": (
-        "必須有 KC 外確認三點峰谷、右側突破樞紐 K 棒，及 MA5/MA15 交叉確認；"
-        "未確認樞紐或極端反向長影線一律拒絕。"
+        "核對已收線的方向 K 棒與峰谷結構。SHORT：價格觸及/突破 KC 上軌後形成單頂或雙頂，"
+        "MA5 下穿 MA15，且紅 K 實體收在 MA5、MA15 下方時放行；即使 KC 中軌仍走平或微升也可放行。"
+        "若已錯過頂部，空手時連續 2 至 3 根紅 K、MA5/MA15 空頭發散且 KC 中軌翻下，"
+        "即使價格靠近下軌仍可放行順勢補空。LONG 採對稱規則：下軌/雙底、MA5 上穿 MA15、"
+        "綠 K 收在兩線上方；或中軌翻上後 2 至 3 根綠 K 均線多頭發散時補多。"
+        "只在 KC 極窄、MA5/MA15 糾纏且中軌走平、沒有高低點結構時拒絕。"
+        "不得只因價格接近外軌或中軌尚未轉向而拒絕有效峰谷轉折。"
     ),
 }
 
@@ -132,9 +140,9 @@ QWEN_OPTION_A_PROMPT = (
     "3. 原則：【預設放行 (Fail-Open to Trade)】。微幅影線、窄幅實體破軌均屬正常動能啟動，切勿因微小的肉眼誤差否決數值系統的判斷。除非看到非常明顯的誘多/誘空反向長針，否則一律核准。\n\n"
     "【輸出格式規範】\n"
     "請嚴格僅回傳以下 JSON 格式，不要包含任何額外說明或 Markdown 標籤：\n"
-    '{{\n  "decision": "APPROVED",\n  "reason": "無極端反向長影線，順勢破軌結構成立"\n}}\n'
+    '{{\n  "action": "APPROVE",\n  "reason": "沒有極端反向訊號，策略結構成立"\n}}\n'
     "或\n"
-    '{{\n  "decision": "REJECTED",\n  "reason": "具體簡述偵測到的反向長影線或反轉型態"\n}}'
+    '{{\n  "action": "REJECT",\n  "reason": "具體簡述盤整或極端反向訊號"\n}}'
 )
 
 
@@ -470,6 +478,9 @@ def parse_verdict(text: str) -> Tuple[bool, str]:
         raise ValueError("unparseable verdict")
     obj = json.loads(raw[start:end + 1])
     reason = str(obj.get("reason", "")).strip()
+    action = str(obj.get("action") or "").strip().upper()
+    if action in ("APPROVE", "REJECT"):
+        return action == "APPROVE", reason
     if "allow_trade" in obj:
         allowed = obj["allow_trade"]
         if type(allowed) is not bool:
@@ -501,9 +512,9 @@ def parse_qwen_entry_approval(text: str) -> Tuple[bool, str]:
         reason = str(obj.get("reason", "")).strip()
     except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
         return False, "AI_INVALID_RESPONSE"
-    if verdict == "APPROVED" or action in ("OPEN_LONG", "OPEN_SHORT", "ATOMIC_FLIP_LONG", "ATOMIC_FLIP_SHORT"):
+    if verdict == "APPROVED" or action in ("APPROVE", "OPEN_LONG", "OPEN_SHORT", "ATOMIC_FLIP_LONG", "ATOMIC_FLIP_SHORT"):
         return True, reason or "QWEN_APPROVED"
-    if verdict == "REJECTED" or action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
+    if verdict == "REJECTED" or action in ("REJECT", "HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
         return False, reason or "QWEN_REJECTED"
     return False, "AI_EXPLICIT_APPROVAL_REQUIRED"
 

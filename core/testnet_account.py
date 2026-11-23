@@ -900,6 +900,37 @@ class BinanceTestnetAccount:
                     return order
         return None
 
+    async def _sync_exchange_balance(self) -> None:
+        """Refresh cached USDT wallet/available balance from Binance Futures."""
+        if not self.exchange:
+            raise RuntimeError("exchange unavailable")
+        if hasattr(self.exchange, "fetch_balance"):
+            balance = await self.exchange.fetch_balance()
+            usdt = balance.get("USDT", {}) if isinstance(balance, dict) else {}
+            free = usdt.get("free") if isinstance(usdt, dict) else None
+            total = usdt.get("total") if isinstance(usdt, dict) else None
+            info = balance.get("info", {}) if isinstance(balance, dict) else {}
+            assets = info.get("assets", []) if isinstance(info, dict) else []
+            raw_usdt = next(
+                (row for row in assets if row.get("asset") == "USDT"), {}
+            ) if isinstance(assets, list) else {}
+            wallet = total if total is not None else raw_usdt.get("walletBalance")
+            available = free if free is not None else raw_usdt.get("availableBalance")
+            if wallet is not None and available is not None:
+                wallet_value, available_value = float(wallet), float(available)
+                if not all(math.isfinite(v) and v >= 0 for v in (wallet_value, available_value)):
+                    raise ValueError("invalid USDT balance from exchange")
+                self.balance = wallet_value
+                self.available_balance = available_value
+                return
+        # Compatibility fallback for the project's Binance USDⓈ-M adapter.
+        balance_rows = await self.exchange.fapiPrivateV2GetBalance()
+        usdt = next((row for row in balance_rows if row.get("asset") == "USDT"), {})
+        self.balance = float(usdt.get("balance") or 0.0)
+        self.available_balance = float(usdt.get("availableBalance") or self.balance)
+        if not all(math.isfinite(v) and v >= 0 for v in (self.balance, self.available_balance)):
+            raise ValueError("invalid USDT balance from exchange")
+
     async def refresh(self, force: bool = False) -> float:
         now = time.time()
         if not force and now - self.last_sync_at < 5.0:
@@ -917,10 +948,7 @@ class BinanceTestnetAccount:
             self.live_session_equity_available = False
             self.log(f"⚠️ [CIRCUIT_BREAKER] check error, live entry blocked: {exc}", "WARNING")
 
-        balance_rows = await self.exchange.fapiPrivateV2GetBalance()
-        usdt = next((row for row in balance_rows if row.get("asset") == "USDT"), {})
-        self.balance = float(usdt.get("balance") or 0.0)
-        self.available_balance = float(usdt.get("availableBalance") or self.balance)
+        await self._sync_exchange_balance()
         self._check_daily_reset()
 
         raw_positions = await self.exchange.fapiPrivateV2GetPositionRisk()
@@ -1967,8 +1995,13 @@ class BinanceTestnetAccount:
                     continue
 
             # ── 移動停利 / 原生 Trailing Stop 三階段升級 ──
-            if ENABLE_TRAILING_STOP and bool(
-                pos.get("outer_run_active") or meta.get("outer_run_active")
+            high_vol_meme_position = any(
+                token in str(symbol).upper()
+                for token in ("LOBSTER", "PEPE", "RATS", "CAP", "MEME")
+            ) or any(token in str(symbol) for token in ("龙虾", "龍蝦"))
+            if ENABLE_TRAILING_STOP and (
+                high_vol_meme_position
+                or pos.get("outer_run_active") or meta.get("outer_run_active")
             ):
                 atr_value = meta.get("atr", entry_p * 0.015)
                 atr_pct = atr_value / entry_p if entry_p > 0 else 0.015
@@ -1985,8 +2018,52 @@ class BinanceTestnetAccount:
                 profit_in_atr = (highest_pnl / atr_pct) if atr_pct > 0 else 0.0
                 close_side_trail = "sell" if side == "LONG" else "buy"
                 qty_trail = pos["qty"]
+                is_high_vol_meme = any(
+                    token in str(symbol).upper()
+                    for token in ("LOBSTER", "PEPE", "RATS", "CAP", "MEME")
+                ) or any(token in str(symbol) for token in ("龙虾", "龍蝦"))
+                meme_ratchet_active = bool(is_high_vol_meme and highest_pnl >= 0.05)
+                if meme_ratchet_active:
+                    # Arm at +5%; move the floor upward by +2% peak-profit
+                    # steps while retaining a 3% peak giveback allowance.
+                    completed_steps = math.floor((highest_pnl - 0.05) / 0.02 + 1e-12)
+                    locked_profit_pct = 0.05 + completed_steps * 0.02 - 0.03
+                    ratchet_sl = entry_p * (
+                        1.0 + locked_profit_pct if side == "LONG"
+                        else 1.0 - locked_profit_pct
+                    )
+                    ratchet_sl = float(self._price_to_precision(symbol, ratchet_sl))
+                    ratchet_improves = (
+                        ratchet_sl > old_sl if side == "LONG"
+                        else old_sl <= 0.0 or ratchet_sl < old_sl
+                    )
+                    if ratchet_improves:
+                        try:
+                            await self._cancel_all_orders(symbol)
+                            await self._create_protection_order(
+                                symbol, close_side_trail, "STOP_MARKET", qty_trail, ratchet_sl,
+                            )
+                            meta["sl"] = ratchet_sl
+                            pos["sl"] = ratchet_sl
+                            pos["profit_lock_display_sl"] = ratchet_sl
+                            meta["is_breakeven_moved"] = True
+                            pos["is_breakeven_moved"] = True
+                            meta["meme_ratchet_step"] = completed_steps
+                            self.log(
+                                f"📈 [迷因幣階梯鎖利] {symbol} 峰值 {highest_pnl:.2%}，"
+                                f"保護至少 {locked_profit_pct:.2%}，止損線 {ratchet_sl}",
+                                "SUCCESS",
+                            )
+                        except Exception as ratchet_error:
+                            self.log(
+                                f"🚨 [迷因幣階梯鎖利失敗] {symbol}: "
+                                f"{type(ratchet_error).__name__}: {ratchet_error}",
+                                "DANGER",
+                            )
 
-                if USE_NATIVE_TRAILING_STOP:
+                if meme_ratchet_active:
+                    pass  # The stepped STOP_MARKET above is the active protection.
+                elif USE_NATIVE_TRAILING_STOP and not high_vol_meme_position:
                     # ── 分段式混合追蹤模式 (Hybrid Trailing Stop) ──
                     # 前段 (< 2.0 ATR)：使用本地保本防守，掛載固定 STOP_MARKET 鎖定保本價
                     # 後段 (>= 3.5 ATR)：升級為 Binance 原生 TRAILING_STOP_MARKET (Tier 2 & Tier 3)
@@ -2156,6 +2233,7 @@ class BinanceTestnetAccount:
                     # 門檻，一旦有利潤就盡快接手保護，不限制往上空間。
                     configured_trigger = (
                         CONTRARIAN_TRAILING_TRIGGER_PCT if meta.get("is_contrarian_bottom_buy")
+                        else 0.05 if high_vol_meme_position
                         else TRAILING_TRIGGER_PCT
                     )
                     initial_risk = float(pos.get("initial_risk") or meta.get("initial_risk") or 0.0)
@@ -2164,11 +2242,13 @@ class BinanceTestnetAccount:
                     # 固定百分比只供缺少風險資料的舊單使用，否則窄止損單
                     # 會在 1.5R 已分批後，剩餘倉仍未獲 trailing 保護。
                     trailing_trigger = (
-                        risk_pct * TRAILING_TRIGGER_R_MULT
+                        configured_trigger if high_vol_meme_position
+                        else risk_pct * TRAILING_TRIGGER_R_MULT
                         if risk_pct > 0 else configured_trigger
                     )
                     trailing_callback = (
-                        max(TRAILING_CALLBACK_PCT, risk_pct * TRAILING_CALLBACK_R_MULT)
+                        0.03 if high_vol_meme_position
+                        else max(TRAILING_CALLBACK_PCT, risk_pct * TRAILING_CALLBACK_R_MULT)
                         if risk_pct > 0 else TRAILING_CALLBACK_PCT
                     )
                     if highest_pnl >= trailing_trigger:
@@ -2644,7 +2724,16 @@ class BinanceTestnetAccount:
         from core.services.order_audit_trail import OrderAuditTrail
 
         entry_context = dict(entry_context or {})
-        entry_context.setdefault("account_balance", float(self.get_wallet_balance()))
+        try:
+            await asyncio.sleep(0.5)
+            await self._sync_exchange_balance()
+        except Exception as balance_error:
+            self.log(
+                f"[SKIP] 餘額同步失敗，阻止開倉 {symbol}: {type(balance_error).__name__}: {balance_error}",
+                "ERROR",
+            )
+            return False
+        entry_context["account_balance"] = float(self.get_wallet_balance())
         signal_id = entry_context.get("signal_id") or CentralEntryGate.generate_signal_id(symbol, side, str(reason or "OPEN"))
         entry_context["signal_id"] = signal_id
         entry_method_authority = entry_context.get("entry_method_authority")
@@ -3889,6 +3978,16 @@ class BinanceTestnetAccount:
 
         entry_context = dict(entry_context or {})
         is_manual = entry_context is not None and entry_context.get("manual_entry") is True
+        try:
+            await asyncio.sleep(0.5)
+            await self._sync_exchange_balance()
+        except Exception as balance_error:
+            self.log(
+                f"[SKIP] 餘額同步失敗，阻止掛單 {symbol}: {type(balance_error).__name__}: {balance_error}",
+                "ERROR",
+            )
+            return False
+        entry_context["account_balance"] = float(self.get_wallet_balance())
 
         # DCA 分批掛單處理
         if str((entry_context or {}).get("entry_mode", "")).upper() == "CHANNEL_SWING" and not valid_entry_atr(atr):
@@ -4993,6 +5092,7 @@ class BinanceTestnetAccount:
             self._close_retry_after.pop(symbol, None)
             self.save_state()
             try:
+                await asyncio.sleep(0.5)
                 await self.refresh(force=True)
             except Exception as refresh_error:
                 self.log(f"⚠️ {symbol} 已成交平倉，帳戶同步稍後重試：{refresh_error}", "WARNING")

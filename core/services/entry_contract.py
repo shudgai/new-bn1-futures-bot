@@ -3772,6 +3772,11 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
         if side not in ('LONG', 'SHORT') or frame is None or frame.empty:
             return False
 
+        # A confirmed outer-rail turn is an independent early-entry trigger;
+        # it must not wait for the lagging MA5/MA15 crossover as well.
+        if decision.get('entry_phase') in OUTER_PIVOT_CODES:
+            return outer_pivot_evidence(frame, quote, side) is not None
+
         if decision.get('wave_start_strategy') is True:
             from core.services.strategies.wave_start_entry import (
                 evaluate_wave_start_entry,

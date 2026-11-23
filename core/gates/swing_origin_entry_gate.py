@@ -37,11 +37,12 @@ def outer_pivot_evidence(frame, quote, side):
         middle = float(confirm["kc_middle"])
         ma5, ma15 = float(confirm["ma5"]), float(confirm["ma15"])
         previous_ma5 = float(pivot["ma5"])
+        previous_ma15 = float(pivot["ma15"])
         current_upper, current_lower = float(confirm["kc_upper"]), float(confirm["kc_lower"])
         price = float(quote)
         values = (atr, opening, close, high, low, pivot_open, pivot_close,
                   pivot_high, pivot_low, upper, lower, middle, ma5, ma15,
-                  previous_ma5, current_upper, current_lower, price)
+                  previous_ma5, previous_ma15, current_upper, current_lower, price)
         if (not all(math.isfinite(value) and value > 0 for value in values)
                 or atr <= 0 or not current_lower < middle < current_upper
                 or high < max(opening, close) or low > min(opening, close)):
@@ -52,20 +53,30 @@ def outer_pivot_evidence(frame, quote, side):
         channel_width = current_upper - current_lower
         if channel_width <= 0:
             return None
+        # A reversal candle is not enough to authorize an entry inside a
+        # sideways compression. Apply the shared closed-bar consolidation
+        # classifier here as well as in the funnel so this authority cannot
+        # accidentally skip the no-chop rule during final revalidation.
+        from core.services.candle_data import closed_consolidation_evidence
+        consolidation = closed_consolidation_evidence(frame)
+        if consolidation is None or consolidation.get("is_consolidation"):
+            return None
         kc_position = (close - current_lower) / channel_width
         if side == "LONG":
             confirmed = (
                 pivot_low <= lower and close > opening
                 and low >= pivot_low and close > (pivot_open + pivot_close) / 2
-                and kc_position <= 0.40 and ma5 > previous_ma5
-                and ma5 > ma15 and close > ma5 and price >= close
+                and kc_position <= 0.40
+                and previous_ma5 <= previous_ma15 and ma5 > ma15
+                and close > ma5 and close > ma15 and price >= close
             )
         else:
             confirmed = (
                 pivot_high >= upper and close < opening
                 and high <= pivot_high and close < (pivot_open + pivot_close) / 2
-                and kc_position >= 0.60 and ma5 < previous_ma5
-                and ma5 < ma15 and close < ma5 and price <= close
+                and kc_position >= 0.60
+                and previous_ma5 >= previous_ma15 and ma5 < ma15
+                and close < ma5 and close < ma15 and price <= close
             )
         if not confirmed or abs(price - close) > 0.25 * atr:
             return None
