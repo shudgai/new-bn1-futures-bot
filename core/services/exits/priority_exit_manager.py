@@ -820,6 +820,45 @@ def evaluate_priority_exit(
                 },
             }
 
+    from core.services.candle_data import closed_entry_candles
+    closed_1m = closed_entry_candles(frame_1m)
+    post_entry_closed = _post_entry_closed_bars(position, frame_1m)
+    if not post_entry_closed.empty:
+        bar = post_entry_closed.iloc[-1]
+        stamp_ms = _timestamp_ms(bar.get("timestamp"))
+        values = {key: _number(bar, key) for key in
+                  ("open", "close", "ma5", "ma15", "kc_middle")}
+        previous = closed_1m.iloc[-2] if len(closed_1m) >= 2 else None
+        previous_ma5 = _number(previous, "ma5") if previous is not None else None
+        fresh_completed_bar = (
+            stamp_ms is not None
+            and int(stamp_ms // _TIMEFRAME_MS) == int(current_time // 60) - 1
+        )
+        if fresh_completed_bar and all(v is not None and v > 0 for v in values.values()):
+            opening, close = values["open"], values["close"]
+            ma5, ma15, middle = values["ma5"], values["ma15"], values["kc_middle"]
+            if (
+                side == "SHORT" and close > middle and close > ma15
+                and ma5 > ma15 and previous_ma5 is not None
+                and ma5 > previous_ma5 and close > opening
+            ) or (
+                side == "LONG" and close < middle and close < ma15
+                and ma5 < ma15 and previous_ma5 is not None
+                and ma5 < previous_ma5 and close < opening
+            ):
+                return {
+                    "priority": 1,
+                    "reason": "PRIORITY_EXIT_P1_SINGLE_BAR_KC_MID_MA15_REVERSAL",
+                    "state_changed": state_changed,
+                    "evidence": {
+                        "trigger": "FRESH_CLOSED_BODY_CROSSED_KC_MID_AND_MA15",
+                        "side": side,
+                        "bar_timestamp": bar.get("timestamp"),
+                        **values,
+                        "previous_ma5": previous_ma5,
+                    },
+                }
+
     # 🚨【真峰谷最高優先獲利平倉鐵律】：
     # 只要已收線確認真峰頂（多單）或真谷底（空單），立即授權 PRIORITY_EXIT_P1_TRUE_PEAK_VALLEY 平倉獲利了結！
     # 絕不用等跌回/漲回 KC 中軌，一票否決任何「中軌結構續抱」！
@@ -899,8 +938,6 @@ def evaluate_priority_exit(
 
     ma_alignment_hold = False
     two_bar_reversal_exit = False
-    from core.services.candle_data import closed_entry_candles
-    closed_1m = closed_entry_candles(frame_1m)
     if _is_meme and closed_1m is not None and len(closed_1m) >= 2:
         last_closed = closed_1m.iloc[-1]
         prev_closed = closed_1m.iloc[-2]

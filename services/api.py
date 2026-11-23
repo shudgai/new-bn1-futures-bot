@@ -100,6 +100,21 @@ def _paper_account_tracker():
     return tracker
 
 
+def _account_balance_snapshot() -> dict:
+    """Read the account that actually executes and settles the positions."""
+    account = engine.account
+    wallet_fn = getattr(account, "get_wallet_balance", None)
+    available_fn = getattr(account, "get_available_balance", None)
+    wallet = float(wallet_fn()) if callable(wallet_fn) else float(getattr(account, "balance", 0.0))
+    available = float(available_fn()) if callable(available_fn) else float(getattr(account, "balance", wallet))
+    realized = float(getattr(account, "realized_pnl", 0.0))
+    return {
+        "balance": round(wallet, 2),
+        "available_balance": round(available, 2),
+        "realized_pnl": round(realized, 4),
+    }
+
+
 def visible_symbols():
     """Include persisted Step 4 positions as well as account positions."""
     step4_symbols = [
@@ -866,9 +881,10 @@ async def get_status(response: Response):
     active_pos_list = positions_with_triggers()
     hist_trades = all_historical_trades()
     tracker = _paper_account_tracker()
-    balance_val = round(tracker.current_balance, 2)
-    available_bal = round(tracker.current_balance, 2)
-    realized_val = round(tracker.total_realized_pnl, 4)
+    account_balance = _account_balance_snapshot()
+    balance_val = account_balance["balance"]
+    available_bal = account_balance["available_balance"]
+    realized_val = account_balance["realized_pnl"]
 
     payload = numpy_safe({
         "is_running": engine.is_running,
@@ -885,6 +901,8 @@ async def get_status(response: Response):
         "entry_submission_enabled": ENTRY_SUBMISSION_ENABLED,
         "reset_account_supported": callable(getattr(engine.account, "reset_state", None)),
         "available_balance": available_bal,
+        "step4_paper_balance": round(tracker.current_balance, 2),
+        "step4_realized_pnl": round(tracker.total_realized_pnl, 4),
         "port": PORT,
         "balance": balance_val,
         "realized_pnl": realized_val,
@@ -958,6 +976,7 @@ async def get_prices(response: Response):
     await engine.account.update_positions(engine.tickers)
     unrealized = current_unrealized_pnl()
     tracker = _paper_account_tracker()
+    account_balance = _account_balance_snapshot()
     payload = numpy_safe({
         "symbols": visible_symbols(),
         "symbol_directions": {
@@ -973,9 +992,10 @@ async def get_prices(response: Response):
         "positions": positions_with_triggers(),
         "unrealized_pnl": round(unrealized, 2),
         "estimated_net_unrealized_pnl": round(estimated_net_unrealized_pnl(), 2),
-        "realized_pnl": round(tracker.total_realized_pnl, 4),
-        "balance": round(tracker.current_balance, 2),
-        "available_balance": round(tracker.current_balance, 2),
+        "realized_pnl": account_balance["realized_pnl"],
+        "balance": account_balance["balance"],
+        "available_balance": account_balance["available_balance"],
+        "step4_paper_balance": round(tracker.current_balance, 2),
     })
     return JSONResponse(content=payload, headers=headers)
 

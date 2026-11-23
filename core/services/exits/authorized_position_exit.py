@@ -288,6 +288,10 @@ def _requires_live_kc_midline_confirmation(reason: str) -> bool:
     )):
         return False
     if normalized.startswith("PRIORITY_EXIT_"):
+        if "SINGLE_BAR_KC_MID_MA15_REVERSAL" in normalized:
+            # The producer and final authorization both use a fresh, closed,
+            # post-entry candle; do not re-impose live-quote midline checks.
+            return False
         return any(token in normalized for token in (
             "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
             "PRIORITY_EXIT_P3_MA5_DIRECTION_REVERSAL",
@@ -558,6 +562,7 @@ class UltimateExitGatekeeper:
                 "PRIORITY_EXIT_P1_WAVE_END",
                 "PRIORITY_EXIT_P1_KC_MIDLINE_REVERSAL",
                 "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
+                "PRIORITY_EXIT_P1_SINGLE_BAR_KC_MID_MA15_REVERSAL",
                 "PRIORITY_EXIT_P2_ENTRY_HARD_STOP",
                 "PRIORITY_EXIT_P2_OPPOSITE_HTF_KC_BAND",
             }
