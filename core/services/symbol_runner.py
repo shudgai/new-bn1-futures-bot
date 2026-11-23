@@ -671,9 +671,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         # happens at the live quote. Revalidate side, MA ordering, MA5 slope,
         # and the live candle color together so a stale SHORT cannot be sent
         # after momentum has turned bullish (or vice versa).
-        live_ma5 = float(inp.ma5)
-        live_ma15 = float(inp.ma15)
-        previous_ma5 = float(inp.prev_ma5)
+        from core.services.ma5_entry_slope import quote_adjusted_entry_mas
+
+        live_mas = quote_adjusted_entry_mas(frame, quote)
+        if live_mas is None:
+            logger.warning(
+                "🛡️ [STEP4_DRY_RUN_DIRECTION_VETO] symbol=%s side=%s reason=LIVE_MA_DATA_INVALID",
+                symbol, intent.side.value if intent.side else "",
+            )
+            return
+        live_ma5, previous_ma5, live_ma15 = live_mas
         if intent.side == Side.LONG:
             direction_valid = (
                 quote > live_bar_open
