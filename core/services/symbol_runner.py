@@ -870,10 +870,8 @@ async def _process_wild_swing_symbol(
     # Preserve the exact higher-timeframe snapshots on the 1m decision frame so
     # scan-time gates and final send-time revalidation consume identical data.
     if isinstance(frame, pd.DataFrame):
-        frame.attrs["htf_frames"] = {
-            "5m": frame_5m.copy() if isinstance(frame_5m, pd.DataFrame) else None,
-            "15m": frame_15m.copy() if isinstance(frame_15m, pd.DataFrame) else None,
-        }
+        from core.gates.htf_trend_lock import summarize_htf_frames
+        frame.attrs["htf_trend_summary"] = summarize_htf_frames(frame_5m, frame_15m)
     if isinstance(frame_5m, pd.DataFrame) and hasattr(engine, "account"):
         cache = getattr(engine.account, "_macro_trend_frame_5m", None)
         if not isinstance(cache, dict):

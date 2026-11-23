@@ -58,3 +58,10 @@ Validation: `tests/test_dual_trend_exit_gate.py`, `tests/test_profit_pivot_exit.
 - **Modification Description**: Imported pandas for the newly added DataFrame checks used to attach/cache 5m and 15m snapshots. The missing import raised `NameError: pd is not defined` on every symbol scan before strategy evaluation.
 - **Trigger Reason & Requirement**: The user reported that the bot was not opening positions; live API logs showed repeated scan exceptions and empty-slot observations.
 - **Verification & Test Status**: `python3 -m py_compile core/services/symbol_runner.py` and `git diff --check` passed; service restart and live scan verification pending.
+
+### [2026-11-23 10:56:00 UTC+8] - Keep HTF Snapshots Safe for Pandas DataFrame Attributes
+- **Author**: Codex / shudgai999
+- **Target Files & Lines**: `core/gates/htf_trend_lock.py`, `core/services/symbol_runner.py`, `core/services/execution_manager.py`
+- **Modification Description**: Replaced nested 5m/15m DataFrames in 1m DataFrame attributes with compact numeric summaries of the last two verified closed candles. This avoids pandas ambiguous-truth comparisons when frames are copied while retaining closed 5m/15m values for entry and P3 validation.
+- **Trigger Reason & Requirement**: Post-restart scanning exposed `The truth value of a DataFrame is ambiguous` after the missing pandas import was fixed.
+- **Verification & Test Status**: `py_compile` and `git diff --check` passed; restart and live scan verification pending.

@@ -39,13 +39,32 @@ def _closed_pair(frame: Any, expected_ms: int):
         return None
 
 
-def _get_frames(frame: Any, frame_5m: Any = None, frame_15m: Any = None):
-    attrs = getattr(frame, "attrs", {}) or {}
-    htf = attrs.get("htf_frames", {})
-    if isinstance(htf, dict):
-        frame_5m = frame_5m if frame_5m is not None else htf.get("5m")
-        frame_15m = frame_15m if frame_15m is not None else htf.get("15m")
-    return frame_5m, frame_15m
+def summarize_htf_frames(frame_5m: Any, frame_15m: Any) -> Dict[str, Any]:
+    """Create a small attrs-safe snapshot; never attach DataFrames to DataFrame.attrs."""
+    return {
+        "5m": _closed_pair(frame_5m, 300_000),
+        "15m": _closed_pair(frame_15m, 900_000),
+    }
+
+
+def _resolve_pairs(frame: Any, frame_5m: Any = None, frame_15m: Any = None):
+    attrs = getattr(frame, "attrs", {})
+    summary = attrs.get("htf_trend_summary", {}) if isinstance(attrs, dict) else {}
+    sources = {"5m": (frame_5m, 300_000), "15m": (frame_15m, 900_000)}
+    pairs = {}
+    for label, (source, expected_ms) in sources.items():
+        data = _closed_pair(source, expected_ms) if source is not None else None
+        if data is None and source is None and isinstance(summary, dict):
+            candidate = summary.get(label)
+            if isinstance(candidate, dict):
+                try:
+                    normalized = {key: float(value) for key, value in candidate.items()}
+                    if all(math.isfinite(value) and value > 0 for value in normalized.values()):
+                        data = normalized
+                except (TypeError, ValueError, OverflowError):
+                    data = None
+        pairs[label] = data
+    return pairs
 
 
 def validate_htf_entry_trend(
@@ -55,11 +74,7 @@ def validate_htf_entry_trend(
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"}:
         return False, "BLOCKED_HTF_INVALID_SIDE", {}
-    frame_5m, frame_15m = _get_frames(frame, frame_5m, frame_15m)
-    pairs = {
-        "5m": _closed_pair(frame_5m, 300_000),
-        "15m": _closed_pair(frame_15m, 900_000),
-    }
+    pairs = _resolve_pairs(frame, frame_5m, frame_15m)
     if any(value is None for value in pairs.values()):
         return False, "BLOCKED_HTF_TREND_DATA_UNAVAILABLE", {
             "valid_frames": [key for key, value in pairs.items() if value is not None],
@@ -105,11 +120,7 @@ def htf_reversal_evidence(
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"}:
         return None
-    frame_5m, frame_15m = _get_frames(frame, frame_5m, frame_15m)
-    pairs = {
-        "5m": _closed_pair(frame_5m, 300_000),
-        "15m": _closed_pair(frame_15m, 900_000),
-    }
+    pairs = _resolve_pairs(frame, frame_5m, frame_15m)
     if any(value is None for value in pairs.values()):
         return None
     evidence: Dict[str, Any] = {}

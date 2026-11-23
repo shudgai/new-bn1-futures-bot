@@ -1089,9 +1089,10 @@ class ExecutionManager:
             else {"valid": False, "reason": "BLOCKED_HTF_KC_FRAME_UNAVAILABLE"}
         )
         if isinstance(frame_1m, pd.DataFrame):
-            frame_1m.attrs["htf_frames"] = {
-                "5m": frame_5m, "15m": frame_15m,
-            }
+            from core.gates.htf_trend_lock import summarize_htf_frames
+            frame_1m.attrs["htf_trend_summary"] = summarize_htf_frames(
+                frame_5m, frame_15m,
+            )
 
         # P1/waterfall and verified P2 locks run above this point. Every other
         # ordinary exit for managed positions requires synchronized 1m/5m/15m P3.
@@ -1929,10 +1930,10 @@ class ExecutionManager:
                 return {"status": "NO_KLINES", "symbol": symbol}
 
         if isinstance(klines_df, pd.DataFrame):
-            klines_df.attrs["htf_frames"] = {
-                "5m": frame_5m.copy() if isinstance(frame_5m, pd.DataFrame) else None,
-                "15m": frame_15m.copy() if isinstance(frame_15m, pd.DataFrame) else None,
-            }
+            from core.gates.htf_trend_lock import summarize_htf_frames
+            klines_df.attrs["htf_trend_summary"] = summarize_htf_frames(
+                frame_5m, frame_15m,
+            )
             if isinstance(frame_5m, pd.DataFrame):
                 cache_5m = getattr(account, "_macro_trend_frame_5m", None)
                 if not isinstance(cache_5m, dict):
@@ -7470,9 +7471,10 @@ class ExecutionManager:
                     frames_15m = getattr(account, "_macro_trend_frame_15m", {})
                     frame_15m = frames_15m.get(symbol) if isinstance(frames_15m, dict) else None
                 if isinstance(entry_frame, pd.DataFrame):
-                    entry_frame.attrs["htf_frames"] = {
-                        "5m": frame_5m, "15m": frame_15m,
-                    }
+                    from core.gates.htf_trend_lock import summarize_htf_frames
+                    entry_frame.attrs["htf_trend_summary"] = summarize_htf_frames(
+                        frame_5m, frame_15m,
+                    )
                 from core.gates.ma5_ma15_cross_entry_gate import validate_ma5_ma15_cross_entry
                 cross_ok, cross_reason, _ = validate_ma5_ma15_cross_entry(
                     entry_frame, side, price=price,
