@@ -1198,6 +1198,14 @@ async def reset_account():
                 tracker.reset()
             except Exception as e:
                 logger.warning(f"[RESET] tracker.reset error: {e}")
+        # Clear live Step 4 state machines too; deleting their JSON files alone
+        # lets the still-running in-memory OPEN state write itself back later.
+        step4_sms = getattr(engine, "_step4_state_machines", {})
+        if isinstance(step4_sms, dict):
+            for sm in step4_sms.values():
+                reset_sm = getattr(sm, "reset", None)
+                if callable(reset_sm):
+                    reset_sm()
         # 2. 清空 logs/paper_trades.jsonl
         log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
         target_path = os.path.abspath(log_file)

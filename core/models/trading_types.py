@@ -312,6 +312,17 @@ class PositionStateMachine:
         self.status = PositionStatus.NONE
         self.cooldown_remaining_bars = 0
 
+    def reset(self) -> None:
+        """Clear all in-memory lifecycle state for a full account reset."""
+        self.status = PositionStatus.NONE
+        self.current_position = None
+        self.cooldown_remaining_bars = 0
+        self.consecutive_losses = 0
+        self.loss_history = []
+        self.last_closed_side = None
+        self.last_closed_timestamp_ms = 0
+        self.last_closed_reason = ""
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "symbol": self.symbol,
