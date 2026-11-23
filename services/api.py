@@ -1315,7 +1315,12 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                             continue
                         side = str(data.get("side") or "LONG").upper()
                         ts = float(data.get("timestamp") or 0.0)
-                        open_ts = float(data.get("open_timestamp_ms") or (ts - 60000.0))
+                        extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+                        open_ts = float(
+                            data.get("open_timestamp_ms")
+                            or extra.get("open_timestamp_ms")
+                            or (ts - 60000.0)
+                        )
                         entry_p = float(data.get("entry_price") or 0.0)
                         exit_p = float(data.get("exit_price") or entry_p)
                         reason = str(data.get("reason") or "")
@@ -1324,7 +1329,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                                 "action": f"OPEN_{side}",
                                 "price": entry_p,
                                 "timestamp": open_ts,
-                                "reason": "順勢進場開倉",
+                                "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
                             })
                         if ts > 0 and exit_p > 0:
                             marker_events.append({
