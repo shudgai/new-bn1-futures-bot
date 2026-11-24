@@ -1355,6 +1355,16 @@ def evaluate_strategy(
 
     # 情況 1：持有多單中
     if current_position == PositionState.LONG:
+        # 最高鐵律 0：平多一票否決（貼上軌且遠在中軌上方，絕不平多）
+        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
+        near_upper = (c0 >= bb_upper - 0.5 * atr_val) or (h0 >= bb_upper)
+        far_above_mid = min(c0, o0) > (kc_mid + 0.3 * atr_val)
+        if near_upper and far_above_mid:
+            return {
+                "action": "HOLD",
+                "reason": "【最高鐵律一票否決】K線仍貼近KC上軌且遠在中軌上方，連中軌都沒碰絕非真峰頂，絕對禁止平多 (HOLD_LONG)",
+            }
+
         # 最高鐵律 1：遇到反手暴力起跌型（真起跌點），無縫反手平多開空
         if is_violent_breakout_short or v_shape_down:
             return {
@@ -1381,6 +1391,16 @@ def evaluate_strategy(
 
     # 情況 2：持有空單中
     elif current_position == PositionState.SHORT:
+        # 最高鐵律 0：平空一票否決（貼下軌且遠在中軌下方，絕不平空）
+        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
+        near_lower = (c0 <= bb_lower + 0.5 * atr_val) or (l0 <= bb_lower)
+        far_below_mid = max(c0, o0) < (kc_mid - 0.3 * atr_val)
+        if near_lower and far_below_mid:
+            return {
+                "action": "HOLD",
+                "reason": "【最高鐵律一票否決】K線仍貼近KC下軌且遠在中軌下方，連中軌都沒碰絕非真谷底，絕對禁止平空 (HOLD_SHORT)",
+            }
+
         # 最高鐵律 1：遇到反手暴力起漲型（真起漲點），無縫反手平空開多
         if is_violent_breakout_long or v_shape_up:
             return {
@@ -1537,8 +1557,21 @@ def evaluate_exit_logic(
     # 🟢 持有「多單」時的真峰頂平多審查
     # =========================================================
     if current_position == PositionState.LONG:
-        # 1. 位置條件：先前已觸及或突破 KC 上軌
+        # 【最高鐵律 1：平多一票否決】
+        # 只要當前K線還貼在「KC上軌」附近，且K線實體明顯還在 KC中軌上方一大段距離（未碰中軌），
+        # 無論出現幾根小紅K、十字星或是否碰MA3，一律 100% 輸出 HOLD_LONG，絕對禁止平多！
+        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
+        near_upper = (c0 >= kc_upper - 0.5 * atr_val) or (h0 >= kc_upper)
+        far_above_mid = min(c0, o0) > (kc_mid + 0.3 * atr_val)
+        if near_upper and far_above_mid:
+            return {
+                "action": "HOLD",
+                "reason": "【最高鐵律一票否決】K線仍貼近KC上軌且遠在中軌上方，連中軌都沒碰絕非真峰頂，絕對禁止平多 (HOLD_LONG)",
+            }
+
+        # 1. 位置條件：先前已觸及或突破 KC 上軌，且當前K線不再貼著上軌
         touched_upper = bool((high_window >= upper_window).any())
+        no_longer_clinging_upper = c0 < (kc_upper - 0.2 * atr_val)
 
         # 2. 雙線實體跌破：
         # 連續 2 根以上實體紅K 收在 MA5 與 KC中軌/MA15 下方
@@ -1548,7 +1581,6 @@ def evaluate_exit_logic(
         both_below_dual = (c0 < ma5_val and c0 < min(kc_mid, ma15_val)) and (c1 < ma5_prev and c1 < min(kc_mid, ma15_val))
 
         # 或單根巨幅大陰線直接貫穿雙線並跌破 KC 下軌
-        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
         single_huge_waterfall = is_red_0 and ((o0 - c0) >= 1.5 * atr_val) and (c0 < kc_lower) and (o0 >= kc_mid)
 
         condition_2_break = both_below_dual or single_huge_waterfall
@@ -1560,7 +1592,7 @@ def evaluate_exit_logic(
 
         condition_3_structure = ma3_death_cross and broke_prev_low
 
-        if touched_upper and condition_2_break and condition_3_structure:
+        if touched_upper and no_longer_clinging_upper and condition_2_break and condition_3_structure:
             return {
                 "action": "CLOSE_LONG",
                 "reason": "【真峰頂確立】觸及上軌+連續實體紅K跌破雙線+MA3死叉破前低，平多獲利了結",
@@ -1587,8 +1619,21 @@ def evaluate_exit_logic(
     # 🔴 持有「空單」時的真谷底平空審查
     # =========================================================
     elif current_position == PositionState.SHORT:
-        # 1. 位置條件：先前已觸及或跌破 KC 下軌
+        # 【最高鐵律 1：平空一票否決】
+        # 只要當前K線還貼在「KC下軌」附近，且K線實體明顯還在 KC中軌下方一大段距離（未碰中軌），
+        # 無論出現幾根小綠K、十字星或是否碰MA3，一律 100% 輸出 HOLD_SHORT，絕對禁止平空！
+        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
+        near_lower = (c0 <= kc_lower + 0.5 * atr_val) or (l0 <= kc_lower)
+        far_below_mid = max(c0, o0) < (kc_mid - 0.3 * atr_val)
+        if near_lower and far_below_mid:
+            return {
+                "action": "HOLD",
+                "reason": "【最高鐵律一票否決】K線仍貼近KC下軌且遠在中軌下方，連中軌都沒碰絕非真谷底，絕對禁止平空 (HOLD_SHORT)",
+            }
+
+        # 1. 位置條件：先前已觸及或跌破 KC 下軌，且當前K線不再貼著下軌
         touched_lower = bool((low_window <= lower_window).any())
+        no_longer_clinging_lower = c0 > (kc_lower + 0.2 * atr_val)
 
         # 2. 雙線實體突破：
         # 連續 2 根以上實體綠K 收在 MA5 與 KC中軌/MA15 上方
@@ -1598,7 +1643,6 @@ def evaluate_exit_logic(
         both_above_dual = (c0 > ma5_val and c0 > max(kc_mid, ma15_val)) and (c1 > ma5_prev and c1 > max(kc_mid, ma15_val))
 
         # 或單根巨幅大陽線直接貫穿雙線並衝破 KC 上軌
-        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
         single_huge_rocket = is_green_0 and ((c0 - o0) >= 1.5 * atr_val) and (c0 > kc_upper) and (o0 <= kc_mid)
 
         condition_2_break = both_above_dual or single_huge_rocket
@@ -1610,7 +1654,7 @@ def evaluate_exit_logic(
 
         condition_3_structure = ma3_golden_cross and broke_prev_high
 
-        if touched_lower and condition_2_break and condition_3_structure:
+        if touched_lower and no_longer_clinging_lower and condition_2_break and condition_3_structure:
             return {
                 "action": "CLOSE_SHORT",
                 "reason": "【真谷底確立】觸及下軌+連續實體綠K突破雙線+MA3金叉破前高，平空獲利了結",

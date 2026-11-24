@@ -1025,6 +1025,46 @@ class TestFiveIronRules:
         assert res["action"] == "HOLD"
         assert "HOLD_LONG" in res["reason"]
 
+    def test_veto_close_short_when_clinging_lower_rail(self):
+        """最高鐵律 1: 平空一票否決（貼在KC下軌附近且遠在KC中軌下方，無論如何 100% 輸出 HOLD_SHORT，禁止平空）"""
+        rows = _build_bearish_market(10)
+        # 價格貼在下軌附近 (kc_lower ~ 98.5, close=98.6)，遠在 kc_mid(100) 下方
+        rows[-1]["open"] = 98.4
+        rows[-1]["close"] = 98.7  # 出現小綠K反彈碰MA3
+        rows[-1]["low"] = 98.3
+        rows[-1]["high"] = 98.8
+        rows[-1]["ma3"] = 98.6
+        rows[-1]["ma5"] = 98.9
+        rows[-1]["ma15"] = 99.5
+        rows[-1]["kc_lower"] = 98.5
+        rows[-1]["kc_middle"] = 100.0
+        rows[-1]["bb_lower"] = 98.5
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.SHORT)
+        assert res["action"] == "HOLD"
+        assert "一票否決" in res["reason"]
+        assert "HOLD_SHORT" in res["reason"]
+
+    def test_veto_close_long_when_clinging_upper_rail(self):
+        """最高鐵律 1: 平多一票否決（貼在KC上軌附近且遠在KC中軌上方，無論如何 100% 輸出 HOLD_LONG，禁止平多）"""
+        rows = _build_bullish_market(10)
+        # 價格貼在上軌附近 (kc_upper ~ 101.5, close=101.4)，遠在 kc_mid(100) 上方
+        rows[-1]["open"] = 101.5
+        rows[-1]["close"] = 101.3  # 出現小紅K回踩
+        rows[-1]["low"] = 101.2
+        rows[-1]["high"] = 101.6
+        rows[-1]["ma3"] = 101.4
+        rows[-1]["ma5"] = 101.1
+        rows[-1]["ma15"] = 100.5
+        rows[-1]["kc_upper"] = 101.5
+        rows[-1]["kc_middle"] = 100.0
+        rows[-1]["bb_upper"] = 101.5
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.LONG)
+        assert res["action"] == "HOLD"
+        assert "一票否決" in res["reason"]
+        assert "HOLD_LONG" in res["reason"]
+
     def test_true_peak_three_conditions_exit_long(self):
         """條件三: 真峰頂平多必須同時滿足位置(碰上軌)+連續2紅K破雙線+MA3死叉破前低"""
         rows = _build_bullish_market(10)
