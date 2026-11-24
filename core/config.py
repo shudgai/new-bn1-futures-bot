@@ -19,9 +19,9 @@ def is_live_trading_allowed() -> bool:
     """Universal kill-switch: True only if TRADING_ENABLED is true and DRY_RUN is false."""
     return bool(TRADING_ENABLED and not DRY_RUN)
 
-MAX_ORDER_USDT = float(os.getenv("MAX_ORDER_USDT", "20.0"))
+MAX_ORDER_USDT = float(os.getenv("MAX_ORDER_USDT", "1000.0"))
 PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "150.0"))
-PAPER_ORDER_FRACTION = float(os.getenv("PAPER_ORDER_FRACTION", "0.10"))
+PAPER_ORDER_FRACTION = float(os.getenv("PAPER_ORDER_FRACTION", "0.98"))
 INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "10000.0"))
 LEVERAGE = int(os.getenv("LEVERAGE", "5"))  # 預設槓桿：SYMBOL_LEVERAGE 未列出的幣種使用此值
 

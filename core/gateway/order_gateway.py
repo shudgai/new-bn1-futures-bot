@@ -66,7 +66,7 @@ class OrderGateway:
         self.max_order_usdt = float(
             max_order_usdt
             if max_order_usdt is not None
-            else os.getenv("MAX_ORDER_USDT", "20.0")
+            else os.getenv("MAX_ORDER_USDT", "1000.0")
         )
         self.slippage_tolerance_pct = slippage_tolerance_pct
         self.default_leverage = default_leverage

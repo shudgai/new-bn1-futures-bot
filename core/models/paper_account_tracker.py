@@ -52,9 +52,9 @@ class PaperAccountTracker:
         if initial_balance is None:
             initial_balance = float(os.getenv("PAPER_CAPITAL_USDT", "150.0"))
         if order_fraction is None:
-            order_fraction = float(os.getenv("PAPER_ORDER_FRACTION", "0.10"))
+            order_fraction = float(os.getenv("PAPER_ORDER_FRACTION", "0.98"))
         if max_order_usdt is None:
-            max_order_usdt = float(os.getenv("MAX_ORDER_USDT", "20.0"))
+            max_order_usdt = float(os.getenv("MAX_ORDER_USDT", "1000.0"))
 
         self.initial_balance: float = float(initial_balance)
         self.current_balance: float = float(initial_balance)

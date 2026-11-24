@@ -1184,7 +1184,26 @@ def check_exit_conditions(
                 "current_price": current_price,
             }
 
-        # Fixed percentage/entry-price hard stops are intentionally disabled.
+        # 3.0 ATR 或 -2.0% 硬止損熔斷風控（最高優先級無條件市價出場）
+        loss_pct = (
+            (entry_price - current_price) / entry_price
+            if current_position == PositionState.LONG
+            else (current_price - entry_price) / entry_price
+        )
+        loss_atr = (
+            (entry_price - current_price) / atr_val
+            if current_position == PositionState.LONG
+            else (current_price - entry_price) / atr_val
+        ) if atr_val and atr_val > 0 else 0.0
+
+        if loss_pct >= hard_sl_pct or (waterfall_atr_mult > 0 and loss_atr >= waterfall_atr_mult):
+            return {
+                "action": "STOP_LOSS",
+                "reason": f"市場硬止損/熔斷觸發 (虧損={loss_pct*100:.2f}%, ATR虧損={loss_atr:.2f}ATR >= 門檻)，緊急平倉避險",
+                "atr": atr_val,
+                "entry_price": entry_price,
+                "current_price": current_price,
+            }
 
     # =========================================================
     # 2. 一般情況：必須等待 K 線完全走完 (收盤) 才評估真峰谷轉向
