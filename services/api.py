@@ -487,6 +487,16 @@ def all_historical_trades():
             logger.debug(f"[API] read paper_trades.jsonl error: {e}")
 
     # 2. 如果 JSONL 無記錄，退回使用 engine.account.trades
+    # 同步納入 engine.account.trades（例如手動開平倉或未寫入 JSONL 之成交記錄）
+    account_trades = getattr(engine.account, "trades", [])
+    if account_trades:
+        existing_ids = {r.get("id") for r in records if r.get("id")}
+        for at in account_trades:
+            at_id = at.get("id")
+            if at_id and at_id not in existing_ids:
+                records.append(at)
+                existing_ids.add(at_id)
+
     for symbol, sm in _step4_state_machines().items():
         pos = getattr(sm, "current_position", None)
         if pos is None or not getattr(pos, "is_active", False):
