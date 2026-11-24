@@ -1149,6 +1149,76 @@ class TestFiveIronRules:
         assert exit_res["action"] == "HOLD"
         assert "最高前提否決" in exit_res["reason"]
 
+    def test_breakout_first_shot_long_entry(self):
+        """鐵律 2: 橫盤/谷底破線第一槍：實體綠K突破KC中軌與MA15，MA3金叉MA5，剛過中軌尚未出上軌 -> OPEN_LONG"""
+        rows = _build_bullish_market(7)
+        # 前一根在雙線下方橫盤
+        kc_m = rows[-1]["kc_middle"]
+        rows[-2]["open"] = kc_m - 0.3
+        rows[-2]["close"] = kc_m - 0.2
+        rows[-2]["ma3"] = kc_m - 0.25
+        rows[-2]["ma5"] = kc_m - 0.2
+        # 當前一根實體綠K剛突破中軌與MA15，MA3金叉MA5
+        rows[-1]["open"] = kc_m - 0.1
+        rows[-1]["close"] = kc_m + 0.3
+        rows[-1]["bb_upper"] = kc_m + 1.5  # 未衝出上軌
+        rows[-1]["ma3"] = kc_m + 0.2
+        rows[-1]["ma5"] = kc_m + 0.1
+        rows[-1]["ma15"] = kc_m
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "OPEN_LONG"
+        assert "橫盤破線" in res["reason"]
+
+    def test_breakout_first_shot_short_entry(self):
+        """鐵律 2: 橫盤/峰頂破線第一槍：實體紅K跌破KC中軌與MA15，MA3死叉MA5，剛破中軌尚未出下軌 -> OPEN_SHORT"""
+        rows = _build_bearish_market(7)
+        # 前一根在雙線上方橫盤
+        kc_m = rows[-1]["kc_middle"]
+        rows[-2]["open"] = kc_m + 0.3
+        rows[-2]["close"] = kc_m + 0.2
+        rows[-2]["ma3"] = kc_m + 0.25
+        rows[-2]["ma5"] = kc_m + 0.2
+        # 當前一根實體紅K剛跌破中軌與MA15，MA3死叉MA5
+        rows[-1]["open"] = kc_m + 0.1
+        rows[-1]["close"] = kc_m - 0.3
+        rows[-1]["bb_lower"] = kc_m - 1.5  # 未跌出下軌
+        rows[-1]["ma3"] = kc_m - 0.2
+        rows[-1]["ma5"] = kc_m - 0.1
+        rows[-1]["ma15"] = kc_m
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "OPEN_SHORT"
+        assert "橫盤破線" in res["reason"]
+
+    def test_wait_when_chasing_outside_upper_band(self):
+        """最高鐵律 1-3: 價格已連續衝出KC上軌外側一大段，嚴禁追多 -> WAIT"""
+        rows = _build_bullish_market(7)
+        kc_u = rows[-1]["kc_upper"]
+        rows[-2]["close"] = kc_u + 0.2
+        rows[-2]["bb_upper"] = kc_u
+        rows[-1]["open"] = kc_u + 0.3
+        rows[-1]["close"] = kc_u + 1.0  # 嚴重衝出外側
+        rows[-1]["bb_upper"] = kc_u
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "WAIT"
+        assert "嚴禁追多" in res["reason"]
+
+    def test_wait_when_chasing_outside_lower_band(self):
+        """最高鐵律 1-3: 價格已連續跌出KC下軌外側一大段，嚴禁追空 -> WAIT"""
+        rows = _build_bearish_market(7)
+        kc_l = rows[-1]["kc_lower"]
+        rows[-2]["close"] = kc_l - 0.2
+        rows[-2]["bb_lower"] = kc_l
+        rows[-1]["open"] = kc_l - 0.3
+        rows[-1]["close"] = kc_l - 1.0  # 嚴重跌出外側
+        rows[-1]["bb_lower"] = kc_l
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "WAIT"
+        assert "嚴禁追空" in res["reason"]
+
 
 
 

@@ -1240,6 +1240,7 @@ def evaluate_strategy(
     h1 = float(df["high"].iloc[-2])
 
     kc_mid = float(df["kc_mid"].iloc[-1]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-1])
+    kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else (float(df["kc_middle"].iloc[-2]) if "kc_middle" in df.columns else kc_mid)
 
     if "bb_upper" in df.columns and "bb_lower" in df.columns:
         bb_upper = float(df["bb_upper"].iloc[-1])
@@ -1334,14 +1335,34 @@ def evaluate_strategy(
         and (ma3_angle <= -70.0 or ma5_angle <= -70.0)
     )
 
-    # 3. 穩健翻多型：MA3 向上金叉 MA5，K線實體站穩 KC中軌與 MA15 之上，且當前必須為實體「綠K」
+    # 3. 橫盤/谷底破線第一槍：價格從低檔或橫盤區向上反轉，出現實體綠K明確突破 KC中軌與 MA15，
+    # 且 MA3金叉MA5向上發散（此時價格剛過中軌、尚未衝出上軌 c0 <= bb_upper），果斷開多
+    is_breakout_first_shot_long = (
+        is_green_bar
+        and (c0 > kc_mid and c0 > ma15_val)
+        and (c1 <= kc_mid_prev or c1 <= ma15_prev or o0 <= kc_mid or o0 <= ma15_val)
+        and (ma3_val > ma5_val and ma3_prev <= ma5_prev)
+        and (c0 <= bb_upper)
+    )
+
+    # 4. 橫盤/峰頂破線第一槍：價格從高檔或橫盤區向下反轉，出現實體紅K明確跌破 KC中軌與 MA15，
+    # 且 MA3死叉MA5向下發散（此時價格剛破中軌、尚未跌出下軌 c0 >= bb_lower），果斷開空
+    is_breakout_first_shot_short = (
+        is_red_bar
+        and (c0 < kc_mid and c0 < ma15_val)
+        and (c1 >= kc_mid_prev or c1 >= ma15_prev or o0 >= kc_mid or o0 >= ma15_val)
+        and (ma3_val < ma5_val and ma3_prev >= ma5_prev)
+        and (c0 >= bb_lower)
+    )
+
+    # 5. 穩健翻多型：MA3 向上金叉 MA5，K線實體站穩 KC中軌與 MA15 之上，且當前必須為實體「綠K」
     is_steady_reversal_long = (
         is_green_bar
         and (ma3_val > ma5_val and ma3_prev <= ma5_prev)
         and (c0 > kc_mid and c0 > ma15_val)
     )
 
-    # 4. 穩健翻空型：MA3 向下死叉 MA5，K線實體跌破 KC中軌與 MA15 之下，且當前必須為實體「紅K」
+    # 6. 穩健翻空型：MA3 向下死叉 MA5，K線實體跌破 KC中軌與 MA15 之下，且當前必須為實體「紅K」
     is_steady_reversal_short = (
         is_red_bar
         and (ma3_val < ma5_val and ma3_prev >= ma5_prev)
@@ -1427,18 +1448,35 @@ def evaluate_strategy(
 
     # 情況 3：完全無持倉 (尋求真起點進場)
     elif current_position == PositionState.NONE:
-        # 首選 1：暴力起漲型（真谷底第一槍，大綠K衝破KC中軌與MA15，MA3急勾向上，【鐵律：必須綠K】）
-        if (is_violent_breakout_long or v_shape_up) and is_green_bar:
+        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
+
+        # 【最高鐵律 1-3：嚴禁通道外側追高殺低】
+        # 若價格已經連續大漲並衝出 KC上軌外側一大段（超買急拉末端），100% 輸出 WAIT，嚴禁追多！
+        # 若價格已經連續大跌並跌出 KC下軌外側一大段（超跌急殺末端），100% 輸出 WAIT，嚴禁追空！
+        far_outside_upper = (c0 > bb_upper + 0.3 * atr_val) and (c1 > bb_upper)
+        far_outside_lower = (c0 < bb_lower - 0.3 * atr_val) and (c1 < bb_lower)
+
+        # 首選 1：橫盤/谷底破線第一槍 或 暴力起漲型（真谷底第一槍，大綠K衝破KC中軌與MA15，MA3急勾向上，【鐵律：必須綠K】）
+        if (is_breakout_first_shot_long or is_violent_breakout_long or v_shape_up) and is_green_bar:
+            if far_outside_upper:
+                return {"action": "WAIT", "reason": "價格已衝出KC上軌外側一大段（超買急拉末端），嚴禁追多，等待回踩"}
             return {
                 "action": "OPEN_LONG",
-                "reason": f"🚀 遇真谷式急拉/抓住多頭真起點（一陽穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開多！",
+                "reason": f"🚀 遇真谷式急拉/橫盤破線/抓住多頭真起點（一陽穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開多！",
             }
-        # 首選 2：暴力起跌型（真峰頂第一槍，大紅K跌破KC中軌與MA15，MA3急勾向下，【鐵律：必須紅K】）
-        if (is_violent_breakout_short or v_shape_down) and is_red_bar:
+        # 首選 2：橫盤/峰頂破線第一槍 或 暴力起跌型（真峰頂第一槍，大紅K跌破KC中軌與MA15，MA3急勾向下，【鐵律：必須紅K】）
+        if (is_breakout_first_shot_short or is_violent_breakout_short or v_shape_down) and is_red_bar:
+            if far_outside_lower:
+                return {"action": "WAIT", "reason": "價格已跌出KC下軌外側一大段（超跌急殺末端），嚴禁追空，等待回抽"}
             return {
                 "action": "OPEN_SHORT",
-                "reason": f"📉 遇斷頭式急砸/抓住空頭真起點（一陰穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開空！",
+                "reason": f"📉 遇斷頭式急砸/橫盤破線/抓住空頭真起點（一陰穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開空！",
             }
+
+        if far_outside_upper:
+            return {"action": "WAIT", "reason": "未達進場標準或處於通道外側極端區（超買）"}
+        if far_outside_lower:
+            return {"action": "WAIT", "reason": "未達進場標準或處於通道外側極端區（超跌）"}
 
         # 穩健進場 1：穩健翻多型（MA3金叉MA5 + 實體綠K站穩雙線）
         if is_steady_reversal_long:
@@ -1522,6 +1560,7 @@ def evaluate_exit_logic(
     l1 = float(df["low"].iloc[-2])
 
     kc_mid = float(df["kc_mid"].iloc[-1]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-1])
+    kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else (float(df["kc_middle"].iloc[-2]) if "kc_middle" in df.columns else kc_mid)
     kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-2])
     kc_upper = float(df["kc_upper"].iloc[-1]) if "kc_upper" in df.columns else (kc_mid * 1.02)
     kc_lower = float(df["kc_lower"].iloc[-1]) if "kc_lower" in df.columns else (kc_mid * 0.98)
@@ -1731,6 +1770,7 @@ def evaluate_exit_with_trend_lock(
 
     # 1. 計算波段生命線 (KC 中軌 MA20) 與其斜率/方向
     kc_mid = float(df["kc_mid"].iloc[-1]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-1])
+    kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else (float(df["kc_middle"].iloc[-2]) if "kc_middle" in df.columns else kc_mid)
     kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-2])
 
     # 波段方向判定 (中軌當前 > 前一根 = 波段向上)
@@ -1843,6 +1883,7 @@ def check_wave_start_and_open(
     l1 = float(df["low"].iloc[-2])
 
     kc_mid = float(df["kc_mid"].iloc[-1]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-1])
+    kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else (float(df["kc_middle"].iloc[-2]) if "kc_middle" in df.columns else kc_mid)
 
     if "bb_upper" in df.columns and "bb_lower" in df.columns:
         bb_upper = float(df["bb_upper"].iloc[-1])
