@@ -589,9 +589,7 @@ def evaluate_priority_exit(
             current_price=price,
             side=side,
         )
-        if (should_lock_exit and lock_reason
-                and (not lobster_midline_policy
-                     or _kc_midline_direction_reversed(position, frame_1m))):
+        if should_lock_exit and lock_reason:
             return {
                 "priority": 0,
                 "reason": "PRIORITY_EXIT_P0_PROFIT_LOCK",

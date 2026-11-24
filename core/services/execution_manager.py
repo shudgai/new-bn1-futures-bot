@@ -2393,19 +2393,16 @@ class ExecutionManager:
             from core.services.swing_pivot_rules import is_pivot_cycle_position
 
             pivot_cycle_position = is_pivot_cycle_position(current_position)
+            staged_lock_hit, staged_lock_reason, staged_lock_meta = evaluate_staged_profit_lock(
+                position=current_position,
+                current_price=curr_quote,
+                side=pos_side,
+                current_ma3=m3_c,
+                current_ma15=m15_c,
+            )
             if pivot_cycle_position:
-                staged_lock_hit = False
-                staged_lock_reason = None
-                staged_lock_meta = {}
                 scheme1_action = "HOLD"
             else:
-                staged_lock_hit, staged_lock_reason, staged_lock_meta = evaluate_staged_profit_lock(
-                    position=current_position,
-                    current_price=curr_quote,
-                    side=pos_side,
-                    current_ma3=m3_c,
-                    current_ma15=m15_c,
-                )
                 scheme1_action = check_exit_conditions(
                     position=pos_side,
                     entry_price=pos_entry,
@@ -2418,6 +2415,31 @@ class ExecutionManager:
                     tier1_start_roe_pct=10.0,  # ignored by retired compatibility helper
                     tier1_drawback_pct=0.20,   # ignored by retired compatibility helper
                 )
+
+            if staged_lock_hit:
+                lock_reason = staged_lock_reason or "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
+                logger.warning(
+                    "[PROFIT_LOCK_FLOOR_EXIT] symbol=%s side=%s quote=%.8f meta=%s",
+                    symbol, pos_side, curr_quote, staged_lock_meta,
+                )
+                success = await cls.close_position(
+                    account=account,
+                    symbol=symbol,
+                    price=curr_quote,
+                    reason="EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+                    meta={
+                        **(staged_lock_meta or {}),
+                        "raw_df": raw_df,
+                        "is_bar_closed": False,
+                        "profit_lock_reason": lock_reason,
+                    },
+                )
+                return {
+                    "status": "EXIT_EXECUTED" if success else "HOLD",
+                    "symbol": symbol,
+                    "reason": lock_reason if success else "EXIT_BLOCKED_HOLD:" + lock_reason,
+                    "success": bool(success),
+                }
 
             pv_pos_meta = getattr(account, "position_meta", {}).get(symbol, {})
             dual_trend_exit_candidate = cls._confirmed_dual_trend_exit_candidate(

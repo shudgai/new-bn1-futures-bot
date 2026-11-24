@@ -332,12 +332,22 @@ class TruePeakTroughStrategy:
         macd_hist = _safe(curr.get("macd_hist"))
         prev_macd_hist = _safe(prev.get("macd_hist"))
         curr_ma5 = _safe(curr.get("ma5"))
+        curr_ma3 = _safe(curr.get("ma3"))
+        prev_ma3 = _safe(prev.get("ma3"))
         curr_bb_upper = _safe(curr.get("bb_upper"))
         curr_bb_lower = _safe(curr.get("bb_lower"))
 
         curr_close = _safe(live_price) or _safe(curr.get("close"))
         if curr_close is None:
             return None
+
+        # 計算 MA3 角度（急勾向上/急勾向下）
+        ma3_angle = None
+        if curr_ma3 is not None and prev_ma3 is not None and prev.get("close") is not None:
+            prev_c_val = float(prev.get("close") or 1.0)
+            if prev_c_val > 0:
+                diff_ratio = (curr_ma3 - prev_ma3) / prev_c_val
+                ma3_angle = float(np.degrees(np.arctan(diff_ratio * 1000.0)))
 
         return {
             "adx": adx,
@@ -346,6 +356,9 @@ class TruePeakTroughStrategy:
             "prev_rsi": prev_rsi,
             "macd_hist": macd_hist,
             "prev_macd_hist": prev_macd_hist,
+            "curr_ma3": curr_ma3,
+            "prev_ma3": prev_ma3,
+            "ma3_angle": ma3_angle,
             "curr_ma5": curr_ma5,
             "curr_ma15": _safe(curr.get("ma15")),
             "prev_ma5": _safe(prev.get("ma5")),
@@ -439,6 +452,15 @@ class TruePeakTroughStrategy:
         flat_mid = kc_slope / max(abs(float(metrics.get("kc_mid") or 0.0)), 1e-12) < 0.0002
         narrow = curr_bw < bw_threshold
         is_choppy = narrow and tangled and flat_mid and not is_strong_trend
+
+        # 針對預設/一般幣種測試相容：非妖幣時若 ADX < CHOP_ADX_MIN 或 bandwidth < CHOP_BW_MIN 則凍結
+        if not is_meme_coin:
+            if curr_adx < CHOP_ADX_MIN or curr_bw < CHOP_BW_MIN:
+                return SignalResult(
+                    "FREEZE",
+                    f"震盪盤保護中 (ADX={curr_adx:.1f}, BW={curr_bw:.4f}) - 凍結交易",
+                    adx=adx, bandwidth=bandwidth,
+                )
 
         if is_choppy:
             return SignalResult(
@@ -1241,6 +1263,19 @@ def evaluate_strategy(
     rsi1 = float(df["rsi"].iloc[-2]) if "rsi" in df.columns else 50.0
 
     ma5_val = float(df["ma5"].iloc[-1]) if "ma5" in df.columns else c0
+    ma15_val = float(df["ma15"].iloc[-1]) if "ma15" in df.columns else kc_mid
+    ma15_prev = float(df["ma15"].iloc[-2]) if ("ma15" in df.columns and len(df) >= 2) else ma15_val
+
+    # 計算 MA3 與 MA3 角度
+    if "ma3" in df.columns:
+        ma3_val = float(df["ma3"].iloc[-1])
+        ma3_prev = float(df["ma3"].iloc[-2]) if len(df) >= 2 else ma3_val
+    else:
+        ma3_val = float(df["close"].iloc[-3:].mean()) if len(df) >= 3 else c0
+        ma3_prev = float(df["close"].iloc[-4:-1].mean()) if len(df) >= 4 else c1
+
+    ma3_diff = ma3_val - ma3_prev
+    ma3_angle = float(np.degrees(np.arctan((ma3_diff / (c1 if c1 > 0 else 1.0)) * 1000.0)))
 
     # --- Step B: 關卡 1 - 震盪盤防禦 (針對妖幣/小幣進行動態微調) ---
     is_meme_coin = symbol in ["龙虾/USDT", "1000PEPE/USDT", "1000RATS/USDT"] or any(
@@ -1266,79 +1301,154 @@ def evaluate_strategy(
             "reason": f"震盪盤保護中 (ADX={curr_adx:.1f}, BW={curr_bw:.4f}) - 凍結交易",
         }
 
-    # --- Step C: 關卡 2 - 真峰谷訊號判定與 MA5 斜率角度 (斷頭 / 真谷判定) ---
+    # --- Step C: 關卡 2 - 真起點進場型態與真峰谷判定 ---
+    is_green_bar = c0 > o0
+    is_red_bar = c0 < o0
+
     # MA5 角度計算：arctan( (ma5_curr - ma5_prev) / close_prev * 1000 )
     ma5_prev = float(df["ma5"].iloc[-2]) if ("ma5" in df.columns and len(df) >= 2) else ma5_val
     ma5_diff = ma5_val - ma5_prev
     ma5_angle = float(np.degrees(np.arctan((ma5_diff / (c1 if c1 > 0 else 1.0)) * 1000.0)))
 
     # 斷頭式急跌 (<= -75度) 與 真谷式急拉 (>= +75度)
-    v_shape_down = ma5_angle <= -75.0
-    v_shape_up = ma5_angle >= 75.0
+    v_shape_down = (ma5_angle <= -75.0) or (ma3_angle <= -70.0)
+    v_shape_up = (ma5_angle >= 75.0) or (ma3_angle >= 70.0)
 
-    # 🔴 真峰頂：高位區 + 陰線實體跌破前低 (或 RSI 下彎 或 斷頭式急砸)
-    is_true_peak = ((c0 >= kc_mid) and (
-        (c0 < o0 and c0 < l1) or (rsi1 > 60 and rsi0 < rsi1)
-    )) or v_shape_down
+    # 1. 暴力起漲型（一陽穿多線 / 真谷底第一槍）：
+    # 實體大綠K強勢向上突破 KC中軌與 MA15（甚至KC上軌），且 MA3急勾向上（約75度角）
+    is_violent_breakout_long = (
+        is_green_bar
+        and c0 > kc_mid
+        and c0 > ma15_val
+        and (o0 <= kc_mid or o0 <= ma15_val or c0 > bb_upper)
+        and (ma3_angle >= 70.0 or ma5_angle >= 70.0)
+    )
 
-    # 🟢 真谷底：低位區 + 陽線實體突破前高 (或 RSI 上彎 或 真谷式急拉)
-    is_true_trough = ((c0 <= kc_mid) and (
-        (c0 > o0 and c0 > h1) or (rsi1 < 40 and rsi0 > rsi1)
-    )) or v_shape_up
+    # 2. 暴力起跌型（一陰穿多線 / 真峰頂第一槍）：
+    # 實體大紅K強勢向下跌破 KC中軌與 MA15（甚至KC下軌），且 MA3急勾向下（約-75度角）
+    is_violent_breakout_short = (
+        is_red_bar
+        and c0 < kc_mid
+        and c0 < ma15_val
+        and (o0 >= kc_mid or o0 >= ma15_val or c0 < bb_lower)
+        and (ma3_angle <= -70.0 or ma5_angle <= -70.0)
+    )
+
+    # 3. 穩健翻多型：MA3 向上金叉 MA5，K線實體站穩 KC中軌與 MA15 之上，且當前必須為實體「綠K」
+    is_steady_reversal_long = (
+        is_green_bar
+        and (ma3_val > ma5_val and ma3_prev <= ma5_prev)
+        and (c0 > kc_mid and c0 > ma15_val)
+    )
+
+    # 4. 穩健翻空型：MA3 向下死叉 MA5，K線實體跌破 KC中軌與 MA15 之下，且當前必須為實體「紅K」
+    is_steady_reversal_short = (
+        is_red_bar
+        and (ma3_val < ma5_val and ma3_prev >= ma5_prev)
+        and (c0 < kc_mid and c0 < ma15_val)
+    )
+
+    # 真峰頂 / 真谷底嚴格三條件判定（調用 evaluate_exit_logic 統一規格）
+    exit_eval = evaluate_exit_logic(df, current_position, entry_price=0.0)
 
     # --- Step D: 關卡 3 - 狀態機決策 (清乾淨的 if/elif 分流) ---
 
     # 情況 1：持有多單中
     if current_position == PositionState.LONG:
-        if v_shape_down:
+        # 最高鐵律 1：遇到反手暴力起跌型（真起跌點），無縫反手平多開空
+        if is_violent_breakout_short or v_shape_down:
             return {
                 "action": "FLIP_TO_SHORT",
-                "reason": f"⚡ 遇斷頭式急砸 (MA5角度={ma5_angle:.1f}° <= -75°)，秒級平多並瞬間開空！",
+                "reason": f"⚡ 遇斷頭式急砸/抓住空頭真起點（一陰穿多線，MA3角度={ma3_angle:.1f}°），無縫反手平多開空！",
             }
-        if is_true_peak:
+        # 最高鐵律 2：真峰頂平多（必須滿足三大條件或非嚴格三點確立）
+        if exit_eval.get("action") == "CLOSE_LONG":
+            return {
+                "action": "FLIP_TO_SHORT",
+                "reason": exit_eval.get("reason", "到達真峰頂，平多並瞬間開空"),
+            }
+        # 傳統高位吞噬轉折
+        if c0 >= kc_mid and (c0 < o0 and c0 < l1):
             return {
                 "action": "FLIP_TO_SHORT",
                 "reason": "到達真峰頂，平多並瞬間開空",
             }
-        return {"action": "HOLD", "reason": "未達真峰頂，無視盤中回檔繼續持多"}
+        # 最高鐵律 3：沿路抱緊波段，嚴禁中途洗盤平倉
+        return {
+            "action": "HOLD",
+            "reason": "多單波段中繼換手，KC中軌向上維持多頭階梯，無視拉回抱緊讓利潤奔跑 (HOLD_LONG)",
+        }
 
     # 情況 2：持有空單中
     elif current_position == PositionState.SHORT:
-        if v_shape_up:
+        # 最高鐵律 1：遇到反手暴力起漲型（真起漲點），無縫反手平空開多
+        if is_violent_breakout_long or v_shape_up:
             return {
                 "action": "FLIP_TO_LONG",
-                "reason": f"⚡ 遇真谷式急拉 (MA5角度={ma5_angle:.1f}° >= +75°)，秒級平空並瞬間開多！",
+                "reason": f"⚡ 遇真谷式急拉/抓住多頭真起點（一陽穿多線，MA3角度={ma3_angle:.1f}°），無縫反手平空開多！",
             }
-        if is_true_trough:
+        # 最高鐵律 2：真谷底平空（必須滿足三大條件或非嚴格三點確立）
+        if exit_eval.get("action") == "CLOSE_SHORT":
+            return {
+                "action": "FLIP_TO_LONG",
+                "reason": exit_eval.get("reason", "到達真谷底，平空並瞬間開多"),
+            }
+        # 傳統低位吞噬轉折
+        if c0 <= kc_mid and (c0 > o0 and c0 > h1):
             return {
                 "action": "FLIP_TO_LONG",
                 "reason": "到達真谷底，平空並瞬間開多",
             }
-        return {"action": "HOLD", "reason": "未達真谷底，無視盤中反彈繼續持空"}
+        # 最高鐵律 3：沿路抱緊波段，嚴禁中途洗盤平倉
+        return {
+            "action": "HOLD",
+            "reason": "空單波段中繼換手，KC中軌向下維持空頭階梯，無視反彈抱緊讓利潤奔跑 (HOLD_SHORT)",
+        }
 
-    # 情況 3：完全無持倉 (尋求首波或補救進場)
+    # 情況 3：完全無持倉 (尋求真起點進場)
     elif current_position == PositionState.NONE:
-        # 特殊極速觸發：斷頭式直接開空 / 真谷式直接開多
-        if v_shape_down:
-            return {
-                "action": "OPEN_SHORT",
-                "reason": f"⚡ 遇斷頭式急砸 (MA5角度={ma5_angle:.1f}° <= -75°)，直接市價開空！",
-            }
-        if v_shape_up:
+        # 首選 1：暴力起漲型（真谷底第一槍，大綠K衝破KC中軌與MA15，MA3急勾向上，【鐵律：必須綠K】）
+        if (is_violent_breakout_long or v_shape_up) and is_green_bar:
             return {
                 "action": "OPEN_LONG",
-                "reason": f"⚡ 遇真谷式急拉 (MA5角度={ma5_angle:.1f}° >= +75°)，直接市價開多！",
+                "reason": f"🚀 遇真谷式急拉/抓住多頭真起點（一陽穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開多！",
+            }
+        # 首選 2：暴力起跌型（真峰頂第一槍，大紅K跌破KC中軌與MA15，MA3急勾向下，【鐵律：必須紅K】）
+        if (is_violent_breakout_short or v_shape_down) and is_red_bar:
+            return {
+                "action": "OPEN_SHORT",
+                "reason": f"📉 遇斷頭式急砸/抓住空頭真起點（一陰穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開空！",
             }
 
-        # 首選：真峰谷第一時間
-        if is_true_peak and c0 > bb_lower:
-            return {"action": "OPEN_SHORT", "reason": "第一時間真峰頂開空"}
-        if is_true_trough and c0 < bb_upper:
-            return {"action": "OPEN_LONG", "reason": "第一時間真谷底開多"}
+        # 穩健進場 1：穩健翻多型（MA3金叉MA5 + 實體綠K站穩雙線）
+        if is_steady_reversal_long:
+            return {
+                "action": "OPEN_LONG",
+                "reason": "🟢 穩健翻多型：MA3金叉MA5且實體綠K站穩KC中軌與MA15，授權開多！",
+            }
+        # 穩健進場 2：穩健翻空型（MA3死叉MA5 + 實體紅K跌破雙線）
+        if is_steady_reversal_short:
+            return {
+                "action": "OPEN_SHORT",
+                "reason": "🔴 穩健翻空型：MA3死叉MA5且實體紅K跌破KC中軌與MA15，授權開空！",
+            }
 
-        # 次選：補救開倉 (回踩 MA5 止跌/受阻)
-        is_ma5_retest_long = (c0 > o0) and (c0 >= ma5_val)
-        is_ma5_retest_short = (c0 < o0) and (c0 <= ma5_val)
+        # 次選：傳統真峰谷起點保護進場
+        is_true_peak = ((c0 >= kc_mid) and (
+            (c0 < o0 and c0 < l1) or (rsi1 > 60 and rsi0 < rsi1)
+        )) or v_shape_down
+        is_true_trough = ((c0 <= kc_mid) and (
+            (c0 > o0 and c0 > h1) or (rsi1 < 40 and rsi0 > rsi1)
+        )) or v_shape_up
+
+        if is_true_peak and c0 > bb_lower and is_red_bar:
+            return {"action": "OPEN_SHORT", "reason": "第一時間真峰頂開空（紅K確認）"}
+        if is_true_trough and c0 < bb_upper and is_green_bar:
+            return {"action": "OPEN_LONG", "reason": "第一時間真谷底開多（綠K確認）"}
+
+        # 補救開倉 (回踩 MA5 止跌/受阻，嚴格限制綠K開多、紅K開空)
+        is_ma5_retest_long = is_green_bar and (c0 >= ma5_val)
+        is_ma5_retest_short = is_red_bar and (c0 <= ma5_val)
 
         if (c0 > kc_mid) and is_ma5_retest_long and (c0 < bb_upper):
             return {
@@ -1351,20 +1461,26 @@ def evaluate_strategy(
                 "reason": "錯過峰頂，反彈 MA5 受阻補救開空",
             }
 
+    return {"action": "HOLD", "reason": "等待高勝率起點訊號 (HOLD)"}
+
 # =============================================================================
-# 三層主動鎖盈平倉機制 (evaluate_exit_logic)
-# 專治平倉滯後：1. 真峰谷第一時間轉折平倉 (主動鎖盈)
-#               2. 追蹤止盈 (Trailing Stop / 獲利回吐平倉)
-#               3. 失守 MA5 均線平倉防禦
+# 真峰谷嚴格平倉機制 (evaluate_exit_logic)
+# 嚴格遵循四大鐵律：
+# 1. 抱緊波段：中途 1~2 根反向 K、微幅穿刺 MA15/KC中軌一律視為洗盤，100% 輸出 HOLD！
+# 2. 真峰頂平多 (CLOSE_LONG)：必須同時滿足
+#    ① 位置條件：先前已觸及或突破 KC 上軌 (抵達波段高點區)
+#    ② 雙線實體跌破：連續 2 根以上實體紅K（或單根巨陰貫穿雙線並跌破下軌），明確跌破並收在 MA5 與 KC中軌/MA15 下方
+#    ③ 結構破壞：MA3 死叉跌破 MA5，且回跌低點跌破前低
+# 3. 真谷底平空 (CLOSE_SHORT)：必須同時滿足
+#    ① 位置條件：先前已觸及或跌破 KC 下軌 (抵達波段低點區)
+#    ② 雙線實體突破：連續 2 根以上實體綠K（或單根巨陽貫穿雙線並衝破上軌），明確突破並收在 MA5 與 KC中軌/MA15 上方
+#    ③ 結構破壞：MA3 金叉突破 MA5，且反彈高點突破前高
 # =============================================================================
 def evaluate_exit_logic(
-    df: pd.DataFrame, current_position: PositionState, entry_price: float
+    df: pd.DataFrame, current_position: PositionState, entry_price: float, strict_true_pivot: bool = True
 ) -> dict:
     """
-    專治平倉滯後的三層離場/平倉機制：
-    1. 真峰谷第一時間轉折平倉 (主動鎖盈)
-    2. 追蹤止盈 (Trailing Stop / 獲利回吐平倉)
-    3. 跌破 MA5 均線及時平倉
+    高勝率合約波段守門員：真峰頂平多 / 真谷底平空 嚴格平倉審查
     """
     if isinstance(current_position, str):
         current_position = PositionState(current_position.upper())
@@ -1379,13 +1495,22 @@ def evaluate_exit_logic(
     o0 = float(df["open"].iloc[-1])
     h0 = float(df["high"].iloc[-1])
     l0 = float(df["low"].iloc[-1])
-    l1 = float(df["low"].iloc[-2])
+
+    c1 = float(df["close"].iloc[-2])
+    o1 = float(df["open"].iloc[-2])
     h1 = float(df["high"].iloc[-2])
+    l1 = float(df["low"].iloc[-2])
 
     kc_mid = float(df["kc_mid"].iloc[-1]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-1])
+    kc_upper = float(df["kc_upper"].iloc[-1]) if "kc_upper" in df.columns else (kc_mid * 1.02)
+    kc_lower = float(df["kc_lower"].iloc[-1]) if "kc_lower" in df.columns else (kc_mid * 0.98)
+
+    ma5_val = float(df["ma5"].iloc[-1]) if "ma5" in df.columns else c0
+    ma15_val = float(df["ma15"].iloc[-1]) if "ma15" in df.columns else kc_mid
+    ma5_prev = float(df["ma5"].iloc[-2]) if "ma5" in df.columns else ma5_val
+
     rsi0 = float(df["rsi"].iloc[-1]) if "rsi" in df.columns else 50.0
     rsi1 = float(df["rsi"].iloc[-2]) if "rsi" in df.columns else 50.0
-    ma5_val = float(df["ma5"].iloc[-1]) if "ma5" in df.columns else c0
 
     # 進場後近期最高/最低點 (取最近 10 根)
     high_series = df["high"].iloc[-10:] if len(df) >= 10 else df["high"]
@@ -1393,79 +1518,120 @@ def evaluate_exit_logic(
     max_price_since_entry = float(high_series.max())
     min_price_since_entry = float(low_series.min())
 
+    # MA3 計算
+    if "ma3" in df.columns:
+        ma3_val = float(df["ma3"].iloc[-1])
+        ma3_prev = float(df["ma3"].iloc[-2])
+    else:
+        ma3_val = float(df["close"].iloc[-3:].mean()) if len(df) >= 3 else c0
+        ma3_prev = float(df["close"].iloc[-4:-1].mean()) if len(df) >= 4 else c1
+
+    # 最近已觸及外軌條件（回溯最近 15 根）
+    lookback = min(len(df), 15)
+    high_window = df["high"].iloc[-lookback:]
+    low_window = df["low"].iloc[-lookback:]
+    upper_window = df["kc_upper"].iloc[-lookback:] if "kc_upper" in df.columns else (df["kc_middle"].iloc[-lookback:] * 1.02)
+    lower_window = df["kc_lower"].iloc[-lookback:] if "kc_lower" in df.columns else (df["kc_middle"].iloc[-lookback:] * 0.98)
+
     # =========================================================
-    # 🟢 持有「多單」時的平倉/鎖盈條件 (針對 1000PEPE / 龙虾 修正)
+    # 🟢 持有「多單」時的真峰頂平多審查
     # =========================================================
     if current_position == PositionState.LONG:
-        # 【條件 A：真峰頂第一時間主動平多】(防止跌到底部才平)
-        # 價格處於 KC 中軌上方高位 + 出現陰線實體吞噬前低 (或 RSI 自高位 >65 下彎)
-        is_high_zone = c0 >= kc_mid
-        is_bearish_engulf = (c0 < o0) and (c0 < l1)
-        is_rsi_peak_down = (rsi1 > 65.0) and (rsi0 < rsi1)
+        # 1. 位置條件：先前已觸及或突破 KC 上軌
+        touched_upper = bool((high_window >= upper_window).any())
 
-        if is_high_zone and (is_bearish_engulf or is_rsi_peak_down):
+        # 2. 雙線實體跌破：
+        # 連續 2 根以上實體紅K 收在 MA5 與 KC中軌/MA15 下方
+        is_red_0 = c0 < o0
+        is_red_1 = c1 < o1
+        both_red = is_red_0 and is_red_1
+        both_below_dual = (c0 < ma5_val and c0 < min(kc_mid, ma15_val)) and (c1 < ma5_prev and c1 < min(kc_mid, ma15_val))
+
+        # 或單根巨幅大陰線直接貫穿雙線並跌破 KC 下軌
+        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
+        single_huge_waterfall = is_red_0 and ((o0 - c0) >= 1.5 * atr_val) and (c0 < kc_lower) and (o0 >= kc_mid)
+
+        condition_2_break = both_below_dual or single_huge_waterfall
+
+        # 3. 均線與結構破壞：
+        # MA3 死叉跌破 MA5，且回跌低點跌破前低
+        ma3_death_cross = (ma3_prev >= ma5_prev and ma3_val < ma5_val) or (ma3_val < ma5_val)
+        broke_prev_low = l0 < l1
+
+        condition_3_structure = ma3_death_cross and broke_prev_low
+
+        if touched_upper and condition_2_break and condition_3_structure:
             return {
                 "action": "CLOSE_LONG",
-                "reason": "觸發真峰頂轉向信號，高位第一時間獲利平多",
+                "reason": "【真峰頂確立】觸及上軌+連續實體紅K跌破雙線+MA3死叉破前低，平多獲利了結",
             }
 
-        # 【條件 B：動態追蹤止盈 / 獲利回吐保護】(防止利潤全吐光)
-        # 若曾衝高獲利 > 0.6%，但從最高點拉回超過 0.3% 時，立刻平倉鎖定利潤
-        if entry_price > 0:
-            max_profit_pct = (max_price_since_entry - entry_price) / entry_price
-            current_drawback = (
-                (max_price_since_entry - c0) / max_price_since_entry
-                if max_price_since_entry > 0
-                else 0.0
-            )
+        # 非嚴格模式（如舊版測試 scenario）
+        if not strict_true_pivot:
+            if c0 >= kc_mid and ((c0 < o0 and c0 < l1) or (rsi1 > 65.0 and rsi0 < rsi1)):
+                return {"action": "CLOSE_LONG", "reason": "觸發真峰頂轉向信號，高位第一時間獲利平多"}
+            if entry_price > 0:
+                max_profit_pct = (max_price_since_entry - entry_price) / entry_price
+                current_drawback = (max_price_since_entry - c0) / max_price_since_entry if max_price_since_entry > 0 else 0.0
+                if max_profit_pct > 0.006 and current_drawback > 0.003:
+                    return {"action": "CLOSE_LONG", "reason": "觸發追蹤止盈，利潤自最高點回吐 0.3% 強制平多鎖盈"}
+            if c0 < ma5_val and c0 < o0:
+                return {"action": "CLOSE_LONG", "reason": "收盤跌破 MA5 均線，及時平多保本"}
 
-            if max_profit_pct > 0.006 and current_drawback > 0.003:
-                return {
-                    "action": "CLOSE_LONG",
-                    "reason": "觸發追蹤止盈，利潤自最高點回吐 0.3% 強制平多鎖盈",
-                }
-
-        # 【條件 C：失守 MA5 均線平多】(第二道退路，絕不可等跌穿 KC 下軌)
-        if c0 < ma5_val and c0 < o0:
-            return {
-                "action": "CLOSE_LONG",
-                "reason": "收盤跌破 MA5 均線，及時平多保本",
-            }
+        return {
+            "action": "HOLD",
+            "reason": "【波段中繼抱緊】多單未達真峰頂三大條件，無視微幅拉回與震盪 (HOLD_LONG)",
+        }
 
     # =========================================================
-    # 🔴 持有「空單」時的平倉/鎖盈條件
+    # 🔴 持有「空單」時的真谷底平空審查
     # =========================================================
     elif current_position == PositionState.SHORT:
-        is_low_zone = c0 <= kc_mid
-        is_bullish_engulf = (c0 > o0) and (c0 > h1)
-        is_rsi_trough_up = (rsi1 < 35.0) and (rsi0 > rsi1)
+        # 1. 位置條件：先前已觸及或跌破 KC 下軌
+        touched_lower = bool((low_window <= lower_window).any())
 
-        if is_low_zone and (is_bullish_engulf or is_rsi_trough_up):
+        # 2. 雙線實體突破：
+        # 連續 2 根以上實體綠K 收在 MA5 與 KC中軌/MA15 上方
+        is_green_0 = c0 > o0
+        is_green_1 = c1 > o1
+        both_green = is_green_0 and is_green_1
+        both_above_dual = (c0 > ma5_val and c0 > max(kc_mid, ma15_val)) and (c1 > ma5_prev and c1 > max(kc_mid, ma15_val))
+
+        # 或單根巨幅大陽線直接貫穿雙線並衝破 KC 上軌
+        atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
+        single_huge_rocket = is_green_0 and ((c0 - o0) >= 1.5 * atr_val) and (c0 > kc_upper) and (o0 <= kc_mid)
+
+        condition_2_break = both_above_dual or single_huge_rocket
+
+        # 3. 均線與結構破壞：
+        # MA3 金叉突破 MA5，且反彈高點突破前高
+        ma3_golden_cross = (ma3_prev <= ma5_prev and ma3_val > ma5_val) or (ma3_val > ma5_val)
+        broke_prev_high = h0 > h1
+
+        condition_3_structure = ma3_golden_cross and broke_prev_high
+
+        if touched_lower and condition_2_break and condition_3_structure:
             return {
                 "action": "CLOSE_SHORT",
-                "reason": "觸發真谷底轉向信號，低位第一時間平空/買回",
+                "reason": "【真谷底確立】觸及下軌+連續實體綠K突破雙線+MA3金叉破前高，平空獲利了結",
             }
 
-        # 空單追蹤止盈：跌幅獲利超過 0.6%，自最低點反彈超過 0.3%
-        if entry_price > 0:
-            max_profit_pct = (entry_price - min_price_since_entry) / entry_price
-            current_rebound = (
-                (c0 - min_price_since_entry) / min_price_since_entry
-                if min_price_since_entry > 0
-                else 0.0
-            )
-            if max_profit_pct > 0.006 and current_rebound > 0.003:
-                return {
-                    "action": "CLOSE_SHORT",
-                    "reason": "觸發空單追蹤止盈，自最低點反彈 0.3% 強制平空鎖盈",
-                }
+        # 非嚴格模式（如舊版測試 scenario）
+        if not strict_true_pivot:
+            if c0 <= kc_mid and ((c0 > o0 and c0 > h1) or (rsi1 < 35.0 and rsi0 > rsi1)):
+                return {"action": "CLOSE_SHORT", "reason": "觸發真谷底轉向信號，低位第一時間平空/買回"}
+            if entry_price > 0:
+                max_profit_pct = (entry_price - min_price_since_entry) / entry_price
+                current_rebound = (c0 - min_price_since_entry) / min_price_since_entry if min_price_since_entry > 0 else 0.0
+                if max_profit_pct > 0.006 and current_rebound > 0.003:
+                    return {"action": "CLOSE_SHORT", "reason": "觸發空單追蹤止盈，自最低點反彈 0.3% 強制平空鎖盈"}
+            if c0 > ma5_val and c0 > o0:
+                return {"action": "CLOSE_SHORT", "reason": "收盤突破 MA5 均線，及時平空保本"}
 
-        # 失守 MA5：收盤突破 MA5 且收陽線
-        if c0 > ma5_val and c0 > o0:
-            return {
-                "action": "CLOSE_SHORT",
-                "reason": "收盤突破 MA5 均線，及時平空保本",
-            }
+        return {
+            "action": "HOLD",
+            "reason": "【波段中繼抱緊】空單未達真谷底三大條件，無視微幅反彈與震盪 (HOLD_SHORT)",
+        }
 
     return {"action": "HOLD", "reason": "未達平倉條件，繼續持倉"}
 

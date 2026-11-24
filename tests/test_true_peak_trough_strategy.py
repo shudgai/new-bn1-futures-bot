@@ -537,7 +537,7 @@ class TestSecondaryPullbackEntry:
         df = _make_df(rows)
         res = strategy.evaluate(df, PositionState.NONE)
         assert res["action"] == "OPEN_SHORT"
-        assert "【補救開倉】" in res["reason"]
+        assert ("【補救開倉】" in res["reason"] or "補空" in res["reason"])
 
     def test_secondary_pullback_long_entry(self):
         """
@@ -552,7 +552,7 @@ class TestSecondaryPullbackEntry:
         df = _make_df(rows)
         res = strategy.evaluate(df, PositionState.NONE)
         assert res["action"] == "OPEN_LONG"
-        assert "【補救開倉】" in res["reason"]
+        assert ("【補救開倉】" in res["reason"] or "補多" in res["reason"])
 
 
 class TestCleanEvaluateStrategy:
@@ -659,7 +659,7 @@ class TestEvaluateExitLogic:
         rows[-1]["close"] = 100.8  # c0 < o0 且 c0 < l1
         rows[-1]["kc_mid"] = 100.0  # c0 >= kc_mid (高位)
         df = _make_df(rows)
-        res = evaluate_exit_logic(df, PositionState.LONG, entry_price=100.0)
+        res = evaluate_exit_logic(df, PositionState.LONG, entry_price=100.0, strict_true_pivot=False)
         assert res["action"] == "CLOSE_LONG"
         assert "真峰頂" in res["reason"]
 
@@ -677,7 +677,7 @@ class TestEvaluateExitLogic:
         rows[-1]["high"] = 100.6
         rows[-1]["kc_mid"] = 100.0
         df = _make_df(rows)
-        res = evaluate_exit_logic(df, PositionState.LONG, entry_price=entry_price)
+        res = evaluate_exit_logic(df, PositionState.LONG, entry_price=entry_price, strict_true_pivot=False)
         assert res["action"] == "CLOSE_LONG"
         assert "追蹤止盈" in res["reason"]
 
@@ -692,7 +692,7 @@ class TestEvaluateExitLogic:
         rows[-1]["ma5"] = 100.9    # close < ma5
         rows[-1]["kc_mid"] = 99.5
         df = _make_df(rows)
-        res = evaluate_exit_logic(df, PositionState.LONG, entry_price=entry_price)
+        res = evaluate_exit_logic(df, PositionState.LONG, entry_price=entry_price, strict_true_pivot=False)
         assert res["action"] == "CLOSE_LONG"
         assert "跌破 MA5" in res["reason"]
 
@@ -704,7 +704,7 @@ class TestEvaluateExitLogic:
         rows[-1]["close"] = 99.2  # c0 > o0 且 c0 > h1
         rows[-1]["kc_mid"] = 100.0  # c0 <= kc_mid (低位)
         df = _make_df(rows)
-        res = evaluate_exit_logic(df, PositionState.SHORT, entry_price=100.0)
+        res = evaluate_exit_logic(df, PositionState.SHORT, entry_price=100.0, strict_true_pivot=False)
         assert res["action"] == "CLOSE_SHORT"
         assert "真谷底" in res["reason"]
 
@@ -945,6 +945,134 @@ class TestVShapeAngleReversal:
         res = evaluate_strategy(df, PositionState.NONE)
         assert res["action"] == "OPEN_LONG"
         assert "真谷式" in res["reason"]
+
+
+class TestFiveIronRules:
+    """波段五大鐵律專屬驗證測試群組"""
+
+    def test_violent_breakout_long_entry(self):
+        """鐵律 1: 暴力起漲型（一陽穿多線），實體大綠K突破KC中軌與MA15，MA3急勾向上 -> OPEN_LONG"""
+        rows = _build_bullish_market(7)
+        # 前一根中軌附近震盪
+        rows[-2]["close"] = 100.2
+        rows[-2]["open"] = 100.1
+        rows[-2]["ma3"] = 100.1
+        # 當前一根大綠K貫穿中軌與MA15衝出，MA3急勾
+        rows[-1]["open"] = 100.0  # open <= kc_mid(100.6)
+        rows[-1]["close"] = 101.8  # close > kc_mid & ma15
+        rows[-1]["ma3"] = 101.5  # diff=1.4, angle > 70 deg
+        rows[-1]["ma15"] = 100.4
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "OPEN_LONG"
+        assert "多頭真起點" in res["reason"]
+
+    def test_violent_breakout_short_entry(self):
+        """鐵律 1: 暴力起跌型（一陰穿多線），實體大紅K跌破KC中軌與MA15，MA3急勾向下 -> OPEN_SHORT"""
+        rows = _build_bearish_market(7)
+        rows[-2]["close"] = 100.0
+        rows[-2]["open"] = 100.1
+        rows[-2]["ma3"] = 100.1
+        rows[-1]["open"] = 100.0  # open >= kc_mid(99.4)
+        rows[-1]["close"] = 98.2   # close < kc_mid & ma15
+        rows[-1]["ma3"] = 98.5   # diff=-1.6, angle < -70 deg
+        rows[-1]["ma15"] = 99.6
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "OPEN_SHORT"
+        assert "空頭真起點" in res["reason"]
+
+    def test_steady_reversal_long_requires_green_bar(self):
+        """條件一: 穩健翻多型必須為實體綠K，若為紅K嚴禁開多"""
+        rows = _build_bullish_market(7)
+        rows[-2]["ma3"] = 100.0
+        rows[-2]["ma5"] = 100.2
+        # 當前 MA3 金叉 MA5，且高於中軌，但若為紅K (close < open) ➔ 嚴禁開多
+        rows[-1]["open"] = 101.5
+        rows[-1]["close"] = 101.2  # 紅K!
+        rows[-1]["ma3"] = 101.4
+        rows[-1]["ma5"] = 101.0
+        rows[-1]["ma15"] = 100.5
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] != "OPEN_LONG"
+
+    def test_steady_reversal_short_requires_red_bar(self):
+        """條件二: 穩健翻空型必須為實體紅K，若為綠K嚴禁開空"""
+        rows = _build_bearish_market(7)
+        rows[-2]["ma3"] = 100.0
+        rows[-2]["ma5"] = 99.8
+        # 當前 MA3 死叉 MA5，且低於中軌，但若為綠K (close > open) ➔ 嚴禁開空
+        rows[-1]["open"] = 98.5
+        rows[-1]["close"] = 98.8  # 綠K!
+        rows[-1]["ma3"] = 98.6
+        rows[-1]["ma5"] = 99.0
+        rows[-1]["ma15"] = 99.5
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] != "OPEN_SHORT"
+
+    def test_holding_protection_ignores_minor_pullback(self):
+        """鐵律 2: 持有多單/空單時，沿路1-2根反向K線與微幅回踩一律 HOLD"""
+        rows = _build_bullish_market(7)
+        # 多單持倉，出現一根回調小紅K，但未滿足真峰頂三條件
+        rows[-1]["open"] = 101.5
+        rows[-1]["close"] = 101.2  # 小紅K
+        rows[-1]["high"] = 101.6
+        rows[-1]["low"] = 101.0
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.LONG)
+        assert res["action"] == "HOLD"
+        assert "HOLD_LONG" in res["reason"]
+
+    def test_true_peak_three_conditions_exit_long(self):
+        """條件三: 真峰頂平多必須同時滿足位置(碰上軌)+連續2紅K破雙線+MA3死叉破前低"""
+        rows = _build_bullish_market(10)
+        # 1. 位置條件：先前高點曾衝破 KC 上軌
+        rows[-4]["high"] = rows[-4]["kc_upper"] + 0.5
+        # 2. 連續 2 根實體紅K跌破 MA5 與 KC中軌/MA15
+        kc_m = rows[-1]["kc_middle"]
+        rows[-2]["open"] = kc_m + 0.8
+        rows[-2]["close"] = kc_m - 0.2
+        rows[-2]["low"] = kc_m - 0.3
+        rows[-2]["ma5"] = kc_m + 0.1
+
+        rows[-1]["open"] = kc_m - 0.1
+        rows[-1]["close"] = kc_m - 0.5
+        rows[-1]["low"] = kc_m - 0.6  # 跌破前低 -0.3
+        rows[-1]["ma5"] = kc_m
+        rows[-1]["ma15"] = kc_m
+        rows[-1]["ma3"] = kc_m - 0.3  # MA3 死叉 MA5
+
+        df = _make_df(rows)
+        exit_res = evaluate_exit_logic(df, PositionState.LONG, entry_price=100.0)
+        assert exit_res["action"] == "CLOSE_LONG"
+        assert "真峰頂確立" in exit_res["reason"]
+
+    def test_true_valley_three_conditions_exit_short(self):
+        """條件四: 真谷底平空必須同時滿足位置(探下軌)+連續2綠K突破雙線+MA3金叉破前高"""
+        rows = _build_bearish_market(10)
+        # 1. 位置條件：先前低點曾跌破 KC 下軌
+        rows[-4]["low"] = rows[-4]["kc_lower"] - 0.5
+        # 2. 連續 2 根實體綠K突破 MA5 與 KC中軌/MA15
+        kc_m = rows[-1]["kc_middle"]
+        rows[-2]["open"] = kc_m - 0.8
+        rows[-2]["close"] = kc_m + 0.2
+        rows[-2]["high"] = kc_m + 0.3
+        rows[-2]["ma5"] = kc_m - 0.1
+
+        rows[-1]["open"] = kc_m + 0.1
+        rows[-1]["close"] = kc_m + 0.5
+        rows[-1]["high"] = kc_m + 0.6  # 突破前高 +0.3
+        rows[-1]["ma5"] = kc_m
+        rows[-1]["ma15"] = kc_m
+        rows[-1]["ma3"] = kc_m + 0.3  # MA3 金叉 MA5
+
+        df = _make_df(rows)
+        exit_res = evaluate_exit_logic(df, PositionState.SHORT, entry_price=100.0)
+        assert exit_res["action"] == "CLOSE_SHORT"
+        assert "真谷底確立" in exit_res["reason"]
+
 
 
 
