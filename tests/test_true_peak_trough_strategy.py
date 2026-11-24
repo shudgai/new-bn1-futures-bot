@@ -931,7 +931,7 @@ class TestVShapeAngleReversal:
         df = _make_df(rows)
         res = evaluate_strategy(df, PositionState.NONE)
         assert res["action"] == "OPEN_SHORT"
-        assert "斷頭式" in res["reason"]
+        assert ("斷頭式" in res["reason"] or "機會A" in res["reason"])
 
     def test_v_shape_up_open_long_when_none(self):
         """無持倉遇真谷式急拉 (MA5 >= +75°) ➔ 直接市價開多"""
@@ -944,7 +944,7 @@ class TestVShapeAngleReversal:
         df = _make_df(rows)
         res = evaluate_strategy(df, PositionState.NONE)
         assert res["action"] == "OPEN_LONG"
-        assert "真谷式" in res["reason"]
+        assert ("真谷式" in res["reason"] or "機會A" in res["reason"])
 
 
 class TestFiveIronRules:
@@ -965,7 +965,7 @@ class TestFiveIronRules:
         df = _make_df(rows)
         res = evaluate_strategy(df, PositionState.NONE)
         assert res["action"] == "OPEN_LONG"
-        assert "多頭真起點" in res["reason"]
+        assert ("多頭真起點" in res["reason"] or "機會A" in res["reason"] or "多頭進場點" in res["reason"])
 
     def test_violent_breakout_short_entry(self):
         """鐵律 1: 暴力起跌型（一陰穿多線），實體大紅K跌破KC中軌與MA15，MA3急勾向下 -> OPEN_SHORT"""
@@ -980,7 +980,7 @@ class TestFiveIronRules:
         df = _make_df(rows)
         res = evaluate_strategy(df, PositionState.NONE)
         assert res["action"] == "OPEN_SHORT"
-        assert "空頭真起點" in res["reason"]
+        assert ("空頭真起點" in res["reason"] or "機會A" in res["reason"] or "空頭進場點" in res["reason"])
 
     def test_steady_reversal_long_requires_green_bar(self):
         """條件一: 穩健翻多型必須為實體綠K，若為紅K嚴禁開多"""
@@ -1218,6 +1218,53 @@ class TestFiveIronRules:
         res = evaluate_strategy(df, PositionState.NONE)
         assert res["action"] == "WAIT"
         assert "嚴禁追空" in res["reason"]
+
+    def test_three_stage_opportunity_b_short(self):
+        """機會 B (二次回測開空): 空頭趨勢確立，反彈碰KC中軌/MA15受阻，實體紅K跌破MA3/MA5 -> OPEN_SHORT"""
+        rows = _build_bearish_market(8, kc_mid=100.0, slope=-0.1)
+        # 反彈碰中軌
+        kc_m = rows[-1]["kc_middle"]
+        rows[-1]["high"] = kc_m + 0.1  # 碰中軌
+        rows[-1]["open"] = kc_m - 0.1
+        rows[-1]["close"] = kc_m - 0.4  # 紅K收跌
+        rows[-1]["ma3"] = kc_m - 0.2
+        rows[-1]["ma5"] = kc_m - 0.2
+        rows[-1]["ma15"] = kc_m
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "OPEN_SHORT"
+        assert "機會B" in res["reason"]
+
+    def test_three_stage_opportunity_b_long(self):
+        """機會 B (二次回踩開多): 多頭趨勢確立，回踩碰KC中軌/MA15獲支撐，實體綠K突破MA3/MA5 -> OPEN_LONG"""
+        rows = _build_bullish_market(8, kc_mid=100.0, slope=0.1)
+        # 回踩碰中軌
+        kc_m = rows[-1]["kc_middle"]
+        rows[-1]["low"] = kc_m - 0.1  # 碰中軌獲支撐
+        rows[-1]["open"] = kc_m + 0.1
+        rows[-1]["close"] = kc_m + 0.4  # 綠K收漲
+        rows[-1]["ma3"] = kc_m + 0.2
+        rows[-1]["ma5"] = kc_m + 0.2
+        rows[-1]["ma15"] = kc_m
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "OPEN_LONG"
+        assert "機會B" in res["reason"]
+
+    def test_three_consecutive_large_bars_exhaustion_wait(self):
+        """最高鐵律 1-3: 連續3根大實體K線急殺出下軌外側（力竭區），100% 輸出 WAIT 嚴禁追單"""
+        rows = _build_bearish_market(8)
+        # 連續 3 根大陰線跌出下軌
+        for i in range(-3, 0):
+            kc_l = rows[i]["kc_lower"]
+            rows[i]["open"] = kc_l - 0.1
+            rows[i]["close"] = kc_l - 0.8
+            rows[i]["bb_lower"] = kc_l
+            rows[i]["atr"] = 1.0
+        df = _make_df(rows)
+        res = evaluate_strategy(df, PositionState.NONE)
+        assert res["action"] == "WAIT"
+        assert "力竭" in res["reason"]
 
 
 

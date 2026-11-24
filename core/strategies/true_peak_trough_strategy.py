@@ -1335,6 +1335,72 @@ def evaluate_strategy(
         and (ma3_angle <= -70.0 or ma5_angle <= -70.0)
     )
 
+    # --- 三段式全機會進場法判定 (Opportunity A / B / C) ---
+    # 做空三大黃金進場點：
+    # 機會 A (起跌第一槍)：價格從高檔反轉向下，實體紅K剛跌破 KC中軌與 MA15，MA3 死叉 MA5 向下發散
+    opp_a_short = (
+        is_red_bar
+        and (c0 < kc_mid and c0 < ma15_val)
+        and (o0 >= kc_mid or o0 >= ma15_val or c1 >= kc_mid_prev or c1 >= ma15_prev)
+        and (ma3_val < ma5_val and ma3_prev >= ma5_prev)
+    )
+
+    # 機會 B (二次回測受阻點)：空頭趨勢確立 (KC中軌向下)，價格反彈碰觸 MA15 或 KC中軌受阻不過，實體紅K跌破 MA3/MA5
+    is_trend_bearish = kc_mid < kc_mid_prev
+    touched_resistance = (h0 >= min(kc_mid, ma15_val)) or (h1 >= min(kc_mid_prev, ma15_prev))
+    opp_b_short = (
+        is_red_bar
+        and is_trend_bearish
+        and touched_resistance
+        and (c0 <= ma3_val or c0 <= ma5_val)
+        and (c0 < kc_mid)
+    )
+
+    # 機會 C (平台破底+通道開口加速點)：數根橫盤整理後，第一根實體紅K跌破平台低點與 KC下軌，且通道向下開口
+    # 回溯前 4 根是否橫盤糾結
+    recent_4_lows = df["low"].iloc[-5:-1] if len(df) >= 5 else df["low"]
+    platform_low = float(recent_4_lows.min()) if len(recent_4_lows) > 0 else c0
+    prev_upper = float(df["bb_upper"].iloc[-2]) if ("bb_upper" in df.columns and len(df) >= 2) else (float(df["kc_upper"].iloc[-2]) if ("kc_upper" in df.columns and len(df) >= 2) else bb_upper)
+    prev_lower = float(df["bb_lower"].iloc[-2]) if ("bb_lower" in df.columns and len(df) >= 2) else (float(df["kc_lower"].iloc[-2]) if ("kc_lower" in df.columns and len(df) >= 2) else bb_lower)
+    channel_expanding_down = (bb_upper - bb_lower) >= (prev_upper - prev_lower)
+    opp_c_short = (
+        is_red_bar
+        and (c0 < platform_low and c0 < bb_lower)
+        and (o0 >= bb_lower or c1 >= prev_lower)
+        and channel_expanding_down
+    )
+
+    # 做多三大黃金進場點：
+    # 機會 A (起漲第一槍)：價格從低檔反轉向上，實體綠K剛突破 KC中軌與 MA15，MA3 金叉 MA5 向上發散
+    opp_a_long = (
+        is_green_bar
+        and (c0 > kc_mid and c0 > ma15_val)
+        and (o0 <= kc_mid or o0 <= ma15_val or c1 <= kc_mid_prev or c1 <= ma15_prev)
+        and (ma3_val > ma5_val and ma3_prev <= ma5_prev)
+    )
+
+    # 機會 B (二次回踩支撐點)：多頭趨勢確立 (KC中軌向上)，價格回踩碰觸 MA15 或 KC中軌獲支撐，實體綠K突破 MA3/MA5
+    is_trend_bullish = kc_mid > kc_mid_prev
+    touched_support = (l0 <= max(kc_mid, ma15_val)) or (l1 <= max(kc_mid_prev, ma15_prev))
+    opp_b_long = (
+        is_green_bar
+        and is_trend_bullish
+        and touched_support
+        and (c0 >= ma3_val or c0 >= ma5_val)
+        and (c0 > kc_mid)
+    )
+
+    # 機會 C (平台破頂+通道開口加速點)：數根橫盤整理後，第一根實體綠K突破平台高點與 KC上軌，且通道向上開口
+    recent_4_highs = df["high"].iloc[-5:-1] if len(df) >= 5 else df["high"]
+    platform_high = float(recent_4_highs.max()) if len(recent_4_highs) > 0 else c0
+    channel_expanding_up = channel_expanding_down
+    opp_c_long = (
+        is_green_bar
+        and (c0 > platform_high and c0 > bb_upper)
+        and (o0 <= bb_upper or c1 <= prev_upper)
+        and channel_expanding_up
+    )
+
     # 3. 橫盤/谷底破線第一槍：價格從低檔或橫盤區向上反轉，出現實體綠K明確突破 KC中軌與 MA15，
     # 且 MA3金叉MA5向上發散（此時價格剛過中軌、尚未衝出上軌 c0 <= bb_upper），果斷開多
     is_breakout_first_shot_long = (
@@ -1450,28 +1516,54 @@ def evaluate_strategy(
     elif current_position == PositionState.NONE:
         atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
 
-        # 【最高鐵律 1-3：嚴禁通道外側追高殺低】
-        # 若價格已經連續大漲並衝出 KC上軌外側一大段（超買急拉末端），100% 輸出 WAIT，嚴禁追多！
-        # 若價格已經連續大跌並跌出 KC下軌外側一大段（超跌急殺末端），100% 輸出 WAIT，嚴禁追空！
-        far_outside_upper = (c0 > bb_upper + 0.3 * atr_val) and (c1 > bb_upper)
-        far_outside_lower = (c0 < bb_lower - 0.3 * atr_val) and (c1 < bb_lower)
+        # 【最高鐵律 1-3：嚴禁力竭末端接最後一棒】
+        # 若價格前面沒有橫盤蓄力，而是已經連續 3 根以上大實體K線急殺出 KC下軌外側（或急拉出 KC上軌外側），
+        # 屬於動能耗盡的力竭區，100% 輸出 WAIT，嚴禁追單！
+        lookback_3 = df.iloc[-3:] if len(df) >= 3 else df
+        exhaustion_outside_upper = False
+        exhaustion_outside_lower = False
+        if len(lookback_3) >= 3:
+            bars_upper = [float(r["close"]) > float(r.get("bb_upper", r.get("kc_upper", kc_mid * 1.02))) for _, r in lookback_3.iterrows()]
+            large_green = [float(r["close"]) - float(r["open"]) >= 0.4 * atr_val for _, r in lookback_3.iterrows()]
+            exhaustion_outside_upper = all(bars_upper) and all(large_green)
 
-        # 首選 1：橫盤/谷底破線第一槍 或 暴力起漲型（真谷底第一槍，大綠K衝破KC中軌與MA15，MA3急勾向上，【鐵律：必須綠K】）
-        if (is_breakout_first_shot_long or is_violent_breakout_long or v_shape_up) and is_green_bar:
-            if far_outside_upper:
-                return {"action": "WAIT", "reason": "價格已衝出KC上軌外側一大段（超買急拉末端），嚴禁追多，等待回踩"}
-            return {
-                "action": "OPEN_LONG",
-                "reason": f"🚀 遇真谷式急拉/橫盤破線/抓住多頭真起點（一陽穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開多！",
-            }
-        # 首選 2：橫盤/峰頂破線第一槍 或 暴力起跌型（真峰頂第一槍，大紅K跌破KC中軌與MA15，MA3急勾向下，【鐵律：必須紅K】）
-        if (is_breakout_first_shot_short or is_violent_breakout_short or v_shape_down) and is_red_bar:
-            if far_outside_lower:
-                return {"action": "WAIT", "reason": "價格已跌出KC下軌外側一大段（超跌急殺末端），嚴禁追空，等待回抽"}
-            return {
-                "action": "OPEN_SHORT",
-                "reason": f"📉 遇斷頭式急砸/橫盤破線/抓住空頭真起點（一陰穿多線，MA3角度={ma3_angle:.1f}°），第一時間市價開空！",
-            }
+            bars_lower = [float(r["close"]) < float(r.get("bb_lower", r.get("kc_lower", kc_mid * 0.98))) for _, r in lookback_3.iterrows()]
+            large_red = [float(r["open"]) - float(r["close"]) >= 0.4 * atr_val for _, r in lookback_3.iterrows()]
+            exhaustion_outside_lower = all(bars_lower) and all(large_red)
+
+        if exhaustion_outside_upper:
+            return {"action": "WAIT", "reason": "連續3根大實體K線急拉出KC上軌外側（力竭超買末端），嚴禁追多，等待回踩"}
+        if exhaustion_outside_lower:
+            return {"action": "WAIT", "reason": "連續3根大實體K線急殺出KC下軌外側（力竭超跌末端），嚴禁追空，等待回抽"}
+
+        far_outside_upper = (c0 > bb_upper + 0.5 * atr_val) and (c1 > bb_upper)
+        far_outside_lower = (c0 < bb_lower - 0.5 * atr_val) and (c1 < bb_lower)
+
+        # 🚀 做多三大黃金進場點（OPEN_LONG，必須為實體綠K，嚴禁紅K買多）
+        if is_green_bar:
+            if opp_a_long or is_breakout_first_shot_long or is_violent_breakout_long or v_shape_up:
+                if far_outside_upper:
+                    return {"action": "WAIT", "reason": "價格已衝出KC上軌外側一大段（超買急拉末端），嚴禁追多，等待回踩"}
+                return {"action": "OPEN_LONG", "reason": "多頭進場點確認（機會A：起漲第一槍/橫盤破線/一陽穿多線），實體綠K突破"}
+            if opp_b_long:
+                if far_outside_upper:
+                    return {"action": "WAIT", "reason": "價格處於通道外側極端區，嚴禁追多"}
+                return {"action": "OPEN_LONG", "reason": "多頭進場點確認（機會B：回踩KC中軌/MA15支撐受阻轉強），實體綠K突破"}
+            if opp_c_long:
+                return {"action": "OPEN_LONG", "reason": "多頭進場點確認（機會C：平台破頂+通道開口加速點），實體綠K突破"}
+
+        # 📉 做空三大黃金進場點（OPEN_SHORT，必須為實體紅K，嚴禁綠K賣空）
+        if is_red_bar:
+            if opp_a_short or is_breakout_first_shot_short or is_violent_breakout_short or v_shape_down:
+                if far_outside_lower:
+                    return {"action": "WAIT", "reason": "價格已跌出KC下軌外側一大段（超跌急殺末端），嚴禁追空，等待回抽"}
+                return {"action": "OPEN_SHORT", "reason": "空頭進場點確認（機會A：起跌第一槍/橫盤破線/一陰穿多線），實體紅K跌破"}
+            if opp_b_short:
+                if far_outside_lower:
+                    return {"action": "WAIT", "reason": "價格處於通道外側極端區，嚴禁追空"}
+                return {"action": "OPEN_SHORT", "reason": "空頭進場點確認（機會B：反彈KC中軌/MA15受阻回落），實體紅K跌破"}
+            if opp_c_short:
+                return {"action": "OPEN_SHORT", "reason": "空頭進場點確認（機會C：平台破底+通道開口加速點），實體紅K跌破"}
 
         if far_outside_upper:
             return {"action": "WAIT", "reason": "未達進場標準或處於通道外側極端區（超買）"}
