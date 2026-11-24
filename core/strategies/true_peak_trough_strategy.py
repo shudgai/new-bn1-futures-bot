@@ -1522,12 +1522,18 @@ def evaluate_exit_logic(
     l1 = float(df["low"].iloc[-2])
 
     kc_mid = float(df["kc_mid"].iloc[-1]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-1])
+    kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-2])
     kc_upper = float(df["kc_upper"].iloc[-1]) if "kc_upper" in df.columns else (kc_mid * 1.02)
     kc_lower = float(df["kc_lower"].iloc[-1]) if "kc_lower" in df.columns else (kc_mid * 0.98)
 
     ma5_val = float(df["ma5"].iloc[-1]) if "ma5" in df.columns else c0
     ma15_val = float(df["ma15"].iloc[-1]) if "ma15" in df.columns else kc_mid
+    ma15_prev = float(df["ma15"].iloc[-2]) if "ma15" in df.columns else ma15_val
     ma5_prev = float(df["ma5"].iloc[-2]) if "ma5" in df.columns else ma5_val
+
+    # 斜率計算：KC 中軌與 MA15
+    kc_mid_slope = kc_mid - kc_mid_prev
+    ma15_slope = ma15_val - ma15_prev
 
     rsi0 = float(df["rsi"].iloc[-1]) if "rsi" in df.columns else 50.0
     rsi1 = float(df["rsi"].iloc[-2]) if "rsi" in df.columns else 50.0
@@ -1557,9 +1563,7 @@ def evaluate_exit_logic(
     # 🟢 持有「多單」時的真峰頂平多審查
     # =========================================================
     if current_position == PositionState.LONG:
-        # 【最高鐵律 1：平多一票否決】
-        # 只要當前K線還貼在「KC上軌」附近，且K線實體明顯還在 KC中軌上方一大段距離（未碰中軌），
-        # 無論出現幾根小紅K、十字星或是否碰MA3，一律 100% 輸出 HOLD_LONG，絕對禁止平多！
+        # 【最高鐵律 1：平多一票否決（貼外軌防呆）】
         atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
         near_upper = (c0 >= kc_upper - 0.5 * atr_val) or (h0 >= kc_upper)
         far_above_mid = min(c0, o0) > (kc_mid + 0.3 * atr_val)
@@ -1569,33 +1573,44 @@ def evaluate_exit_logic(
                 "reason": "【最高鐵律一票否決】K線仍貼近KC上軌且遠在中軌上方，連中軌都沒碰絕非真峰頂，絕對禁止平多 (HOLD_LONG)",
             }
 
-        # 1. 位置條件：先前已觸及或突破 KC 上軌，且當前K線不再貼著上軌
-        touched_upper = bool((high_window >= upper_window).any())
-        no_longer_clinging_upper = c0 < (kc_upper - 0.2 * atr_val)
+        # 1. 【中軌與MA15明確轉向（最高前提）】
+        # 觀察 KC中軌 與 MA15 斜率方向！只要這兩條線依然向右上角傾斜（未走平或向下拐頭），
+        # 就算K線跌破中軌也只是回踩支撐，一律輸出 HOLD_LONG，絕對禁止平多！
+        lines_still_up = (kc_mid_slope > 1e-9) or (ma15_slope > 1e-9)
+        if lines_still_up and strict_true_pivot:
+            return {
+                "action": "HOLD",
+                "reason": "【最高前提否決】KC中軌或MA15仍在向上傾斜，跌破中軌僅為回踩支撐，絕對禁止平多 (HOLD_LONG)",
+            }
 
-        # 2. 雙線實體跌破：
-        # 連續 2 根以上實體紅K 收在 MA5 與 KC中軌/MA15 下方
+        # 2. 【雙線實體跌破】
+        # 出現連續 2 根以上實體紅K，明確向下跌破並收盤在 KC中軌與 MA15 的正下方，且當前K線必須為實體紅K（嚴禁在綠K反彈時平多）
         is_red_0 = c0 < o0
         is_red_1 = c1 < o1
         both_red = is_red_0 and is_red_1
-        both_below_dual = (c0 < ma5_val and c0 < min(kc_mid, ma15_val)) and (c1 < ma5_prev and c1 < min(kc_mid, ma15_val))
+        both_below_dual = (c0 < kc_mid and c0 < ma15_val) and (c1 < kc_mid_prev and c1 < ma15_prev)
+        current_is_green = c0 > o0
+
+        if current_is_green and strict_true_pivot:
+            return {
+                "action": "HOLD",
+                "reason": "【嚴禁綠K平多】當前K線為實體綠K反彈，波段中繼換手，絕對禁止平多 (HOLD_LONG)",
+            }
 
         # 或單根巨幅大陰線直接貫穿雙線並跌破 KC 下軌
         single_huge_waterfall = is_red_0 and ((o0 - c0) >= 1.5 * atr_val) and (c0 < kc_lower) and (o0 >= kc_mid)
+        condition_2_break = (both_red and both_below_dual) or single_huge_waterfall
 
-        condition_2_break = both_below_dual or single_huge_waterfall
-
-        # 3. 均線與結構破壞：
-        # MA3 死叉跌破 MA5，且回跌低點跌破前低
+        # 3. 【均線死叉破前低】
+        # MA3 黃線向下死叉跌破 MA5 紅線，且回跌低點跌破前一波回檔低點（破前低）
         ma3_death_cross = (ma3_prev >= ma5_prev and ma3_val < ma5_val) or (ma3_val < ma5_val)
         broke_prev_low = l0 < l1
-
         condition_3_structure = ma3_death_cross and broke_prev_low
 
-        if touched_upper and no_longer_clinging_upper and condition_2_break and condition_3_structure:
+        if condition_2_break and condition_3_structure:
             return {
                 "action": "CLOSE_LONG",
-                "reason": "【真峰頂確立】觸及上軌+連續實體紅K跌破雙線+MA3死叉破前低，平多獲利了結",
+                "reason": "【真峰頂確立】KC中軌與MA15彎頭向下+連續實體紅K收雙線正下方+MA3死叉破前低，平多獲利了結",
             }
 
         # 非嚴格模式（如舊版測試 scenario）
@@ -1619,9 +1634,7 @@ def evaluate_exit_logic(
     # 🔴 持有「空單」時的真谷底平空審查
     # =========================================================
     elif current_position == PositionState.SHORT:
-        # 【最高鐵律 1：平空一票否決】
-        # 只要當前K線還貼在「KC下軌」附近，且K線實體明顯還在 KC中軌下方一大段距離（未碰中軌），
-        # 無論出現幾根小綠K、十字星或是否碰MA3，一律 100% 輸出 HOLD_SHORT，絕對禁止平空！
+        # 【最高鐵律 1：平空一票否決（貼外軌防呆）】
         atr_val = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else (c0 * 0.01)
         near_lower = (c0 <= kc_lower + 0.5 * atr_val) or (l0 <= kc_lower)
         far_below_mid = max(c0, o0) < (kc_mid - 0.3 * atr_val)
@@ -1631,33 +1644,44 @@ def evaluate_exit_logic(
                 "reason": "【最高鐵律一票否決】K線仍貼近KC下軌且遠在中軌下方，連中軌都沒碰絕非真谷底，絕對禁止平空 (HOLD_SHORT)",
             }
 
-        # 1. 位置條件：先前已觸及或跌破 KC 下軌，且當前K線不再貼著下軌
-        touched_lower = bool((low_window <= lower_window).any())
-        no_longer_clinging_lower = c0 > (kc_lower + 0.2 * atr_val)
+        # 1. 【中軌與MA15明確轉向（最高前提）】
+        # 觀察 KC中軌 與 MA15 斜率方向！只要這兩條線依然向右下角傾斜（未走平或向上拐頭），
+        # 就算K線刺穿中軌也只是反彈測試壓力，一律輸出 HOLD_SHORT，絕對禁止平空！
+        lines_still_down = (kc_mid_slope < -1e-9) or (ma15_slope < -1e-9)
+        if lines_still_down and strict_true_pivot:
+            return {
+                "action": "HOLD",
+                "reason": "【最高前提否決】KC中軌或MA15仍在向下傾斜，刺穿中軌僅為反彈測試壓力，絕對禁止平空 (HOLD_SHORT)",
+            }
 
-        # 2. 雙線實體突破：
-        # 連續 2 根以上實體綠K 收在 MA5 與 KC中軌/MA15 上方
+        # 2. 【雙線實體突破】
+        # 出現連續 2 根以上實體綠K，明確向上突破並收盤在 KC中軌與 MA15 的正上方，且當前K線必須為實體綠K（嚴禁在紅K下跌時平空）
         is_green_0 = c0 > o0
         is_green_1 = c1 > o1
         both_green = is_green_0 and is_green_1
-        both_above_dual = (c0 > ma5_val and c0 > max(kc_mid, ma15_val)) and (c1 > ma5_prev and c1 > max(kc_mid, ma15_val))
+        both_above_dual = (c0 > kc_mid and c0 > ma15_val) and (c1 > kc_mid_prev and c1 > ma15_prev)
+        current_is_red = c0 < o0
+
+        if current_is_red and strict_true_pivot:
+            return {
+                "action": "HOLD",
+                "reason": "【嚴禁紅K平空】當前K線為實體紅K下殺，波段中繼換手，絕對禁止平空 (HOLD_SHORT)",
+            }
 
         # 或單根巨幅大陽線直接貫穿雙線並衝破 KC 上軌
         single_huge_rocket = is_green_0 and ((c0 - o0) >= 1.5 * atr_val) and (c0 > kc_upper) and (o0 <= kc_mid)
+        condition_2_break = (both_green and both_above_dual) or single_huge_rocket
 
-        condition_2_break = both_above_dual or single_huge_rocket
-
-        # 3. 均線與結構破壞：
-        # MA3 金叉突破 MA5，且反彈高點突破前高
+        # 3. 【均線金叉破前高】
+        # MA3 黃線向上金叉突破 MA5 紅線，且反彈高點突破前一個反彈高點（破前高）
         ma3_golden_cross = (ma3_prev <= ma5_prev and ma3_val > ma5_val) or (ma3_val > ma5_val)
         broke_prev_high = h0 > h1
-
         condition_3_structure = ma3_golden_cross and broke_prev_high
 
-        if touched_lower and no_longer_clinging_lower and condition_2_break and condition_3_structure:
+        if condition_2_break and condition_3_structure:
             return {
                 "action": "CLOSE_SHORT",
-                "reason": "【真谷底確立】觸及下軌+連續實體綠K突破雙線+MA3金叉破前高，平空獲利了結",
+                "reason": "【真谷底確立】KC中軌與MA15彎頭向上+連續實體綠K收雙線正上方+MA3金叉破前高，平空獲利了結",
             }
 
         # 非嚴格模式（如舊版測試 scenario）

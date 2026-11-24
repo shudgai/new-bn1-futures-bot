@@ -1066,52 +1066,88 @@ class TestFiveIronRules:
         assert "HOLD_LONG" in res["reason"]
 
     def test_true_peak_three_conditions_exit_long(self):
-        """條件三: 真峰頂平多必須同時滿足位置(碰上軌)+連續2紅K破雙線+MA3死叉破前低"""
+        """條件三: 真峰頂平多必須同時滿足：KC中軌與MA15彎頭向下 + 連續2紅K收雙線下方 + MA3死叉破前低"""
         rows = _build_bullish_market(10)
-        # 1. 位置條件：先前高點曾衝破 KC 上軌
-        rows[-4]["high"] = rows[-4]["kc_upper"] + 0.5
-        # 2. 連續 2 根實體紅K跌破 MA5 與 KC中軌/MA15
+        # 前面上升段
+        # 最後 2 根：KC 中軌與 MA15 明顯彎頭向下
         kc_m = rows[-1]["kc_middle"]
-        rows[-2]["open"] = kc_m + 0.8
+        rows[-2]["kc_middle"] = kc_m + 0.1
+        rows[-1]["kc_middle"] = kc_m - 0.1  # kc_mid 轉向下
+        rows[-2]["ma15"] = kc_m + 0.1
+        rows[-1]["ma15"] = kc_m - 0.1       # ma15 轉向下
+
+        rows[-2]["open"] = kc_m + 0.5
         rows[-2]["close"] = kc_m - 0.2
         rows[-2]["low"] = kc_m - 0.3
         rows[-2]["ma5"] = kc_m + 0.1
 
         rows[-1]["open"] = kc_m - 0.1
-        rows[-1]["close"] = kc_m - 0.5
-        rows[-1]["low"] = kc_m - 0.6  # 跌破前低 -0.3
+        rows[-1]["close"] = kc_m - 0.5      # 紅K收雙線正下方
+        rows[-1]["low"] = kc_m - 0.6        # 跌破前低 -0.3
         rows[-1]["ma5"] = kc_m
-        rows[-1]["ma15"] = kc_m
-        rows[-1]["ma3"] = kc_m - 0.3  # MA3 死叉 MA5
+        rows[-1]["ma3"] = kc_m - 0.3        # MA3 死叉 MA5
 
         df = _make_df(rows)
         exit_res = evaluate_exit_logic(df, PositionState.LONG, entry_price=100.0)
         assert exit_res["action"] == "CLOSE_LONG"
         assert "真峰頂確立" in exit_res["reason"]
 
-    def test_true_valley_three_conditions_exit_short(self):
-        """條件四: 真谷底平空必須同時滿足位置(探下軌)+連續2綠K突破雙線+MA3金叉破前高"""
-        rows = _build_bearish_market(10)
-        # 1. 位置條件：先前低點曾跌破 KC 下軌
-        rows[-4]["low"] = rows[-4]["kc_lower"] - 0.5
-        # 2. 連續 2 根實體綠K突破 MA5 與 KC中軌/MA15
+    def test_veto_close_long_if_mid_or_ma15_still_sloping_up(self):
+        """條件三: 最高前提否決——若KC中軌或MA15仍在向上傾斜，就算跌破中軌也嚴禁平多"""
+        rows = _build_bullish_market(10)
         kc_m = rows[-1]["kc_middle"]
-        rows[-2]["open"] = kc_m - 0.8
+        # 中軌依然向上 (slope > 0)
+        rows[-2]["kc_middle"] = kc_m - 0.1
+        rows[-1]["kc_middle"] = kc_m
+        rows[-2]["open"] = kc_m + 0.5
+        rows[-2]["close"] = kc_m - 0.2
+        rows[-1]["open"] = kc_m - 0.1
+        rows[-1]["close"] = kc_m - 0.5  # 即使收紅跌破中軌
+        df = _make_df(rows)
+        exit_res = evaluate_exit_logic(df, PositionState.LONG, entry_price=100.0)
+        assert exit_res["action"] == "HOLD"
+        assert "最高前提否決" in exit_res["reason"]
+
+    def test_true_valley_three_conditions_exit_short(self):
+        """條件四: 真谷底平空必須同時滿足：KC中軌與MA15彎頭向上 + 連續2綠K收雙線上方 + MA3金叉破前高"""
+        rows = _build_bearish_market(10)
+        kc_m = rows[-1]["kc_middle"]
+        rows[-2]["kc_middle"] = kc_m - 0.1
+        rows[-1]["kc_middle"] = kc_m + 0.1  # kc_mid 轉向上
+        rows[-2]["ma15"] = kc_m - 0.1
+        rows[-1]["ma15"] = kc_m + 0.1       # ma15 轉向上
+
+        rows[-2]["open"] = kc_m - 0.5
         rows[-2]["close"] = kc_m + 0.2
         rows[-2]["high"] = kc_m + 0.3
         rows[-2]["ma5"] = kc_m - 0.1
 
         rows[-1]["open"] = kc_m + 0.1
-        rows[-1]["close"] = kc_m + 0.5
-        rows[-1]["high"] = kc_m + 0.6  # 突破前高 +0.3
+        rows[-1]["close"] = kc_m + 0.5      # 綠K收雙線正上方
+        rows[-1]["high"] = kc_m + 0.6       # 突破前高 +0.3
         rows[-1]["ma5"] = kc_m
-        rows[-1]["ma15"] = kc_m
-        rows[-1]["ma3"] = kc_m + 0.3  # MA3 金叉 MA5
+        rows[-1]["ma3"] = kc_m + 0.3        # MA3 金叉 MA5
 
         df = _make_df(rows)
         exit_res = evaluate_exit_logic(df, PositionState.SHORT, entry_price=100.0)
         assert exit_res["action"] == "CLOSE_SHORT"
         assert "真谷底確立" in exit_res["reason"]
+
+    def test_veto_close_short_if_mid_or_ma15_still_sloping_down(self):
+        """條件四: 最高前提否決——若KC中軌或MA15仍在向下傾斜，就算刺穿中軌也嚴禁平空"""
+        rows = _build_bearish_market(10)
+        kc_m = rows[-1]["kc_middle"]
+        # 中軌依然向下 (slope < 0)
+        rows[-2]["kc_middle"] = kc_m + 0.1
+        rows[-1]["kc_middle"] = kc_m
+        rows[-2]["open"] = kc_m - 0.5
+        rows[-2]["close"] = kc_m + 0.2
+        rows[-1]["open"] = kc_m + 0.1
+        rows[-1]["close"] = kc_m + 0.5  # 即使收陽突破中軌
+        df = _make_df(rows)
+        exit_res = evaluate_exit_logic(df, PositionState.SHORT, entry_price=100.0)
+        assert exit_res["action"] == "HOLD"
+        assert "最高前提否決" in exit_res["reason"]
 
 
 
