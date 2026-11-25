@@ -57,7 +57,7 @@ class PositionSnapshot:
 
     @property
     def is_active(self) -> bool:
-        return self.status == PositionStatus.OPEN and self.qty > 0.0
+        return self.status in (PositionStatus.OPEN, PositionStatus.CLOSING) and self.qty > 0.0
 
     @property
     def notional_value(self) -> float:

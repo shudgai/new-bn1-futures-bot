@@ -562,6 +562,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         rec_res = await gateway.reconcile_position(symbol=symbol, state_machine=sm, current_quote=quote)
         if rec_res and rec_res.get("reconciled"):
             exec_guard.record_close(rec_res.get("side", ""))
+            open_ms = rec_res.get("open_timestamp_ms") or (sm.current_position.open_timestamp_ms if sm.current_position else 0.0)
+            entry_r = rec_res.get("entry_reason") or ((sm.current_position.extra or {}).get("entry_reason") if sm.current_position else "")
             paper_tracker.on_realized_pnl(
                 symbol=symbol,
                 side=rec_res.get("side", ""),
@@ -569,8 +571,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 exit_price=rec_res.get("exit_price", 0.0),
                 qty=rec_res.get("qty", 0.0),
                 realized_pnl=rec_res.get("realized_pnl", 0.0),
-                reason=rec_res.get("event", "RECONCILED"),
-                extra={"source": "RECONCILIATION"},
+                reason=rec_res.get("reason") or rec_res.get("event", "RECONCILED"),
+                extra={
+                    "source": "RECONCILIATION",
+                    "open_timestamp_ms": open_ms,
+                    "entry_reason": entry_r,
+                },
             )
             if persist_enabled:
                 sm.save()
@@ -1144,14 +1150,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 from core.gates.holding_protection_gate import is_safety_exit_reason
                 from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
 
-                paper_policy_close = intent.reason in {
-                    "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
-                    "EXIT_BY_DUAL_TREND_REVERSAL",
-                    "EXIT_BY_NEUTRAL_TREND_REVERSAL",
-                    "EXIT_BY_CONFIRMED_SWING_REVERSAL",
-                    "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE",
-                    "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
-                }
+                paper_policy_close = (
+                    intent.reason in {
+                        "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
+                        "EXIT_BY_DUAL_TREND_REVERSAL",
+                        "EXIT_BY_NEUTRAL_TREND_REVERSAL",
+                        "EXIT_BY_CONFIRMED_SWING_REVERSAL",
+                        "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE",
+                        "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+                    }
+                    or any(
+                        pkw in reason_upper
+                        for pkw in ("TRUE_PIVOT", "EARLY_PIVOT", "PIVOT_FLIP", "PIVOT_PEAK", "PIVOT_VALLEY")
+                    )
+                )
                 if (not paper_policy_close and ((not is_safety_exit_reason(intent.reason)
                         and not is_profit_lock_reason(intent.reason))
                         or "RAIL_TURN" in reason_upper)

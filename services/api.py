@@ -463,7 +463,6 @@ def positions_with_triggers():
 def all_historical_trades():
     """匯總歷史成交明細：優先橋接 PaperAccountTracker 的持久化交易記錄，相容傳統 engine.account.trades"""
     records = []
-    seen_open_events = set()
     # 1. 優先從 PaperAccountTracker (logs/paper_trades.jsonl) 載入真實的乾跑成交歷史
     tracker = _paper_account_tracker()
     log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl")
@@ -474,9 +473,11 @@ def all_historical_trades():
         try:
             with open(target_path, "r", encoding="utf-8") as f:
                 lines = [l.strip() for l in f if l.strip()]
+            unclosed_opens = {}
             for line in lines:
                 try:
                     data = json.loads(line)
+                    sym = str(data.get("symbol") or "")
                     ts = int(data.get("timestamp") or 0)
                     dt = datetime.fromtimestamp(ts / 1000, TAIPEI_TZ) if ts > 0 else datetime.now(TAIPEI_TZ)
                     side = str(data.get("side") or "LONG").upper()
@@ -490,13 +491,12 @@ def all_historical_trades():
                     reason_str = str(data.get("reason") or "")
                     is_open_record = rec_type == "OPEN" or reason_str.upper() in ("OPEN_LONG", "OPEN_SHORT")
                     if is_open_record:
-                        open_key = (str(data.get("symbol") or ""), side, ts)
-                        if ts > 0 and open_key not in seen_open_events:
-                            seen_open_events.add(open_key)
+                        if ts > 0:
+                            unclosed_opens.setdefault(sym, []).append(data)
                             records.append({
                                 "id": ts,
                                 "time": dt.strftime("%m/%d %H:%M:%S"),
-                                "symbol": str(data.get("symbol") or ""),
+                                "symbol": sym,
                                 "action": f"OPEN_{side}",
                                 "side": side,
                                 "price": entry_p,
@@ -512,33 +512,36 @@ def all_historical_trades():
                                 "tp": None,
                             })
                         continue
-                    open_ts = int(extra.get("open_timestamp_ms") or max(0, ts - 60_000))
-                    open_key = (str(data.get("symbol") or ""), side, open_ts)
-                    if open_ts > 0 and open_key not in seen_open_events:
-                        seen_open_events.add(open_key)
-                        open_dt = datetime.fromtimestamp(open_ts / 1000, TAIPEI_TZ)
-                        records.append({
-                            "id": open_ts,
-                            "time": open_dt.strftime("%m/%d %H:%M:%S"),
-                            "symbol": str(data.get("symbol") or ""),
-                            "action": f"OPEN_{side}",
-                            "side": side,
-                            "price": entry_p,
-                            "qty": qty,
-                            "amount": amt,
-                            "fee": 0.0,
-                            "pnl": 0.0,
-                            "status": "OPENED",
-                            "leverage": 5.0,
-                            "signal_score": None,
-                            "reason": str(extra.get("entry_reason") or "開倉（舊成交紀錄時間推估）"),
-                            "sl": None,
-                            "tp": None,
-                        })
+                    # 針對 CLOSE 紀錄：若已有對應的前序 OPEN 紀錄，直接配對消耗，絕不重複捏造開倉紀錄！
+                    if unclosed_opens.get(sym):
+                        unclosed_opens[sym].pop(0)
+                    else:
+                        # 僅相容完全沒有 OPEN 紀錄之舊紀錄
+                        open_ts = int(extra.get("open_timestamp_ms") or 0)
+                        if open_ts > 0:
+                            open_dt = datetime.fromtimestamp(open_ts / 1000, TAIPEI_TZ)
+                            records.append({
+                                "id": open_ts,
+                                "time": open_dt.strftime("%m/%d %H:%M:%S"),
+                                "symbol": sym,
+                                "action": f"OPEN_{side}",
+                                "side": side,
+                                "price": entry_p,
+                                "qty": qty,
+                                "amount": amt,
+                                "fee": 0.0,
+                                "pnl": 0.0,
+                                "status": "OPENED",
+                                "leverage": 5.0,
+                                "signal_score": None,
+                                "reason": str(extra.get("entry_reason") or "開倉（歷史單配對）"),
+                                "sl": None,
+                                "tp": None,
+                            })
                     records.append({
                         "id": ts,
                         "time": dt.strftime("%m/%d %H:%M:%S"),
-                        "symbol": str(data.get("symbol") or ""),
+                        "symbol": sym,
                         "action": f"CLOSE_{side}",
                         "side": side,
                         "price": exit_p,
@@ -1409,6 +1412,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             try:
                 with open(target_path, "r", encoding="utf-8") as f:
                     lines = [l.strip() for l in f if l.strip()]
+                unclosed_markers = []
                 for line in lines:
                     try:
                         data = json.loads(line)
@@ -1429,19 +1433,23 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                                     "timestamp": ts,
                                     "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
                                 })
+                                unclosed_markers.append(ts)
                             continue
-                        open_ts = float(
-                            data.get("open_timestamp_ms")
-                            or extra.get("open_timestamp_ms")
-                            or (ts - 60000.0)
-                        )
-                        if open_ts > 0 and entry_p > 0:
-                            marker_events.append({
-                                "action": f"OPEN_{side}",
-                                "price": entry_p,
-                                "timestamp": open_ts,
-                                "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
-                            })
+                        if unclosed_markers:
+                            unclosed_markers.pop(0)
+                        else:
+                            open_ts = float(
+                                data.get("open_timestamp_ms")
+                                or extra.get("open_timestamp_ms")
+                                or 0.0
+                            )
+                            if open_ts > 0 and entry_p > 0:
+                                marker_events.append({
+                                    "action": f"OPEN_{side}",
+                                    "price": entry_p,
+                                    "timestamp": open_ts,
+                                    "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
+                                })
                         if ts > 0 and exit_p > 0:
                             marker_events.append({
                                 "action": f"CLOSE_{side}",
@@ -1474,12 +1482,17 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 side_str = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
                 open_ts = float(getattr(pos, "open_timestamp_ms", 0.0) or 0.0)
                 if open_ts > 0 and pos.entry_price > 0:
-                    marker_events.append({
-                        "action": f"OPEN_{side_str}",
-                        "price": pos.entry_price,
-                        "timestamp": open_ts,
-                        "reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
-                    })
+                    if not any(
+                        e.get("action") == f"OPEN_{side_str}"
+                        and abs(float(e.get("timestamp") or 0.0) - open_ts) < 2000.0
+                        for e in marker_events
+                    ):
+                        marker_events.append({
+                            "action": f"OPEN_{side_str}",
+                            "price": pos.entry_price,
+                            "timestamp": open_ts,
+                            "reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
+                        })
 
         # 3. 非紙交易模式相容傳統帳戶成交。紙交易 UI 的帳本來源是
         # PaperAccountTracker/Step4；再混入 legacy PaperAccount.trades 會把

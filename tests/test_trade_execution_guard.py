@@ -261,6 +261,29 @@ def test_all_historical_trades_does_not_emit_fake_close_for_open_record(tmp_path
     assert records[0]["status"] == "OPENED"
     assert records[0]["reason"] == "非盤整黃金交叉+實體綠K"
 
+    # Now append a CLOSE record without open_timestamp_ms (e.g. from reconciliation SL)
+    close_ts = open_ts + 214000
+    with open(jsonl_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "timestamp": close_ts,
+            "symbol": "龙虾/USDT",
+            "side": "LONG",
+            "entry_price": 0.01477,
+            "exit_price": 0.01470,
+            "qty": 9952.6066,
+            "realized_pnl": -0.6966,
+            "reason": "STOP_LOSS_TRIGGERED",
+            "record_type": "CLOSE",
+            "extra": {"source": "RECONCILIATION"},
+        }) + "\n")
+
+    records_after_close = api_module.all_historical_trades()
+    assert len(records_after_close) == 2, f"Expected exactly 2 rows (1 CLOSE, 1 OPEN), got {len(records_after_close)}"
+    assert records_after_close[0]["action"] == "CLOSE_LONG"
+    assert records_after_close[0]["id"] == close_ts
+    assert records_after_close[1]["action"] == "OPEN_LONG"
+    assert records_after_close[1]["id"] == open_ts
+
 
 def test_true_pivot_midline_turn_closes_long_and_flips_short():
     from core.models.trading_types import PositionSnapshot

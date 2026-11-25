@@ -275,6 +275,8 @@ class OrderGateway:
                     "exit_price": exit_price,
                     "qty": pos.qty,
                     "side": pos.side.value,
+                    "open_timestamp_ms": getattr(pos, "open_timestamp_ms", None),
+                    "entry_reason": (pos.extra or {}).get("entry_reason", ""),
                 }
 
             # 狀況 B: 雙方持倉均存在，更新最新標記價格與浮盈
@@ -406,7 +408,7 @@ class OrderGateway:
 
             # 2. 處理平倉請求 (CLOSE_ALL / CLOSE_PARTIAL)
             if intent.is_close:
-                if not position or not position.is_active:
+                if not position or position.qty <= 0.0 or position.status not in (PositionStatus.OPEN, PositionStatus.CLOSING):
                     return OrderResult(
                         success=False, order_id="", symbol=intent.symbol,
                         side="", order_type="MARKET", qty=0.0, status="REJECTED",

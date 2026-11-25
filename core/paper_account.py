@@ -749,37 +749,38 @@ class PaperAccount:
             or str(reason or "").upper().startswith("手動開倉")
             or str(reason or "").upper() == "MANUAL"
         )
-        from core.services.paper_entry_guard import paper_entry_precondition
+        if not is_ui_force_manual:
+            from core.services.paper_entry_guard import paper_entry_precondition
 
-        chop_allowed, chop_reason = paper_entry_precondition(eval_frame)
-        if not chop_allowed:
-            self.open_reject_reasons[symbol] = chop_reason
-            self.log(
-                f"PAPER_ENTRY_CHOP_VETO {symbol} side={side} reason={chop_reason}",
-                "WARNING",
-            )
-            return False
-        from core.services.paper_dual_trend_policy import paper_entry_problem
-
-        trend_problem = paper_entry_problem(eval_frame, side)
-        if trend_problem:
-            self.open_reject_reasons[symbol] = trend_problem
-            self.log(
-                f"PAPER_DUAL_TREND_ENTRY_VETO {symbol} side={side} reason={trend_problem}",
-                "WARNING",
-            )
-            return False
-        if str(getattr(side, "value", side) or "").upper() == "SHORT":
-            from core.services.paper_entry_guard import paper_short_entry_problem
-
-            short_problem = paper_short_entry_problem(eval_frame, price, reason)
-            if short_problem:
-                self.open_reject_reasons[symbol] = short_problem
+            chop_allowed, chop_reason = paper_entry_precondition(eval_frame)
+            if not chop_allowed:
+                self.open_reject_reasons[symbol] = chop_reason
                 self.log(
-                    f"PAPER_SHORT_ENTRY_VETO {symbol} reason={short_problem}",
+                    f"PAPER_ENTRY_CHOP_VETO {symbol} side={side} reason={chop_reason}",
                     "WARNING",
                 )
                 return False
+            from core.services.paper_dual_trend_policy import paper_entry_problem
+
+            trend_problem = paper_entry_problem(eval_frame, side)
+            if trend_problem:
+                self.open_reject_reasons[symbol] = trend_problem
+                self.log(
+                    f"PAPER_DUAL_TREND_ENTRY_VETO {symbol} side={side} reason={trend_problem}",
+                    "WARNING",
+                )
+                return False
+            if str(getattr(side, "value", side) or "").upper() == "SHORT":
+                from core.services.paper_entry_guard import paper_short_entry_problem
+
+                short_problem = paper_short_entry_problem(eval_frame, price, reason)
+                if short_problem:
+                    self.open_reject_reasons[symbol] = short_problem
+                    self.log(
+                        f"PAPER_SHORT_ENTRY_VETO {symbol} reason={short_problem}",
+                        "WARNING",
+                    )
+                    return False
         if not is_ui_force_manual:
             from core.services.post_exit_reentry_guard import post_exit_reentry_problem
             post_exit_problem = post_exit_reentry_problem(
