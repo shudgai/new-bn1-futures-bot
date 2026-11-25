@@ -387,3 +387,29 @@ def test_paper_account_manual_open_does_not_fail_atr_or_leak_balance(tmp_path, m
     ))
     assert ok_manual is True
     assert "龙虾/USDT" in acc.positions
+
+
+def test_paper_entry_problem_allows_midline_turn_short_without_outer_band_touch():
+    from core.services.paper_dual_trend_policy import paper_entry_problem
+
+    rows = []
+    for i in range(25):
+        c = 100.0 - i * 0.10
+        rows.append({
+            "timestamp": 1700000000000 + i * 60000,
+            "open": c + 0.04,
+            "high": c + 0.08,
+            "low": c - 0.06,
+            "close": c,
+            "ma3": c + 0.05,
+            "ma5": c + 0.10,
+            "ma15": c + 0.25,
+            "kc_middle": c + 0.30,
+            "kc_upper": c + 1.00,
+            "kc_lower": c - 0.80,
+            "atr": 0.40,
+            "is_closed": True,
+        })
+    df = pd.DataFrame(rows)
+    df.attrs["timeframe_ms"] = 60_000
+    assert paper_entry_problem(df, "SHORT") is None

@@ -28,11 +28,68 @@ def _closed_frame(frame: Any) -> pd.DataFrame:
 
 
 def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
-    """Authorize only a closed-bar KC extreme pivot with MA3/MA5 turn confirmation."""
+    """Authorize a closed-bar KC extreme pivot OR a confirmed KC midline + MA15 turn."""
     side = str(getattr(side, "value", side) or "").upper()
     if side not in {"LONG", "SHORT"}:
         return "PAPER_TREND_ENTRY_INVALID_SIDE"
     signal = paper_swing_signal(frame)
+    if signal.get("target_side") == side and signal.get("market_regime") != "RANGING":
+        return None
+    if signal.get("reason") in {
+        "PAPER_SWING_TIMEFRAME_INVALID",
+        "PAPER_SWING_DATA_INSUFFICIENT",
+        "PAPER_SWING_DATA_INVALID",
+    }:
+        return str(signal.get("reason"))
+
+    # Allow confirmed KC midline + MA15 turn entries even without a 4-bar outer-band touch,
+    # provided the market is not in tangled/narrow consolidation.
+    closed = _closed_frame(frame)
+    if len(closed) >= 4:
+        curr = closed.iloc[-1]
+        prev = closed.iloc[-2]
+        try:
+            c_close = float(curr["close"])
+            c_open = float(curr["open"])
+            c_kc = float(curr["kc_middle"])
+            p_kc = float(prev["kc_middle"])
+            c_ma5 = float(curr["ma5"])
+            p_ma5 = float(prev["ma5"])
+            c_ma15 = float(curr["ma15"])
+            c_upper = float(curr["kc_upper"])
+            c_lower = float(curr["kc_lower"])
+            is_not_dead_chop = not bool(signal.get("tangled_flat") or signal.get("narrow_flat"))
+            if is_not_dead_chop and all(
+                math.isfinite(v) and v > 0
+                for v in (c_close, c_open, c_kc, p_kc, c_ma5, p_ma5, c_ma15, c_upper, c_lower)
+            ):
+                if side == "SHORT":
+                    if (
+                        c_kc < p_kc
+                        and c_close < c_kc
+                        and c_close < c_ma15
+                        and c_close < c_open
+                        and c_ma5 < c_ma15
+                        and c_ma5 < p_ma5
+                        and c_close < c_ma5
+                        and c_close > c_lower
+                    ):
+                        return None
+                else:
+                    if (
+                        c_kc > p_kc
+                        and c_close > c_kc
+                        and c_close > c_ma15
+                        and c_close > c_open
+                        and c_ma5 > c_ma15
+                        and c_ma5 > p_ma5
+                        and c_close > c_ma5
+                        and c_close < c_upper
+                    ):
+                        return None
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+
     if signal.get("market_regime") == "RANGING":
         return str(signal.get("reason") or "PAPER_SWING_RANGING_LOCK")
     if signal.get("target_side") != side:
@@ -108,6 +165,8 @@ def paper_swing_signal(frame: Any) -> dict:
             "market_regime": "RANGING" if is_ranging else "SWING_TREND",
             "pattern": "RANGING_NO_TRADE" if is_ranging else "IN_SWING_HOLD",
             "target_side": None,
+            "tangled_flat": tangled_flat,
+            "narrow_flat": narrow_flat,
             "kc_width_atr": kc_width_ratio,
             "ma15_slope_pct": ma15_slope,
             "ma_cross_count": cross_count,
