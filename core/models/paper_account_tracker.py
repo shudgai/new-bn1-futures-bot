@@ -31,6 +31,7 @@ class PaperTradeRecord:
     drawdown_pct: float
     max_drawdown_pct: float
     reason: str
+    record_type: str = "CLOSE"  # "OPEN" | "CLOSE"
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -54,7 +55,7 @@ class PaperAccountTracker:
         if order_fraction is None:
             order_fraction = float(os.getenv("PAPER_ORDER_FRACTION", "0.98"))
         if max_order_usdt is None:
-            max_order_usdt = float(os.getenv("MAX_ORDER_USDT", "1000.0"))
+            max_order_usdt = float(os.getenv("MAX_ORDER_USDT", "10000.0"))
 
         self.initial_balance: float = float(initial_balance)
         self.current_balance: float = float(initial_balance)
@@ -91,6 +92,11 @@ class PaperAccountTracker:
                     self.current_balance = bal
                     self.peak_balance = max(self.peak_balance, peak)
                     self.max_drawdown_pct = max(self.max_drawdown_pct, max_dd)
+                    # OPEN 行：開倉費即時扣除已反映在 balance_after；
+                    # 僅累加 total_realized_pnl（手動=自動同一帳務），不計入成交數。
+                    if str(data.get("record_type", "CLOSE")).upper() == "OPEN":
+                        self.total_realized_pnl += pnl
+                        continue
                     self.total_realized_pnl += pnl
                     self.total_trades += 1
                     if pnl > 0.0001:
@@ -122,21 +128,27 @@ class PaperAccountTracker:
         self,
         balance: Optional[float] = None,
         order_fraction: Optional[float] = None,
+        leverage: float = 1.0,
     ) -> float:
         """
         Dynamically calculate order notional size in USDT based on account balance.
-        Clamped between min_order_usdt (e.g. 5.0) and max_order_usdt (e.g. 20.0).
+        When leverage > 1, scales the 98% margin allocation by leverage (with fee buffer).
         """
         bal = self.current_balance if balance is None else float(balance)
         frac = self.order_fraction if order_fraction is None else float(order_fraction)
+        lev = max(1.0, float(leverage or 1.0))
 
-        target = bal * frac
-        clamped = max(self.min_order_usdt, min(target, self.max_order_usdt))
-
-        # If balance is critically low, do not allow order larger than balance
+        # If balance is critically low, do not allow margin larger than balance
         if bal < self.min_order_usdt:
-            return round(max(0.0, bal), 2)
-        return round(clamped, 2)
+            return round(max(0.0, bal * lev), 2)
+
+        target_margin = max(self.min_order_usdt, min(bal * frac, self.max_order_usdt))
+        if lev > 1.0:
+            from core.config import TAKER_FEE_RATE
+            fee_buffer = 1.0 + lev * max(TAKER_FEE_RATE, 0.0)
+            safe_margin = min(target_margin, (bal / fee_buffer) * frac)
+            return round(safe_margin * lev, 2)
+        return round(target_margin, 2)
 
     def on_realized_pnl(
         self,
@@ -148,17 +160,24 @@ class PaperAccountTracker:
         realized_pnl: float,
         reason: str,
         extra: Optional[Dict[str, Any]] = None,
+        close_fee: float = 0.0,
     ) -> PaperTradeRecord:
         """
         Settle trade PnL, update balance, peak, drawdown, and append record to JSONL.
-        """
-        self.total_trades += 1
-        self.total_realized_pnl += realized_pnl
-        self.current_balance += realized_pnl
 
-        if realized_pnl > 0.0001:
+        `realized_pnl` 為價差損益 (raw PnL)。`close_fee` 為平倉手續費（開倉費已由
+        on_open 即時扣除），兩者共同構成淨損益並累加至 total_realized_pnl，
+        同時 current_balance 精確累加 (realized_pnl - close_fee)，確保
+        account_balance = initial_balance + total_pnl 恆成立。
+        """
+        net_pnl = realized_pnl - float(close_fee)
+        self.total_trades += 1
+        self.total_realized_pnl += net_pnl
+        self.current_balance += net_pnl
+
+        if net_pnl > 0.0001:
             self.winning_trades += 1
-        elif realized_pnl < -0.0001:
+        elif net_pnl < -0.0001:
             self.losing_trades += 1
         else:
             self.breakeven_trades += 1
@@ -183,21 +202,81 @@ class PaperAccountTracker:
             entry_price=round(entry_price, 6),
             exit_price=round(exit_price, 6),
             qty=round(qty, 4),
-            realized_pnl=round(realized_pnl, 4),
+            realized_pnl=round(net_pnl, 4),
             balance_after=round(self.current_balance, 4),
             peak_balance=round(self.peak_balance, 4),
             drawdown_pct=round(current_dd * 100, 2),
             max_drawdown_pct=round(self.max_drawdown_pct * 100, 2),
             reason=reason,
+            record_type="CLOSE",
             extra=extra or {},
         )
         self.trade_history.append(record)
         self._append_to_jsonl(record)
 
         logger.info(
-            "💰 [PAPER_TRADE_SETTLED] symbol=%s side=%s entry=%.6f exit=%.6f qty=%.4f pnl=%.4f bal=%.2f peak=%.2f dd=%.2f%% max_dd=%.2f%% reason=%s",
-            symbol, side, entry_price, exit_price, qty, realized_pnl,
+            "💰 [PAPER_TRADE_SETTLED] symbol=%s side=%s entry=%.6f exit=%.6f qty=%.4f pnl=%.4f fee=%.4f bal=%.2f peak=%.2f dd=%.2f%% max_dd=%.2f%% reason=%s",
+            symbol, side, entry_price, exit_price, qty, net_pnl, close_fee,
             self.current_balance, self.peak_balance, current_dd * 100, self.max_drawdown_pct * 100, reason,
+        )
+        return record
+
+    def on_open(
+        self,
+        symbol: str,
+        side: str,
+        entry_price: float,
+        qty: float,
+        open_fee: float,
+        reason: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> PaperTradeRecord:
+        """開倉成交結算：即時扣除開倉手續費（手動=自動共用）。
+
+        開倉費於成交瞬間從 current_balance 扣除並累加 total_realized_pnl，
+        確保看板餘額與下次開倉 98% 可用餘額計算即時反映成本。
+        realized_pnl 欄位記為 -open_fee（當筆淨損益），balance_after 為扣費後餘額。
+        """
+        fee = float(open_fee)
+        net_pnl = -fee
+        self.total_realized_pnl += net_pnl
+        self.current_balance += net_pnl
+
+        if self.current_balance > self.peak_balance:
+            self.peak_balance = self.current_balance
+
+        current_dd = (
+            (self.peak_balance - self.current_balance) / self.peak_balance
+            if self.peak_balance > 0
+            else 0.0
+        )
+        if current_dd > self.max_drawdown_pct:
+            self.max_drawdown_pct = current_dd
+
+        now = datetime.now(timezone.utc)
+        record = PaperTradeRecord(
+            timestamp=int(now.timestamp() * 1000),
+            datetime=now.isoformat(),
+            symbol=symbol,
+            side=side,
+            entry_price=round(entry_price, 6),
+            exit_price=round(entry_price, 6),
+            qty=round(qty, 4),
+            realized_pnl=round(net_pnl, 4),
+            balance_after=round(self.current_balance, 4),
+            peak_balance=round(self.peak_balance, 4),
+            drawdown_pct=round(current_dd * 100, 2),
+            max_drawdown_pct=round(self.max_drawdown_pct * 100, 2),
+            reason=reason,
+            record_type="OPEN",
+            extra=extra or {},
+        )
+        self.trade_history.append(record)
+        self._append_to_jsonl(record)
+
+        logger.info(
+            "📈 [PAPER_OPEN_SETTLED] symbol=%s side=%s entry=%.6f qty=%.4f open_fee=%.4f bal=%.2f reason=%s",
+            symbol, side, entry_price, qty, fee, self.current_balance, reason,
         )
         return record
 

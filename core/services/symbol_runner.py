@@ -622,7 +622,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
         return
 
-    dynamic_notional = paper_tracker.calculate_order_notional()
+    from core.config import get_leverage
+    entry_leverage = float(get_leverage(symbol) or 5)
+    dynamic_notional = paper_tracker.calculate_order_notional(leverage=entry_leverage)
 
     inp = StrategyInput(
         symbol=symbol,
@@ -826,15 +828,18 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     "stop_loss_order_id": sl_order_id,
                     "entry_reason": intent.reason,
                     "entry_atr": float(inp.atr),
+                    "account_balance": float(paper_tracker.current_balance),
                 } if sl_order_id else {
                     "entry_reason": intent.reason,
                     "entry_atr": float(inp.atr),
+                    "account_balance": float(paper_tracker.current_balance),
                 }
                 sm.on_entry(
                     side=intent.side,
                     entry_price=intent.price,
                     qty=result.qty,
-                    leverage=5.0,
+                    leverage=entry_leverage,
+                    margin=round(result.qty * intent.price / max(entry_leverage, 1.0), 2),
                     stop_loss_price=intent.suggested_sl_price,
                     take_profit_price=intent.suggested_tp_price,
                     extra=extra,

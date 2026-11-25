@@ -36,6 +36,12 @@ def test_dynamic_order_notional_sizing():
     # Critically low balance < 5.0
     assert tracker.calculate_order_notional(balance=3.5) == 3.5
 
+    # Full 98% balance with 5x leverage
+    full_tracker = PaperAccountTracker(initial_balance=150.0, order_fraction=0.98, min_order_usdt=5.0, max_order_usdt=10000.0)
+    notional_5x = full_tracker.calculate_order_notional(leverage=5.0)
+    assert 730.0 <= notional_5x <= 736.0
+    assert 146.0 <= (notional_5x / 5.0) <= 147.2
+
 
 def test_trade_settlement_and_drawdown_tracking():
     with tempfile.TemporaryDirectory() as tmpdir:
