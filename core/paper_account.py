@@ -1480,15 +1480,17 @@ class PaperAccount:
         entry_context = dict(entry_context or {})
         entry_context["entry_atr"] = frozen_atr
         entry_context["signal_atr"] = frozen_atr
+        hard_stop_dist = max(3.0 * frozen_atr, float(price) * 0.015)
+        hard_stop_dist = min(hard_stop_dist, float(price) * 0.02)
         entry_context["initial_sl"] = (
-            float(price) - 1.5 * frozen_atr
+            float(price) - hard_stop_dist
             if str(getattr(side, "value", side)).upper() == "LONG"
-            else float(price) + 1.5 * frozen_atr
+            else float(price) + hard_stop_dist
         )
         if not math.isfinite(entry_context["initial_sl"]) or entry_context["initial_sl"] <= 0:
             self.open_reject_reasons[symbol] = "PAPER_ENTRY_ATR_STOP_INVALID"
             return False
-        entry_context["initial_risk"] = 1.5 * frozen_atr
+        entry_context["initial_risk"] = hard_stop_dist
         sl = entry_context["initial_sl"]
 
         leverage = leverage or (

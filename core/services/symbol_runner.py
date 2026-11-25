@@ -744,10 +744,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             )
             return
         frozen_atr = float(inp.atr)
-        intent.suggested_sl_price = (
-            quote - 1.5 * frozen_atr
-            if intent.side == Side.LONG else quote + 1.5 * frozen_atr
-        )
+        # 依 AGENTS.md 規格：硬止損為 -3.0 ATR 或 -2.0% 價格距離，嚴禁 1.5 ATR 緊止損導致正常回踩被誤洗
+        hard_stop_dist = max(3.0 * frozen_atr, quote * 0.015)
+        hard_stop_dist = min(hard_stop_dist, quote * 0.02)
+        if intent.suggested_sl_price > 0 and math.isfinite(intent.suggested_sl_price):
+            intent.suggested_sl_price = (
+                min(intent.suggested_sl_price, quote - hard_stop_dist)
+                if intent.side == Side.LONG
+                else max(intent.suggested_sl_price, quote + hard_stop_dist)
+            )
+        else:
+            intent.suggested_sl_price = (
+                quote - hard_stop_dist
+                if intent.side == Side.LONG else quote + hard_stop_dist
+            )
         if not math.isfinite(intent.suggested_sl_price) or intent.suggested_sl_price <= 0:
             logger.info(
                 "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=INITIAL_ATR_STOP_INVALID",
@@ -758,7 +768,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             "entry_atr": frozen_atr,
             "signal_atr": frozen_atr,
             "initial_sl": intent.suggested_sl_price,
-            "initial_risk": 1.5 * frozen_atr,
+            "initial_risk": hard_stop_dist,
         })
     elif is_paper_account and position_before is not None:
         from core.services.paper_dual_trend_policy import (
@@ -1150,24 +1160,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 from core.gates.holding_protection_gate import is_safety_exit_reason
                 from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
 
-                paper_policy_close = (
-                    intent.reason in {
-                        "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
-                        "EXIT_BY_DUAL_TREND_REVERSAL",
-                        "EXIT_BY_NEUTRAL_TREND_REVERSAL",
-                        "EXIT_BY_CONFIRMED_SWING_REVERSAL",
-                        "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE",
-                        "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
-                    }
-                    or any(
-                        pkw in reason_upper
-                        for pkw in ("TRUE_PIVOT", "EARLY_PIVOT", "PIVOT_FLIP", "PIVOT_PEAK", "PIVOT_VALLEY")
-                    )
+                is_pivot_profit_exit = any(
+                    pkw in reason_upper
+                    for pkw in ("TRUE_PIVOT", "EARLY_PIVOT", "PIVOT_FLIP", "PIVOT_PEAK", "PIVOT_VALLEY")
                 )
-                if (not paper_policy_close and ((not is_safety_exit_reason(intent.reason)
-                        and not is_profit_lock_reason(intent.reason))
-                        or "RAIL_TURN" in reason_upper)
-                        and "MANUAL" not in reason_upper):
+                is_staged_lock = is_profit_lock_reason(intent.reason) or intent.reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
+                is_emergency = (
+                    is_safety_exit_reason(intent.reason)
+                    or "HARD_STOP" in reason_upper
+                    or "WATERFALL" in reason_upper
+                    or "OPPOSITE_KC_BAND_BREACH" in reason_upper
+                    or "CIRCUIT_BREAKER" in reason_upper
+                )
+                paper_policy_exempt = is_pivot_profit_exit or is_staged_lock or is_emergency or "MANUAL" in reason_upper
+
+                if not paper_policy_exempt:
                     from core.services.candle_data import kc_midline_exit_hold_evidence
 
                     paper_midline_guard_applied = True

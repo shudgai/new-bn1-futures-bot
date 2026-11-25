@@ -69,7 +69,7 @@ def test_long_early_pivot_peak_exit_above_kc_mid():
     should_exit, reason, meta = ExitGate.evaluate(pos, snap, current_price=1020.0, atr=atr, kc_slope=0.5)
 
     assert should_exit is True, "已收線確認真峰頂且獲利脫離成本區，必須立即平多獲利了結！"
-    assert reason in ("EARLY_PIVOT_PEAK_EXIT", "EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT", "EXIT_BY_STAGED_PROFIT_LOCK_TIER2", "EXIT_BY_STAGED_PROFIT_LOCK_TIER1")
+    assert reason in ("EARLY_PIVOT_PEAK_EXIT", "EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT", "EXIT_BY_STAGED_PROFIT_LOCK_TIER2", "EXIT_BY_STAGED_PROFIT_LOCK_TIER1", "EXIT_BY_GROSS_STAGED_PROFIT_LOCK")
 
 
 def test_short_early_pivot_valley_exit_below_kc_mid():
@@ -111,7 +111,7 @@ def test_short_early_pivot_valley_exit_below_kc_mid():
     should_exit, reason, meta = ExitGate.evaluate(pos, snap, current_price=980.0, atr=atr, kc_slope=-0.5)
 
     assert should_exit is True, "已收線確認真谷底且獲利脫離成本區，必須立即平空獲利了結！"
-    assert reason in ("EARLY_PIVOT_VALLEY_EXIT", "EXIT_BY_CONFIRMED_TRUE_VALLEY_PIVOT", "EXIT_BY_STAGED_PROFIT_LOCK_TIER2", "EXIT_BY_STAGED_PROFIT_LOCK_TIER1")
+    assert reason in ("EARLY_PIVOT_VALLEY_EXIT", "EXIT_BY_CONFIRMED_TRUE_VALLEY_PIVOT", "EXIT_BY_STAGED_PROFIT_LOCK_TIER2", "EXIT_BY_STAGED_PROFIT_LOCK_TIER1", "EXIT_BY_GROSS_STAGED_PROFIT_LOCK")
 
 
 def test_holding_protection_during_breath_period():

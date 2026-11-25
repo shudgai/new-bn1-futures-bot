@@ -133,7 +133,7 @@ def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(tmp_path
         log_file_path=str(tmp_path / "paper_trades.jsonl"),
         auto_resume=False,
     )
-    symbol = "龙虾/USDT"
+    symbol = "TEST_HOLD_COIN/USDT"
     frame = _make_bullish_frame(50)
     frame["ma5"] = frame["close"] - 0.1
     frame["ma15"] = frame["close"] - 0.2
@@ -436,3 +436,74 @@ def test_paper_entry_problem_allows_midline_turn_short_without_outer_band_touch(
     df = pd.DataFrame(rows)
     df.attrs["timeframe_ms"] = 60_000
     assert paper_entry_problem(df, "SHORT") is None
+
+
+def test_step4_kc_midline_direction_unchanged_blocks_swing_reversal_exit(tmp_path, monkeypatch):
+    """驗證：開倉後平踩不平倉，中軌方向不變時，普通擺盪轉向一律一票否決平倉 (HOLD)！"""
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    now = [10000.0]
+    monkeypatch.setattr("core.services.trade_execution_guard.time.time", lambda: now[0])
+
+    from core.models.paper_account_tracker import PaperAccountTracker
+    from core.paper_account import PaperAccount
+
+    engine = _DummyEngine()
+    engine.account = PaperAccount()
+    engine._paper_tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "paper_trades.jsonl"),
+        auto_resume=False,
+    )
+    symbol = "TEST_HOLD_COIN/USDT"
+    frame = _make_bullish_frame(50)
+    frame.attrs["timeframe_ms"] = 60_000
+    frame["ma3"] = frame["close"] + 0.05
+    frame["ma5"] = frame["close"] - 0.1
+    frame["ma15"] = frame["close"] - 0.2
+    frame["kc_middle"] = frame["close"] - 0.3
+    frame["kc_upper"] = frame["close"] + 0.5
+    frame["kc_lower"] = frame["close"] - 0.8
+    frame["atr"] = 0.20
+    bar_open = float(frame.iloc[-1]["open"])
+    quote = bar_open + 0.50
+
+    ma_state = [(quote, quote - 0.2, quote - 0.3)]
+    monkeypatch.setattr(
+        "core.services.ma5_entry_slope.quote_adjusted_entry_mas",
+        lambda _f, _q: ma_state[0],
+    )
+
+    from core.strategies.kc_ma_oi_meme_strategy import KCMaOiMemeStrategy
+    strategy = KCMaOiMemeStrategy()
+    engine._step4_kc_strategy = strategy
+
+    # 1. 建立 LONG 持倉
+    open_intent = TradeIntent(
+        intent_type=IntentType.OPEN_LONG,
+        symbol=symbol,
+        side=Side.LONG,
+        price=quote,
+        amount_usdt=100.0,
+        reason="非盤整黃金交叉+實體綠K",
+        suggested_sl_price=quote * 0.98,
+    )
+    monkeypatch.setattr(strategy, "evaluate", lambda *args, **kwargs: open_intent)
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+    sm = engine._step4_state_machines[symbol]
+    assert sm.status == PositionStatus.OPEN
+
+    # 2. 超過 30s 後，若策略發出一般擺盪轉向（如 CONFIRMED_SWING_REVERSAL），但 KC 中軌仍然向上
+    now[0] = 10050.0
+    swing_exit_intent = TradeIntent(
+        intent_type=IntentType.CLOSE_ALL,
+        symbol=symbol,
+        side=Side.LONG,
+        price=quote,
+        close_ratio=1.0,
+        reason="EXIT_BY_CONFIRMED_SWING_REVERSAL",
+    )
+    monkeypatch.setattr(strategy, "evaluate", lambda *args, **kwargs: swing_exit_intent)
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+
+    # 中軌方向未變，一票否決平倉，必須依然保持 OPEN 續抱！
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None

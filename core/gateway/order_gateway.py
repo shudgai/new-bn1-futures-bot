@@ -223,6 +223,8 @@ class OrderGateway:
                         "exit_price": exit_price,
                         "qty": pos.qty,
                         "side": pos.side.value,
+                        "open_timestamp_ms": getattr(pos, "open_timestamp_ms", None),
+                        "entry_reason": (pos.extra or {}).get("entry_reason", ""),
                     }
             return {"reconciled": False, "event": "DRY_RUN_IN_SYNC"}
 

@@ -269,9 +269,11 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
             position.get("initial_sl") or extra.get("initial_sl") or 0.0
         )
         if frozen_stop <= 0 and math.isfinite(entry_atr) and entry_atr > 0:
+            hard_stop_dist = max(3.0 * entry_atr, entry * 0.015)
+            hard_stop_dist = min(hard_stop_dist, entry * 0.02)
             frozen_stop = (
-                entry - 1.5 * entry_atr
-                if side == "LONG" else entry + 1.5 * entry_atr
+                entry - hard_stop_dist
+                if side == "LONG" else entry + hard_stop_dist
             )
         if (
             frozen_stop > 0
