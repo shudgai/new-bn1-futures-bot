@@ -260,3 +260,81 @@ def test_all_historical_trades_does_not_emit_fake_close_for_open_record(tmp_path
     assert records[0]["action"] == "OPEN_LONG"
     assert records[0]["status"] == "OPENED"
     assert records[0]["reason"] == "非盤整黃金交叉+實體綠K"
+
+
+def test_true_pivot_midline_turn_closes_long_and_flips_short():
+    from core.models.trading_types import PositionSnapshot
+    from core.strategies.kc_ma_oi_meme_strategy import KCMaOIStrategy, StrategyInput
+
+    strategy = KCMaOIStrategy()
+    rows = []
+    # Build 25 uptrend bars, then 5 flat top bars, then 2 breakdown bars turning KC mid & MA15 down
+    for i in range(25):
+        c = 100.0 + i * 0.15
+        rows.append({
+            "timestamp": 1700000000000 + i * 60000,
+            "open": c - 0.08,
+            "high": c + 0.05,
+            "low": c - 0.10,
+            "close": c,
+            "volume": 1000.0,
+            "is_closed": True,
+        })
+    top = rows[-1]["close"]
+    for j in range(5):
+        rows.append({
+            "timestamp": 1700000000000 + (25 + j) * 60000,
+            "open": top,
+            "high": top + 0.05,
+            "low": top - 0.05,
+            "close": top - (0.02 if j % 2 else -0.01),
+            "volume": 900.0,
+            "is_closed": True,
+        })
+    # Two strong red bars breaking below KC middle & MA15
+    for k in range(3):
+        prev_c = rows[-1]["close"]
+        c = prev_c - 0.45
+        rows.append({
+            "timestamp": 1700000000000 + (30 + k) * 60000,
+            "open": prev_c,
+            "high": prev_c + 0.02,
+            "low": c - 0.05,
+            "close": c,
+            "volume": 2500.0,
+            "is_closed": True,
+        })
+    df = pd.DataFrame(rows)
+    pos = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        status=PositionStatus.OPEN,
+        entry_price=100.5,
+        qty=100.0,
+        open_timestamp_ms=1700000000000 + 2 * 60000,
+        bars_held=10,
+    )
+    close_intent = strategy.evaluate(StrategyInput(
+        symbol="龙虾/USDT",
+        df=df,
+        close=float(df.iloc[-1]["close"]),
+        live_quote=float(df.iloc[-1]["close"]),
+        live_bar_open=float(df.iloc[-1]["open"]),
+        current_position=pos,
+    ))
+    assert close_intent.intent_type == IntentType.CLOSE_ALL
+    assert "TRUE_PIVOT_MIDLINE_REVERSAL" in close_intent.reason
+
+    # Immediately flip SHORT on pivot_flip_side
+    flip_intent = strategy.evaluate(StrategyInput(
+        symbol="龙虾/USDT",
+        df=df,
+        close=float(df.iloc[-1]["close"]),
+        live_quote=float(df.iloc[-1]["close"]),
+        live_bar_open=float(df.iloc[-1]["open"]),
+        current_position=None,
+        amount_usdt=700.0,
+        pivot_flip_side=Side.SHORT,
+    ))
+    assert flip_intent.intent_type == IntentType.OPEN_SHORT
+    assert "TRUE_PIVOT_FLIP_SHORT" in flip_intent.reason

@@ -19,21 +19,55 @@ logger = logging.getLogger("strategy.kc_ma_meme")
 
 
 def _true_pivot_and_midline_turn(position: PositionSnapshot, frame: pd.DataFrame) -> bool:
-    """Require a fresh confirmed post-entry pivot outside consolidation."""
+    """Require either a confirmed post-entry true pivot OR a confirmed KC midline + MA15 reversal."""
     try:
         from core.gates.holding_protection_gate import has_confirmed_true_pivot
-        from core.services.candle_data import closed_consolidation_evidence
-
-        chop = closed_consolidation_evidence(frame, 12)
-        if chop is None or chop.get("is_consolidation"):
-            return False
 
         position_data = position.to_dict()
         position_data["open_timestamp"] = position.open_timestamp_ms
         has_pivot, _, _ = has_confirmed_true_pivot(
             position_data, frame, float(frame.iloc[-1]["close"]),
         )
-        return bool(has_pivot)
+        if has_pivot:
+            return True
+
+        # 中軌與 MA15 明確轉向平倉：當高點/低點橫盤後才跌破/突破中軌與 MA15 時，
+        # 只要 KC 中軌與 MA15 轉向且收盤實體確認跌破/突破雙線，即確認波段反轉。
+        if frame is None or len(frame) < 3:
+            return False
+        curr = frame.iloc[-1]
+        prev = frame.iloc[-2]
+        c_close = float(curr.get("close", 0.0))
+        c_open = float(curr.get("open", c_close))
+        p_close = float(prev.get("close", c_close))
+        c_kc_mid = float(curr.get("kc_middle", curr.get("kc_mid", 0.0)) or 0.0)
+        p_kc_mid = float(prev.get("kc_middle", prev.get("kc_mid", c_kc_mid)) or c_kc_mid)
+        c_ma15 = float(curr.get("ma15", 0.0) or 0.0)
+        p_ma15 = float(prev.get("ma15", c_ma15) or c_ma15)
+        c_ma5 = float(curr.get("ma5", 0.0) or 0.0)
+        p_ma5 = float(prev.get("ma5", c_ma5) or c_ma5)
+        c_ma3 = float(curr.get("ma3", c_ma5) or c_ma5)
+        p_ma3 = float(prev.get("ma3", p_ma5) or p_ma5)
+        c_atr = float(curr.get("atr", 0.0) or 0.0)
+        if c_kc_mid <= 0 or c_ma15 <= 0:
+            return False
+
+        body = abs(c_close - c_open)
+        strong_body = c_atr > 0 and body >= 0.35 * c_atr
+
+        if position.side == Side.LONG:
+            midline_turning_down = c_kc_mid < p_kc_mid or (c_kc_mid <= p_kc_mid and c_ma15 < p_ma15)
+            below_both = c_close < c_kc_mid and c_close < c_ma15
+            prev_below_both = p_close < p_kc_mid and p_close < p_ma15
+            momentum_down = (c_ma5 < p_ma5 or c_ma3 < p_ma3) and c_close < c_open
+            return bool(midline_turning_down and below_both and momentum_down and (prev_below_both or strong_body))
+        if position.side == Side.SHORT:
+            midline_turning_up = c_kc_mid > p_kc_mid or (c_kc_mid >= p_kc_mid and c_ma15 > p_ma15)
+            above_both = c_close > c_kc_mid and c_close > c_ma15
+            prev_above_both = p_close > p_kc_mid and p_close > p_ma15
+            momentum_up = (c_ma5 > p_ma5 or c_ma3 > p_ma3) and c_close > c_open
+            return bool(midline_turning_up and above_both and momentum_up and (prev_above_both or strong_body))
+        return False
     except (KeyError, TypeError, ValueError, IndexError, OverflowError):
         return False
 
@@ -680,19 +714,15 @@ class KCMaOIStrategy:
         # 【情境 B：空手狀態評估進場 —— 嚴格執行進場硬性過濾 Entry Gates】
         # ═════════════════════════════════════════════════════════════════════
 
+        half_kc_upper = kc_upper - kc_mid
+        kc_pos_ratio_long = (kc_upper - price) / half_kc_upper if half_kc_upper > 0 else 0.0
+        half_kc_lower = kc_mid - kc_lower
+        kc_pos_ratio_short = (price - kc_lower) / half_kc_lower if half_kc_lower > 0 else 0.0
+
         pivot_flip_side = strategy_input.pivot_flip_side if strategy_input else None
         if pivot_flip_side in (Side.LONG, Side.SHORT):
-            from core.services.candle_data import closed_consolidation_evidence
-
-            chop = closed_consolidation_evidence(df, 12)
-            green = live_quote > live_bar_open and ma5 > prev_ma5 and live_quote > ma5
-            red = live_quote < live_bar_open and ma5 < prev_ma5 and live_quote < ma5
-            if chop is None or chop.get("is_consolidation"):
-                reason_msg = "[SKIP] 真峰谷反手遇盤整，禁止開倉"
-                return TradeIntent(
-                    intent_type=IntentType.NONE, symbol=symbol,
-                    reason=reason_msg, indicators=indicator_meta,
-                )
+            green = live_quote > live_bar_open and ma5 > prev_ma5 and live_quote > ma5 and (kc_mid >= prev_kc_mid or live_quote > kc_mid)
+            red = live_quote < live_bar_open and ma5 < prev_ma5 and live_quote < ma5 and (kc_mid <= prev_kc_mid or live_quote < kc_mid)
             direction_ok = green if pivot_flip_side == Side.LONG else red
             if direction_ok:
                 side_name = pivot_flip_side.value
@@ -871,6 +901,32 @@ class KCMaOIStrategy:
         )
 
         # ─────────────────────────────────────────────────────────────────
+        # 【中軌轉向開倉（Midline Turn Entry）】
+        # ─────────────────────────────────────────────────────────────────
+        midline_turn_short = (
+            not is_in_cooldown
+            and kc_mid < prev_kc_mid
+            and price < kc_mid
+            and price < ma15
+            and is_red_k
+            and (atr <= 0 or candle_body >= 0.25 * atr)
+            and ma5 < ma15
+            and short_momentum_ok
+            and kc_space_ok_short
+        )
+        midline_turn_long = (
+            not is_in_cooldown
+            and kc_mid > prev_kc_mid
+            and price > kc_mid
+            and price > ma15
+            and is_green_k
+            and (atr <= 0 or candle_body >= 0.25 * atr)
+            and ma5 > ma15
+            and long_momentum_ok
+            and kc_space_ok_long
+        )
+
+        # ─────────────────────────────────────────────────────────────────
         # 【做空進場條件（OPEN_SHORT）】
         # ─────────────────────────────────────────────────────────────────
         short_allowed = (
@@ -881,11 +937,11 @@ class KCMaOIStrategy:
             and kc_space_ok_short
             and short_momentum_ok
             and cross_short_ok
-        ) or (non_chop_short_cross and not is_in_cooldown)
+        ) or (non_chop_short_cross and not is_in_cooldown) or midline_turn_short
         short_reason = (
             "非盤整死亡交叉+實體紅K"
             if non_chop_short_cross and not is_in_cooldown
-            else f"逢頂轉向+MA5死叉MA15+實體紅K+KC下軌剩餘空間{kc_pos_ratio_short * 100:.1f}%"
+            else ("中軌轉向下+空頭排列+實體紅K" if midline_turn_short else f"逢頂轉向+MA5死叉MA15+實體紅K+KC下軌剩餘空間{kc_pos_ratio_short * 100:.1f}%")
         )
 
         # ─────────────────────────────────────────────────────────────────
@@ -899,11 +955,11 @@ class KCMaOIStrategy:
             and kc_space_ok_long
             and long_momentum_ok
             and cross_long_ok
-        ) or (non_chop_long_cross and not is_in_cooldown)
+        ) or (non_chop_long_cross and not is_in_cooldown) or midline_turn_long
         long_reason = (
             "非盤整黃金交叉+實體綠K"
             if non_chop_long_cross and not is_in_cooldown
-            else f"逢谷轉向+MA5金叉MA15+實體綠K+KC上軌剩餘空間{kc_pos_ratio_long * 100:.1f}%"
+            else ("中軌轉向上+多頭排列+實體綠K" if midline_turn_long else f"逢谷轉向+MA5金叉MA15+實體綠K+KC上軌剩餘空間{kc_pos_ratio_long * 100:.1f}%")
         )
 
         indicator_meta.update({

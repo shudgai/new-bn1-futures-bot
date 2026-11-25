@@ -606,9 +606,13 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         else curr_row.get("open", quote)
     )
     last_closed_ts = int(getattr(sm, "last_closed_timestamp_ms", 0) or 0)
+    now_ms = int(time.time() * 1000)
     same_bar_pivot_flip = bool(
         last_closed_ts > 0
-        and last_closed_ts // 60_000 == int(time.time() * 1000) // 60_000
+        and (
+            last_closed_ts // 60_000 == now_ms // 60_000
+            or (now_ms - last_closed_ts) <= 120_000
+        )
         and "TRUE_PIVOT_MIDLINE_REVERSAL" in str(
             getattr(sm, "last_closed_reason", ""),
         )
