@@ -2376,13 +2376,24 @@ class ExecutionManager:
             from core.services.swing_pivot_rules import is_pivot_cycle_position
 
             pivot_cycle_position = is_pivot_cycle_position(current_position)
-            staged_lock_hit, staged_lock_reason, staged_lock_meta = evaluate_staged_profit_lock(
-                position=current_position,
-                current_price=curr_quote,
-                side=pos_side,
-                current_ma3=m3_c,
-                current_ma15=m15_c,
-            )
+            from core.paper_account import PaperAccount
+            if isinstance(account, PaperAccount):
+                from core.services.paper_dual_trend_policy import paper_staged_profit_lock
+
+                staged_lock_reason = paper_staged_profit_lock(current_position, raw_df)
+                staged_lock_hit = staged_lock_reason is not None
+                staged_lock_meta = {
+                    "decision_basis": "LATEST_CLOSED_CANDLE",
+                    "reason": staged_lock_reason,
+                }
+            else:
+                staged_lock_hit, staged_lock_reason, staged_lock_meta = evaluate_staged_profit_lock(
+                    position=current_position,
+                    current_price=curr_quote,
+                    side=pos_side,
+                    current_ma3=m3_c,
+                    current_ma15=m15_c,
+                )
             if pivot_cycle_position:
                 scheme1_action = "HOLD"
             else:
@@ -2399,7 +2410,6 @@ class ExecutionManager:
                     tier1_drawback_pct=0.20,   # ignored by retired compatibility helper
                 )
 
-            from core.paper_account import PaperAccount
             if staged_lock_hit:
                 lock_reason = staged_lock_reason or "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
                 logger.warning(
@@ -2439,6 +2449,7 @@ class ExecutionManager:
             paper_policy_exit_reasons = {
                 "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
                 "EXIT_BY_DUAL_TREND_REVERSAL",
+                "EXIT_BY_NEUTRAL_TREND_REVERSAL",
                 "EXIT_BY_1_2_ATR_TRAILING_LOCK",
                 "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
             }

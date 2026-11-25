@@ -6,6 +6,7 @@ import math
 from typing import Any, Optional
 
 import pandas as pd
+import numpy as np
 
 
 def _closed_frame(frame: Any) -> pd.DataFrame:
@@ -27,13 +28,13 @@ def _closed_frame(frame: Any) -> pd.DataFrame:
 
 
 def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
-    """Fail closed unless the requested entry matches the user's full MA/KC/candle setup."""
+    """Require aligned KC/MA15/MA5 direction and a confirmed support/resistance retest."""
     side = str(getattr(side, "value", side) or "").upper()
     if side not in {"LONG", "SHORT"}:
         return "PAPER_TREND_ENTRY_INVALID_SIDE"
     closed = _closed_frame(frame)
     required = {
-        "open", "high", "low", "close", "ma3", "ma5", "ma15",
+        "open", "high", "low", "close", "ma5", "ma15",
         "kc_middle", "kc_upper", "kc_lower", "atr",
     }
     if len(closed) < 3 or not required.issubset(closed.columns):
@@ -71,14 +72,18 @@ def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
             return "PAPER_TREND_ENTRY_DOJI"
         # MA5 slope is the highest-priority directional veto. Keep this as
         # its own check so a future relaxation of MA ordering cannot bypass it.
+        ma15_delta = curr.ma15 - prev.ma15
         if side == "LONG" and not (curr.ma5 > prev.ma5):
             return "PAPER_TREND_LONG_MA5_SLOPE_NOT_UP"
         if side == "SHORT" and not (curr.ma5 < prev.ma5):
             return "PAPER_TREND_SHORT_MA5_SLOPE_NOT_DOWN"
         if side == "LONG":
-            if not (curr.close > curr.kc_middle and curr.close > curr.ma15):
+            if not (curr.close > curr.kc_middle and curr.close > curr.ma5):
                 return "PAPER_TREND_LONG_CLOSE_BELOW_DEFENSE_LINES"
-            if not (prior_kc_delta > 0 and kc_delta >= slope_floor):
+            if not (
+                prior_kc_delta > 0 and kc_delta >= slope_floor
+                and ma15_delta > 0
+            ):
                 return "PAPER_TREND_LONG_KC_DIRECTION_NOT_CONFIRMED"
             if curr.close - curr.kc_middle > atr:
                 return "PAPER_TREND_LONG_TOO_FAR_ABOVE_MIDLINE"
@@ -87,32 +92,22 @@ def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
             pullback_tolerance = 0.35 * atr
             valid_pullback = min(
                 abs(float(curr.low) - float(curr.kc_middle)),
-                abs(float(curr.low) - float(curr.ma3)),
-                abs(float(curr.low) - float(curr.ma5)),
+                abs(float(curr.low) - float(curr.ma15)),
             ) <= pullback_tolerance
-            if not valid_pullback or curr.close <= curr.ma5:
-                return "PAPER_TREND_LONG_NO_VALID_MA_OR_MIDLINE_PULLBACK"
-            spread_fast = curr.ma3 - curr.ma5
-            spread_slow = curr.ma5 - curr.ma15
-            prev_fast = prev.ma3 - prev.ma5
-            prev_slow = prev.ma5 - prev.ma15
-            if not (
-                curr.ma3 > curr.ma5 > curr.ma15
-                and curr.ma3 > prev.ma3 > 0
-                and curr.ma5 > prev.ma5 > 0
-                and curr.ma15 > prev.ma15 > 0
-                and spread_fast > prev_fast and spread_slow > prev_slow
-            ):
-                return "PAPER_TREND_LONG_MA_NOT_BULLISH_DIVERGING"
+            if not valid_pullback:
+                return "PAPER_TREND_LONG_NO_VALID_MA15_OR_MIDLINE_RETEST"
             upper_wick = curr.high - max(curr.open, curr.close)
             if curr.close <= curr.open:
                 return "PAPER_TREND_LONG_CANDLE_NOT_BULLISH"
             if upper_wick > 1.5 * body:
                 return "PAPER_TREND_LONG_UPPER_WICK_TOO_LONG"
         else:
-            if not (curr.close < curr.kc_middle and curr.close < curr.ma15):
+            if not (curr.close < curr.kc_middle and curr.close < curr.ma5):
                 return "PAPER_TREND_SHORT_CLOSE_ABOVE_DEFENSE_LINES"
-            if not (prior_kc_delta < 0 and kc_delta <= -slope_floor):
+            if not (
+                prior_kc_delta < 0 and kc_delta <= -slope_floor
+                and ma15_delta < 0
+            ):
                 return "PAPER_TREND_SHORT_KC_DIRECTION_NOT_CONFIRMED"
             if curr.kc_middle - curr.close > atr:
                 return "PAPER_TREND_SHORT_TOO_FAR_BELOW_MIDLINE"
@@ -121,23 +116,10 @@ def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
             pullback_tolerance = 0.35 * atr
             valid_pullback = min(
                 abs(float(curr.high) - float(curr.kc_middle)),
-                abs(float(curr.high) - float(curr.ma3)),
-                abs(float(curr.high) - float(curr.ma5)),
+                abs(float(curr.high) - float(curr.ma15)),
             ) <= pullback_tolerance
-            if not valid_pullback or curr.close >= curr.ma5:
-                return "PAPER_TREND_SHORT_NO_VALID_MA_OR_MIDLINE_PULLBACK"
-            spread_fast = curr.ma5 - curr.ma3
-            spread_slow = curr.ma15 - curr.ma5
-            prev_fast = prev.ma5 - prev.ma3
-            prev_slow = prev.ma15 - prev.ma5
-            if not (
-                curr.ma3 < curr.ma5 < curr.ma15
-                and curr.ma3 < prev.ma3
-                and curr.ma5 < prev.ma5
-                and curr.ma15 < prev.ma15
-                and spread_fast > prev_fast and spread_slow > prev_slow
-            ):
-                return "PAPER_TREND_SHORT_MA_NOT_BEARISH_DIVERGING"
+            if not valid_pullback:
+                return "PAPER_TREND_SHORT_NO_VALID_MA15_OR_MIDLINE_RETEST"
             lower_wick = min(curr.open, curr.close) - curr.low
             if curr.close >= curr.open:
                 return "PAPER_TREND_SHORT_CANDLE_NOT_BEARISH"
@@ -149,12 +131,12 @@ def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
 
 
 def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
-    """Return only the explicitly authorized paper exits; otherwise keep holding."""
+    """Return an authorized exit using completed candle closes only."""
     side = str((position or {}).get("side") or "").upper()
     if side not in {"LONG", "SHORT"}:
         return None
     try:
-        price = float(quote)
+        live_quote = float(quote)
         entry = float(position.get("entry_price") or 0.0)
         extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
         entry_atr = float(
@@ -163,7 +145,13 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
             or extra.get("entry_atr")
             or 0.0
         )
-        if not all(math.isfinite(v) and v > 0 for v in (price, entry)):
+        if not all(math.isfinite(v) and v > 0 for v in (live_quote, entry)):
+            return None
+        closed = _closed_frame(frame)
+        if closed.empty or "close" not in closed:
+            return None
+        decision_close = float(closed.iloc[-1].close)
+        if not math.isfinite(decision_close) or decision_close <= 0:
             return None
         frozen_stop = float(
             position.get("initial_sl") or extra.get("initial_sl") or 0.0
@@ -175,19 +163,18 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
             )
         if (
             frozen_stop > 0
-            and (side == "LONG" and price <= frozen_stop
-                 or side == "SHORT" and price >= frozen_stop)
+            and (side == "LONG" and decision_close <= frozen_stop
+                 or side == "SHORT" and decision_close >= frozen_stop)
         ):
             return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
 
-        staged_lock_reason = paper_staged_profit_lock(position, price)
+        staged_lock_reason = paper_staged_profit_lock(position, frame)
         if staged_lock_reason:
             return staged_lock_reason
 
         if not math.isfinite(entry_atr) or entry_atr <= 0:
             return None
 
-        closed = _closed_frame(frame)
         required = {"open", "close", "high", "low", "ma5", "ma15", "kc_middle", "atr"}
         if len(closed) < 3 or not required.issubset(closed.columns):
             return None
@@ -205,47 +192,78 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
             post_entry = closed[pd.to_numeric(closed["timestamp"], errors="coerce") > entry_bar_floor]
         else:
             post_entry = closed
-        if len(post_entry) < 3:
+        if len(post_entry) < 4:
             return None
-        bars = post_entry.tail(3)
+        bars = post_entry.tail(4)
+        required_values = bars[
+            ["open", "high", "low", "close", "ma5", "ma15", "kc_middle", "atr"]
+        ].apply(pd.to_numeric, errors="coerce")
+        if required_values.isna().any().any():
+            return None
+        numeric_values = required_values.to_numpy(dtype=float)
+        if not np.isfinite(numeric_values).all() or (numeric_values <= 0).any():
+            return None
+        for _, candle in bars.iterrows():
+            if (
+                float(candle.high) < max(float(candle.open), float(candle.close), float(candle.low))
+                or float(candle.low) > min(float(candle.open), float(candle.close), float(candle.high))
+                or float(candle.high) <= float(candle.low)
+            ):
+                return None
         current = bars.iloc[-1]
+        prior = bars.iloc[-2]
         middle_deltas = bars.kc_middle.diff().iloc[1:].astype(float).tolist()
+        ma15_deltas = bars.ma15.diff().iloc[1:].astype(float).tolist()
         slope_floor = 0.02 * float(current.atr)
+        # Capture the established trend from the two closed intervals before
+        # the latest candle, so the first flat/turning candle does not erase
+        # the lock before the two-close reversal rule can be evaluated.
+        uptrend_context = (
+            all(delta > slope_floor for delta in middle_deltas[-3:-1])
+            and all(delta > 0 for delta in ma15_deltas[-3:-1])
+        )
+        downtrend_context = (
+            all(delta < -slope_floor for delta in middle_deltas[-3:-1])
+            and all(delta < 0 for delta in ma15_deltas[-3:-1])
+        )
+        last_two = bars.tail(2)
         if side == "LONG":
-            reversed_trend = all(delta <= -slope_floor for delta in middle_deltas)
-            if reversed_trend and float(current.close) < float(current.kc_middle):
-                return "EXIT_BY_DUAL_TREND_REVERSAL"
-            peak = float(position.get("highest_price") or extra.get("highest_price") or entry)
-            peak = max(peak, float(post_entry.high.max()))
-            peak_gain = peak - entry
-            if (
-                peak_gain > 2.5 * entry_atr
-                and peak - price > 1.2 * entry_atr
-                and float(current.close) < float(current.ma5)
+            if uptrend_context:
+                kc_turning_or_flat = float(current.kc_middle) - float(prior.kc_middle) <= slope_floor
+                if kc_turning_or_flat and bool((last_two.close < last_two.kc_middle).all()):
+                    return "EXIT_BY_DUAL_TREND_REVERSAL"
+            elif bool(
+                (last_two.close < last_two.ma5).all()
+                and (last_two.close < last_two.ma15).all()
+                and float(current.ma5) < float(prior.ma5)
             ):
-                return "EXIT_BY_1_2_ATR_TRAILING_LOCK"
+                return "EXIT_BY_NEUTRAL_TREND_REVERSAL"
         else:
-            reversed_trend = all(delta >= slope_floor for delta in middle_deltas)
-            if reversed_trend and float(current.close) > float(current.kc_middle):
-                return "EXIT_BY_DUAL_TREND_REVERSAL"
-            trough = float(position.get("lowest_price") or extra.get("lowest_price") or entry)
-            trough = min(trough, float(post_entry.low.min()))
-            peak_gain = entry - trough
-            if (
-                peak_gain > 2.5 * entry_atr
-                and price - trough > 1.2 * entry_atr
-                and float(current.close) > float(current.ma5)
+            if downtrend_context:
+                kc_turning_or_flat = float(current.kc_middle) - float(prior.kc_middle) >= -slope_floor
+                if kc_turning_or_flat and bool((last_two.close > last_two.kc_middle).all()):
+                    return "EXIT_BY_DUAL_TREND_REVERSAL"
+            elif bool(
+                (last_two.close > last_two.ma5).all()
+                and (last_two.close > last_two.ma15).all()
+                and float(current.ma5) > float(prior.ma5)
             ):
-                return "EXIT_BY_1_2_ATR_TRAILING_LOCK"
+                return "EXIT_BY_NEUTRAL_TREND_REVERSAL"
     except (TypeError, ValueError, KeyError, IndexError, OverflowError):
         return None
     return None
 
 
-def paper_staged_profit_lock(position: dict, price: Any) -> Optional[str]:
-    """Evaluate the existing independent gross-profit floor for a paper position."""
+def paper_staged_profit_lock(position: dict, frame: Any) -> Optional[str]:
+    """Evaluate the existing independent gross-profit floor at the latest closed price."""
     try:
         if not isinstance(position, dict):
+            return None
+        closed = _closed_frame(frame)
+        if closed.empty or "close" not in closed:
+            return None
+        close_price = float(closed.iloc[-1].close)
+        if not math.isfinite(close_price) or close_price <= 0:
             return None
         extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
         payload = dict(extra)
@@ -253,7 +271,7 @@ def paper_staged_profit_lock(position: dict, price: Any) -> Optional[str]:
         from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
 
         hit, reason, _meta = evaluate_staged_profit_lock(
-            payload, float(price), side=str(payload.get("side") or "").upper(),
+            payload, close_price, side=str(payload.get("side") or "").upper(),
         )
         if not hit:
             # Persist the peak/floor watermark so the independent lock survives

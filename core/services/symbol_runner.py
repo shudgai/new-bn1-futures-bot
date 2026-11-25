@@ -727,7 +727,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
 
         lock_position = position_before.to_dict()
-        staged_lock_reason = paper_staged_profit_lock(lock_position, quote)
+        staged_lock_reason = paper_staged_profit_lock(lock_position, frame)
         lock_extra = lock_position.get("extra")
         if isinstance(lock_extra, dict):
             lock_state_keys = (
@@ -1103,7 +1103,13 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 from core.gates.holding_protection_gate import is_safety_exit_reason
                 from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
 
-                if (((not is_safety_exit_reason(intent.reason)
+                paper_policy_close = intent.reason in {
+                    "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
+                    "EXIT_BY_DUAL_TREND_REVERSAL",
+                    "EXIT_BY_NEUTRAL_TREND_REVERSAL",
+                    "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+                }
+                if (not paper_policy_close and ((not is_safety_exit_reason(intent.reason)
                         and not is_profit_lock_reason(intent.reason))
                         or "RAIL_TURN" in reason_upper)
                         and "MANUAL" not in reason_upper):

@@ -43,7 +43,22 @@ async def enforce_hard_stop(account, symbol, price):
     if not pos or abs(float(pos.get("amount", 0.0) or pos.get("qty", 0.0))) <= 0:
         return False
 
-    reason = hard_stop_reason(pos, price)
+    # Paper trading's fixed ATR stop is confirmed against a completed close;
+    # a live quote or wick must not trip it. Account-level circuit breakers
+    # remain handled by their independent emergency path.
+    from core.paper_account import PaperAccount
+    if isinstance(account, PaperAccount):
+        frame = getattr(account, "_channel_exit_frames", {}).get(symbol)
+        if frame is None:
+            frame = getattr(account, "_channel_exit_frames", {}).get(canonical_sym)
+        from core.services.paper_dual_trend_policy import paper_exit_reason
+
+        if paper_exit_reason(pos, frame, price) != "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP":
+            return False
+        reason = "CIRCUIT_BREAKER_HARD_SL"
+    else:
+        reason = hard_stop_reason(pos, price)
+
     if reason:
         from core.services.execution_manager import ExecutionManager
         entry_price = float(pos.get("entry_price") or 0.0)
