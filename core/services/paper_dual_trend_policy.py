@@ -70,15 +70,12 @@ def paper_swing_signal(frame: Any) -> dict:
             raise ValueError("non-contiguous one-minute bars")
         bars.loc[:, list(required)] = vals
         for _, bar in bars.iterrows():
-            if (bar.high <= bar.low or bar.low > min(bar.open, bar.close)
+            if (bar.high < bar.low or bar.low > min(bar.open, bar.close)
                     or bar.high < max(bar.open, bar.close)):
                 raise ValueError("invalid OHLC")
 
         current = bars.iloc[-1]
         prior = bars.iloc[-2]
-        pivot = bars.iloc[-2]
-        left = bars.iloc[-3]
-        confirm = current
         atr = float(current.atr)
         channel_width = float(current.kc_upper - current.kc_lower)
         if channel_width <= 0:
@@ -121,39 +118,65 @@ def paper_swing_signal(frame: Any) -> dict:
             return {**base, "market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",
                     "reason": "PAPER_SWING_PIVOT_HISTORY_INSUFFICIENT"}
 
-        # Three closed candles: the middle bar must touch its same-side KC band,
-        # stand above/below both neighbors, then the confirmation bar must turn.
-        peak = bool(
-            float(pivot.high) >= float(pivot.kc_upper)
-            and float(pivot.high) > float(left.high)
-            and float(pivot.high) > float(confirm.high)
-            and float(confirm.close) < float(confirm.open)
-            and float(confirm.ma3) < float(confirm.ma5)
-            and float(prior.ma3) >= float(prior.ma5)
-            and float(confirm.ma5) < float(prior.ma5)
-        )
-        valley = bool(
-            float(pivot.low) <= float(pivot.kc_lower)
-            and float(pivot.low) < float(left.low)
-            and float(pivot.low) < float(confirm.low)
-            and float(confirm.close) > float(confirm.open)
-            and float(confirm.ma3) > float(confirm.ma5)
-            and float(prior.ma3) <= float(prior.ma5)
-            and float(confirm.ma5) > float(prior.ma5)
-        )
-        if peak and valley:
+        # Keep a verified extreme alive for up to four closed bars. The MA
+        # crossover and the MA5 bend can lag the first reversal candle by one
+        # or two minutes; requiring every event on the immediately next bar
+        # made the pivot slide out of the old three-row window.
+        peak_signal = None
+        valley_signal = None
+        for pivot_idx in range(len(bars) - 2, max(0, len(bars) - 5) - 1, -1):
+            pivot = bars.iloc[pivot_idx]
+            left = bars.iloc[pivot_idx - 1]
+            post_pivot = bars.iloc[pivot_idx + 1:]
+            if post_pivot.empty:
+                continue
+            post_diff = post_pivot.ma3 - post_pivot.ma5
+            prior_diff = float(pivot.ma3 - pivot.ma5)
+            crossed_down = prior_diff >= 0 and any(
+                float(post_diff.iloc[j - 1]) >= 0 and float(post_diff.iloc[j]) < 0
+                for j in range(1, len(post_diff))
+            )
+            crossed_up = prior_diff <= 0 and any(
+                float(post_diff.iloc[j - 1]) <= 0 and float(post_diff.iloc[j]) > 0
+                for j in range(1, len(post_diff))
+            )
+            bearish_seen = bool((post_pivot.close < post_pivot.open).any())
+            bullish_seen = bool((post_pivot.close > post_pivot.open).any())
+            peak = bool(
+                float(pivot.high) >= float(pivot.kc_upper)
+                and float(pivot.high) > float(left.high)
+                and bool((post_pivot.high < float(pivot.high)).all())
+                and bearish_seen and crossed_down
+                and float(current.ma3) < float(current.ma5)
+                and float(current.ma5) < float(prior.ma5)
+            )
+            valley = bool(
+                float(pivot.low) <= float(pivot.kc_lower)
+                and float(pivot.low) < float(left.low)
+                and bool((post_pivot.low > float(pivot.low)).all())
+                and bullish_seen and crossed_up
+                and float(current.ma3) > float(current.ma5)
+                and float(current.ma5) > float(prior.ma5)
+            )
+            if peak:
+                peak_signal = pivot
+                break
+            if valley:
+                valley_signal = pivot
+                break
+        if peak_signal is not None and valley_signal is not None:
             return {**base, "market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",
                     "reason": "PAPER_SWING_CONFLICTING_PIVOTS"}
-        if peak:
+        if peak_signal is not None:
             return {**base, "pattern": "PEAK_TURN_DOWN", "target_side": "SHORT",
                     "reason": "PAPER_SWING_PEAK_REVERSED_CONFIRMED",
-                    "pivot_timestamp": pivot.get("timestamp"),
-                    "confirm_timestamp": confirm.get("timestamp")}
-        if valley:
+                    "pivot_timestamp": peak_signal.get("timestamp"),
+                    "confirm_timestamp": current.get("timestamp")}
+        if valley_signal is not None:
             return {**base, "pattern": "VALLEY_TURN_UP", "target_side": "LONG",
                     "reason": "PAPER_SWING_VALLEY_REVERSED_CONFIRMED",
-                    "pivot_timestamp": pivot.get("timestamp"),
-                    "confirm_timestamp": confirm.get("timestamp")}
+                    "pivot_timestamp": valley_signal.get("timestamp"),
+                    "confirm_timestamp": current.get("timestamp")}
         return base
     except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError):
         return {"market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",

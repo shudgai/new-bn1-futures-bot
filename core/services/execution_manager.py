@@ -5457,14 +5457,36 @@ class ExecutionManager:
                     for k in ("direction_override", "is_agile_trigger", "is_cross_mid", "entry_type", "strategy_mode", "allow_kc_internal", "is_peak_valley_inflection"):
                         raw_df_instance.attrs[k] = entry_meta.get(k, True)
 
-                open_success = await cls.open_position(
-                    engine_or_account=engine_or_account,
-                    symbol=symbol,
-                    side=candidate_side,
-                    price=curr_quote,
-                    reason=f"PivotEntry:{entry_type}",
-                    meta=entry_meta,
+                from core.gates.true_pivot_gate import entry_pivot_authority
+
+                _tp_ok, _tp_code, _tp_details = entry_pivot_authority(
+                    target_pivot_df,
+                    candidate_side,
+                    atr_override=atr_v,
                 )
+                if not _tp_ok:
+                    logger.info(
+                        f"🚫 [PIVOT_ENTRY_NOT_TRUE_PEAK_VALLEY] {symbol} {candidate_side} "
+                        f"({entry_type}) 數學真峰谷未確認（{_tp_code}）→ 禁止開倉，承接常規開倉引擎"
+                    )
+                    open_success = False
+                    if is_ma5_angle_entry:
+                        return {
+                            "status": "VETO",
+                            "symbol": symbol,
+                            "side": candidate_side,
+                            "reason": "PIVOT_ENTRY_NOT_TRUE_PEAK_VALLEY",
+                            "success": False,
+                        }
+                else:
+                    open_success = await cls.open_position(
+                        engine_or_account=engine_or_account,
+                        symbol=symbol,
+                        side=candidate_side,
+                        price=curr_quote,
+                        reason=f"PivotEntry:{entry_type}",
+                        meta=entry_meta,
+                    )
                 if open_success:
                     logger.info(f"🎯 [PIVOT_ENTRY_SUCCESS] {symbol} 成功建立 {candidate_side} 倉位！")
                     print(f"🎯 [PIVOT_ENTRY_SUCCESS] {symbol} 成功建立 {candidate_side} 倉位！", flush=True)
@@ -7470,6 +7492,32 @@ class ExecutionManager:
                             symbol, position_side, reason, kc_hold,
                         )
                         return False
+            from core.gates.holding_protection_gate import (
+                is_safety_exit_reason,
+            )
+
+            if (
+                position_side in ("LONG", "SHORT")
+                and not manual_exit
+                and not is_safety_exit_reason(reason)
+            ):
+                from core.gates.true_pivot_gate import close_pivot_authority
+
+                _tp_frame = raw_df
+                if _tp_frame is None:
+                    frames = getattr(account, "_channel_exit_frames", {})
+                    if isinstance(frames, dict):
+                        _tp_frame = frames.get(symbol)
+                _tp_ok, _tp_code, _tp_details = close_pivot_authority(
+                    _tp_frame, position_side
+                )
+                if not _tp_ok:
+                    logger.info(
+                        "🚫 [CLOSE_NOT_TRUE_PIVOT] symbol=%s side=%s reason=%s "
+                        "數學真峰谷未確認（%s）→ 維持持倉",
+                        symbol, position_side, reason, _tp_code,
+                    )
+                    return False
             is_mtf_reversal = reason_upper.startswith(
                 "MTF_KC_STATE_MACHINE_"
             ) and "REVERSAL_EXIT" in reason_upper
@@ -7676,6 +7724,21 @@ class ExecutionManager:
                 frames = getattr(account, "_channel_exit_frames", {})
                 if isinstance(frames, dict):
                     entry_frame = frames.get(symbol)
+            if not manual_entry:
+                from core.gates.true_pivot_gate import entry_pivot_authority
+
+                _tp_ok, _tp_code, _tp_details = entry_pivot_authority(
+                    entry_frame,
+                    str(side).upper(),
+                    atr_override=(meta or {}).get("atr"),
+                )
+                if not _tp_ok:
+                    cls._last_open_error[symbol] = "BLOCKED_NOT_TRUE_PEAK_VALLEY"
+                    logger.info(
+                        f"🚫 [OPEN_NOT_TRUE_PEAK_VALLEY] {symbol} {side} "
+                        f"數學真峰谷未確認（{_tp_code}）reason={reason} → 禁止開倉"
+                    )
+                    return False
             # Peak/valley reversal entries use their own closed-bar evidence
             # lane. Revalidate that evidence here so a lagging 15m trend label
             # cannot veto a confirmed turn, while all shared risk/account gates
