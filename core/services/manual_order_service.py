@@ -193,6 +193,7 @@ async def process_manual_order(
             "manual_favorable_rail_reached": False,
             "channel_favorable_rail_reached": False,
             "entry_atr": atr,
+            "frame": entry_gate_frame,
             "entry_gate_frame": entry_gate_frame,
             "entry_gate_quote": live_price,
         }
@@ -217,7 +218,12 @@ async def process_manual_order(
         
         if not success:
             from core.services.execution_manager import ExecutionManager
-            last_err = getattr(engine.account, "last_error", None) or getattr(ExecutionManager, "_last_open_error", {}).get(canonical_symbol)
+            reject_reasons = getattr(engine.account, "open_reject_reasons", {})
+            last_err = (
+                (reject_reasons.get(canonical_symbol) if isinstance(reject_reasons, dict) else None)
+                or getattr(engine.account, "last_error", None)
+                or getattr(ExecutionManager, "_last_open_error", {}).get(canonical_symbol)
+            )
             detail_msg = f"帳戶最終送單未確認成功: {last_err}" if last_err else "帳戶最終送單未確認成功；請查看系統日誌及持倉狀態，勿連續重複送單。"
             return {
                 "success": False, "status_code": 400,
@@ -227,5 +233,28 @@ async def process_manual_order(
         engine.release_manual_close_state(canonical_symbol)
         if canonical_symbol in engine.account.positions:
             engine._take_over_manual_position(canonical_symbol, engine.account.positions[canonical_symbol])
-        
+
+        # 統一帳務：手動開倉成交即時扣除開倉手續費（與自動共用同一 tracker）。
+        try:
+            tracker = getattr(engine, "_paper_tracker", None)
+            if tracker is None:
+                from core.models.paper_account_tracker import PaperAccountTracker
+                tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+            pos = engine.account.positions.get(canonical_symbol)
+            if pos is not None:
+                pos_side = str(pos.get("side", side)).upper()
+                pos_qty = float(pos.get("qty", 0.0))
+                pos_entry = float(pos.get("entry_price", exec_price))
+                tracker.on_open(
+                    symbol=canonical_symbol,
+                    side=pos_side,
+                    entry_price=pos_entry,
+                    qty=pos_qty,
+                    open_fee=pos_qty * pos_entry * TAKER_FEE_RATE,
+                    reason=f"手動開倉_{side}",
+                    extra={"source": "MANUAL"},
+                )
+        except Exception as e:
+            logger.warning(f"Manual open tracker settlement failed: {e}")
+
         return {"success": True, "message": f"手動開倉 {side} {canonical_symbol} 成功"}

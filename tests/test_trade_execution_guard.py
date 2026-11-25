@@ -338,3 +338,52 @@ def test_true_pivot_midline_turn_closes_long_and_flips_short():
     ))
     assert flip_intent.intent_type == IntentType.OPEN_SHORT
     assert "TRUE_PIVOT_FLIP_SHORT" in flip_intent.reason
+
+
+def test_paper_account_manual_open_does_not_fail_atr_or_leak_balance(tmp_path, monkeypatch):
+    from core.paper_account import PaperAccount
+
+    acc = PaperAccount()
+    acc.balance = 150.0
+    acc.initial_balance = 150.0
+    acc.positions = {}
+    acc.state_file = str(tmp_path / "pa.json")
+    monkeypatch.setattr(acc, "save_state", lambda: None)
+    # 1. Missing frame on non-manual entry must fail closed WITHOUT deducting balance
+    ok_fail = asyncio.run(acc.open_position(
+        symbol="龙虾/USDT",
+        side="LONG",
+        price=0.015,
+        amount_usdt=50.0,
+        sl=0.0,
+        tp=0.0,
+        reason="TEST_FAIL",
+        atr=0.0,
+        leverage=5,
+        entry_context={"entry_mode": "CHANNEL_SWING"},
+    ))
+    assert ok_fail is False
+    assert acc.balance == 150.0
+
+    # 2. Manual entry with valid atr succeeds even if only entry_gate_frame is supplied
+    frame = _make_bullish_frame(10)
+    frame["atr"] = 0.0002
+    ok_manual = asyncio.run(acc.open_position(
+        symbol="龙虾/USDT",
+        side="LONG",
+        price=0.015,
+        amount_usdt=50.0,
+        sl=0.0,
+        tp=0.0,
+        reason="手動開倉_LONG",
+        atr=0.0002,
+        leverage=5,
+        entry_context={
+            "entry_mode": "CHANNEL_SWING",
+            "manual_entry": True,
+            "source": "MANUAL",
+            "entry_gate_frame": frame,
+        },
+    ))
+    assert ok_manual is True
+    assert "龙虾/USDT" in acc.positions

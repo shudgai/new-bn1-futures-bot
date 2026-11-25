@@ -159,7 +159,7 @@ ENTRY_CONTEXT_KEYS = (
     "btc_allocation_factor", "btc_pre_penalty_score",
     "raw_signal_score", "btc_adjusted_score", "history_adjusted_score",
     "history_score_multiplier", "pullback_confirmation_score", "entry_mode",
-    "is_contrarian_bottom_buy", "initial_sl", "initial_risk", "entry_atr", "entry_snapshot", "atr_sl", "atr_tp", "atr_protection_version", "chandelier_state", "ratchet_floor", "channel_peak_abnormal",
+    "is_contrarian_bottom_buy", "initial_sl", "initial_risk", "entry_atr", "signal_atr", "entry_snapshot", "atr_sl", "atr_tp", "atr_protection_version", "chandelier_state", "ratchet_floor", "channel_peak_abnormal",
     "signal_candle_low", "signal_candle_high",
     "channel_turn_low", "channel_turn_high",
     "touch_price", "reclaim_confirmed", "reclaim_wait_sec",
@@ -1427,6 +1427,47 @@ class PaperAccount:
                 "WARNING",
             )
             return False
+        entry_context_clean = {
+            key: value for key, value in dict(entry_context or {}).items()
+            if key in ENTRY_CONTEXT_KEYS
+        }
+        # v8.2 Final：訊號ATR = 訊號確認根前一根已收線 ATR（frame 慣例：iloc[-1]=盤中/最新已收線，iloc[-2]=前一根，
+        # 訊號確認根=iloc[-2]，故 atr[-3] 相對「盤中棒起點」的三根偏移），開倉時凍結為全系統唯一 ATR 尺度。
+        # 資料無效/不足 3 根時 Fail-Closed：拒絕開倉（CHANNEL_SWING 為唯一自動入口）。
+        if entry_mode == "CHANNEL_SWING":
+            _sig_frame = entry_context_clean.get("frame") or (entry_context or {}).get("entry_gate_frame")
+            try:
+                if (_sig_frame is None or len(_sig_frame) < 3):
+                    if (entry_context_clean.get("manual_entry") or entry_context_clean.get("source") == "MANUAL") and atr and math.isfinite(float(atr)) and float(atr) > 0:
+                        _sig_atr_val = float(atr)
+                    else:
+                        self.open_reject_reasons[symbol] = "BLOCKED_SIGNAL_ATR_DATA_INVALID"
+                        self.log(
+                            f"🛑 SIGNAL_ATR_FAIL_CLOSED {symbol}: 訊號ATR 資料不足（需至少 3 根 K 線），拒絕開倉",
+                            "CRITICAL",
+                        )
+                        return False
+                else:
+                    _sig_atr_val = float(_sig_frame.iloc[-3].get("atr") or 0.0)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+                _sig_atr_val = 0.0
+            if not math.isfinite(_sig_atr_val) or _sig_atr_val <= 0:
+                if (entry_context_clean.get("manual_entry") or entry_context_clean.get("source") == "MANUAL") and atr and math.isfinite(float(atr)) and float(atr) > 0:
+                    _sig_atr_val = float(atr)
+                else:
+                    self.open_reject_reasons[symbol] = "BLOCKED_SIGNAL_ATR_INVALID"
+                    self.log(
+                        f"🛑 SIGNAL_ATR_FAIL_CLOSED {symbol}: 訊號ATR 無效（atr[-3] 非正數），拒絕開倉",
+                        "CRITICAL",
+                    )
+                    return False
+            entry_context_clean["signal_atr"] = _sig_atr_val
+            self.log(
+                f"🧊 SIGNAL_ATR_FROZEN {symbol}: 訊號ATR={_sig_atr_val:.8g}（開倉凍結，全系統唯一 ATR 尺度）",
+                "INFO",
+            )
+        entry_context = entry_context_clean
+
         OrderAuditTrail.record_order_dispatch(
             symbol=symbol,
             side=side,
@@ -1438,11 +1479,6 @@ class PaperAccount:
             account=self,
         )
         self.balance -= (amount_usdt + fee)
-
-        entry_context = {
-            key: value for key, value in dict(entry_context or {}).items()
-            if key in ENTRY_CONTEXT_KEYS
-        }
         trend_managed = bool(
             entry_context.get("managed_by_bot")
             or entry_context.get("trend_lock_managed")
