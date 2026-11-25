@@ -463,6 +463,7 @@ def positions_with_triggers():
 def all_historical_trades():
     """匯總歷史成交明細：優先橋接 PaperAccountTracker 的持久化交易記錄，相容傳統 engine.account.trades"""
     records = []
+    seen_open_events = set()
     # 1. 優先從 PaperAccountTracker (logs/paper_trades.jsonl) 載入真實的乾跑成交歷史
     tracker = _paper_account_tracker()
     log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl")
@@ -492,6 +493,7 @@ def all_historical_trades():
                     is_open_record = rec_type == "OPEN" or reason_str.upper() in ("OPEN_LONG", "OPEN_SHORT")
                     if is_open_record:
                         if ts > 0:
+                            seen_open_events.add((sym, side, ts))
                             unclosed_opens.setdefault(sym, []).append(data)
                             records.append({
                                 "id": ts,
@@ -519,6 +521,7 @@ def all_historical_trades():
                         # 僅相容完全沒有 OPEN 紀錄之舊紀錄
                         open_ts = int(extra.get("open_timestamp_ms") or 0)
                         if open_ts > 0:
+                            seen_open_events.add((sym, side, open_ts))
                             open_dt = datetime.fromtimestamp(open_ts / 1000, TAIPEI_TZ)
                             records.append({
                                 "id": open_ts,
@@ -561,16 +564,16 @@ def all_historical_trades():
         except Exception as e:
             logger.debug(f"[API] read paper_trades.jsonl error: {e}")
 
-    # 2. 如果 JSONL 無記錄，退回使用 engine.account.trades
-    # 同步納入 engine.account.trades（例如手動開平倉或未寫入 JSONL 之成交記錄）
-    account_trades = getattr(engine.account, "trades", [])
-    if account_trades:
-        existing_ids = {r.get("id") for r in records if r.get("id")}
-        for at in account_trades:
-            at_id = at.get("id")
-            if at_id and at_id not in existing_ids:
-                records.append(at)
-                existing_ids.add(at_id)
+    # 2. 非紙交易模式相容傳統帳戶成交（紙交易以 logs/paper_trades.jsonl 統一持久化帳本為唯一準則）
+    if not PAPER_TRADING:
+        account_trades = getattr(engine.account, "trades", [])
+        if account_trades:
+            existing_ids = {r.get("id") for r in records if r.get("id")}
+            for at in account_trades:
+                at_id = at.get("id")
+                if at_id and at_id not in existing_ids:
+                    records.append(at)
+                    existing_ids.add(at_id)
 
     for symbol, sm in _step4_state_machines().items():
         pos = getattr(sm, "current_position", None)
@@ -581,26 +584,25 @@ def all_historical_trades():
         open_key = (symbol, side, open_ts)
         if open_ts <= 0:
             continue
-        if open_key in seen_open_events:
-            # A partial settlement already emitted this opening marker. Keep
-            # that row tied to the still-open remainder instead of showing a
-            # stale OPENED event as if the position had fully disappeared.
-            for record in records:
-                if (
-                    record.get("id") == open_ts
-                    and record.get("symbol") == symbol
-                    and record.get("action") == f"OPEN_{side}"
-                ):
-                    leverage = max(float(pos.leverage or 1.0), 1.0)
-                    record.update({
-                        "qty": float(pos.qty),
-                        "amount": round(float(pos.entry_price) * float(pos.qty) / leverage, 2),
-                        "status": "OPEN",
-                        "leverage": leverage,
-                        "sl": float(pos.stop_loss_price or 0.0),
-                        "tp": float(pos.take_profit_price or 0.0),
-                    })
-                    break
+        matched = False
+        for record in records:
+            if (
+                record.get("symbol") == symbol
+                and record.get("action") == f"OPEN_{side}"
+                and abs(int(record.get("id") or 0) - open_ts) < 5000
+            ):
+                leverage = max(float(pos.leverage or 1.0), 1.0)
+                record.update({
+                    "qty": float(pos.qty),
+                    "amount": round(float(pos.entry_price) * float(pos.qty) / leverage, 2),
+                    "status": "OPEN",
+                    "leverage": leverage,
+                    "sl": float(pos.stop_loss_price or 0.0),
+                    "tp": float(pos.take_profit_price or 0.0),
+                })
+                matched = True
+                break
+        if matched:
             continue
         seen_open_events.add(open_key)
         open_dt = datetime.fromtimestamp(open_ts / 1000, TAIPEI_TZ)
