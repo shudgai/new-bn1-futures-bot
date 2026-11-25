@@ -10,6 +10,7 @@ import pandas as pd
 from typing import Any, Optional, Dict
 from core.services.strategies.strict_state_machine import StrictStateMachineStrategy, PositionState
 from core.gates.meme_shared_protection_gate import MemeSharedProtectionGate
+from core.config import TAKER_FEE_RATE
 from core.gates.trend_holding_immunity_and_exit_gate import TrendHoldingAndExitManager
 from core.services.candle_data import log_entry_gate
 from core.symbol_aliases import to_binance_usdm_symbol
@@ -522,10 +523,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         from core.models.paper_account_tracker import PaperAccountTracker
         paper_tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
 
+    from core.services.trade_execution_guard import get_symbol_exec_guard
+    exec_guard = get_symbol_exec_guard(engine, symbol)
+    if sm.current_position is not None and exec_guard.last_open_ts <= 0:
+        pos_open_ms = float(getattr(sm.current_position, "open_timestamp_ms", 0) or 0)
+        if pos_open_ms > 0:
+            exec_guard.record_open(pos_open_ms / 1000.0)
+    if sm.last_closed_side is not None and sm.last_closed_timestamp_ms > 0 and exec_guard.last_close_ts <= 0:
+        exec_guard.record_close(sm.last_closed_side.value, sm.last_closed_timestamp_ms / 1000.0)
+
     # 1b. 狀態對帳 (Reconciliation): 同步外部平倉或交易所 STOP_MARKET 觸發
     try:
         rec_res = await gateway.reconcile_position(symbol=symbol, state_machine=sm, current_quote=quote)
         if rec_res and rec_res.get("reconciled"):
+            exec_guard.record_close(rec_res.get("side", ""))
             paper_tracker.on_realized_pnl(
                 symbol=symbol,
                 side=rec_res.get("side", ""),
@@ -791,8 +802,25 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 )
                 return
 
+            current_pos_amt = (
+                float(sm.current_position.qty)
+                if sm.current_position and sm.current_position.is_active
+                else 0.0
+            )
+            guard_ok, guard_reason = exec_guard.can_open(
+                intent.side.value if intent.side else "",
+                current_pos_amt,
+            )
+            if not guard_ok:
+                logger.info(
+                    "🛡️ [STEP4_EXEC_GUARD_OPEN_BLOCKED] symbol=%s side=%s reason=%s",
+                    symbol, intent.side.value if intent.side else "", guard_reason,
+                )
+                return
+
             result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
             if result.success:
+                exec_guard.record_open()
                 sl_order_id = result.raw_response.get("stop_loss_order_id")
                 extra = {
                     "stop_loss_order_id": sl_order_id,
@@ -813,6 +841,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 )
                 if persist_enabled:
                     sm.save()
+                # 統一帳務：開倉成交即時扣除開倉手續費（與手動共用同一 tracker）。
+                paper_tracker.on_open(
+                    symbol=symbol,
+                    side=intent.side.value,
+                    entry_price=intent.price,
+                    qty=result.qty,
+                    open_fee=result.qty * intent.price * TAKER_FEE_RATE,
+                    reason=f"OPEN_{intent.side.value}",
+                    extra={"entry_reason": intent.reason},
+                )
                 logger.info(
                     "⚡ [STEP4_DRY_RUN_OPEN] symbol=%s side=%s price=%.6f sl=%.6f tp=%.6f notional=%.2f bal=%.2f reason=%s status=%s sl_order_id=%s",
                     symbol, intent.side.value if intent.side else "", intent.price,
@@ -821,6 +859,34 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 )
 
         elif intent.is_close:
+            current_pos_amt = (
+                float(sm.current_position.qty)
+                if sm.current_position and sm.current_position.is_active
+                else 0.0
+            )
+            reason_upper = str(intent.reason or "").upper()
+            is_emergency_exit = any(
+                token in reason_upper
+                for token in (
+                    "EXIT_BY_EXTREME_WATERFALL",
+                    "P1秒級暴力反向插針熔斷",
+                    "EMERGENCY",
+                    "STOP_LOSS",
+                    "CIRCUIT_BREAKER",
+                    "WATERFALL",
+                )
+            )
+            guard_ok, guard_reason = exec_guard.can_close(
+                current_pos_amt,
+                is_emergency=is_emergency_exit,
+            )
+            if not guard_ok:
+                logger.info(
+                    "🛡️ [STEP4_EXEC_GUARD_CLOSE_BLOCKED] symbol=%s reason=%s intent_reason=%s",
+                    symbol, guard_reason, intent.reason,
+                )
+                return
+
             result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
             if result.success:
                 if intent.intent_type == IntentType.CLOSE_PARTIAL:
@@ -847,6 +913,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "open_timestamp_ms": sm.current_position.open_timestamp_ms,
                                 "entry_reason": entry_extra.get("entry_reason", ""),
                             },
+                            close_fee=close_qty * intent.price * TAKER_FEE_RATE,
                         )
                         sm.current_position.qty *= (1.0 - intent.close_ratio)
                         sm.current_position.extra["outer_tp_hit"] = True
@@ -882,8 +949,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "open_timestamp_ms": sm.current_position.open_timestamp_ms,
                                 "entry_reason": entry_extra.get("entry_reason", ""),
                             },
+                            close_fee=sm.current_position.qty * intent.price * TAKER_FEE_RATE,
                         )
+                    closed_side = sm.current_position.side.value if sm.current_position else ""
                     sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason)
+                    exec_guard.record_close(closed_side)
                     if persist_enabled:
                         sm.save()
                     logger.info(

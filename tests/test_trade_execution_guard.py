@@ -1,0 +1,223 @@
+"""Unit tests for TradeExecutionGuard and Step 4 integration."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pandas as pd
+
+from core.models.trading_types import IntentType, PositionStatus, Side, TradeIntent
+from core.services.symbol_runner import _run_step4_dry_run_pipeline
+from core.services.trade_execution_guard import TradeExecutionGuard, get_symbol_exec_guard
+
+
+class _DummyEngine:
+    def __init__(self):
+        self.funding_rates = {}
+        self.open_interest_changes = {}
+        self.execution_exchange = None
+        self.persist_state = False
+
+
+def _make_bullish_frame(n: int = 50) -> pd.DataFrame:
+    rows = []
+    base_price = 100.0
+    for i in range(n):
+        if i < n - 3:
+            c = base_price + (i % 3) * 0.05
+            o = c - 0.02
+            h = c + 0.05
+            l = c - 0.05
+        else:
+            step = (i - (n - 3)) * 0.12
+            o = base_price - 0.02 + step
+            c = o + 0.10
+            h = c + 0.02
+            l = o - 0.02
+        rows.append({
+            "timestamp": 1700000000000 + i * 60000,
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": 1000.0,
+            "is_closed": True,
+        })
+    df = pd.DataFrame(rows)
+    df.attrs["entry_finality_verified"] = True
+    df.attrs["timeframe_ms"] = 60000
+    return df
+
+
+def test_can_open_blocks_existing_position():
+    guard = TradeExecutionGuard(cooldown_seconds=120)
+    ok, reason = guard.can_open("LONG", 10.0)
+    assert ok is False
+    assert "已有持倉" in reason
+
+
+def test_can_open_blocks_within_15s_and_allows_after(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("core.services.trade_execution_guard.time.time", lambda: now[0])
+
+    guard = TradeExecutionGuard(cooldown_seconds=120)
+    guard.record_open()
+
+    now[0] = 1010.0
+    ok, reason = guard.can_open("LONG", 0.0)
+    assert ok is False
+    assert "15 秒" in reason
+
+    now[0] = 1016.0
+    ok, reason = guard.can_open("LONG", 0.0)
+    assert ok is True
+    assert reason == "OK"
+
+
+def test_can_open_same_side_cooldown_and_opposite_side_allowed(monkeypatch):
+    now = [2000.0]
+    monkeypatch.setattr("core.services.trade_execution_guard.time.time", lambda: now[0])
+
+    guard = TradeExecutionGuard(cooldown_seconds=120)
+    guard.record_close("SHORT")
+
+    now[0] = 2030.0
+    ok_same, reason_same = guard.can_open("SHORT", 0.0)
+    assert ok_same is False
+    assert "同方向 (SHORT)" in reason_same
+
+    ok_opp, reason_opp = guard.can_open("LONG", 0.0)
+    assert ok_opp is True
+    assert reason_opp == "OK"
+
+    now[0] = 2121.0
+    ok_after, reason_after = guard.can_open("SHORT", 0.0)
+    assert ok_after is True
+    assert reason_after == "OK"
+
+
+def test_can_close_blocks_within_30s_unless_emergency(monkeypatch):
+    now = [3000.0]
+    monkeypatch.setattr("core.services.trade_execution_guard.time.time", lambda: now[0])
+
+    guard = TradeExecutionGuard(cooldown_seconds=120)
+    ok_empty, _ = guard.can_close(0.0)
+    assert ok_empty is False
+
+    guard.record_open()
+    now[0] = 3015.0
+    ok_normal, reason_normal = guard.can_close(100.0, is_emergency=False)
+    assert ok_normal is False
+    assert "30 秒" in reason_normal
+
+    ok_emerg, reason_emerg = guard.can_close(100.0, is_emergency=True)
+    assert ok_emerg is True
+    assert reason_emerg == "OK"
+
+    now[0] = 3031.0
+    ok_after, reason_after = guard.can_close(100.0, is_emergency=False)
+    assert ok_after is True
+    assert reason_after == "OK"
+
+
+def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    now = [5000.0]
+    monkeypatch.setattr("core.services.trade_execution_guard.time.time", lambda: now[0])
+
+    engine = _DummyEngine()
+    symbol = "龙虾/USDT"
+    frame = _make_bullish_frame(50)
+    frame["ma5"] = frame["close"] - 0.1
+    frame["ma15"] = frame["close"] - 0.2
+    bar_open = float(frame.iloc[-1]["open"])
+    quote = bar_open + 0.50
+
+    ma_state = [(quote, quote - 0.2, quote - 0.3)]
+    monkeypatch.setattr(
+        "core.services.ma5_entry_slope.quote_adjusted_entry_mas",
+        lambda _f, _q: ma_state[0],
+    )
+
+    from core.strategies.kc_ma_oi_meme_strategy import KCMaOiMemeStrategy
+
+    strategy = KCMaOiMemeStrategy()
+    engine._step4_kc_strategy = strategy
+
+    next_intent = [
+        TradeIntent(
+            intent_type=IntentType.OPEN_LONG,
+            symbol=symbol,
+            side=Side.LONG,
+            price=quote,
+            amount_usdt=100.0,
+            reason="非盤整黃金交叉+實體綠K",
+            suggested_sl_price=quote * 0.98,
+        )
+    ]
+    monkeypatch.setattr(
+        strategy,
+        "evaluate",
+        lambda strategy_input=None, **_kwargs: next_intent[0],
+    )
+
+    # 1. Open LONG via Step 4 pipeline
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+    sm = engine._step4_state_machines[symbol]
+    assert sm.status == PositionStatus.OPEN
+
+    # Force strategy to emit a normal CLOSE_ALL intent on next call
+    next_intent[0] = TradeIntent(
+        intent_type=IntentType.CLOSE_ALL,
+        symbol=symbol,
+        side=Side.LONG,
+        price=quote,
+        close_ratio=1.0,
+        reason="TRUE_PIVOT_MIDLINE_REVERSAL 真峰頂確認，立即平多並評估反手",
+    )
+
+    # 2. Within 30s -> blocked by TradeExecutionGuard
+    now[0] = 5015.0
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+
+    # 3. After 30s -> close succeeds and records last_closed_side
+    now[0] = 5035.0
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+    assert sm.status != PositionStatus.OPEN
+    assert sm.current_position is None
+
+    guard = get_symbol_exec_guard(engine, symbol)
+    assert guard.last_closed_side == "LONG"
+
+    # 4. Same-side re-entry within 120s -> blocked by TradeExecutionGuard
+    now[0] = 5096.0  # different 1m bar so POST_EXIT_SAME_BAR_BLOCK doesn't trigger
+    next_intent[0] = TradeIntent(
+        intent_type=IntentType.OPEN_LONG,
+        symbol=symbol,
+        side=Side.LONG,
+        price=quote,
+        amount_usdt=100.0,
+        reason="非盤整黃金交叉+實體綠K",
+        suggested_sl_price=quote * 0.98,
+    )
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+    assert sm.status != PositionStatus.OPEN
+
+    # 5. Opposite-side entry within 120s -> allowed
+    short_quote = bar_open - 1.0
+    ma_state[0] = (short_quote, short_quote + 0.2, short_quote + 0.3)
+    next_intent[0] = TradeIntent(
+        intent_type=IntentType.OPEN_SHORT,
+        symbol=symbol,
+        side=Side.SHORT,
+        price=short_quote,
+        amount_usdt=100.0,
+        reason="非盤整死亡交叉+實體紅K",
+        suggested_sl_price=short_quote * 1.02,
+    )
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, short_quote))
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position.side == Side.SHORT

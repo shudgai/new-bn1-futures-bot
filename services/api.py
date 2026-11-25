@@ -139,6 +139,46 @@ def _account_balance_snapshot() -> dict:
     }
 
 
+def _settle_manual_close_into_tracker(
+    *, symbol: str, side: str, entry_price: float, qty: float,
+    close_price: float, close_reason: str,
+) -> None:
+    """手動平倉結算：與自動交易共用同一 PaperAccountTracker 帳務。
+
+    以與 legacy PaperAccount 一致的滑點與手續費公式計算淨損益，
+    精確累加至 total_realized_pnl 與 current_balance，確保看板即時同步。
+    """
+    if not qty or not entry_price or not close_price:
+        return
+    try:
+        tracker = _paper_account_tracker()
+    except Exception:
+        return
+    try:
+        exec_close_price = (
+            close_price * (1 - SLIPPAGE_PCT) if side == "LONG"
+            else close_price * (1 + SLIPPAGE_PCT)
+        )
+        raw_pnl = (
+            (exec_close_price - entry_price) * qty if side == "LONG"
+            else (entry_price - exec_close_price) * qty
+        )
+        close_fee = qty * exec_close_price * TAKER_FEE_RATE
+        tracker.on_realized_pnl(
+            symbol=symbol,
+            side=side,
+            entry_price=entry_price,
+            exit_price=exec_close_price,
+            qty=qty,
+            realized_pnl=raw_pnl,
+            reason=close_reason,
+            extra={"source": "MANUAL"},
+            close_fee=close_fee,
+        )
+    except Exception as exc:
+        logger.warning(f"Manual close tracker settlement failed for {symbol}: {exc}")
+
+
 def visible_symbols():
     """Include persisted Step 4 positions as well as account positions."""
     step4_symbols = [
@@ -1205,9 +1245,18 @@ async def manual_close(req: ManualCloseRequest):
     price = engine.tickers.get(symbol)
     if not price:
         price = float(position.get("mark_price") or position.get("entry_price", 0.0))
-        
+
+    # 統一帳務：平倉前擷取持倉快照，平倉成功後結算淨損益至與自動交易共用的 tracker。
+    pre_side = str(position.get("side", "")).upper()
+    pre_entry = float(position.get("entry_price", 0.0))
+    pre_qty = float(position.get("qty", 0.0))
+
     success = await account.close_position(symbol, price, "手動平倉", is_manual=True)
     if success:
+        _settle_manual_close_into_tracker(
+            symbol=symbol, side=pre_side, entry_price=pre_entry, qty=pre_qty,
+            close_price=price, close_reason="手動平倉",
+        )
         engine.release_manual_close_state(symbol)
         account.log(
             f"🤖 [手動平倉交棒] {symbol} 後續由機器人重新判斷趨勢與進場",
@@ -1240,6 +1289,12 @@ async def reset_account():
                 reset_sm = getattr(sm, "reset", None)
                 if callable(reset_sm):
                     reset_sm()
+        step4_guards = getattr(engine, "_step4_exec_guards", {})
+        if isinstance(step4_guards, dict):
+            for guard in step4_guards.values():
+                reset_guard = getattr(guard, "reset", None)
+                if callable(reset_guard):
+                    reset_guard()
         # 2. 清空 logs/paper_trades.jsonl
         log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
         target_path = os.path.abspath(log_file)
