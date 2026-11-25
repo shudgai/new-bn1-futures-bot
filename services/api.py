@@ -480,6 +480,32 @@ def all_historical_trades():
                     exit_p = float(data.get("exit_price") or entry_p)
                     amt = round(entry_p * qty / 5.0, 2)
                     extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+                    rec_type = str(data.get("record_type") or "").upper()
+                    reason_str = str(data.get("reason") or "")
+                    is_open_record = rec_type == "OPEN" or reason_str.upper() in ("OPEN_LONG", "OPEN_SHORT")
+                    if is_open_record:
+                        open_key = (str(data.get("symbol") or ""), side, ts)
+                        if ts > 0 and open_key not in seen_open_events:
+                            seen_open_events.add(open_key)
+                            records.append({
+                                "id": ts,
+                                "time": dt.strftime("%m/%d %H:%M:%S"),
+                                "symbol": str(data.get("symbol") or ""),
+                                "action": f"OPEN_{side}",
+                                "side": side,
+                                "price": entry_p,
+                                "qty": qty,
+                                "amount": amt,
+                                "fee": round(abs(pnl), 4) if pnl < 0 else 0.0,
+                                "pnl": 0.0,
+                                "status": "OPENED",
+                                "leverage": 5.0,
+                                "signal_score": None,
+                                "reason": str(extra.get("entry_reason") or reason_str),
+                                "sl": None,
+                                "tp": None,
+                            })
+                        continue
                     open_ts = int(extra.get("open_timestamp_ms") or max(0, ts - 60_000))
                     open_key = (str(data.get("symbol") or ""), side, open_ts)
                     if open_ts > 0 and open_key not in seen_open_events:
@@ -517,7 +543,7 @@ def all_historical_trades():
                         "status": "CLOSED",
                         "leverage": 5.0,
                         "signal_score": None,
-                        "reason": str(data.get("reason") or ""),
+                        "reason": reason_str,
                         "sl": None,
                         "tp": None,
                     })
@@ -1381,14 +1407,24 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                         side = str(data.get("side") or "LONG").upper()
                         ts = float(data.get("timestamp") or 0.0)
                         extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+                        entry_p = float(data.get("entry_price") or 0.0)
+                        exit_p = float(data.get("exit_price") or entry_p)
+                        reason = str(data.get("reason") or "")
+                        rec_type = str(data.get("record_type") or "").upper()
+                        if rec_type == "OPEN" or reason.upper() in ("OPEN_LONG", "OPEN_SHORT"):
+                            if ts > 0 and entry_p > 0:
+                                marker_events.append({
+                                    "action": f"OPEN_{side}",
+                                    "price": entry_p,
+                                    "timestamp": ts,
+                                    "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
+                                })
+                            continue
                         open_ts = float(
                             data.get("open_timestamp_ms")
                             or extra.get("open_timestamp_ms")
                             or (ts - 60000.0)
                         )
-                        entry_p = float(data.get("entry_price") or 0.0)
-                        exit_p = float(data.get("exit_price") or entry_p)
-                        reason = str(data.get("reason") or "")
                         if open_ts > 0 and entry_p > 0:
                             marker_events.append({
                                 "action": f"OPEN_{side}",

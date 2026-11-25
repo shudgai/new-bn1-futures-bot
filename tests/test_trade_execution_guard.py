@@ -221,3 +221,36 @@ def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(monkeypa
     asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, short_quote))
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position.side == Side.SHORT
+
+
+def test_all_historical_trades_does_not_emit_fake_close_for_open_record(tmp_path, monkeypatch):
+    import json
+    from services import api as api_module
+
+    jsonl_path = tmp_path / "paper_trades.jsonl"
+    open_ts = 1795568838646
+    jsonl_path.write_text(
+        json.dumps({
+            "timestamp": open_ts,
+            "symbol": "龙虾/USDT",
+            "side": "LONG",
+            "entry_price": 0.01477,
+            "exit_price": 0.01477,
+            "qty": 9952.6066,
+            "realized_pnl": -0.0735,
+            "reason": "OPEN_LONG",
+            "record_type": "OPEN",
+            "extra": {"entry_reason": "非盤整黃金交叉+實體綠K"},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(api_module, "_paper_account_tracker", lambda: SimpleNamespace(log_file_path=str(jsonl_path)))
+    monkeypatch.setattr(api_module.engine.account, "trades", [])
+    monkeypatch.setattr(api_module, "_step4_state_machines", lambda: {})
+
+    records = api_module.all_historical_trades()
+    assert len(records) == 1
+    assert records[0]["id"] == open_ts
+    assert records[0]["action"] == "OPEN_LONG"
+    assert records[0]["status"] == "OPENED"
+    assert records[0]["reason"] == "非盤整黃金交叉+實體綠K"
