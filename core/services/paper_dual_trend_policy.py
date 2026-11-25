@@ -28,106 +28,136 @@ def _closed_frame(frame: Any) -> pd.DataFrame:
 
 
 def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
-    """Require aligned KC/MA15/MA5 direction and a confirmed support/resistance retest."""
+    """Authorize only a closed-bar KC extreme pivot with MA3/MA5 turn confirmation."""
     side = str(getattr(side, "value", side) or "").upper()
     if side not in {"LONG", "SHORT"}:
         return "PAPER_TREND_ENTRY_INVALID_SIDE"
+    signal = paper_swing_signal(frame)
+    if signal.get("market_regime") == "RANGING":
+        return str(signal.get("reason") or "PAPER_SWING_RANGING_LOCK")
+    if signal.get("target_side") != side:
+        return str(signal.get("reason") or "PAPER_SWING_PIVOT_NOT_CONFIRMED")
+    return None
+
+
+def paper_swing_signal(frame: Any) -> dict:
+    """Pure-math swing classifier; only completed candles can authorize a pivot."""
+    try:
+        timeframe_ms = float(getattr(frame, "attrs", {}).get("timeframe_ms", 60_000) or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        timeframe_ms = 0.0
+    if not math.isfinite(timeframe_ms) or timeframe_ms != 60_000:
+        return {"market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",
+                "target_side": None, "reason": "PAPER_SWING_TIMEFRAME_INVALID"}
     closed = _closed_frame(frame)
     required = {
-        "open", "high", "low", "close", "ma5", "ma15",
+        "timestamp", "open", "high", "low", "close", "ma3", "ma5", "ma15",
         "kc_middle", "kc_upper", "kc_lower", "atr",
     }
-    if len(closed) < 3 or not required.issubset(closed.columns):
-        return "PAPER_TREND_ENTRY_DATA_INSUFFICIENT"
+    if len(closed) < 12 or not required.issubset(closed.columns):
+        return {"market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",
+                "target_side": None, "reason": "PAPER_SWING_DATA_INSUFFICIENT"}
     try:
-        rows = closed.tail(3)
-        vals = rows[list(required)].apply(pd.to_numeric, errors="coerce")
+        bars = closed.tail(12).copy()
+        vals = bars[list(required)].apply(pd.to_numeric, errors="coerce")
         if vals.isna().any().any():
-            return "PAPER_TREND_ENTRY_DATA_INVALID"
-        a, b, c = [row for _, row in vals.iterrows()]
-        values = [float(v) for v in vals.to_numpy().ravel()]
-        if not all(math.isfinite(v) and v > 0 for v in values):
-            return "PAPER_TREND_ENTRY_DATA_INVALID"
-        prev2, prev, curr = a, b, c
-        for bar in (prev2, prev, curr):
-            if (
-                float(bar.high) < max(float(bar.open), float(bar.close), float(bar.low))
-                or float(bar.low) > min(float(bar.open), float(bar.close), float(bar.high))
-                or float(bar.high) <= float(bar.low)
-            ):
-                return "PAPER_TREND_ENTRY_OHLC_INVALID"
-        if 1.5 * float(curr.atr) >= float(curr.close):
-            return "PAPER_TREND_ENTRY_ATR_STOP_INVALID"
-        kc_delta = curr.kc_middle - prev.kc_middle
-        prior_kc_delta = prev.kc_middle - prev2.kc_middle
-        atr = float(curr.atr)
-        channel_width = float(curr.kc_upper) - float(curr.kc_lower)
+            raise ValueError("missing values")
+        arr = vals.to_numpy(dtype=float)
+        if not np.isfinite(arr).all() or (arr <= 0).any():
+            raise ValueError("invalid values")
+        timestamps = vals["timestamp"].to_numpy(dtype=float)
+        if not np.all(np.diff(timestamps) == 60_000.0):
+            raise ValueError("non-contiguous one-minute bars")
+        bars.loc[:, list(required)] = vals
+        for _, bar in bars.iterrows():
+            if (bar.high <= bar.low or bar.low > min(bar.open, bar.close)
+                    or bar.high < max(bar.open, bar.close)):
+                raise ValueError("invalid OHLC")
+
+        current = bars.iloc[-1]
+        prior = bars.iloc[-2]
+        pivot = bars.iloc[-2]
+        left = bars.iloc[-3]
+        confirm = current
+        atr = float(current.atr)
+        channel_width = float(current.kc_upper - current.kc_lower)
         if channel_width <= 0:
-            return "PAPER_TREND_ENTRY_CHANNEL_INVALID"
-        # Require an established midline direction. A flat or one-bar twitch
-        # is not enough to open a new trend position.
-        slope_floor = 0.02 * atr
-        body = abs(curr.close - curr.open)
-        if body <= 0:
-            return "PAPER_TREND_ENTRY_DOJI"
-        # MA5 slope is the highest-priority directional veto. Keep this as
-        # its own check so a future relaxation of MA ordering cannot bypass it.
-        ma15_delta = curr.ma15 - prev.ma15
-        if side == "LONG" and not (curr.ma5 > prev.ma5):
-            return "PAPER_TREND_LONG_MA5_SLOPE_NOT_UP"
-        if side == "SHORT" and not (curr.ma5 < prev.ma5):
-            return "PAPER_TREND_SHORT_MA5_SLOPE_NOT_DOWN"
-        if side == "LONG":
-            if not (curr.close > curr.kc_middle and curr.close > curr.ma5):
-                return "PAPER_TREND_LONG_CLOSE_BELOW_DEFENSE_LINES"
-            if not (
-                prior_kc_delta > 0 and kc_delta >= slope_floor
-                and ma15_delta > 0
-            ):
-                return "PAPER_TREND_LONG_KC_DIRECTION_NOT_CONFIRMED"
-            if curr.close - curr.kc_middle > atr:
-                return "PAPER_TREND_LONG_TOO_FAR_ABOVE_MIDLINE"
-            if (curr.kc_upper - curr.close) / channel_width < 0.20:
-                return "PAPER_TREND_LONG_TOO_CLOSE_TO_UPPER_BAND"
-            pullback_tolerance = 0.35 * atr
-            valid_pullback = min(
-                abs(float(curr.low) - float(curr.kc_middle)),
-                abs(float(curr.low) - float(curr.ma15)),
-            ) <= pullback_tolerance
-            if not valid_pullback:
-                return "PAPER_TREND_LONG_NO_VALID_MA15_OR_MIDLINE_RETEST"
-            upper_wick = curr.high - max(curr.open, curr.close)
-            if curr.close <= curr.open:
-                return "PAPER_TREND_LONG_CANDLE_NOT_BULLISH"
-            if upper_wick > 1.5 * body:
-                return "PAPER_TREND_LONG_UPPER_WICK_TOO_LONG"
-        else:
-            if not (curr.close < curr.kc_middle and curr.close < curr.ma5):
-                return "PAPER_TREND_SHORT_CLOSE_ABOVE_DEFENSE_LINES"
-            if not (
-                prior_kc_delta < 0 and kc_delta <= -slope_floor
-                and ma15_delta < 0
-            ):
-                return "PAPER_TREND_SHORT_KC_DIRECTION_NOT_CONFIRMED"
-            if curr.kc_middle - curr.close > atr:
-                return "PAPER_TREND_SHORT_TOO_FAR_BELOW_MIDLINE"
-            if (curr.close - curr.kc_lower) / channel_width < 0.20:
-                return "PAPER_TREND_SHORT_TOO_CLOSE_TO_LOWER_BAND"
-            pullback_tolerance = 0.35 * atr
-            valid_pullback = min(
-                abs(float(curr.high) - float(curr.kc_middle)),
-                abs(float(curr.high) - float(curr.ma15)),
-            ) <= pullback_tolerance
-            if not valid_pullback:
-                return "PAPER_TREND_SHORT_NO_VALID_MA15_OR_MIDLINE_RETEST"
-            lower_wick = min(curr.open, curr.close) - curr.low
-            if curr.close >= curr.open:
-                return "PAPER_TREND_SHORT_CANDLE_NOT_BEARISH"
-            if lower_wick > 1.5 * body:
-                return "PAPER_TREND_SHORT_LOWER_WICK_TOO_LONG"
-        return None
+            raise ValueError("invalid channel")
+
+        ma15_base = float(bars.iloc[-4].ma15)
+        kc_base = float(bars.iloc[-4].kc_middle)
+        ma15_slope = abs(float(current.ma15) - ma15_base) / ma15_base
+        kc_slope = abs(float(current.kc_middle) - kc_base) / kc_base
+        kc_width_ratio = channel_width / atr
+        cross_count = 0
+        for fast, slow in (("ma3", "ma5"), ("ma3", "ma15"), ("ma5", "ma15")):
+            spread = bars[fast] - bars[slow]
+            cross_count += int(((spread * spread.shift(1)) < 0).sum())
+        ma_spread = float(bars.iloc[-1][["ma3", "ma5", "ma15"]].max()
+                          - bars.iloc[-1][["ma3", "ma5", "ma15"]].min())
+        tangled_flat = (
+            ma15_slope < 0.0005 and kc_slope < 0.0005
+            and ma_spread <= 0.25 * atr and cross_count >= 2
+        )
+        narrow_flat = kc_width_ratio < 2.2 and ma15_slope < 0.0005
+        recent = closed.tail(12)
+        touches_band = bool(
+            ((pd.to_numeric(recent["high"], errors="coerce") >= pd.to_numeric(recent["kc_upper"], errors="coerce"))
+             | (pd.to_numeric(recent["low"], errors="coerce") <= pd.to_numeric(recent["kc_lower"], errors="coerce"))).any()
+        )
+        no_recent_extreme = not touches_band
+        is_ranging = tangled_flat or narrow_flat or no_recent_extreme
+        base = {
+            "market_regime": "RANGING" if is_ranging else "SWING_TREND",
+            "pattern": "RANGING_NO_TRADE" if is_ranging else "IN_SWING_HOLD",
+            "target_side": None,
+            "kc_width_atr": kc_width_ratio,
+            "ma15_slope_pct": ma15_slope,
+            "ma_cross_count": cross_count,
+            "recent_band_touch": touches_band,
+            "reason": "PAPER_SWING_RANGING_LOCK" if is_ranging else "PAPER_SWING_NO_CONFIRMED_PIVOT",
+        }
+        if len(closed) < 4:
+            return {**base, "market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",
+                    "reason": "PAPER_SWING_PIVOT_HISTORY_INSUFFICIENT"}
+
+        # Three closed candles: the middle bar must touch its same-side KC band,
+        # stand above/below both neighbors, then the confirmation bar must turn.
+        peak = bool(
+            float(pivot.high) >= float(pivot.kc_upper)
+            and float(pivot.high) > float(left.high)
+            and float(pivot.high) > float(confirm.high)
+            and float(confirm.close) < float(confirm.open)
+            and float(confirm.ma3) < float(confirm.ma5)
+            and float(prior.ma3) >= float(prior.ma5)
+            and float(confirm.ma5) < float(prior.ma5)
+        )
+        valley = bool(
+            float(pivot.low) <= float(pivot.kc_lower)
+            and float(pivot.low) < float(left.low)
+            and float(pivot.low) < float(confirm.low)
+            and float(confirm.close) > float(confirm.open)
+            and float(confirm.ma3) > float(confirm.ma5)
+            and float(prior.ma3) <= float(prior.ma5)
+            and float(confirm.ma5) > float(prior.ma5)
+        )
+        if peak and valley:
+            return {**base, "market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",
+                    "reason": "PAPER_SWING_CONFLICTING_PIVOTS"}
+        if peak:
+            return {**base, "pattern": "PEAK_TURN_DOWN", "target_side": "SHORT",
+                    "reason": "PAPER_SWING_PEAK_REVERSED_CONFIRMED",
+                    "pivot_timestamp": pivot.get("timestamp"),
+                    "confirm_timestamp": confirm.get("timestamp")}
+        if valley:
+            return {**base, "pattern": "VALLEY_TURN_UP", "target_side": "LONG",
+                    "reason": "PAPER_SWING_VALLEY_REVERSED_CONFIRMED",
+                    "pivot_timestamp": pivot.get("timestamp"),
+                    "confirm_timestamp": confirm.get("timestamp")}
+        return base
     except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError):
-        return "PAPER_TREND_ENTRY_DATA_INVALID"
+        return {"market_regime": "RANGING", "pattern": "RANGING_NO_TRADE",
+                "target_side": None, "reason": "PAPER_SWING_DATA_INVALID"}
 
 
 def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
@@ -172,83 +202,28 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
         if staged_lock_reason:
             return staged_lock_reason
 
-        if not math.isfinite(entry_atr) or entry_atr <= 0:
+        signal = paper_swing_signal(frame)
+        reverse_side = "SHORT" if side == "LONG" else "LONG"
+        if signal.get("target_side") != reverse_side:
             return None
-
-        required = {"open", "close", "high", "low", "ma5", "ma15", "kc_middle", "atr"}
-        if len(closed) < 3 or not required.issubset(closed.columns):
-            return None
-
         opened_at = float(
             position.get("open_timestamp_ms")
             or position.get("open_timestamp")
-            or position.get("timestamp")
-            or 0.0
+            or position.get("timestamp") or 0.0
         )
-        if opened_at > 0 and "timestamp" in closed:
+        pivot_ts = float(signal.get("pivot_timestamp") or 0.0)
+        if opened_at > 0 and pivot_ts > 0:
             opened_at_ms = opened_at * 1000.0 if opened_at < 1e11 else opened_at
-            timeframe_ms = float(getattr(frame, "attrs", {}).get("timeframe_ms", 60_000) or 60_000)
-            entry_bar_floor = math.floor(opened_at_ms / timeframe_ms) * timeframe_ms
-            post_entry = closed[pd.to_numeric(closed["timestamp"], errors="coerce") > entry_bar_floor]
-        else:
-            post_entry = closed
-        if len(post_entry) < 4:
-            return None
-        bars = post_entry.tail(4)
-        required_values = bars[
-            ["open", "high", "low", "close", "ma5", "ma15", "kc_middle", "atr"]
-        ].apply(pd.to_numeric, errors="coerce")
-        if required_values.isna().any().any():
-            return None
-        numeric_values = required_values.to_numpy(dtype=float)
-        if not np.isfinite(numeric_values).all() or (numeric_values <= 0).any():
-            return None
-        for _, candle in bars.iterrows():
-            if (
-                float(candle.high) < max(float(candle.open), float(candle.close), float(candle.low))
-                or float(candle.low) > min(float(candle.open), float(candle.close), float(candle.high))
-                or float(candle.high) <= float(candle.low)
-            ):
+            pivot_ts_ms = pivot_ts * 1000.0 if pivot_ts < 1e11 else pivot_ts
+            if pivot_ts_ms <= opened_at_ms:
                 return None
-        current = bars.iloc[-1]
-        prior = bars.iloc[-2]
-        middle_deltas = bars.kc_middle.diff().iloc[1:].astype(float).tolist()
-        ma15_deltas = bars.ma15.diff().iloc[1:].astype(float).tolist()
-        slope_floor = 0.02 * float(current.atr)
-        # Capture the established trend from the two closed intervals before
-        # the latest candle, so the first flat/turning candle does not erase
-        # the lock before the two-close reversal rule can be evaluated.
-        uptrend_context = (
-            all(delta > slope_floor for delta in middle_deltas[-3:-1])
-            and all(delta > 0 for delta in ma15_deltas[-3:-1])
+        # In ranging conditions a confirmed opposite extreme closes the held
+        # position, but paper_entry_problem keeps the reverse entry locked.
+        return (
+            "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE"
+            if signal.get("market_regime") == "RANGING"
+            else "EXIT_BY_CONFIRMED_SWING_REVERSAL"
         )
-        downtrend_context = (
-            all(delta < -slope_floor for delta in middle_deltas[-3:-1])
-            and all(delta < 0 for delta in ma15_deltas[-3:-1])
-        )
-        last_two = bars.tail(2)
-        if side == "LONG":
-            if uptrend_context:
-                kc_turning_or_flat = float(current.kc_middle) - float(prior.kc_middle) <= slope_floor
-                if kc_turning_or_flat and bool((last_two.close < last_two.kc_middle).all()):
-                    return "EXIT_BY_DUAL_TREND_REVERSAL"
-            elif bool(
-                (last_two.close < last_two.ma5).all()
-                and (last_two.close < last_two.ma15).all()
-                and float(current.ma5) < float(prior.ma5)
-            ):
-                return "EXIT_BY_NEUTRAL_TREND_REVERSAL"
-        else:
-            if downtrend_context:
-                kc_turning_or_flat = float(current.kc_middle) - float(prior.kc_middle) >= -slope_floor
-                if kc_turning_or_flat and bool((last_two.close > last_two.kc_middle).all()):
-                    return "EXIT_BY_DUAL_TREND_REVERSAL"
-            elif bool(
-                (last_two.close > last_two.ma5).all()
-                and (last_two.close > last_two.ma15).all()
-                and float(current.ma5) > float(prior.ma5)
-            ):
-                return "EXIT_BY_NEUTRAL_TREND_REVERSAL"
     except (TypeError, ValueError, KeyError, IndexError, OverflowError):
         return None
     return None

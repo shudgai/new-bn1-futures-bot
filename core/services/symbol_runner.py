@@ -630,9 +630,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             last_closed_ts // 60_000 == now_ms // 60_000
             or (now_ms - last_closed_ts) <= 120_000
         )
-        and "TRUE_PIVOT_MIDLINE_REVERSAL" in str(
-            getattr(sm, "last_closed_reason", ""),
-        )
+        and any(token in str(getattr(sm, "last_closed_reason", "")) for token in (
+            "TRUE_PIVOT_MIDLINE_REVERSAL",
+            "EXIT_BY_CONFIRMED_SWING_REVERSAL",
+        ))
     )
     if (last_closed_ts > 0
             and last_closed_ts // 60_000 == int(time.time() * 1000) // 60_000
@@ -688,6 +689,30 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
     intent = strategy.evaluate(strategy_input=inp)
     is_paper_account = isinstance(getattr(engine, "account", None), PaperAccount)
+    paper_swing_entry = False
+    if is_paper_account and position_before is None:
+        from core.services.paper_dual_trend_policy import paper_swing_signal
+
+        swing_signal = paper_swing_signal(frame)
+        swing_side = swing_signal.get("target_side")
+        if (swing_side in ("LONG", "SHORT")
+                and swing_signal.get("market_regime") != "RANGING"):
+            swing_side_enum = Side(swing_side)
+            intent = TradeIntent(
+                intent_type=(IntentType.OPEN_LONG if swing_side_enum == Side.LONG else IntentType.OPEN_SHORT),
+                symbol=symbol,
+                side=swing_side_enum,
+                price=quote,
+                reason=str(swing_signal.get("reason") or "PAPER_SWING_PIVOT"),
+                extra={
+                    "entry_type": "SWING_PIVOT",
+                    "pivot_cycle": True,
+                    "paper_swing_pattern": swing_signal.get("pattern"),
+                    "pivot_bar_timestamp": swing_signal.get("pivot_timestamp"),
+                    "confirmation_bar_timestamp": swing_signal.get("confirm_timestamp"),
+                },
+            )
+            paper_swing_entry = True
     if is_paper_account and intent.is_open:
         from core.services.paper_dual_trend_policy import paper_entry_problem
 
@@ -792,7 +817,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         from core.services.ma5_entry_slope import quote_adjusted_entry_mas
 
         from core.paper_account import PaperAccount
-        if isinstance(getattr(engine, "account", None), PaperAccount) and intent.side == Side.SHORT:
+        if (isinstance(getattr(engine, "account", None), PaperAccount)
+                and intent.side == Side.SHORT and not paper_swing_entry):
             from core.services.paper_entry_guard import paper_short_entry_problem
 
             short_problem = paper_short_entry_problem(frame, quote, intent.reason)
@@ -812,7 +838,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             return
         live_ma5, previous_ma5, live_ma15 = live_mas
         is_pivot_flip_intent = intent.reason.startswith("TRUE_PIVOT_FLIP_")
-        if intent.side == Side.LONG:
+        if paper_swing_entry:
+            # Direction and candle-color confirmation came from the last three
+            # completed bars; an unfinished live candle cannot veto or create it.
+            direction_valid = True
+        elif intent.side == Side.LONG:
             direction_valid = (
                 quote > live_bar_open
                 and (is_pivot_flip_intent or live_ma5 > live_ma15)
@@ -844,7 +874,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             0.25,
         ))
         half_width = kc_upper - kc_mid
-        if is_non_chop_cross:
+        if paper_swing_entry:
+            quote_valid = math.isfinite(float(quote)) and float(quote) > 0
+            room_ratio = -1.0
+        elif is_non_chop_cross:
             live_color_ok = (
                 quote > live_bar_open and quote > inp.ma5
                 if intent.side == Side.LONG
@@ -1107,6 +1140,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
                     "EXIT_BY_DUAL_TREND_REVERSAL",
                     "EXIT_BY_NEUTRAL_TREND_REVERSAL",
+                    "EXIT_BY_CONFIRMED_SWING_REVERSAL",
+                    "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE",
                     "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
                 }
                 if (not paper_policy_close and ((not is_safety_exit_reason(intent.reason)
@@ -1343,6 +1378,10 @@ async def _process_wild_swing_symbol(
         engine.account._step4_close_in_progress = engine._step4_close_in_progress
 
     from core.services.execution_manager import ExecutionManager
+    paper_position_before = (
+        symbol in getattr(engine.account, "positions", {})
+        if isinstance(getattr(engine, "account", None), PaperAccount) else False
+    )
     held_symbols = set()
     if isinstance(getattr(engine, "account", None), PaperAccount):
         held_symbols = getattr(engine.account, "_kc_midline_hold_this_cycle", None)
@@ -1362,6 +1401,14 @@ async def _process_wild_swing_symbol(
         held_symbols.discard(symbol)
         logger.info(
             "🛡️ [PAPER_HOLD_CYCLE_COMPLETE] symbol=%s reason=KC_MIDLINE_DIRECTION_UNCHANGED",
+            symbol,
+        )
+        return [], []
+    if (paper_position_before
+            and isinstance(getattr(engine, "account", None), PaperAccount)
+            and symbol not in engine.account.positions):
+        logger.info(
+            "🛡️ [PAPER_CLOSE_CYCLE_COMPLETE] symbol=%s reason=POSITION_CLOSED_BY_PAPERACCOUNT",
             symbol,
         )
         return [], []

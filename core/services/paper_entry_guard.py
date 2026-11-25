@@ -22,6 +22,15 @@ def paper_entry_precondition(frame: Any) -> tuple[bool, str]:
 
 def paper_short_entry_problem(frame: Any, quote: Any, reason: Any = "") -> Optional[str]:
     """Fail closed unless a paper SHORT has closed-bar trend and live confirmation."""
+    from core.services.paper_dual_trend_policy import paper_swing_signal
+
+    swing_signal = paper_swing_signal(frame)
+    if (swing_signal.get("target_side") == "SHORT"
+            and swing_signal.get("market_regime") != "RANGING"):
+        # The closed-bar peak rule is the authority for this reversal entry;
+        # ordinary trend-short checks would incorrectly reject the first turn.
+        return None
+
     from core.services.candle_data import closed_entry_candles
 
     closed = closed_entry_candles(frame)

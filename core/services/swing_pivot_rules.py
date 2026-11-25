@@ -67,6 +67,33 @@ def evaluate_swing_pivot_entry(frame: Any) -> dict[str, Any] | None:
     closed = closed_entry_candles(frame)
     if len(closed) < 3:
         return None
+    # The paper strategy's single shared rule is the KC extreme plus MA3/MA5
+    # turn, with consolidation vetoes evaluated from the same closed frame.
+    # Returning it here lets the unified entry pipeline create the candidate;
+    # PaperAccount and Step4 still revalidate it immediately before opening.
+    from core.services.paper_dual_trend_policy import paper_swing_signal
+
+    paper_signal = paper_swing_signal(frame)
+    if (paper_signal.get("target_side") in ("LONG", "SHORT")
+            and paper_signal.get("market_regime") != "RANGING"):
+        side = str(paper_signal["target_side"])
+        pivot = closed.iloc[-2]
+        confirm = closed.iloc[-1]
+        pivot_price = float(pivot.get("low" if side == "LONG" else "high", 0.0) or 0.0)
+        return {
+            "side": side,
+            "entry_type": "SWING_PIVOT",
+            "direction_override": True,
+            "is_swing_pivot": True,
+            "pivot_cycle": True,
+            "stop_loss_price": pivot_price,
+            "atr": float(confirm.get("atr", 0.0) or 0.0),
+            "bar_timestamp": float(confirm.get("timestamp", 0.0) or 0.0),
+            "pivot_price": pivot_price,
+            "pivot_bar_timestamp": float(pivot.get("timestamp", 0.0) or 0.0),
+            "confirmation_bar_timestamp": float(confirm.get("timestamp", 0.0) or 0.0),
+            "paper_swing_pattern": paper_signal.get("pattern"),
+        }
     consolidation = closed_consolidation_evidence(closed)
     if consolidation and consolidation["is_consolidation"]:
         return None

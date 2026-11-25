@@ -2450,6 +2450,8 @@ class ExecutionManager:
                 "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
                 "EXIT_BY_DUAL_TREND_REVERSAL",
                 "EXIT_BY_NEUTRAL_TREND_REVERSAL",
+                "EXIT_BY_CONFIRMED_SWING_REVERSAL",
+                "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE",
                 "EXIT_BY_1_2_ATR_TRAILING_LOCK",
                 "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
             }
