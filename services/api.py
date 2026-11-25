@@ -405,7 +405,11 @@ def positions_with_triggers():
             if symbol not in account_symbols and getattr(sm, "current_position", None):
                 if getattr(sm, "status", None) and getattr(sm.status, "value", None) == "OPEN":
                     pos = sm.current_position
+                    if float(getattr(pos, "qty", 0.0) or 0.0) <= 0 or float(getattr(pos, "entry_price", 0.0) or 0.0) <= 0:
+                        continue
                     current_price = _position_current_price(symbol, {"entry_price": pos.entry_price}, tickers)
+                    if current_price <= 0:
+                        current_price = float(pos.entry_price)
                     side_str = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
                     diff = (current_price - pos.entry_price) if side_str == "LONG" else (pos.entry_price - current_price)
                     gross_pnl = diff * pos.qty
@@ -463,7 +467,9 @@ def all_historical_trades():
     # 1. 優先從 PaperAccountTracker (logs/paper_trades.jsonl) 載入真實的乾跑成交歷史
     tracker = _paper_account_tracker()
     log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl")
-    target_path = os.path.abspath(log_file)
+    from core.models.paper_account_tracker import resolve_log_file_path
+
+    target_path = resolve_log_file_path(log_file)
     if os.path.exists(target_path):
         try:
             with open(target_path, "r", encoding="utf-8") as f:
@@ -1323,7 +1329,9 @@ async def reset_account():
                     reset_guard()
         # 2. 清空 logs/paper_trades.jsonl
         log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
-        target_path = os.path.abspath(log_file)
+        from core.models.paper_account_tracker import resolve_log_file_path
+
+        target_path = resolve_log_file_path(log_file)
         if os.path.exists(target_path):
             try:
                 with open(target_path, "w", encoding="utf-8") as f:
@@ -1394,7 +1402,9 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
         marker_events = []
         tracker = getattr(engine, "_paper_tracker", None)
         log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
-        target_path = os.path.abspath(log_file)
+        from core.models.paper_account_tracker import resolve_log_file_path
+
+        target_path = resolve_log_file_path(log_file)
         if os.path.exists(target_path):
             try:
                 with open(target_path, "r", encoding="utf-8") as f:

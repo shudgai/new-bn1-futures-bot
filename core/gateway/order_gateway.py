@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -344,6 +345,16 @@ class OrderGateway:
 
                 order_side = "BUY" if intent.intent_type == IntentType.OPEN_LONG else "SELL"
                 qty = (intent.amount_usdt / intent.price) if intent.price > 0 else 0.0
+                if not math.isfinite(qty) or qty <= 0:
+                    logger.warning(
+                        "🛑 [GATEWAY_ZERO_QTY_BLOCKED] symbol=%s amount_usdt=%.4f price=%.6f",
+                        intent.symbol, float(intent.amount_usdt or 0.0), float(intent.price or 0.0),
+                    )
+                    return OrderResult(
+                        success=False, order_id="", symbol=intent.symbol,
+                        side=order_side, order_type="MARKET", qty=0.0, status="REJECTED",
+                        message="ZERO_OR_NEGATIVE_ORDER_QTY",
+                    )
 
                 # 暴險硬上限保護
                 notional = qty * intent.price

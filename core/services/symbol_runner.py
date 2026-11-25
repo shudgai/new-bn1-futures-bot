@@ -503,6 +503,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         state_file = os.path.join("data", f"state_machine_{safe_sym}.json")
         loaded_sm = PositionStateMachine.load_from_file(state_file, symbol=symbol) if persist_enabled else None
         if loaded_sm is not None:
+            if loaded_sm.status == PositionStatus.OPEN and (
+                loaded_sm.current_position is None or float(getattr(loaded_sm.current_position, "qty", 0.0) or 0.0) <= 0
+            ):
+                logger.warning("🧹 [STEP4_STATE_HEAL] %s 偵測到 0 顆數無效持倉，自動重置為 NONE", symbol)
+                loaded_sm.status = PositionStatus.NONE
+                loaded_sm.current_position = None
+                if persist_enabled:
+                    loaded_sm.save()
             state_machines[symbol] = loaded_sm
             logger.info("🔄 [STEP4_STATE_RESTORED] symbol=%s status=%s pos=%s", symbol, loaded_sm.status.value, loaded_sm.current_position is not None)
         else:
@@ -1293,6 +1301,36 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         close_in_progress.discard(close_symbol_key)
 
 
+def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side):
+    """#20 修正：Step4 平倉真峰谷硬門禁（Fail-Closed）；安全原因（①緊急/④鎖利等）放行。"""
+    try:
+        from core.gates.holding_protection_gate import is_safety_exit_reason
+        if is_safety_exit_reason(reason):
+            return False
+        from core.gates.true_pivot_gate import close_pivot_authority
+        pos = (getattr(engine.account, "positions", {}) or {}).get(symbol, {}) or {}
+        atr_override = None
+        try:
+            ec = pos.get("entry_context") or {}
+            cand = pos.get("signal_atr") or ec.get("signal_atr") or pos.get("entry_atr")
+            if cand:
+                atr_override = float(cand)
+        except Exception:
+            atr_override = None
+        ok, code, _details = close_pivot_authority(frame, str(held_side or "").upper(), atr_override)
+        if not ok:
+            logger.warning(
+                "POSITION_EXIT_VETO_NOT_TRUE_PIVOT symbol=%s side=%s reason=%s code=%s",
+                symbol, held_side, reason, code,
+            )
+            print(f"🚫 [POSITION_EXIT_VETO_NOT_TRUE_PIVOT] {symbol} {held_side} code={code} reason={reason}", flush=True)
+            return True
+        return False
+    except Exception as exc:
+        logger.error("POSITION_EXIT_VETO_GATE_ERROR symbol=%s err=%s", symbol, exc)
+        return True  # Fail-Closed
+
+
 async def _process_wild_swing_symbol(
     engine, symbol, frame, quote, daily_halt, exit_only,
 ):
@@ -1656,6 +1694,11 @@ async def _process_wild_swing_symbol(
                 )
                 return [], []
 
+            if _step4_close_pivot_veto(
+                engine, symbol, frame,
+                "Wild Swing " + exit_decision["reason"], exit_decision.get("side"),
+            ):
+                return [], []
             closed_ok = await engine.account.close_position(
                 symbol,
                 quote,
@@ -2080,6 +2123,11 @@ async def _process_wild_swing_symbol(
             "EMA_CROSS_FLIP: 持有反向倉位 %s %s，執行先平倉再反手開 %s",
             symbol, cur_side, signal["side"]
         )
+        if _step4_close_pivot_veto(
+            engine, symbol, frame,
+            f"EMA_CROSS_FLIP_EXIT_{cur_side}_TO_{signal['side']}", cur_side,
+        ):
+            return [], []
         closed_ok = await engine.account.close_position(
             symbol,
             quote,
@@ -2512,6 +2560,10 @@ async def process_single_symbol_runner(engine, symbol, now_time, btc_1m_turn, da
                 "POSITION_EXIT_BLOCK symbol=%s side=%s reason=%s authority=STRICT_SHORT_EXIT_GATE",
                 symbol, position.get("side"), exit_reason,
             )
+            return [], []
+        if _step4_close_pivot_veto(
+            engine, symbol, frame, close_reason, position.get("side"),
+        ):
             return [], []
         # 即時重置持倉狀態機，原子清除部位與標記
         closed_ok = await engine.account.close_position(
