@@ -159,6 +159,29 @@ async def enforce_atr_protection(account, symbol, price):
         frame = frame_provider(symbol) if callable(frame_provider) else None
         if frame is None:
             frame = getattr(account, "_channel_exit_frames", {}).get(symbol)
+        from core.paper_account import PaperAccount
+        if isinstance(account, PaperAccount):
+            from core.services.paper_dual_trend_policy import paper_exit_reason
+
+            paper_reason = paper_exit_reason(position, frame, price)
+            if paper_reason:
+                account.log(
+                    f"PAPER_DUAL_TREND_EXIT symbol={symbol} side={position.get('side')} "
+                    f"reason={paper_reason}",
+                    "WARNING",
+                )
+                from core.services.execution_manager import ExecutionManager
+
+                return bool(await ExecutionManager.close_position(
+                    account=account,
+                    symbol=symbol,
+                    price=price,
+                    reason=paper_reason,
+                    meta={"raw_df": frame, "is_bar_closed": False},
+                ))
+            # Paper positions use the shared, explicitly authorized policy
+            # above; do not fall through to the legacy ATR/pivot exit rules.
+            return False
         from core.gates.ultimate_short_exit_gatekeeper import (
             UltimateShortExitGatekeeper,
         )

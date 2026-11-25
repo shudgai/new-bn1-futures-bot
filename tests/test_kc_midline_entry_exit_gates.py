@@ -11,6 +11,10 @@ from core.gates.pipeline import entry_market_structure_problem
 from core.services.candle_data import kc_midline_exit_hold_evidence
 from core.services.execution_manager import ExecutionManager
 from core.services import symbol_runner
+from core.services.paper_entry_guard import (
+    paper_entry_precondition,
+    paper_short_entry_problem,
+)
 from core.services.strategies.outer_strategy import resolve_kc_direction
 
 
@@ -60,6 +64,9 @@ def test_entry_space_firewall_is_symmetric_and_inclusive_at_25_percent(
     side, quote, expected,
 ):
     frame = _entry_frame(side, quote)
+    # Keep this fixture below the 0.7 ATR high-momentum threshold so it tests
+    # the normal 25% room rule rather than the intentional 15% exception.
+    frame.loc[:, "atr"] = 10.0
 
     assert entry_market_structure_problem(frame, quote, side) == expected
 
@@ -240,6 +247,117 @@ def test_live_wick_across_midline_does_not_release_holding_guard(side, close):
 
 
 @pytest.mark.parametrize(
+    "side,midlines,should_hold",
+    [
+        ("LONG", [100.0, 99.0, 98.0], False),
+        ("LONG", [100.0, 99.0, 99.5], True),
+        ("SHORT", [100.0, 101.0, 102.0], False),
+        ("SHORT", [100.0, 101.0, 100.5], True),
+    ],
+)
+def test_paper_exit_requires_two_consecutive_adverse_midline_slopes(
+    side, midlines, should_hold,
+):
+    rows = [
+        {
+            "timestamp": (index + 1) * 60_000,
+            "is_closed": True,
+            "close": 105.0 if side == "LONG" else 95.0,
+            "kc_middle": value,
+        }
+        for index, value in enumerate(midlines)
+    ]
+    rows.append({
+        "timestamp": 240_000,
+        "is_closed": False,
+        "close": rows[-1]["close"],
+        "kc_middle": midlines[-1],
+    })
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = 60_000
+
+    evidence = kc_midline_exit_hold_evidence(frame, side, slope_only=True)
+
+    assert evidence["valid"] is True
+    assert evidence["hold"] is should_hold
+
+
+@pytest.mark.parametrize(
+    "evidence,expected",
+    [
+        (None, (False, "BLOCKED_INVALID_CONSOLIDATION_HISTORY")),
+        ({"is_consolidation": True, "reason": "CHOP"}, (False, "CHOP")),
+        ({"is_consolidation": False}, (True, "AUTHORIZED_NON_CONSOLIDATING_MARKET")),
+    ],
+)
+def test_paper_entry_paths_share_fail_closed_12_bar_precondition(
+    monkeypatch, evidence, expected,
+):
+    from core.services import candle_data
+
+    calls = []
+
+    def classify(frame, lookback):
+        calls.append((frame, lookback))
+        return evidence
+
+    monkeypatch.setattr(candle_data, "closed_consolidation_evidence", classify)
+    frame = pd.DataFrame()
+
+    assert paper_entry_precondition(frame) == expected
+    assert calls == [(frame, 12)]
+
+
+@pytest.mark.parametrize(
+    "middle_step,close,opening,reason,expected",
+    [
+        (0.0, 99.0, 100.0, "TREND_SHORT", "BLOCKED_SHORT_KC_MIDLINE_NOT_FALLING"),
+        (-0.1, 100.1, 100.2, "TREND_SHORT", "BLOCKED_SHORT_CLOSED_BAR_NOT_BELOW_MA15"),
+        (-0.1, 99.0, 98.9, "TREND_SHORT", "BLOCKED_SHORT_CLOSED_BAR_NOT_BEARISH"),
+        (-0.1, 99.0, 100.0, "TRUE_PIVOT_FLIP_SHORT", "BLOCKED_SHORT_PIVOT_NOT_CONFIRMED"),
+        (-0.1, 99.0, 100.0, "TREND_SHORT", None),
+    ],
+)
+def test_paper_short_final_gate_requires_trend_ma15_bearish_and_valid_pivot_route(
+    middle_step, close, opening, reason, expected,
+):
+    rows = []
+    for index in range(16):
+        middle = 101.0 + index * middle_step
+        rows.append({
+            "timestamp": (index + 1) * 60_000,
+            "is_closed": True,
+            "open": opening,
+            "high": max(opening, close) + 0.2,
+            "low": min(opening, close) - 0.2,
+            "close": close,
+            "ma15": 100.0,
+            "kc_middle": middle,
+        })
+    rows.append({
+        **rows[-1],
+        "timestamp": 1_020_000,
+        "is_closed": False,
+        "open": 100.0,
+        "close": 99.0,
+    })
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = 60_000
+
+    assert paper_short_entry_problem(frame, 98.0, reason) == expected
+
+
+def test_paper_trading_flag_is_a_live_order_kill_switch(monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
+    monkeypatch.setattr(config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(config, "DRY_RUN", False)
+
+    assert config.is_live_trading_allowed() is False
+
+
+@pytest.mark.parametrize(
     "side,reason,close",
     [
         ("LONG", "EXIT_BY_VERIFIED_FRACTAL_PEAK", 105.0),
@@ -382,6 +500,46 @@ def test_dual_tf_runner_does_not_bypass_kc_holding_guard(monkeypatch):
 
     assert engine.account.close_called is False
     assert "BTC/USDT" in engine.account.positions
+
+
+def test_wild_swing_runner_skips_step4_after_paper_midline_hold(monkeypatch):
+    from core.paper_account import PaperAccount
+
+    calls = {"step4": 0}
+
+    async def mark_paper_hold(**_kwargs):
+        account._kc_midline_hold_this_cycle.add("LOBSTER/USDT")
+
+    async def step4_called(*_args, **_kwargs):
+        calls["step4"] += 1
+
+    account = PaperAccount()
+
+    class Engine:
+        def __init__(self):
+            self.account = account
+
+    monkeypatch.setattr(
+        ExecutionManager,
+        "process_symbol_pipeline",
+        mark_paper_hold,
+    )
+    monkeypatch.setattr(symbol_runner, "_run_step4_dry_run_pipeline", step4_called)
+
+    result = asyncio.run(
+        symbol_runner._process_wild_swing_symbol(
+            Engine(),
+            "LOBSTER/USDT",
+            _holding_frame("LONG", 105.0),
+            105.0,
+            daily_halt=False,
+            exit_only=False,
+        )
+    )
+
+    assert result == ([], [])
+    assert calls["step4"] == 0
+    assert "LOBSTER/USDT" not in account._kc_midline_hold_this_cycle
 
 
 def test_realtime_pivot_path_holds_while_close_and_kc_direction_are_unchanged(

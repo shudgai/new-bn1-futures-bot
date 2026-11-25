@@ -299,8 +299,17 @@ def confirmed_kc_midline_slope(frame: Optional[pd.DataFrame]) -> Optional[float]
 def kc_midline_exit_hold_evidence(
     frame: Optional[pd.DataFrame],
     side: str,
+    *,
+    slope_only: bool = False,
 ) -> Dict[str, Any]:
-    """Hold ordinary exits while a closed candle and KC direction both hold trend."""
+    """Return closed-bar evidence for KC midline holding protection.
+
+    ``slope_only`` is used by paper trading: a price close across the middle
+    line alone does not authorize an exit. The middle line must show two
+    consecutive completed-bar slopes against the position before an ordinary
+    exit is released, filtering a one-bar slope twitch. The default retains
+    the existing combined price/slope policy for other execution modes.
+    """
     normalized_side = str(side).upper()
     if normalized_side not in ("LONG", "SHORT"):
         return {"valid": False, "hold": True, "reason": "INVALID_SIDE"}
@@ -324,18 +333,81 @@ def kc_midline_exit_hold_evidence(
     close_still_holds_side = (
         close >= middle if normalized_side == "LONG" else close <= middle
     )
-    kc_direction_unchanged = (
-        slope >= 0 if normalized_side == "LONG" else slope <= 0
+    recent_deltas = None
+    reversal_confirmed = False
+    if slope_only:
+        if len(closed) < 3:
+            return {
+                "valid": False,
+                "hold": True,
+                "reason": "KC_MIDLINE_REVERSAL_HISTORY_UNAVAILABLE",
+                "side": normalized_side,
+                "slope_only": True,
+                "hold_basis": "KC_MIDLINE_DIRECTION_UNCHANGED",
+            }
+        try:
+            recent_midlines = closed.iloc[-3:]["kc_middle"].to_numpy(dtype=float)
+            recent_deltas = np.diff(recent_midlines)
+            stamps = closed.iloc[-3:]["timestamp"].to_numpy(dtype=float)
+            interval = float(frame.attrs.get("timeframe_ms", 60_000))
+            if (
+                not np.isfinite(recent_midlines).all()
+                or (recent_midlines <= 0).any()
+                or not np.isfinite(stamps).all()
+                or not math.isfinite(interval)
+                or interval <= 0
+                or not (
+                    np.all(np.diff(stamps) == interval)
+                    or np.all(np.diff(stamps) == interval / 1000.0)
+                )
+            ):
+                return {
+                    "valid": False,
+                    "hold": True,
+                    "reason": "KC_MIDLINE_REVERSAL_HISTORY_INVALID",
+                    "side": normalized_side,
+                    "slope_only": True,
+                    "hold_basis": "KC_MIDLINE_DIRECTION_UNCHANGED",
+                }
+            reversal_confirmed = bool(
+                np.all(recent_deltas < 0)
+                if normalized_side == "LONG"
+                else np.all(recent_deltas > 0)
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+            return {
+                "valid": False,
+                "hold": True,
+                "reason": "KC_MIDLINE_REVERSAL_HISTORY_INVALID",
+                "side": normalized_side,
+                "slope_only": True,
+                "hold_basis": "KC_MIDLINE_DIRECTION_UNCHANGED",
+            }
+        kc_direction_unchanged = not reversal_confirmed
+    else:
+        kc_direction_unchanged = (
+            slope >= 0 if normalized_side == "LONG" else slope <= 0
+        )
+    hold = (
+        kc_direction_unchanged
+        if slope_only else close_still_holds_side and kc_direction_unchanged
     )
     return {
         "valid": True,
-        "hold": close_still_holds_side and kc_direction_unchanged,
+        "hold": hold,
         "side": normalized_side,
         "closed_close": close,
         "closed_kc_middle": middle,
         "kc_middle_slope": slope,
+        "recent_kc_middle_deltas": (
+            recent_deltas.tolist() if recent_deltas is not None else None
+        ),
+        "reversal_confirmed": reversal_confirmed,
+        "reversal_confirmation_bars": 2 if slope_only else 1,
         "close_still_holds_side": close_still_holds_side,
         "kc_direction_unchanged": kc_direction_unchanged,
+        "slope_only": bool(slope_only),
+        "hold_basis": "KC_MIDLINE_DIRECTION_UNCHANGED",
     }
 
 

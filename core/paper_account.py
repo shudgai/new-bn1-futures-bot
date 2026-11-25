@@ -5,6 +5,7 @@ from core.services.exits.hard_stop_service import (
     enforce_hard_stop,
 )
 import json
+import asyncio
 import math
 import os
 import time
@@ -557,6 +558,76 @@ class PaperAccount:
         entry_context: dict = None,
         apply_slippage: bool = True,
     ) -> bool:
+        """Serialize market entries per symbol and recheck account state."""
+        from core.symbol_aliases import to_canonical_display_symbol
+
+        lock_key = to_canonical_display_symbol(symbol)
+        cross_locks = getattr(self, "_paper_cross_entry_locks", None)
+        if not isinstance(cross_locks, dict):
+            cross_locks = self._paper_cross_entry_locks = {}
+        cross_lock = cross_locks.setdefault(lock_key, asyncio.Lock())
+        locks = getattr(self, "_entry_open_locks", None)
+        if not isinstance(locks, dict):
+            locks = self._entry_open_locks = {}
+        lock = locks.setdefault(symbol, asyncio.Lock())
+        async with cross_lock:
+            async with lock:
+                from core.services.paper_entry_guard import paper_cross_ledger_entry_problem
+
+                cross_problem = paper_cross_ledger_entry_problem(self, symbol)
+                if cross_problem:
+                    self.open_reject_reasons[symbol] = cross_problem
+                    self.log(f"PAPER_CROSS_LEDGER_ENTRY_VETO {symbol} reason={cross_problem}", "WARNING")
+                    return False
+                external_position_check = getattr(
+                    self, "entry_external_position_check", None,
+                )
+                if callable(external_position_check):
+                    try:
+                        if external_position_check(symbol):
+                            self.open_reject_reasons[symbol] = "BLOCKED_DUPLICATE_ENTRY_EXTERNAL_PAPER_POSITION"
+                            self.log(
+                                f"ENTRY_GATE {symbol} BLOCKED_DUPLICATE_ENTRY_EXTERNAL_PAPER_POSITION",
+                                "WARNING",
+                            )
+                            return False
+                    except Exception as exc:
+                        self.open_reject_reasons[symbol] = "BLOCKED_EXTERNAL_PAPER_POSITION_CHECK_FAILED"
+                        self.log(
+                            f"ENTRY_GATE {symbol} BLOCKED_EXTERNAL_PAPER_POSITION_CHECK_FAILED: {exc}",
+                            "ERROR",
+                        )
+                        return False
+                progress = getattr(self, "_paper_entry_in_progress", None)
+                if not isinstance(progress, set):
+                    progress = self._paper_entry_in_progress = set()
+                progress.add(lock_key)
+                try:
+                    opened = await self._open_position_unlocked(
+                        symbol, side, price, amount_usdt, sl, tp, reason, atr,
+                        leverage, signal_score, entry_context, apply_slippage,
+                    )
+                except Exception:
+                    # Preserve the reservation after an unknown submission outcome.
+                    raise
+                progress.discard(lock_key)
+                return opened
+
+    async def _open_position_unlocked(
+        self,
+        symbol: str,
+        side: str,
+        price: float,
+        amount_usdt: float,
+        sl: float,
+        tp: float,
+        reason: str,
+        atr: float = 0.0,
+        leverage: int = None,
+        signal_score: int = None,
+        entry_context: dict = None,
+        apply_slippage: bool = True,
+    ) -> bool:
         from core.config import ENTRY_SUBMISSION_ENABLED, TRADING_ENABLED, DRY_RUN, CLOSE_ONLY_MODE
         if not isinstance(getattr(self, "open_reject_reasons", None), dict):
             self.open_reject_reasons = {}
@@ -678,6 +749,37 @@ class PaperAccount:
             or str(reason or "").upper().startswith("手動開倉")
             or str(reason or "").upper() == "MANUAL"
         )
+        from core.services.paper_entry_guard import paper_entry_precondition
+
+        chop_allowed, chop_reason = paper_entry_precondition(eval_frame)
+        if not chop_allowed:
+            self.open_reject_reasons[symbol] = chop_reason
+            self.log(
+                f"PAPER_ENTRY_CHOP_VETO {symbol} side={side} reason={chop_reason}",
+                "WARNING",
+            )
+            return False
+        from core.services.paper_dual_trend_policy import paper_entry_problem
+
+        trend_problem = paper_entry_problem(eval_frame, side)
+        if trend_problem:
+            self.open_reject_reasons[symbol] = trend_problem
+            self.log(
+                f"PAPER_DUAL_TREND_ENTRY_VETO {symbol} side={side} reason={trend_problem}",
+                "WARNING",
+            )
+            return False
+        if str(getattr(side, "value", side) or "").upper() == "SHORT":
+            from core.services.paper_entry_guard import paper_short_entry_problem
+
+            short_problem = paper_short_entry_problem(eval_frame, price, reason)
+            if short_problem:
+                self.open_reject_reasons[symbol] = short_problem
+                self.log(
+                    f"PAPER_SHORT_ENTRY_VETO {symbol} reason={short_problem}",
+                    "WARNING",
+                )
+                return False
         if not is_ui_force_manual:
             from core.services.post_exit_reentry_guard import post_exit_reentry_problem
             post_exit_problem = post_exit_reentry_problem(
@@ -1362,6 +1464,31 @@ class PaperAccount:
                         return False
             except Exception as _guard_exc:
                 pass
+
+        try:
+            frozen_atr = float(atr or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            frozen_atr = 0.0
+        if not math.isfinite(frozen_atr) or frozen_atr <= 0:
+            self.open_reject_reasons[symbol] = "PAPER_ENTRY_ATR_INVALID"
+            self.log(
+                f"PAPER_DUAL_TREND_ENTRY_VETO {symbol} side={side} reason=PAPER_ENTRY_ATR_INVALID",
+                "WARNING",
+            )
+            return False
+        entry_context = dict(entry_context or {})
+        entry_context["entry_atr"] = frozen_atr
+        entry_context["signal_atr"] = frozen_atr
+        entry_context["initial_sl"] = (
+            float(price) - 1.5 * frozen_atr
+            if str(getattr(side, "value", side)).upper() == "LONG"
+            else float(price) + 1.5 * frozen_atr
+        )
+        if not math.isfinite(entry_context["initial_sl"]) or entry_context["initial_sl"] <= 0:
+            self.open_reject_reasons[symbol] = "PAPER_ENTRY_ATR_STOP_INVALID"
+            return False
+        entry_context["initial_risk"] = 1.5 * frozen_atr
+        sl = entry_context["initial_sl"]
 
         leverage = leverage or (
             get_signal_leverage(symbol, signal_score) if signal_score is not None else get_leverage(symbol)
@@ -2093,6 +2220,23 @@ class PaperAccount:
             return False
         position = self.positions[symbol]
         meta = self.position_meta.get(symbol, {})
+        if not is_manual:
+            reason_upper = str(close_reason or "").upper()
+            emergency = any(token in reason_upper for token in (
+                "HARD_STOP", "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY",
+                "LIQUIDATION", "CATASTROPHIC",
+            ))
+            from core.services.paper_dual_trend_policy import paper_exit_reason
+
+            frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
+            authorized_reason = paper_exit_reason(position, frame, current_price)
+            if not emergency and authorized_reason != close_reason:
+                self.log(
+                    f"PAPER_EXIT_POLICY_VETO symbol={symbol} side={position.get('side')} "
+                    f"requested={close_reason} authorized={authorized_reason or 'HOLD'}",
+                    "INFO",
+                )
+                return False
         state = str(position.get("state") or meta.get("state") or "").upper()
         if state in ("MANUAL_REVIEW", "RECONCILIATION_REQUIRED", "HALT") or position.get("manual_review") or meta.get("manual_review"):
             self.log(
@@ -2136,6 +2280,28 @@ class PaperAccount:
                 return False
             if exit_frame is None:
                 exit_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
+        if not is_manual or str(close_reason).strip() != "手動平倉":
+            from core.gates.holding_protection_gate import is_safety_exit_reason
+            from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
+            if ((not is_safety_exit_reason(close_reason)
+                    and not is_profit_lock_reason(close_reason))
+                    or "RAIL_TURN" in str(close_reason).upper()):
+                from core.services.candle_data import kc_midline_exit_hold_evidence
+
+                midline_hold = kc_midline_exit_hold_evidence(
+                    exit_frame, position.get("side", ""), slope_only=True,
+                )
+                if midline_hold.get("hold"):
+                    held_symbols = getattr(self, "_kc_midline_hold_this_cycle", None)
+                    if not isinstance(held_symbols, set):
+                        held_symbols = self._kc_midline_hold_this_cycle = set()
+                    held_symbols.add(symbol)
+                    self.log(
+                        f"POSITION_EXIT_BLOCK symbol={symbol} reason={close_reason} "
+                        f"authority=VETO_KC_MIDLINE_DIRECTION_UNCHANGED evidence={midline_hold}",
+                        "INFO",
+                    )
+                    return False
         if not UltimateExitGatekeeper.can_execute_exit(
             symbol, position, meta, close_reason, current_price,
             is_manual=is_manual, frame=exit_frame,

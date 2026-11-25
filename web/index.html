@@ -607,7 +607,7 @@
                     📈 {{ chartModal.symbols.length > 1 ? '雙 K 線圖' : formatSymbol(chartModal.symbol) + ' K線圖' }}
                 </div>
                 <div class="chart-header-actions">
-                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA3(黃)、MA5(紅)、MA15(棕) 與 Keltner Channel；持倉防洗規則由策略 gate 獨立執行">1M K 線｜MA3(黃)/MA5(紅)/MA15(棕) 與 KC 通道</span>
+                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA3(紫)、MA5(橘)、MA15(紅) 與 Keltner Channel（藍軌/深黑色 #111111 粗實線中軌 3px）；持倉防洗規則由策略 gate 獨立執行">1M K線 | MA3(紫)/MA5(橘)/MA15(紅) 與 KC通道(藍軌/黑中軌)</span>
                     <span class="badge" :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }" title="Binance API 1分鐘使用權重 (限制2400)">API Weight: {{ bot.api_weight_1m || 0 }}</span>
                     <button class="chart-modal-close" @click="closeChartModal" aria-label="關閉 K 線圖">×</button>
                 </div>
@@ -967,8 +967,8 @@
                     wickUpColor: '#10b981', wickDownColor: '#ef4444',
                     lastValueVisible: true, priceLineVisible: true
                 });
-                ctx.ma3Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
-                ctx.ma5Series = chart.addLineSeries({ color: '#FF0000', lineWidth: 2, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
+                ctx.ma3Series = chart.addLineSeries({ color: '#a855f7', lineWidth: 1, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
+                ctx.ma5Series = chart.addLineSeries({ color: '#f97316', lineWidth: 2, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
                 ctx.ma5Series.applyOptions({
                     lastValueVisible: false,
                     priceFormat: {
@@ -977,10 +977,11 @@
                         minMove: 0.00000001
                     }
                 });
-                ctx.ma15Series = chart.addLineSeries({ color: '#8B6F47', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
+                ctx.ma15Series = chart.addLineSeries({ color: '#ef4444', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
 
                 ctx.kcUpperSeries = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
-                ctx.kcMiddleSeries = chart.addLineSeries({ color: '#64748b', lineWidth: 1, lineStyle: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
+                // v9.2/v9.3: KC 中軌（黑線）= 深黑色 #111111 粗實線
+                ctx.kcMiddleSeries = chart.addLineSeries({ color: '#111111', lineWidth: 3, lineStyle: 0, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
                 ctx.kcLowerSeries = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
                 this._charts = this._charts || {};
                 this._charts[symbol] = ctx;

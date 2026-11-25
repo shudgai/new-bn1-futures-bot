@@ -1471,23 +1471,27 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                         "reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
                     })
 
-        # 3. 亦相容傳統 engine.account.trades
-        for trade in getattr(engine.account, "trades", []):
-            if trade.get("symbol") != symbol:
-                continue
-            act = str(trade.get("action") or "")
-            if act in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT", "PARTIAL_CLOSE_LONG", "PARTIAL_CLOSE_SHORT"):
-                ts = float(trade.get("id") or 0.0)
-                p = float(trade.get("price") or 0.0)
-                if ts > 0 and p > 0:
-                    marker_events.append({
-                        "action": act,
-                        "price": p,
-                        "timestamp": ts,
-                        "reason": str(trade.get("reason") or ""),
-                    })
+        # 3. 非紙交易模式相容傳統帳戶成交。紙交易 UI 的帳本來源是
+        # PaperAccountTracker/Step4；再混入 legacy PaperAccount.trades 會把
+        # 兩套獨立模擬流程顯示成同一個商品的重複買多/賣空。
+        if not PAPER_TRADING:
+            for trade in getattr(engine.account, "trades", []):
+                if trade.get("symbol") != symbol:
+                    continue
+                act = str(trade.get("action") or "")
+                if act in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT", "PARTIAL_CLOSE_LONG", "PARTIAL_CLOSE_SHORT"):
+                    ts = float(trade.get("id") or 0.0)
+                    p = float(trade.get("price") or 0.0)
+                    if ts > 0 and p > 0:
+                        marker_events.append({
+                            "action": act,
+                            "price": p,
+                            "timestamp": ts,
+                            "reason": str(trade.get("reason") or ""),
+                        })
 
         # 4. 映射到 K 線柱
+        seen_marker_events = set()
         for event in marker_events:
             event_ts = event["timestamp"]
             matching_bars = df.index[
@@ -1497,6 +1501,14 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             if len(matching_bars) == 0:
                 continue
             marker_index = matching_bars[-1]
+            marker_key = (
+                int(marker_index),
+                str(event.get("action") or ""),
+                round(float(event.get("price") or 0.0), 8),
+            )
+            if marker_key in seen_marker_events:
+                continue
+            seen_marker_events.add(marker_key)
             trade_markers.setdefault(marker_index, []).append({
                 "action": event["action"],
                 "reason": event.get("reason") or "",

@@ -705,8 +705,14 @@ def validate_exit_math(
             closed_band = _number(closed.get(band_key))
             closed_price = _number(closed.get("close"))
             atr = _number(closed.get("atr")) or _number(live.get("atr"))
-            if None in (live_band, closed_band, closed_price, atr) or atr <= 0:
+            # v8.2 Final 防呆寫死：訊號ATR（開倉時凍結）為唯一深度尺度；缺失時 Fail-Closed 用已收線 ATR 兜底
+            sig_atr = _number(position.get("signal_atr")) or _number(position.get("entry_atr"))
+            if sig_atr is None or sig_atr <= 0:
+                sig_atr = atr
+            if None in (live_band, closed_band, closed_price, sig_atr) or sig_atr <= 0:
                 return False, "BLOCKED_EXIT_OPPOSITE_BREACH_DATA_INVALID", details
+            # 方向鐵律：多單僅「向下」跌破 KC 下軌（kc_lower）才可能熔斷；空單僅「向上」突破 KC 上軌（kc_upper）才可能熔斷。
+            # 順勢方向（多單向上破上軌 / 空單向下破下軌）嚴禁平倉。
             outside = quote < live_band if side == "LONG" else quote > live_band
             if not outside:
                 return False, "BLOCKED_EXIT_OPPOSITE_BREACH_RECLAIMED", details
@@ -724,17 +730,15 @@ def validate_exit_math(
                 ).macro_trend or "NEUTRAL").upper()
             except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
                 macro = "NEUTRAL"
-            aligned = (side == "LONG" and macro == "BULLISH") or (
-                side == "SHORT" and macro == "BEARISH"
-            )
             depth = (closed_band - closed_price) if side == "LONG" else (closed_price - closed_band)
-            if aligned and depth < 0.5 * atr:
+            # 無條件深度門檻：已收線收盤必須在反側外軌外 ≥ 0.5 × 訊號ATR（不再以大週期同向為前提）
+            if depth < 0.5 * sig_atr:
                 return False, "BLOCKED_EXIT_OPPOSITE_BREACH_UNCONFIRMED", {
-                    "macro_trend": macro, "closed_depth_atr": depth / atr,
+                    "macro_trend": macro, "closed_depth_atr": depth / sig_atr,
                 }
             return True, "EMERGENCY_EXIT_OPPOSITE_BREACH_CONFIRMED", {
                 "exit_type": "OPPOSITE_KC_BAND_BREACH", "macro_trend": macro,
-                "closed_depth_atr": depth / atr,
+                "closed_depth_atr": depth / sig_atr,
             }
 
         if "MEME_ADVERSE_STOP_LOSS" in norm_reason:
@@ -1514,6 +1518,23 @@ def validate_exit_at_execution(
     metadata = getattr(account, "position_meta", {}).get(symbol, {})
     if str(close_reason or "").strip() == "手動平倉":
         return True, "MANUAL_EXIT_APPROVED", {"exit_type": "MANUAL"}
+
+    # PaperAccount's dual-trend policy is the authority for its normal exits.
+    # Re-validate the exact reason here before bypassing legacy pivot gates;
+    # otherwise the policy-approved exit can be blocked by an unrelated gate.
+    from core.paper_account import PaperAccount
+    if isinstance(account, PaperAccount):
+        from core.services.paper_dual_trend_policy import paper_exit_reason
+
+        policy_frame = frame
+        if policy_frame is None:
+            policy_frame = getattr(account, "_channel_exit_frames", {}).get(symbol)
+        authorized_reason = paper_exit_reason(position, policy_frame, price)
+        if authorized_reason == close_reason:
+            return True, "PAPER_DUAL_TREND_EXIT_APPROVED", {
+                "exit_type": authorized_reason,
+                "paper_policy_authorized": True,
+            }
 
     normalized_reason = str(close_reason or "").upper()
     from core.services.mtf_kc_state_machine import (

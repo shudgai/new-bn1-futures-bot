@@ -235,6 +235,23 @@ class TradingEngine:
                          self.ws_exchange, self.mark_ws_exchange)
         self.strategy = SuperTrendKeltnerStrategy()
         self.account = PaperAccount() if PAPER_TRADING else BinanceTestnetAccount(self.execution_exchange)
+        self._step4_state_machines = {}
+
+        def _step4_has_position(symbol):
+            from core.symbol_aliases import to_canonical_display_symbol
+
+            target = to_canonical_display_symbol(symbol)
+            for state_symbol, state_machine in self._step4_state_machines.items():
+                position = getattr(state_machine, "current_position", None)
+                if (
+                    position is not None
+                    and getattr(position, "is_active", True)
+                    and to_canonical_display_symbol(state_symbol) == target
+                ):
+                    return True
+            return False
+
+        self.account.entry_external_position_check = _step4_has_position
         self.account.entry_frame_provider = self._entry_boundary_frame
         self.account.channel_exit_frame_provider = (
             lambda symbol: getattr(self, "_channel_exit_frames", {}).get(symbol)
@@ -2519,16 +2536,15 @@ class TradingEngine:
     def _full_wallet_entry_margin(wallet, available, leverage, symbol=None):
         if not all(math.isfinite(v) and v > 0 for v in (wallet, available, leverage)):
             return 0.
-        from core.config import MAX_SLOTS, TAKER_FEE_RATE
+        from core.config import TAKER_FEE_RATE
 
-        slot_count = max(1, int(MAX_SLOTS))
         fee_buffer = 1.0 + leverage * TAKER_FEE_RATE
         fee_safe_available = (available / fee_buffer) * 0.98
 
-        # 雙槽位動態資金分配：以「帳戶錢包總餘額」對分 (Target_Capital = Wallet_Balance / MAX_SLOTS)。
-        # 修正：舊版用 available / 2，當第一個幣種已佔用保證金後，第二個幣種只拿到剩餘的一半（約 1/4 帳戶），
-        # 導致龍蝦倉位過小。現改以錢包總額對分，並以可用餘額（扣手續費緩衝）作為上限。
-        target_capital = (wallet / float(slot_count)) * 0.98
+        # 全帳戶餘額 sizing（授權：「開倉金額要用帳戶餘額」）：
+        # Target_Capital = 帳戶錢包總餘額 × 0.98（不再除以槽位數對分），
+        # 並仍以可用餘額（扣手續費緩衝）作為安全上限，避免把可用保證金打光。
+        target_capital = wallet * 0.98
         return min(target_capital, fee_safe_available)
 
     def _wait_quote_snapshot(self, symbol):

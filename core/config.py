@@ -16,8 +16,8 @@ ENTRY_SUBMISSION_ENABLED = (
 )
 
 def is_live_trading_allowed() -> bool:
-    """Universal kill-switch: True only if TRADING_ENABLED is true and DRY_RUN is false."""
-    return bool(TRADING_ENABLED and not DRY_RUN)
+    """Live orders are forbidden whenever the selected account is paper-only."""
+    return bool(TRADING_ENABLED and not DRY_RUN and not PAPER_TRADING)
 
 MAX_ORDER_USDT = float(os.getenv("MAX_ORDER_USDT", "10000.0"))
 PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "150.0"))

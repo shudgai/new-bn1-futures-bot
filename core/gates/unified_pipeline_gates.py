@@ -32,6 +32,141 @@ def _short_midline_body_reclaim_confirmed(raw_df: Any, kc_middle: float) -> bool
         return False
 
 
+def strict_pivot_exit_evidence(
+    closed_df: Any,
+    side: str,
+    kc_rail: float,
+    signal_atr: float,
+    ma5_curr: float,
+    ma5_prev: float,
+) -> Dict[str, Any]:
+    """v9.0 ② EARLY_PIVOT 嚴格三點結構證據（Fail-Closed）。
+
+    LONG (平多)：KC 上軌觸及 + 中間棒 High 嚴格大於前 9 根已收線 High
+    （視窗不含中間棒自身與確認棒）+ 確認棒飽滿紅 K（實體占比 >= 0.25
+    且實體 >= 0.4 x 訊號ATR）跌破中間棒實體中點且收盤跌破 MA5
+    + MA5 向下勾頭（ma5_curr < ma5_prev）。
+    SHORT (平空)：鏡像對稱。
+    資料不足（< 12 根已收線）、訊號 ATR 無效、KC 軌道無效 → valid=False。
+    """
+    try:
+        if closed_df is None or len(closed_df) < 12:
+            return {"valid": False, "body": 0.0, "span": 0.0}
+        try:
+            _atr = float(signal_atr)
+        except (TypeError, ValueError):
+            _atr = 0.0
+        if not math.isfinite(_atr) or _atr <= 0:
+            return {"valid": False, "body": 0.0, "span": 0.0}
+        mid_b = closed_df.iloc[-2]
+        conf_b = closed_df.iloc[-1]
+        _ma5_hook = (float(ma5_curr) < float(ma5_prev)) if side == "LONG" else (float(ma5_prev) < float(ma5_curr))
+        if side == "LONG":
+            rail_touched = float(mid_b["high"]) >= float(kc_rail)
+            window = closed_df["high"].iloc[-12:-3]
+            extreme = float(mid_b["high"]) > float(window.max())
+            bearish = float(conf_b["close"]) < float(conf_b["open"])
+            body = float(conf_b["open"]) - float(conf_b["close"])
+            mid_midpoint = (float(mid_b["open"]) + float(mid_b["close"])) / 2.0
+            close_breaks = (float(conf_b["close"]) < mid_midpoint) and (float(conf_b["close"]) < float(ma5_curr))
+        else:
+            rail_touched = float(mid_b["low"]) <= float(kc_rail)
+            window = closed_df["low"].iloc[-12:-3]
+            extreme = float(mid_b["low"]) < float(window.min())
+            bearish = float(conf_b["close"]) > float(conf_b["open"])
+            body = float(conf_b["close"]) - float(conf_b["open"])
+            mid_midpoint = (float(mid_b["open"]) + float(mid_b["close"])) / 2.0
+            close_breaks = (float(conf_b["close"]) > mid_midpoint) and (float(conf_b["close"]) > float(ma5_curr))
+        span = float(conf_b["high"]) - float(conf_b["low"])
+        solid = span > 0 and (body / span >= 0.25) and (body >= 0.4 * _atr)
+        valid = bool(rail_touched and extreme and bearish and close_breaks and _ma5_hook and solid)
+        return {"valid": valid, "body": float(body), "span": float(span)}
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return {"valid": False, "body": 0.0, "span": 0.0}
+
+
+def kc_mid_slope_holds_side(closed_df: Any, side: str) -> bool:
+    """v9.3 KC 中軌斜率死抱鎖（Fail-Closed）。
+
+    kc_mid[-2] = 最後一根已收線中軌（closed_df.iloc[-1]），
+    kc_mid[-3] = closed_df.iloc[-2]。
+    持空：mid[-2] < mid[-3]（中軌仍向下傾斜）→ True（一票否決 ②真谷底／④平空）；
+    持多：mid[-2] > mid[-3]（中軌仍向上傾斜）→ True（一票否決 ②真峰頂／④平多）。
+    資料不足 / 無效 → False（不鎖）。
+    """
+    try:
+        if closed_df is None or len(closed_df) < 2 or "kc_middle" not in closed_df.columns:
+            return False
+        mid_last = float(closed_df["kc_middle"].iloc[-1])
+        mid_prev = float(closed_df["kc_middle"].iloc[-2])
+        if not (math.isfinite(mid_last) and math.isfinite(mid_prev)):
+            return False
+        if mid_last <= 0 or mid_prev <= 0:
+            return False
+        if side == "SHORT":
+            return mid_last < mid_prev
+        if side == "LONG":
+            return mid_last > mid_prev
+        return False
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return False
+
+
+def _v9_double_structure_break(raw_df: Any, side: str, kc_mid: float, ma15_ref: float) -> Tuple[bool, str]:
+    """v9.0 ⑤ 健康回踩死抱 · 雙結構防守（Fail-Closed）。
+
+    最後一根已收線「飽滿K」(body/range ≥ 25%) 收盤同時跌破/站上 KC中軌+MA15 才允許平倉：
+    LONG：實心紅K (close < open) 且 close < KC中軌 且 close < MA15 → (True, detail)
+    SHORT：實心綠K (close > open) 且 close > KC中軌 且 close > MA15 → (True, detail)
+    缺棒/無效/未達 → (False, 原因) Fail-Closed HOLD。
+    """
+    try:
+        if raw_df is None:
+            return False, "無K線資料 (Fail-Closed HOLD)"
+        closed = closed_entry_candles(raw_df)
+        if closed is None or len(closed) < 1:
+            return False, "無已收線K (Fail-Closed HOLD)"
+        last = closed.iloc[-1]
+        o = float(last["open"]); c = float(last["close"])
+        h = float(last["high"]); l = float(last["low"])
+        kc_mid_use = kc_mid
+        ma15_use = ma15_ref
+        try:
+            if "kc_middle" in closed.columns:
+                kc_mid_use = float(last["kc_middle"])
+            if "ma_slow" in closed.columns:
+                ma15_use = float(last["ma_slow"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        vals = (o, c, h, l, kc_mid_use, ma15_use)
+        if not all(math.isfinite(v) for v in vals):
+            return False, "K線/軌道值無效 (Fail-Closed HOLD)"
+        rng = h - l
+        body = abs(c - o)
+        if rng <= 0 or body / rng < 0.25 - 1e-9:
+            return False, "非飽滿K (實體占比 <25% 或 range=0) (Fail-Closed HOLD)"
+        ratio = body / rng
+        if side == "LONG":
+            if c >= o:
+                return False, f"非實心紅K (close={c:.6f} >= open={o:.6f}) (Fail-Closed HOLD)"
+            if c < kc_mid_use and c < ma15_use:
+                return True, (
+                    f"已收線實心紅K (body/range={ratio:.2f}) 收盤 {c:.6f} 同時跌破 KC中軌 {kc_mid_use:.6f} 與 MA15 {ma15_use:.6f}"
+                )
+            return False, "未同時跌破KC中軌與MA15 (Fail-Closed HOLD)"
+        if side == "SHORT":
+            if c <= o:
+                return False, f"非實心綠K (close={c:.6f} <= open={o:.6f}) (Fail-Closed HOLD)"
+            if c > kc_mid_use and c > ma15_use:
+                return True, (
+                    f"已收線實心綠K (body/range={ratio:.2f}) 收盤 {c:.6f} 同時站上 KC中軌 {kc_mid_use:.6f} 與 MA15 {ma15_use:.6f}"
+                )
+            return False, "未同時站上KC中軌與MA15 (Fail-Closed HOLD)"
+        return False, "未知 side (Fail-Closed HOLD)"
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return False, "例外 (Fail-Closed HOLD)"
+
+
 class ExitGate:
     """
     出場裁決唯一裁決官：
@@ -192,6 +327,35 @@ class ExitGate:
             pos, market_data, current_price, atr, kc_slope, account,
         )
         should_exit, reason, meta = result
+        from core.paper_account import PaperAccount
+        if isinstance(account, PaperAccount):
+            frame = (
+                market_data.raw_df if isinstance(market_data, MarketDataSnapshot)
+                else market_data.get("raw_df") if isinstance(market_data, dict) else None
+            )
+            quote = (
+                current_price
+                if current_price is not None
+                else market_data.current_price
+                if isinstance(market_data, MarketDataSnapshot)
+                else market_data.get("current_price", 0.0)
+                if isinstance(market_data, dict) else 0.0
+            )
+            from core.services.paper_dual_trend_policy import paper_exit_reason
+
+            authorized_reason = paper_exit_reason(pos, frame, quote)
+            if authorized_reason:
+                return True, authorized_reason, {
+                    **(meta or {}),
+                    "paper_exit_policy": "FROZEN_1_5_ATR_OR_DUAL_REVERSAL_OR_1_2_ATR_TRAIL",
+                }
+            if should_exit and reason in ExitGate.ABSOLUTE_SAFETY_REASONS:
+                return result
+            return False, ExitGate.GENERAL_EXIT_VETO_REASON, {
+                **(meta or {}),
+                "suppressed_exit_reason": reason if should_exit else None,
+                "paper_exit_policy": "HOLD_UNTIL_AUTHORIZED_EXIT",
+            }
         if not should_exit:
             return result
         from core.gates.holding_protection_gate import bar_color_exit_block
@@ -791,6 +955,25 @@ class ExitGate:
 
         atr_pct = (atr_val / entry_p) if entry_p > 0 else 0.01
 
+        # ── v9.0 訊號 ATR 解析（進場凍結值優先；Fail-Closed：無效則 ② 不觸發）──
+        _sig_atr_v = 0.0
+        try:
+            _ec = pos.get("entry_context") if isinstance(pos, dict) else None
+            _ec = _ec if isinstance(_ec, dict) else {}
+            _sig_atr_v = float(
+                pos.get("signal_atr") or _ec.get("signal_atr") or pos.get("entry_atr") or 0.0
+            )
+        except (TypeError, ValueError, AttributeError):
+            _sig_atr_v = 0.0
+        if not (math.isfinite(_sig_atr_v) and _sig_atr_v > 0):
+            _sig_atr_v = float(atr_val) if (math.isfinite(atr_val) and atr_val > 0) else 0.0
+        # ── v9.0 ③ VETO_HOLD (stage0) 硬門：峰值浮盈 < 1.2×訊號ATR 且 淨ROE < +8% → 一票否決 ④⑤（Fail-Closed：訊號ATR無效視為未達）──
+        stage0_veto_hold = (peak_roe < 0.08) and (
+            not (math.isfinite(_sig_atr_v) and _sig_atr_v > 0)
+            or (entry_p * peak_price_move < 1.2 * _sig_atr_v)
+        )
+        meta["stage0_veto_hold"] = stage0_veto_hold
+
         ma5_curr = float(curr_k.get("ma5", quote))
         ma5_prev = float(prev_k.get("ma5", ma5_curr))
         has_candle_history = raw_df is not None and len(raw_df) >= 2
@@ -870,6 +1053,10 @@ class ExitGate:
             pos, quote, side, current_ma3=ma3_curr_v, current_ma15=ma15_curr_v
         )
         meta.update(staged_meta)
+        if stage0_veto_hold:
+            # 【v9.0 ③ VETO_HOLD】峰值浮盈 < 1.2×訊號ATR 且 淨ROE < +8% → 一票否決 ④階梯鎖利出場（保留狀態更新，禁止出場）。
+            should_staged_exit = False
+            staged_reason = None
         if should_staged_exit:
             return True, staged_reason or "PROFIT_LOCK", {
                 **meta,
@@ -920,76 +1107,28 @@ class ExitGate:
                 m3_p_calc = float(raw_df["close"].iloc[-4:-1].mean())
                 m3_slope_val = m3_c_calc - m3_p_calc
 
-            if side == "LONG":
-                # 多單線型破位：實體收盤價跌破 MA15 且 (MA3 斜率轉負 或 大週期非 BULLISH)
-                break_ma15_l = float(c_curr["close"]) < ma_slow_t
-                trend_broken_l = break_ma15_l and (m3_slope_val < 0 or macro_trend != "BULLISH")
-                if trend_broken_l:
-                    # 🔴 核心防洗盤鐵律：若 KC 中軌未明確向下轉空 (slope >= -0.000005) 或價格仍在 KC 中軌支撐區之上，
-                    # 判定為上升/走平途中的良性回踩測試，100% 一票否決平多，堅決死抱主升浪，防止砍在回踩中軌支撐地板！
-                    if slope >= -0.000005 or float(c_curr["close"]) >= (kc_mid - 0.1 * atr_val):
-                        return False, "VETO_HOLD", {
+            # 【v9.0 ⑤ 健康回踩死抱 · 雙結構防守】（取代舊 MA15/MA3 斜率出口）
+            # 僅當已收線「飽滿紅K/綠K」(實體占比 ≥25%) 收盤同時跌破/站上 KC中軌+MA15 時才允許平多/平空；
+            # ③ VETO_HOLD（峰值浮盈 < 1.2×訊號ATR 且 淨ROE < +8%）一票否決 ④⑤，HOLD 死抱。
+            if not stage0_veto_hold:
+                if side == "LONG":
+                    dbl_break_l, dbl_detail_l = _v9_double_structure_break(raw_df, "LONG", kc_mid, ma_slow_t)
+                    if dbl_break_l:
+                        return True, "EXIT_BY_TREND_BROKEN", {
                             **meta,
-                            "kc_middle_slope_shield": True,
-                            "cause": (
-                                f"守穩中軌大趨勢保護傘 (防回踩中軌地板洗盤): 雖然收盤跌破MA15 (close={float(c_curr['close']):.6f} < ma15={ma_slow_t:.6f})，"
-                                f"但KC中軌未明確向下拐頭轉空 (slope={slope:.6f} >= 0) 且守在中軌附近，判定為良性回踩測試，100% 一票否決平多，死抱主升浪到底！"
-                            ),
+                            "v9_double_structure_break": True,
+                            "cause": f"⑤雙結構破位平多: {dbl_detail_l}，波段結束平多！",
                         }
-                    return True, "EXIT_BY_TREND_BROKEN", {
-                        **meta,
-                        "cause": f"多頭線型破位: 收盤跌破棕色MA15防線 (close={float(c_curr['close']):.6f} < ma15={ma_slow_t:.6f}) 且中軌轉空 (slope={slope:.6f})，波段結束平多！",
-                    }
-            elif side == "SHORT":
-                # 空單線型破位：實體收盤價站上 MA15 且 (MA3 斜率轉正 或 大週期非 BEARISH)
-                break_ma15_s = float(c_curr["close"]) > ma_slow_t
-                trend_broken_s = break_ma15_s and (m3_slope_val > 0 or macro_trend != "BEARISH")
-                if trend_broken_s:
-                    # 🔴 核心防洗盤鐵律：若 KC 中軌未明確向上轉多 (slope <= 0.000005) 或價格仍在 KC 中軌壓制區之下，
-                    # 判定為下降/走平途中的良性反抽測試，100% 一票否決平空，堅決死抱主跌浪，防止砍在反抽中軌壓力天花板！
-                    if slope <= 0.000005 or float(c_curr["close"]) <= (kc_mid + 0.1 * atr_val):
-                        return False, "VETO_HOLD", {
+                elif side == "SHORT":
+                    dbl_break_s, dbl_detail_s = _v9_double_structure_break(raw_df, "SHORT", kc_mid, ma_slow_t)
+                    if dbl_break_s:
+                        return True, "EXIT_BY_TREND_BROKEN", {
                             **meta,
-                            "kc_middle_slope_shield": True,
-                            "cause": (
-                                f"守穩中軌大趨勢保護傘 (防反彈中軌天花板洗盤): 雖然收盤站上MA15 (close={float(c_curr['close']):.6f} > ma15={ma_slow_t:.6f})，"
-                                f"但KC中軌未明確向上拐頭轉多 (slope={slope:.6f} <= 0) 且壓制在中軌附近，判定為良性反抽測試，100% 一票否決平空，死抱主跌浪到底！"
-                            ),
+                            "v9_double_structure_break": True,
+                            "cause": f"⑤雙結構破位平空: {dbl_detail_s}，波段結束平空！",
                         }
-                    return True, "EXIT_BY_TREND_BROKEN", {
-                        **meta,
-                        "cause": f"空頭線型破位: 收盤站上棕色MA15防線 (close={float(c_curr['close']):.6f} > ma15={ma_slow_t:.6f}) 且中軌轉多 (slope={slope:.6f})，波段結束平空！",
-                    }
 
-        if has_candle_history and c_curr is not None:
-            c_close_val = float(c_curr["close"])
-            if side == "LONG":
-                deep_mid_break_l = c_close_val < (kc_mid - 0.2 * atr_val)
-                # 實體跌破中軌且大週期非 BULLISH，或跌破進場成本，及時落袋或止損，絕不受盲目續抱拖累
-                if deep_mid_break_l and (macro_trend != "BULLISH" or c_close_val < entry_p):
-                    if slope > 0.00001:
-                        return False, "VETO_HOLD", {
-                            **meta,
-                            "kc_middle_slope_shield": True,
-                            "cause": f"守穩中軌大趨勢保護傘 (防插針中軌洗盤): KC中軌仍明確向上 (slope={slope:.6f} > 0)，價格短暫刺破中軌，一票否決平多！",
-                        }
-                    return True, "EXIT_BY_KC_MID_STRUCTURE_BROKEN", {
-                        **meta,
-                        "cause": f"多頭中軌結構破位: 收盤實質跌破KC中軌 (close={c_close_val:.6f} < mid={kc_mid:.6f}-0.2*ATR)，大週期衰竭 (macro={macro_trend})，波段結構破壞及時退出落袋！",
-                    }
-            elif side == "SHORT":
-                deep_mid_break_s = c_close_val > (kc_mid + 0.2 * atr_val)
-                if deep_mid_break_s and (macro_trend != "BEARISH" or c_close_val > entry_p):
-                    if slope < -0.00001:
-                        return False, "VETO_HOLD", {
-                            **meta,
-                            "kc_middle_slope_shield": True,
-                            "cause": f"守穩中軌大趨勢保護傘 (防插針中軌洗盤): KC中軌仍明確向下 (slope={slope:.6f} < 0)，價格短暫刺破中軌，一票否決平空！",
-                        }
-                    return True, "EXIT_BY_KC_MID_STRUCTURE_BROKEN", {
-                        **meta,
-                        "cause": f"空頭中軌結構破位: 收盤實質突破KC中軌 (close={c_close_val:.6f} > mid={kc_mid:.6f}+0.2*ATR)，大週期衰竭 (macro={macro_trend})，波段結構破壞及時退出落袋！",
-                    }
+        # 【v9.0 廢除】舊 EXIT_BY_KC_MID_STRUCTURE_BROKEN 單中軌結構出口停用：中軌破位防守改由 ⑤雙結構防守（KC中軌+MA15 雙線收線確認 + ③VETO_HOLD 門控）與 ②嚴格樞紐處理。
 
         # ── 通道收窄橫盤假觸碰防洗鐵律（安全出口已在最前，此處僅防洗盤）──
         if raw_df is not None and isinstance(raw_df, pd.DataFrame) and len(raw_df) >= 20:
@@ -1127,27 +1266,23 @@ class ExitGate:
                     breaks_midpoint = float(confirm["close"]) < peak_mid
                     is_exhaustion_close = breaks_prior_low or breaks_midpoint
 
-                    strong_peak_reversal = (
-                        is_peak_prominent
-                        and not_making_new_high
-                        and float(peak["high"]) >= float(confirm["high"])
-                        and float(confirm["close"]) < float(confirm["open"])
-                        and is_exhaustion_close
-                        and confirm_body >= 0.15 * atr_val
-                        and (peak_move >= 0.5 * atr_val or peak_roe >= 0.05)
-                        and (unrealized_pct >= 0.003 or peak_roe >= 0.05)
+                    strict_evidence_l = strict_pivot_exit_evidence(
+                        long_closed, "LONG", kc_up, _sig_atr_v, ma5_curr, ma5_prev
                     )
+                    strong_peak_reversal = bool(strict_evidence_l["valid"])
 
-                    # 🛑 2026-10-22/2026-11-06 核心修正：方案 A 真峰頂獲利了結
-                    # 只要中間棒確認為局部峰頂、第三棒收黑跌破實體中軸或前低，且已脫離成本區 (peak_move >= 0.5 ATR 或 peak_roe >= 5%)，
-                    # 立即獲利了結平多，嚴禁因價格仍在 KC 中軌或 MA15 上方而強行續抱把利潤吐光！
-                    if strong_peak_reversal:
+                    # 🛑 v9.0 ② EARLY_PIVOT 嚴格三點結構（取代舊方案A寬鬆過濾）：
+                    # KC 上軌觸及 + 中間棒 High 嚴格 > 前 9 根已收線 High + 飽滿紅 K（實體占比>=0.25
+                    # 且 >= 0.4×訊號ATR）跌破前一根實體中點且收盤跌破 MA5 + MA5 向下勾頭。
+                    # v9.3 KC 中軌斜率死抱鎖：中軌仍順向傾斜（kc_mid[-2] > kc_mid[-3]）時禁止 ②真峰頂，
+                    # 回踩交由 ⑤ 雙結構防守與 ① 緊急熔斷處理（死抱主升段）。
+                    if strong_peak_reversal and not kc_mid_slope_holds_side(long_closed, "LONG"):
                         return True, "EARLY_PIVOT_PEAK_EXIT", {
                             **meta, "pivot_meta": {"peak_high": float(peak["high"]),
                             "conf_close": float(confirm["close"]), "peak_roe": peak_roe},
-                            "pivot_confirmation": "THREE_POINT_PLUS_DECISIVE_SINGLE_BAR",
-                            "reversal_body_atr": confirm_body / atr_val,
-                            "cause": "【方案A波段獲利了結】三點真峰頂確立且脫離成本區間 (peak_move >= 0.5 ATR 或 peak_roe >= 5%)，及時平多獲利了結！",
+                            "pivot_confirmation": "V9_STRICT_THREE_POINT_RAIL_EXTREME",
+                            "reversal_body_atr": (strict_evidence_l["body"] / _sig_atr_v) if _sig_atr_v > 0 else 0.0,
+                            "cause": "【v9.0 ②EARLY_PIVOT嚴格真峰頂】KC上軌觸及+前9根極值峰頂+飽滿紅K收盤跌破MA5，及時平多獲利了結！",
                         }
 
                 kc_up_curr = kc_up
@@ -1272,48 +1407,26 @@ class ExitGate:
                     lost_ma3 = (float(c_b2["close"]) < ma5_curr) and (quote < ma5_curr)
                     has_two_bear_confirm = two_bear and lost_ma3
 
-                is_pivot_valid = (pivot_peak_found and has_two_bear_confirm) or (
+                strict_evidence_l2 = strict_pivot_exit_evidence(
+                    long_closed, "LONG", kc_up, _sig_atr_v, ma5_curr, ma5_prev
+                )
+                is_pivot_valid = ((pivot_peak_found and has_two_bear_confirm) or (
                     is_bearish_engulfing
                     and ((ma5_curr <= ma5_prev) or (float(c_curr["close"]) < ma5_curr))
                     and (float(c_curr["close"]) < ma5_curr)
-                )
+                )) and bool(strict_evidence_l2["valid"])
 
-                if is_pivot_valid:
-                    # 【方案 A 波段獲利過濾】：波段未展開（未達 0.5 ATR 且 peak_roe < 5%），絕不平多
-                    if (peak_move >= 0.5 * atr_val or peak_roe >= 0.05) and (unrealized_pct >= 0.003 or peak_roe >= 0.05):
-                        return True, "EARLY_PIVOT_PEAK_EXIT", {
-                            **meta,
-                            "pivot_meta": pivot_peak_meta,
-                            "cause": f"【方案A波段獲利了結】真峰頂雙根驗證確立且脫離成本區間 (ma5_up={is_ma5_up}, engulfing={is_bearish_engulfing}, pivot={pivot_peak_found})，及時平多獲利了結！",
-                        }
-
-                # ── 趨勢衰退確認平多：收線確認跌破 MA15 且 MA5 轉為走平或向下，且大週期均線死叉或大週期轉空 ──
-                # 智慧平倉鐵律：若 KC 中軌維持向上 (slope > 0)，價格跌破 MA5/MA15 視為波段回踩洗盤，絕不平倉！
-                # 只有在中軌轉向走平/向下 (slope <= 0) 且大週期轉弱時才允許均線衰退平多。
-                if (
-                    slope <= 0.0
-                    and float(c_curr["close"]) < ma15
-                    and ma5_curr <= ma5_prev
-                    and (ema_fast < ema_slow or macro_trend == "BEARISH")
-                ):
-                    return True, "LONG_EXIT_MA15_BREAK_AND_MA5_DECAY", {
+                # v9.3 KC 中軌斜率死抱鎖：中軌仍順向傾斜（kc_mid[-2] > kc_mid[-3]）時禁止 ②真峰頂，
+                # 回踩交由 ⑤ 雙結構防守與 ① 緊急熔斷處理（死抱主升段）。
+                if is_pivot_valid and not kc_mid_slope_holds_side(long_closed, "LONG"):
+                    # 【v9.0 ② 嚴格結構覆寫】舊方案A獲利過濾已由嚴格三點結構（KC上軌觸+前9根極值+飽滿紅K破中點破MA5）取代
+                    return True, "EARLY_PIVOT_PEAK_EXIT", {
                         **meta,
-                        "cause": f"多單均線實質轉折平倉: KC中軌已轉平/向下 (slope={slope:.6f})，收線跌破MA15 (close={float(c_curr['close']):.6f} < ma15={ma15:.6f})，MA5走平或向下 (curr={ma5_curr:.6f} <= prev={ma5_prev:.6f}) 且大週期均線死叉轉弱，趨勢實質衰退平多離場！",
+                        "pivot_meta": pivot_peak_meta,
+                        "cause": f"【v9.0 ②EARLY_PIVOT嚴格真峰頂】雙根驗證+嚴格三點結構確立 (ma5_up={is_ma5_up}, engulfing={is_bearish_engulfing}, pivot={pivot_peak_found})，及時平多獲利了結！",
                     }
 
-                # ── 觸發器 0-C：中軌轉弱且均線死叉實質跌破KC中軌平多 ──
-                if slope <= 0.0 and ema_fast < ema_slow and (c_curr["close"] < kc_mid or quote < kc_mid):
-                    return True, "LONG_EXIT_ON_EMA_CROSS", {
-                        **meta,
-                        "cause": f"KC中軌轉弱 (slope={slope:.6f})，EMA15向下死叉EMA40且跌破KC中軌 (quote={quote:.6f} < kc_mid={kc_mid:.6f})，波段反轉立即平多！",
-                    }
-
-                # ── 觸發器 0-D：跌破 KC 中軌平多 (LONG_EXIT_KC_MID_BREACH) ──
-                if slope <= 0.0 and ema_fast < ema_slow and (c_curr["close"] < kc_mid or quote < kc_mid) and (peak_roe >= max(0.6 * atr_pct, 0.004) and unrealized_pct <= peak_roe * 0.60):
-                    return True, "LONG_EXIT_KC_MID_BREACH", {
-                        **meta,
-                        "cause": f"KC中軌轉弱 (slope={slope:.6f})，多單均線轉弱且跌破KC中軌 (close={c_curr['close']:.4f} < kc_mid={kc_mid:.4f})，波段回吐利潤鎖定平多！",
-                    }
+                # 【v9.0 ⑤ 健康回踩死抱】舊 MA15衰退/EMA死叉/中軌破位 單線平多出口已廢除：平多統一由 Tier-3 ⑤雙結構防守（已收線飽滿紅K同時跌破 KC中軌+MA15，③VETO_HOLD 門控）處理；此處無出場條件即落入下方 VETO_HOLD 死抱。
 
                 # 智慧平倉鐵律 (evaluate_smart_exit)：KC 中軌持續向上 (slope > 0)，無視短線回踩 MA5/MA15，大趨勢未變一票否決平多 (VETO_HOLD)！
                 if slope > 0.0:
@@ -1409,23 +1522,19 @@ class ExitGate:
                     breaks_valley_mid = float(confirm["close"]) > valley_mid
                     is_exhaustion_close_s = breaks_prior_high or breaks_valley_mid
 
-                    strong_valley_reversal = (
-                        is_valley_prominent
-                        and not_making_new_low
-                        and float(valley["low"]) <= float(confirm["low"])
-                        and float(confirm["close"]) > float(confirm["open"])
-                        and is_exhaustion_close_s
-                        and confirm_body >= 0.15 * atr_val
-                        and (valley_move >= 0.5 * atr_val or peak_roe >= 0.05)
-                        and (unrealized_pct >= 0.003 or peak_roe >= 0.05)
+                    strict_evidence_s = strict_pivot_exit_evidence(
+                        short_closed, "SHORT", kc_low, _sig_atr_v, ma5_curr, ma5_prev
                     )
-                    if strong_valley_reversal:
+                    strong_valley_reversal = bool(strict_evidence_s["valid"])
+                    # v9.3 KC 中軌斜率死抱鎖：中軌仍順向傾斜（kc_mid[-2] < kc_mid[-3]）時禁止 ②真谷底，
+                    # 反彈交由 ⑤ 雙結構防守與 ① 緊急熔斷處理（死抱主跌段，避免重演 17:56 平空 @ 0.01432）。
+                    if strong_valley_reversal and not kc_mid_slope_holds_side(short_closed, "SHORT"):
                         return True, "EARLY_PIVOT_VALLEY_EXIT", {
                             **meta, "pivot_meta": {"valley_low": float(valley["low"]),
                             "conf_close": float(confirm["close"]), "peak_roe": peak_roe},
-                            "pivot_confirmation": "THREE_POINT_PLUS_DECISIVE_SINGLE_BAR",
-                            "reversal_body_atr": confirm_body / atr_val,
-                            "cause": "【方案A波段獲利了結】三點真谷底確立且脫離成本區間 (valley_move >= 0.5 ATR 或 peak_roe >= 5%)，及時平空獲利了結！",
+                            "pivot_confirmation": "V9_STRICT_THREE_POINT_RAIL_EXTREME",
+                            "reversal_body_atr": (strict_evidence_s["body"] / _sig_atr_v) if _sig_atr_v > 0 else 0.0,
+                            "cause": "【v9.0 ②EARLY_PIVOT嚴格真谷底】KC下軌觸及+前9根極值谷底+飽滿綠K收盤站上MA5，及時平空獲利了結！",
                         }
 
                 kc_low_curr = kc_low
@@ -1549,49 +1658,26 @@ class ExitGate:
                     reclaim_ma3 = (float(c_b2["close"]) > ma5_curr)
                     has_two_bull_confirm = two_bull and reclaim_ma3
 
-                is_valley_valid = (pivot_valley_found and has_two_bull_confirm) or (
+                strict_evidence_s2 = strict_pivot_exit_evidence(
+                    short_closed, "SHORT", kc_low, _sig_atr_v, ma5_curr, ma5_prev
+                )
+                is_valley_valid = ((pivot_valley_found and has_two_bull_confirm) or (
                     is_bullish_engulfing
                     and ((ma5_curr >= ma5_prev) or (float(c_curr["close"]) > ma5_curr))
                     and (float(c_curr["close"]) > ma5_curr)
-                )
+                )) and bool(strict_evidence_s2["valid"])
 
-                if is_valley_valid:
-                    # 【方案 A 波段獲利過濾】：波段未展開（未達 0.5 ATR 且 peak_roe < 5%），絕不平空
-                    if (valley_move >= 0.5 * atr_val or peak_roe >= 0.05) and (unrealized_pct >= 0.003 or peak_roe >= 0.05):
-                        return True, "EARLY_PIVOT_VALLEY_EXIT", {
-                            **meta,
-                            "pivot_meta": pivot_valley_meta,
-                            "cause": f"【方案A波段獲利了結】真谷底雙根驗證確立且脫離成本區間 (ma5_down={is_ma5_down}, engulfing={is_bullish_engulfing}, pivot={pivot_valley_found})，及時平空獲利了結！",
-                        }
-
-                # ── 趨勢衰退確認平空：收線確認突破 MA15 且 MA5 轉為走平或向上，且大週期均線金叉或大週期轉多 ──
-                # 智慧平倉鐵律：若 KC 中軌維持向下 (slope < 0)，價格突破 MA5/MA15 視為波段反抽洗盤，絕不平空！
-                # 只有在中軌轉向走平/向上 (slope >= 0) 且大週期轉弱時才允許均線衰退平空。
-                if (
-                    slope >= 0.0
-                    and float(c_curr["close"]) > ma15
-                    and ma5_curr >= ma5_prev
-                    and (ema_fast > ema_slow or macro_trend == "BULLISH")
-                ):
-                    return True, "SHORT_EXIT_MA15_BREAK_AND_MA5_DECAY", {
+                # v9.3 KC 中軌斜率死抱鎖：中軌仍順向傾斜（kc_mid[-2] < kc_mid[-3]）時禁止 ②真谷底，
+                # 反彈交由 ⑤ 雙結構防守與 ① 緊急熔斷處理（死抱主跌段，避免重演 17:56 平空 @ 0.01432）。
+                if is_valley_valid and not kc_mid_slope_holds_side(short_closed, "SHORT"):
+                    # 【v9.0 ② 嚴格結構覆寫】舊方案A獲利過濾已由嚴格三點結構（KC下軌觸+前9根極值+飽滿綠K破中點站MA5）取代
+                    return True, "EARLY_PIVOT_VALLEY_EXIT", {
                         **meta,
-                        "cause": f"空單均線實質轉折平倉: KC中軌已轉平/向上 (slope={slope:.6f})，收線突破MA15 (close={float(c_curr['close']):.6f} > ma15={ma15:.6f})，MA5走平或向上 (curr={ma5_curr:.6f} >= prev={ma5_prev:.6f}) 且大週期均線金叉轉弱，趨勢實質衰退平空離場！",
+                        "pivot_meta": pivot_valley_meta,
+                        "cause": f"【v9.0 ②EARLY_PIVOT嚴格真谷底】雙根驗證+嚴格三點結構確立 (ma5_down={is_ma5_down}, engulfing={is_bullish_engulfing}, pivot={pivot_valley_found})，及時平空獲利了結！",
                     }
 
-                # ── 觸發器 2-C：中軌轉弱且均線金叉實質突破KC中軌平空 ──
-                middle_reclaimed_by_body = _short_midline_body_reclaim_confirmed(raw_df, kc_mid)
-                if slope >= 0.0 and ema_fast > ema_slow and middle_reclaimed_by_body:
-                    return True, "SHORT_EXIT_ON_EMA_CROSS", {
-                        **meta,
-                        "cause": f"KC中軌轉強/向上 (slope={slope:.6f})，EMA15向上金叉EMA40且已收線實體收復KC中軌 (close={float(short_closed.iloc[-1]['close']):.6f} > kc_mid={kc_mid:.6f})，波段反轉平空！",
-                    }
-
-                # ── 觸發器 2-D：收復突破 KC 中軌平空 (SHORT_EXIT_KC_MID_BREACH) ──
-                if slope >= 0.0 and ema_fast > ema_slow and middle_reclaimed_by_body and (peak_roe >= max(0.6 * atr_pct, 0.004) and unrealized_pct <= peak_roe * 0.60):
-                    return True, "SHORT_EXIT_KC_MID_BREACH", {
-                        **meta,
-                        "cause": f"KC中軌轉強/向上 (slope={slope:.6f})，空單均線轉弱且已收線實體收復KC中軌 (close={float(short_closed.iloc[-1]['close']):.4f} > kc_mid={kc_mid:.4f})，波段回吐利潤鎖定平空！",
-                    }
+                # 【v9.0 ⑤ 健康回踩死抱】舊 MA15衰退/EMA死叉/中軌破位 單線平空出口已廢除：平空統一由 Tier-3 ⑤雙結構防守（已收線飽滿綠K同時站上 KC中軌+MA15，③VETO_HOLD 門控）處理；此處無出場條件即落入下方 VETO_HOLD 死抱。
 
                 # 智慧平倉鐵律 (evaluate_smart_exit)：KC 中軌持續向下 (slope < 0)，無視短線反抽 MA5/MA15，大趨勢未變一票否決平空 (VETO_HOLD)！
                 if slope < 0.0:
@@ -1624,10 +1710,10 @@ class ExitGate:
                 two_bars_below_ema_slow = (bar1_close < ema_slow) and (bar2_close < ema_slow)
 
             if two_bars_below_ema_slow:
-                # 滿足均線死叉且連續兩根實質跌破慢線，確認趨勢終結離場
-                return True, "TREND_TERMINATED_SLOW_BREAK", {
+                # 【v9.0 ⑤ 健康回踩死抱】EMA慢線破位不屬 ①-⑤ 出場鏈，一票否決平多，繼續死抱。
+                return False, "VETO_HOLD", {
                     **meta,
-                    "cause": "均線死叉且連續兩根收盤實質破位EMA40慢線，多頭趨勢徹底終結平倉",
+                    "cause": "⑤健康回踩死抱: EMA慢線破位不屬 ①-⑤ 出場鏈，一票否決平多，繼續死抱！",
                 }
 
             return False, "VETO_HOLD", {
@@ -1649,10 +1735,10 @@ class ExitGate:
                 two_bars_above_ema_slow = (bar1_close > ema_slow) and (bar2_close > ema_slow)
 
             if two_bars_above_ema_slow:
-                # 滿足均線金叉且連續兩根實質突破慢線，確認趨勢終結離場
-                return True, "TREND_TERMINATED_SLOW_BREAK", {
+                # 【v9.0 ⑤ 健康回踩死抱】EMA慢線破位不屬 ①-⑤ 出場鏈，一票否決平空，繼續死抱。
+                return False, "VETO_HOLD", {
                     **meta,
-                    "cause": "均線金叉且連續兩根收盤實質破位EMA40慢線，空頭趨勢徹底終結平倉",
+                    "cause": "⑤健康回踩死抱: EMA慢線破位不屬 ①-⑤ 出場鏈，一票否決平空，繼續死抱！",
                 }
 
             return False, "VETO_HOLD", {

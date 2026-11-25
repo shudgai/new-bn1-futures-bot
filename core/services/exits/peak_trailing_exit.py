@@ -34,6 +34,8 @@ LIVE_MA5_BREAKDOWN_TRIGGER = 'LIVE_MA5_BREAKDOWN_EXIT'
 LIVE_FLASH_DUMP_TRIGGER = 'LIVE_FLASH_DUMP_EXIT'
 EMERGENCY_DUMP_CUT_TRIGGER = 'EMERGENCY_STOP_DUMP_CUT'
 LIVE_FLASH_DUMP_ATR = 0.80
+# v9.0 ① 緊急熔斷：瀑布門檻 = 1.5×訊號ATR 貫穿 KC 中軌（穿透 VETO_HOLD 與鐵律4）。
+WATERFALL_MID_PIERCE_ATR = 1.5
 EMERGENCY_DUMP_BODY_ATR = 0.70
 EMERGENCY_DUMP_ENGULF_RATIO = 0.75
 LIVE_UPPER_WICK_BODY_RATIO = 1.50
@@ -97,11 +99,15 @@ RETIRED_EXIT_TRIGGERS = frozenset({
 PROFIT_FLOOR_ENABLED = False
 LOCK_ARM_ATR = None
 TRAILING_DISTANCE_ATR = None
-GROSS_LOCK_RULE = 'ACCOUNT_BALANCE_GROSS_ROI_LADDER_V2'
-FEE_BUFFER_ROI_PCT = 2.0
+# v8.2 Final 梯階鎖利重置（單一公式觸發）：
+#   峰值 ROE 達 +8% 啟動，初始鎖 +4%；每 +5 ROE 上移一階（13%→+9、18%→+14）。
+#   觸發：current_ROE <= 階梯線 OR (peak_ROE - current_ROE) >= 3 ROE 點（回吐 3 點全平）。
+#   規則改名 V3：update_gross_lock_state 偵測規則名稱變更時自動重置舊鎖利狀態（乾淨遷移）。
+GROSS_LOCK_RULE = 'ACCOUNT_BALANCE_GROSS_ROI_LADDER_V3'
+FEE_BUFFER_ROI_PCT = 4.0
 BREATH_SPACE_ROI_PCT = 3.0
-STEP_SIZE_ROI_PCT = 2.0
-START_THRESHOLD_ROI_PCT = 5.0
+STEP_SIZE_ROI_PCT = 5.0
+START_THRESHOLD_ROI_PCT = 8.0
 logger.info(
     "PEAK_TRAILING_ROI_LADDER_CONFIG fee_buffer_pct=%.1f breath_space_pct=%.1f "
     "step_size_pct=%.1f start_threshold_pct=%.1f",
@@ -1415,6 +1421,83 @@ def evaluate_mature_reversal_exit(position, snapshot, state, sign, entry_atr):
         return None
 
 
+def _gross_ladder_closed_bar_roi(position, snapshot, stamp, sign, entry, qty, account_balance):
+    """v9.0 ④ 階梯鎖利 Fail-Closed 收線定型門（杜絕盤中插針誤觸發）。
+
+    階梯鎖利僅在最近一根 1m K 線已收線定型後評估，且確認棒須滿足：
+      1) 實體占比 abs(close-open)/range >= 0.25（DOJI 不觸發）
+      2) 顏色鎖死：持多禁止綠 K 確認（close>open）、持空禁止紅 K 確認（close<open）
+    全部通過後回傳以「收線價」計算的 gross ROI（與 update_gross_lock_state 同基準）；
+    任一條件不通過（含資料不足）一律回傳 None，由呼叫端 Fail-Closed 續抱。
+    """
+    try:
+        if not isinstance(snapshot, dict):
+            return None
+        bar = int(float(stamp) // 60000) * 60000
+        if float(snapshot.get('live_bar_ms') or 0) != bar:
+            return None
+        if float(snapshot.get('closed_bar_ms') or 0) != bar - 60000:
+            return None
+        o = float(snapshot.get('last_open') or 0)
+        h = float(snapshot.get('last_high') or 0)
+        l = float(snapshot.get('last_low') or 0)
+        c = float(snapshot.get('last_close') or 0)
+        if not all(math.isfinite(v) and v > 0 for v in (o, h, l, c)):
+            return None
+        if not math.isfinite(account_balance) or account_balance <= 0:
+            return None
+        span = h - l
+        if span <= 0:
+            return None
+        if abs(c - o) / span < 0.25 - 1e-9:
+            return None
+        if sign == 1 and c > o:  # 綠 K 不平多
+            return None
+        if sign == -1 and c < o:  # 紅 K 不平空
+            return None
+        return sign * (c - entry) * qty / account_balance * 100.0
+    except Exception:
+        return None
+
+
+def kc_mid_slope_holds_position(position, snapshot):
+    """v9.3 KC 中軌斜率死抱鎖（Fail-Closed）。
+
+    以最近兩根「已收線」K 棒的 KC 中軌判定（kc_mid[-2] / kc_mid[-3]）：
+      - 持空單：kc_mid[-2] < kc_mid[-3]（中軌仍向下傾斜）→ True，死抱主跌段
+      - 持多單：kc_mid[-2] > kc_mid[-3]（中軌仍向上傾斜）→ True，死抱主升段
+    斜率轉平、反向、資料不足或無效一律回傳 False（交由 ⑤ 雙結構防守與 ① 緊急熔斷處理）。
+    """
+    try:
+        side = str(position.get('side', '')).upper()
+        if side not in ('LONG', 'SHORT'):
+            return False
+        if not isinstance(snapshot, dict):
+            return False
+        history = snapshot.get('history_5') or []
+        if not isinstance(history, (list, tuple)) or len(history) < 2:
+            return False
+        prev = history[-2]
+        last = history[-1]
+        if not isinstance(prev, dict) or not isinstance(last, dict):
+            return False
+        prev_ms = float(prev.get('ms') or 0)
+        last_ms = float(last.get('ms') or 0)
+        if prev_ms <= 0 or last_ms != prev_ms + 60000:
+            return False
+        prev_mid = float(prev.get('kc_middle') or 0)
+        last_mid = float(last.get('kc_middle') or 0)
+        if not all(math.isfinite(v) and v > 0 for v in (prev_mid, last_mid)):
+            return False
+        if side == 'SHORT':
+            return last_mid < prev_mid
+        if side == 'LONG':
+            return last_mid > prev_mid
+        return False
+    except Exception:
+        return False
+
+
 def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, slippage=0.0001):
     try:
         from core.services.swing_pivot_rules import (
@@ -1603,7 +1686,9 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
             POSITION_HARD_STOPS_ENABLED
             and not channel_initial_stop_disabled(position)
         )
-        stop = entry-sign*1.5*scale if scale>0 and initial_stop_enabled else 0.
+        # v9.0 ① CIRCUIT_BREAKER_HARD_SL：硬止損放寬為 -3×訊號ATR，
+        # 另加 -10% ROE 熔斷，兩者取先達者（穿透 VETO_HOLD 與鐵律4）。
+        stop = entry-sign*3.0*scale if scale>0 and initial_stop_enabled else 0.
         initial = position.get('initial_sl') if initial_stop_enabled else None
         if positive(initial):
             stop = ((max if sign==1 else min)(stop,float(initial)) if positive(stop) else float(initial))
@@ -1611,9 +1696,11 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
         if positive(stop):
             position.update(sl=stop,stop_loss=stop,atr_sl=stop,atr_tp=0.,tp=0.)
 
-        # Wave mode only exits at a confirmed KC rail turn or the gross USDT
-        # lock floor. Keep the exchange hard stop as the account safety net.
-        if positive(stop) and sign * (price - stop) <= 0:
+        # v9.0 ① 緊急熔斷（最高優先級，穿透 VETO_HOLD 與鐵律4）：
+        #   (a) 價格穿透 -3×訊號ATR 硬止損線；
+        #   (b) 淨 ROE <= -10%（帳戶等值歸一化）。取先達者。
+        roe_circuit = initial_stop_enabled and current_gross_roi_pct <= -10.0
+        if (positive(stop) and sign * (price - stop) <= 0) or roe_circuit:
             state.update(pending=HARD_REASON, trigger='INITIAL_ATR')
             position['channel_hard_stop_pending'] = True
             return dict(action='FULL_CLOSE', type=HARD_REASON, reason=HARD_REASON,
@@ -1622,19 +1709,68 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
                 and state.get('pending') == HARD_REASON):
             return dict(action='FULL_CLOSE', type=HARD_REASON, reason=HARD_REASON,
                         trigger=state.get('trigger') or 'INITIAL_ATR', price=price)
+        # v9.3 KC 中軌斜率死抱鎖：中軌仍順向傾斜（持多向上/持空向下）時，
+        # 一票否決 ④ 階梯鎖利與 ② 真峰谷平倉，交由 ⑤ 雙結構防守與 ① 緊急熔斷處理。
+        kc_slope_hold = kc_mid_slope_holds_position(position, snapshot)
+        # v9.0 ④ 階梯鎖利 Fail-Closed 收線定型門：僅在 1m K 線收線定型後評估，
+        # 且確認棒須實體占比 >= 0.25、綠 K 不平多、紅 K 不平空；
+        # 任一條件不通過即續抱（peak watermark 維持盤中更新，不受影響）。
+        closed_ladder_roi = _gross_ladder_closed_bar_roi(
+            position, snapshot, stamp, sign, entry, qty, state.get('account_balance'))
+        giveback_roi_points = (peak_gross_roi_pct - current_gross_roi_pct) if peak_gross_roi_pct > 0.0 else 0.0
+        if closed_ladder_roi is not None:
+            closed_giveback = (peak_gross_roi_pct - closed_ladder_roi) if peak_gross_roi_pct > 0.0 else 0.0
+        else:
+            closed_giveback = 0.0
         if (state.get('pending') == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK'
-                or (locked_roi_pct > 0.0 and (
-                    current_gross_roi_pct < locked_roi_pct
-                    or math.isclose(current_gross_roi_pct, locked_roi_pct, rel_tol=1e-9, abs_tol=1e-9)
+                or (locked_roi_pct > 0.0 and closed_ladder_roi is not None and (
+                    closed_ladder_roi < locked_roi_pct
+                    or math.isclose(closed_ladder_roi, locked_roi_pct, rel_tol=1e-9, abs_tol=1e-9)
+                    or closed_giveback >= (BREATH_SPACE_ROI_PCT - 1e-9)
                 ))):
-            state.update(pending='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
-                         trigger='GROSS_USDT_STAGED_FLOOR')
-            return dict(action='FULL_CLOSE', type='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
-                        reason='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
-                        trigger='GROSS_USDT_STAGED_FLOOR', price=price,
-                        peak_gross_pnl=peak_gross_pnl,
-                        locked_gross_pnl=locked_gross_pnl,
-                        step=state['lock_step'])
+            if kc_slope_hold:
+                state.pop('pending', None)
+                state.pop('trigger', None)
+            else:
+                state.update(pending='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
+                             trigger='GROSS_USDT_STAGED_FLOOR')
+                return dict(action='FULL_CLOSE', type='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
+                            reason='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
+                            trigger='GROSS_USDT_STAGED_FLOOR', price=price,
+                            peak_gross_pnl=peak_gross_pnl,
+                            locked_gross_pnl=locked_gross_pnl,
+                            step=state['lock_step'])
+        # v9.0 ① 緊急熔斷（b）瀑布：單根超大反向實體 K >= 1.5×訊號ATR 且貫穿 KC 中軌
+        # （盤中：盤中棒原始開盤位於中軌順向側、最新價已收復至中軌反向側）。
+        # 最高優先級，穿透 VETO_HOLD 與鐵律4；同一根 K 棒只觸發一次（持久化重試）。
+        if (isinstance(snapshot, dict) and not pending_at_start and scale > 0
+                and state.get('trigger_bar_ms') != (math.floor(stamp / 60000) * 60000
+                                                    if state.get('pending') == ABNORMAL_REASON else -1)):
+            _wf_bar = math.floor(stamp / 60000) * 60000
+            if (snapshot.get('live_bar_ms') == _wf_bar
+                    and snapshot.get('closed_bar_ms') == _wf_bar - 60000):
+                _wf_open = snapshot.get('live_open')
+                _wf_middle = snapshot.get('kc_middle')
+                if (positive(_wf_open) and positive(_wf_middle)
+                        and math.isfinite(scale) and math.isfinite(float(_wf_middle))):
+                    _live_open = float(_wf_open)
+                    _entry_bar_ms = math.floor(ident[1] * 1000 / 60000) * 60000
+                    if _wf_bar == _entry_bar_ms and positive(entry):
+                        _live_open = float(entry)
+                    _wf_body = sign * (_live_open - price)
+                    _wf_threshold = WATERFALL_MID_PIERCE_ATR * scale
+                    if _wf_body >= _wf_threshold:
+                        if sign == 1:
+                            _pierced = _live_open >= float(_wf_middle) > price
+                        else:
+                            _pierced = _live_open <= float(_wf_middle) < price
+                        if _pierced:
+                            state.update(pending=ABNORMAL_REASON, trigger='WATERFALL_DROP',
+                                         trigger_bar_ms=_wf_bar, trigger_open=_live_open,
+                                         trigger_atr=scale, trigger_price=price)
+                            return dict(action='FULL_CLOSE', type=ABNORMAL_REASON,
+                                        reason=ABNORMAL_REASON, trigger='WATERFALL_DROP',
+                                        price=price)
         # Watermark updates are observable on every quote; no discretionary
         # pullback, MA, doji, momentum-stall, or partial-close exit is allowed.
         for key in ('pending', 'trigger', 'trigger_bar_ms', 'trigger_confirmed_ms',

@@ -1,9 +1,10 @@
 """Compatibility layer for legacy net-ROE helpers and the active gross lock.
 
 The production adapter ``evaluate_staged_profit_lock`` delegates to
-``peak_trailing_exit``. Its active ladder is normalized to the account balance:
-peak gross ROI +5% arms a +2% floor, then each additional +2% peak ROI raises
-the floor by +2%; a +3 percentage-point peak-to-current giveback also exits.
+``peak_trailing_exit``. Its active ladder is normalized to the account balance
+(v8.2 Final, rule V3): peak gross ROI +8% arms a +4% floor, then each
+additional +5% peak ROI raises the floor by +5% (13%→+9, 18%→+14); a +3
+percentage-point peak-to-current giveback also exits.
 The older net-ROE functions below remain for compatibility and are not the
 active staged-lock authority. They must not be described as live 10%/20% tiers.
 """
@@ -187,13 +188,18 @@ def calculate_staged_net_pnl_and_roe(
 
 
 def calculate_stage2_revised_floor_roe(peak_roe: float) -> Tuple[int, Optional[float]]:
-    """Compatibility helper mapped to the shared gross ROI percentage ladder."""
+    """Compatibility helper mapped to the shared gross ROI percentage ladder (V3: 8→+4, step +5)."""
     try:
+        from core.services.exits.peak_trailing_exit import (
+            FEE_BUFFER_ROI_PCT,
+            STEP_SIZE_ROI_PCT,
+            START_THRESHOLD_ROI_PCT,
+        )
         peak = float(peak_roe)
-        if not math.isfinite(peak) or peak < 2.4:
+        if not math.isfinite(peak) or peak < START_THRESHOLD_ROI_PCT - 1e-9:
             return 0, None
-        level = math.floor((peak - 2.4 + 1e-9) / 0.65) + 1
-        return level, round(0.8 + (level - 1) * 0.65, 2)
+        level = math.floor((peak - START_THRESHOLD_ROI_PCT + 1e-9) / STEP_SIZE_ROI_PCT) + 1
+        return int(level), round(FEE_BUFFER_ROI_PCT + (level - 1) * STEP_SIZE_ROI_PCT, 2)
     except (TypeError, ValueError, OverflowError):
         return 0, None
 

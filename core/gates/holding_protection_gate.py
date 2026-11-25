@@ -705,7 +705,8 @@ def intrabar_spike_rebound_evidence(position, frame, side, quote):
 
 BAR_COLOR_GUARD_BYPASS_MARKERS = (
     'HARD_STOP', 'CIRCUIT_BREAKER', 'HARD_SL', 'ACCOUNT_HARD_STOP',
-    'GROSS_STAGED_PROFIT_LOCK',
+    # v8.2 Final 鐵律4：階梯鎖利平倉（GROSS_STAGED_PROFIT_LOCK）不得繞過紅K絕不平空/綠K絕不平多，
+    # 僅①緊急熔斷類例外（硬止損/瀑布/反側外軌擊穿/清算）可豁免。
     'EMERGENCY', 'WATERFALL', 'CATASTROPHIC', 'MEME_ADVERSE_STOP',
     'TWO_CLOSED_ADVERSE_ABNORMAL', 'OPPOSITE_KC_BAND_BREACH',
     'LIQUIDATION', 'MARGIN_LOSS', 'DATA_OUTAGE',
@@ -750,6 +751,17 @@ def bar_color_exit_block(side, frame, reason):
         closed_body = _body(closed)
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
         return None
+    # 鐵律4 (DOJI 確認棒硬門檻)：最近已收線確認棒若為 DOJI
+    # (abs(close-open)/range < 0.25 且 range > 0) → 一票否決 ②④⑤ 一般平倉 (HOLD)。
+    # 僅 ① 緊急熔斷（HARD_STOP/CIRCUIT_BREAKER/WATERFALL/反側外軌擊穿）可繞過（見上方 bypass markers）。
+    if closed is not None:
+        try:
+            _c_o = float(closed['close']) - float(closed['open'])
+            _c_range = float(closed['high']) - float(closed['low'])
+            if _c_range > 0 and (abs(_c_o) / _c_range) < 0.25 - 1e-9:
+                return 'VETO_HOLD_DOJI_CONFIRM_BAR'
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            pass
     if side == 'LONG' and (live_body > 0 or closed_body > 0):
         return 'VETO_HOLD_GREEN_BAR_LONG'
     if side == 'SHORT' and (live_body < 0 or closed_body < 0):

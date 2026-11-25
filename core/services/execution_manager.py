@@ -69,90 +69,70 @@ def is_valid_golden_cross(ma3_curr, ma3_prev, ma15_curr, ma15_prev, current_atr)
 def check_pivot_status(
     curr_k, prev_k, ma3_curr, ma3_prev, ma15_curr, ma15_prev,
     kc_upper, kc_lower, prev_kc_upper, prev_kc_lower, current_atr,
+    left_k=None,
 ):
+    """Return mathematically confirmed three-candle valley/peak flags.
+
+    left_k, prev_k, curr_k are the left neighbor, candidate pivot, and
+    closed confirmation candle. MA crosses, wicks, and large bodies alone
+    are never sufficient. Missing or invalid evidence fails closed.
     """
-    全域真峰谷唯一驗證裁決官 (波段狀態機核心 - 正宗三點樞紐與外軌轉折):
-    - is_true_bottom (空單真谷底獲利了結 / 多單起漲):
-      1. MA3 向上金叉 MA15 (ma3_curr >= ma15_curr and ma3_prev <= ma15_prev)
-      2. 底部三點樞紐確認: 探底後收紅陽線，突破前棒實體中點，收盤站上 MA3 且 MA3 上拐 (curr_close >= ma3_curr and ma3_curr > ma3_prev)
-      3. 下軌強勢陽吞噬: 探至下軌或軌外後收飽滿紅陽線 (curr_body >= 0.5 * prev_body) 且站上 MA3
-      4. 低位天地針插針: 下影線 >= 1.5 * 實體且 >= 0.30 ATR，探底觸及下軌，收盤站上 MA3
-      5. 單根爆發大陽線: 實體 >= 1.2 ATR 且收陽站上 MA3
-    - is_true_peak (多單真峰頂獲利了結 / 空單起跌):
-      1. MA3 向下死叉 MA15 (ma3_curr <= ma15_curr and ma3_prev >= ma15_prev)
-      2. 頂部三點樞紐確認: 衝頂後收黑陰線，跌破前棒實體中點，收盤跌破 MA3 且 MA3 下拐 (curr_close <= ma3_curr and ma3_curr < ma3_prev)
-      3. 上軌強勢陰吞噬: 衝至上軌或軌外後收飽滿黑陰線 (curr_body >= 0.5 * prev_body) 且跌破 MA3
-      4. 高位避雷針插針: 上影線 >= 1.5 * 實體且 >= 0.30 ATR，衝頂觸及上軌，收盤跌破 MA3
-      5. 單根崩盤大陰線: 實體 >= 1.2 ATR 且收陰跌破 MA3
-    """
-    curr_close = float(curr_k['close'])
-    curr_open = float(curr_k['open'])
-    curr_high = float(curr_k.get('high', max(curr_open, curr_close)))
-    curr_low = float(curr_k.get('low', min(curr_open, curr_close)))
-    curr_body = abs(curr_close - curr_open)
-    prev_close = float(prev_k['close'])
-    prev_open = float(prev_k['open'])
-    prev_high = float(prev_k.get('high', max(prev_open, prev_close)))
-    prev_low = float(prev_k.get('low', min(prev_open, prev_close)))
-    prev_body = abs(prev_close - prev_open)
-    upper_wick = curr_high - max(curr_open, curr_close)
-    lower_wick = min(curr_open, curr_close) - curr_low
-    atr_val = float(current_atr or 0.0)
+    if not all(isinstance(bar, dict) for bar in (left_k, prev_k, curr_k)):
+        return False, False
+    if not all(bar.get("is_closed") is True for bar in (left_k, prev_k, curr_k)):
+        return False, False
+    try:
+        left_high, left_low = float(left_k["high"]), float(left_k["low"])
+        pivot_open, pivot_close = float(prev_k["open"]), float(prev_k["close"])
+        pivot_high, pivot_low = float(prev_k["high"]), float(prev_k["low"])
+        confirm_open, confirm_close = float(curr_k["open"]), float(curr_k["close"])
+        confirm_high, confirm_low = float(curr_k["high"]), float(curr_k["low"])
+        confirm_ma5, atr = float(curr_k["ma5"]), float(current_atr)
+        values = (
+            left_high, left_low, pivot_open, pivot_close, pivot_high, pivot_low,
+            confirm_open, confirm_close, confirm_high, confirm_low, confirm_ma5, atr,
+        )
+        if not all(math.isfinite(value) and value > 0 for value in values) or atr <= 0:
+            return False, False
+        if (
+            left_high < left_low or pivot_high < pivot_low or confirm_high < confirm_low
+            or pivot_high < max(pivot_open, pivot_close)
+            or pivot_low > min(pivot_open, pivot_close)
+            or confirm_high < max(confirm_open, confirm_close)
+            or confirm_low > min(confirm_open, confirm_close)
+        ):
+            return False, False
+        body = abs(confirm_close - confirm_open)
+        candle_range = confirm_high - confirm_low
+        if candle_range <= 0 or body / candle_range < 0.50 or body < 0.20 * atr:
+            return False, False
+        midpoint = (pivot_open + pivot_close) / 2.0
+        is_bottom = bool(
+            pivot_low < left_low and pivot_low < confirm_low
+            and confirm_close > confirm_open
+            and confirm_close > midpoint and confirm_close > confirm_ma5
+        )
+        is_peak = bool(
+            pivot_high > left_high and pivot_high > confirm_high
+            and confirm_close < confirm_open
+            and confirm_close < midpoint and confirm_close < confirm_ma5
+        )
+        return is_bottom, is_peak
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False, False
 
-    # 🟢 1. 空頭持倉真谷底獲利平倉 / 多單起漲判定
-    is_ma3_golden_cross = (ma3_curr >= ma15_curr) and (ma3_prev <= ma15_prev)
-    prev_mid_pt = (prev_open + prev_close) / 2.0
-    is_three_point_valley = (
-        curr_close > curr_open
-        and curr_close >= ma3_curr
-        and ma3_curr > ma3_prev
-        and (curr_close >= prev_mid_pt or curr_close > prev_high)
-        and (prev_close <= prev_open or prev_low <= kc_lower * 1.002 or curr_low <= kc_lower * 1.002)
-    )
-    is_engulfing_bottom = (
-        (prev_low <= kc_lower * 1.002 or prev_close < prev_kc_lower or curr_low <= kc_lower * 1.002)
-        and (curr_close > curr_open)
-        and (curr_body >= 0.5 * max(prev_body, 1e-12) or curr_body >= 0.35 * atr_val)
-        and (curr_close >= ma3_curr)
-        and (ma3_curr >= ma3_prev)
-    )
-    is_pinbar_bottom = (
-        (lower_wick >= 1.5 * max(curr_body, 1e-12))
-        and (lower_wick >= 0.30 * atr_val)
-        and (curr_low <= kc_lower * 1.002)
-        and (curr_close >= ma3_curr)
-    )
-    is_spike_bottom = (curr_body >= 1.2 * atr_val) and (curr_close > curr_open) and (curr_close >= ma3_curr)
 
-    is_true_bottom = bool(is_ma3_golden_cross or is_three_point_valley or is_engulfing_bottom or is_pinbar_bottom or is_spike_bottom)
+def _left_closed_pivot_candle(frame):
+    """Return the third-last verified closed candle, or no pivot evidence."""
+    try:
+        from core.services.candle_data import closed_entry_candles
 
-    # 🟢 2. 多頭持倉真峰頂獲利平倉 / 空單起跌判定
-    is_ma3_dead_cross = (ma3_curr <= ma15_curr) and (ma3_prev >= ma15_prev)
-    is_three_point_peak = (
-        curr_close < curr_open
-        and curr_close <= ma3_curr
-        and ma3_curr < ma3_prev
-        and (curr_close <= prev_mid_pt or curr_close < prev_low)
-        and (prev_close >= prev_open or prev_high >= kc_upper * 0.998 or curr_high >= kc_upper * 0.998)
-    )
-    is_engulfing_peak = (
-        (prev_high >= kc_upper * 0.998 or prev_close > prev_kc_upper or curr_high >= kc_upper * 0.998)
-        and (curr_close < curr_open)
-        and (curr_body >= 0.5 * max(prev_body, 1e-12) or curr_body >= 0.35 * atr_val)
-        and (curr_close <= ma3_curr)
-        and (ma3_curr <= ma3_prev)
-    )
-    is_pinbar_peak = (
-        (upper_wick >= 1.5 * max(curr_body, 1e-12))
-        and (upper_wick >= 0.30 * atr_val)
-        and (curr_high >= kc_upper * 0.998)
-        and (curr_close <= ma3_curr)
-    )
-    is_spike_peak = (curr_body >= 1.2 * atr_val) and (curr_close < curr_open) and (curr_close <= ma3_curr)
-
-    is_true_peak = bool(is_ma3_dead_cross or is_three_point_peak or is_engulfing_peak or is_pinbar_peak or is_spike_peak)
-
-    return is_true_bottom, is_true_peak
+        closed = closed_entry_candles(frame)
+        if len(closed) < 3:
+            return None
+        return closed.iloc[-3].to_dict()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 
@@ -316,6 +296,7 @@ def should_exit_long(
         kc_upper=kc_u, kc_lower=kc_lo,
         prev_kc_upper=p_kc_u, prev_kc_lower=p_kc_lo,
         current_atr=atr_val,
+        left_k=_left_closed_pivot_candle(raw_df),
     )
 
     # ⚠️ 【中軌向上 & 慢線鋼鐵防洗盤鎖定】：
@@ -407,6 +388,7 @@ def should_exit_short(
         kc_upper=kc_u, kc_lower=kc_lo,
         prev_kc_upper=p_kc_u, prev_kc_lower=p_kc_lo,
         current_atr=atr_val,
+        left_k=_left_closed_pivot_candle(raw_df),
     )
 
     # ⚠️ 【中軌向下 & 慢線鋼鐵防洗盤鎖定】：
@@ -2278,6 +2260,7 @@ class ExecutionManager:
             kc_upper=kc_u, kc_lower=kc_lo,
             prev_kc_upper=p_kc_u, prev_kc_lower=p_kc_lo,
             current_atr=atr_v,
+            left_k=_left_closed_pivot_candle(raw_df),
         )
 
         lookback_p = min(len(raw_df), 15) if raw_df is not None and isinstance(raw_df, pd.DataFrame) else 0
@@ -2416,6 +2399,7 @@ class ExecutionManager:
                     tier1_drawback_pct=0.20,   # ignored by retired compatibility helper
                 )
 
+            from core.paper_account import PaperAccount
             if staged_lock_hit:
                 lock_reason = staged_lock_reason or "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
                 logger.warning(
@@ -2452,6 +2436,30 @@ class ExecutionManager:
                 market_data=market_data,
                 account=account,
             )
+            paper_policy_exit_reasons = {
+                "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
+                "EXIT_BY_DUAL_TREND_REVERSAL",
+                "EXIT_BY_1_2_ATR_TRAILING_LOCK",
+                "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+            }
+            if (
+                isinstance(account, PaperAccount)
+                and gate_should_exit
+                and gate_reason in paper_policy_exit_reasons
+            ):
+                success = await cls.close_position(
+                    account=account,
+                    symbol=symbol,
+                    price=curr_quote,
+                    reason=gate_reason,
+                    meta={**(gate_meta or {}), "raw_df": raw_df},
+                )
+                return {
+                    "status": "EXIT_EXECUTED" if success else "HOLD",
+                    "symbol": symbol,
+                    "reason": gate_reason if success else f"EXIT_BLOCKED_HOLD:{gate_reason}",
+                    "success": bool(success),
+                }
             if pivot_cycle_position:
                 dual_trend_exit_candidate = False
                 confirmed_pivot_reason = any(marker in str(gate_reason or "").upper() for marker in (
@@ -3074,12 +3082,33 @@ class ExecutionManager:
 
             # 🎯 最高優先級：1. 絕對安全風控  2. 階梯鎖利 (Profit Lock 無視 trend_hold_shield 立即落袋)  3. 實質獲利展開後之真峰頂/真谷底
             if is_absolute_safety:
-                # 若為 OPPOSITE_KC_BAND_BREACH，必須確認已收線實體真正破軌，拒絕下影線/上影線毛刺誤平倉
+                # v8.2 Final 防呆寫死方向 + 無條件深度：
+                #   多單：僅當價格「向下」跌破 KC 下軌且已收線深度 >= 0.5 × 訊號ATR 才熔斷（向上突破上軌是順勢暴賺，嚴禁平倉）
+                #   空單：僅當價格「向上」突破 KC 上軌且已收線深度 >= 0.5 × 訊號ATR 才熔斷（向下跌破下軌是順勢暴賺，嚴禁平倉）
+                # 訊號ATR = 開倉時凍結值（position.signal_atr / entry_atr），缺失時 Fail-Closed 退回當根已收線 ATR。
                 if "OPPOSITE_KC_BAND_BREACH" in str(gate_reason).upper():
-                    # 拉遠大週期仍與持倉同向時，須已收線實體破軌深度 >= 0.5 ATR 才放行（拒絕盤中毛刺）
-                    long_need = 0.5 * atr_v if not is_zoomed_out_bearish else 0.0
-                    short_need = 0.5 * atr_v if not is_zoomed_out_bullish else 0.0
-                    if pos_side == "LONG" and not (
+                    _pos_ctx = current_position.get("entry_context") if isinstance(current_position, dict) else None
+                    _sig_atr = 0.0
+                    try:
+                        _sig_atr = float((current_position.get("signal_atr") or 0.0))
+                    except (TypeError, ValueError):
+                        _sig_atr = 0.0
+                    if _sig_atr <= 0 and isinstance(_pos_ctx, dict):
+                        try:
+                            _sig_atr = float(_pos_ctx.get("signal_atr") or 0.0)
+                        except (TypeError, ValueError):
+                            _sig_atr = 0.0
+                    if _sig_atr <= 0:
+                        try:
+                            _sig_atr = float(current_position.get("entry_atr") or 0.0)
+                        except (TypeError, ValueError):
+                            _sig_atr = 0.0
+                    need_atr = _sig_atr if _sig_atr > 0 else atr_v
+                    long_need = 0.5 * need_atr
+                    short_need = 0.5 * need_atr
+                    if need_atr <= 0:
+                        is_absolute_safety = False
+                    elif pos_side == "LONG" and not (
                         can_exit_long_on_candle and closed_c < closed_kc_lo - long_need and curr_quote < kc_lo
                     ):
                         is_absolute_safety = False
@@ -4462,6 +4491,7 @@ class ExecutionManager:
             is_true_bottom, is_true_peak = check_pivot_status(
                 c_k, p_k, m5_c, m5_p, m15_c, m15_p,
                 kc_u, kc_lo, p_kc_u, p_kc_lo, atr_v,
+                left_k=_left_closed_pivot_candle(raw_df),
             )
             method_result = await cls._evaluate_closed_entry_methods(
                 symbol=symbol,
@@ -7366,27 +7396,61 @@ class ExecutionManager:
                 "TWO_CLOSED_ADVERSE_ABNORMAL",
                 "PRIORITY_EXIT_",
             ))
+            paper_policy_exit = False
             profit_protection_exit = any(token in reason_upper for token in (
                 "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN", "STEPWISE", "階梯", "移動鎖利",
             ))
             position_side = str((pos_obj or {}).get("side") or "").upper()
             raw_df = (meta or {}).get("raw_df")
+            from core.paper_account import PaperAccount
+            if isinstance(account, PaperAccount) and raw_df is not None:
+                # The account's final math gate re-checks policy-authorized
+                # exits; publish the same snapshot before that check runs.
+                if not hasattr(account, "_channel_exit_frames"):
+                    account._channel_exit_frames = {}
+                account._channel_exit_frames[symbol] = raw_df
+            if isinstance(account, PaperAccount) and position_side in ("LONG", "SHORT") and not manual_exit:
+                if not emergency_exit:
+                    from core.services.paper_dual_trend_policy import paper_exit_reason
+
+                    approved_paper_reason = paper_exit_reason(pos_obj, raw_df, price)
+                    if approved_paper_reason != reason:
+                        logger.info(
+                            "PAPER_EXIT_POLICY_VETO symbol=%s side=%s requested=%s authorized=%s",
+                            symbol, position_side, reason, approved_paper_reason or "HOLD",
+                        )
+                        return False
+                    paper_policy_exit = True
             if (
                 position_side in ("LONG", "SHORT")
                 and not manual_exit
+                and not paper_policy_exit
             ):
                 from core.gates.holding_protection_gate import (
                     is_safety_exit_reason,
                 )
+                from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
                 from core.services.candle_data import (
                     kc_midline_exit_hold_evidence,
                 )
 
-                if not is_safety_exit_reason(reason):
+                paper_slope_rule = isinstance(account, PaperAccount)
+                skip_kc_hold_check = is_safety_exit_reason(reason)
+                if paper_slope_rule:
+                    skip_kc_hold_check = (
+                        skip_kc_hold_check
+                        and "RAIL_TURN" not in str(reason).upper()
+                    ) or is_profit_lock_reason(reason)
+                if not skip_kc_hold_check:
                     kc_hold = kc_midline_exit_hold_evidence(
-                        raw_df, position_side,
+                        raw_df, position_side, slope_only=paper_slope_rule,
                     )
                     if kc_hold["hold"]:
+                        if paper_slope_rule:
+                            held_symbols = getattr(account, "_kc_midline_hold_this_cycle", None)
+                            if not isinstance(held_symbols, set):
+                                held_symbols = account._kc_midline_hold_this_cycle = set()
+                            held_symbols.add(symbol)
                         logger.info(
                             "POSITION_EXIT_VETO_KC_HOLD symbol=%s side=%s "
                             "reason=%s evidence=%s",
@@ -7459,11 +7523,11 @@ class ExecutionManager:
                     from core.services.exits.authorized_position_exit import UltimateExitGatekeeper
                     position = positions_dict.get(symbol) if isinstance(positions_dict, dict) else None
                     frame = raw_df if raw_df is not None else getattr(account, "_channel_exit_frames", {}).get(symbol)
-                    if position is None or not UltimateExitGatekeeper.can_execute_exit(
+                    if not paper_policy_exit and (position is None or not UltimateExitGatekeeper.can_execute_exit(
                         symbol, position, getattr(account, "position_meta", {}).get(symbol, {}),
                         reason, price, frame=frame,
                         is_bar_closed=(meta or {}).get("is_bar_closed"),
-                    ):
+                    )):
                         logger.info("[ULTIMATE_EXIT_VETO] symbol=%s reason=%s request=DISCARDED", symbol, reason)
                         return False
                 # 🚨【平倉物理 K 線方向防呆硬閘門】：杜絕在反向大實體暴漲/暴跌時滯後送出平倉
@@ -7475,7 +7539,7 @@ class ExecutionManager:
                     symbol=symbol,
                     current_price=price,
                     close_reason=reason,
-                    is_manual=manual_exit,
+                    is_manual=manual_exit or paper_policy_exit,
                     is_limit=is_limit,
                 )
                 if success and closed_side:
