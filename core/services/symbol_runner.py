@@ -662,9 +662,27 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     entry_leverage = float(get_leverage(symbol) or 5)
     dynamic_notional = paper_tracker.calculate_order_notional(leverage=entry_leverage)
 
+    # 空倉評估進場時，將未收線即時 K 棒納入運算，避免死等 1m 收線而錯過最佳進場時機；
+    # 持倉中則維持使用已收線 decision_frame 評估常規出場，防止被盤中毛刺洗出場。
+    eval_df = decision_frame
+    if (
+        sm.current_position is None
+        and quote > 0
+        and len(frame) > len(decision_frame)
+        and not bool(live_row.get("is_closed", True))
+    ):
+        live_copy = frame.copy()
+        last_idx = live_copy.index[-1]
+        live_copy.at[last_idx, "close"] = float(quote)
+        if "high" in live_copy.columns:
+            live_copy.at[last_idx, "high"] = max(float(live_copy.at[last_idx, "high"]), float(quote))
+        if "low" in live_copy.columns:
+            live_copy.at[last_idx, "low"] = min(float(live_copy.at[last_idx, "low"]), float(quote))
+        eval_df = live_copy
+
     inp = StrategyInput(
         symbol=symbol,
-        df=decision_frame,
+        df=eval_df,
         close=float(curr_row.get("close", 0.0)),
         live_quote=float(quote),
         live_bar_open=live_bar_open,
@@ -967,7 +985,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.side.value if intent.side else "", chop_reason,
                     )
                     return
-                trend_problem = paper_entry_problem(frame, intent.side)
+                trend_problem = paper_entry_problem(frame, intent.side, quote=quote)
                 if trend_problem:
                     logger.info(
                         "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
@@ -1158,12 +1176,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             paper_midline_skip_reason = None
             if isinstance(getattr(engine, "account", None), PaperAccount):
                 from core.gates.holding_protection_gate import is_safety_exit_reason
+                from core.gates.htf_trend_lock import has_htf_trend_data, htf_reversal_evidence
                 from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
 
-                is_pivot_profit_exit = any(
-                    pkw in reason_upper
-                    for pkw in ("TRUE_PIVOT", "EARLY_PIVOT", "PIVOT_FLIP", "PIVOT_PEAK", "PIVOT_VALLEY")
-                )
                 is_staged_lock = is_profit_lock_reason(intent.reason) or intent.reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
                 is_emergency = (
                     is_safety_exit_reason(intent.reason)
@@ -1172,15 +1187,32 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     or "OPPOSITE_KC_BAND_BREACH" in reason_upper
                     or "CIRCUIT_BREAKER" in reason_upper
                 )
-                paper_policy_exempt = is_pivot_profit_exit or is_staged_lock or is_emergency or "MANUAL" in reason_upper
+                paper_policy_exempt = is_staged_lock or is_emergency or "MANUAL" in reason_upper
 
                 if not paper_policy_exempt:
+                    pos_side = sm.current_position.side.value if sm.current_position else ""
+                    acct = getattr(engine, "account", None)
+                    frame_5m = getattr(acct, "_macro_trend_frame_5m", {}).get(symbol) if acct else None
+                    frame_15m = getattr(acct, "_macro_trend_frame_15m", {}).get(symbol) if acct else None
+
+                    # 大週期 (5m/15m) 尚未反轉前，禁止因 1m 回調或小週期樞紐而提前平倉
+                    if has_htf_trend_data(frame, frame_5m, frame_15m):
+                        htf_rev = htf_reversal_evidence(frame, pos_side, frame_5m, frame_15m)
+                        if htf_rev is None:
+                            logger.info(
+                                "🛡️ [STEP4_HTF_TREND_UNCHANGED_HOLD] symbol=%s side=%s reason=%s — 大週期趨勢不變，攔截平倉續抱",
+                                symbol,
+                                pos_side,
+                                intent.reason,
+                            )
+                            return
+
                     from core.services.candle_data import kc_midline_exit_hold_evidence
 
                     paper_midline_guard_applied = True
                     paper_midline_evidence = kc_midline_exit_hold_evidence(
                         frame,
-                        sm.current_position.side.value if sm.current_position else "",
+                        pos_side,
                         slope_only=True,
                     )
                     logger.info(

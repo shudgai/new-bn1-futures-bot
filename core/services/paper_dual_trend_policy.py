@@ -27,8 +27,8 @@ def _closed_frame(frame: Any) -> pd.DataFrame:
     return closed
 
 
-def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
-    """Authorize a closed-bar KC extreme pivot OR a confirmed KC midline + MA15 turn."""
+def paper_entry_problem(frame: Any, side: Any, quote: Optional[float] = None) -> Optional[str]:
+    """Authorize a closed-bar KC extreme pivot, a confirmed midline turn, or a live breakout."""
     side = str(getattr(side, "value", side) or "").upper()
     if side not in {"LONG", "SHORT"}:
         return "PAPER_TREND_ENTRY_INVALID_SIDE"
@@ -87,6 +87,47 @@ def paper_entry_problem(frame: Any, side: Any) -> Optional[str]:
                         and c_close < c_upper
                     ):
                         return None
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+
+    # Timely live-bar entry: when the forming 1m candle clearly breaks out with
+    # momentum across KC middle & MA15 in a non-chop market, authorize immediately
+    # instead of waiting up to 60 seconds for the candle to close.
+    if (
+        quote is not None
+        and math.isfinite(float(quote))
+        and float(quote) > 0
+        and isinstance(frame, pd.DataFrame)
+        and len(frame) >= 2
+        and not bool(signal.get("tangled_flat") or signal.get("narrow_flat"))
+    ):
+        try:
+            live = frame.iloc[-1]
+            prev = closed.iloc[-1] if not closed.empty else frame.iloc[-2]
+            if not bool(live.get("is_closed", True)):
+                q = float(quote)
+                l_open = float(live["open"])
+                l_kc = float(live.get("kc_middle") or prev["kc_middle"])
+                l_upper = float(live.get("kc_upper") or prev["kc_upper"])
+                l_lower = float(live.get("kc_lower") or prev["kc_lower"])
+                l_atr = float(prev.get("atr") or live.get("atr") or 0.0)
+                p_ma5 = float(prev["ma5"])
+                p_ma15 = float(prev["ma15"])
+                l_ma15 = float(live.get("ma15") or p_ma15)
+                closing_4 = [float(v) for v in closed["close"].tail(4)] if len(closed) >= 4 else []
+                l_ma5 = (sum(closing_4) + q) / 5.0 if len(closing_4) == 4 else float(live.get("ma5") or p_ma5)
+                if all(math.isfinite(v) and v > 0 for v in (q, l_open, l_kc, l_upper, l_lower, p_ma5, l_ma5, l_ma15)):
+                    from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
+
+                    htf_ok = True
+                    if has_htf_trend_data(frame):
+                        htf_ok, _, _ = validate_htf_entry_trend(frame, side)
+                    body_ok = (l_atr <= 0) or (abs(q - l_open) >= 0.20 * l_atr)
+                    if htf_ok and body_ok:
+                        if side == "LONG" and q > l_open and q > l_kc and q > l_ma15 and l_ma5 > p_ma5 and q < l_upper:
+                            return None
+                        if side == "SHORT" and q < l_open and q < l_kc and q < l_ma15 and l_ma5 < p_ma5 and q > l_lower:
+                            return None
         except (KeyError, TypeError, ValueError, OverflowError):
             pass
 

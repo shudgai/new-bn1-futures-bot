@@ -106,6 +106,14 @@ def validate_htf_entry_trend(
     return True, "PERMIT_HTF_TREND_OR_TURN", details
 
 
+def has_htf_trend_data(
+    frame: Any, frame_5m: Any = None, frame_15m: Any = None,
+) -> bool:
+    """Return True when both 5m and 15m closed HTF snapshots are valid."""
+    pairs = _resolve_pairs(frame, frame_5m, frame_15m)
+    return all(value is not None for value in pairs.values())
+
+
 def htf_reversal_evidence(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
 ) -> Optional[Dict[str, Any]]:

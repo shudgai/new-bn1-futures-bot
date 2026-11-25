@@ -173,6 +173,33 @@ class KCMaOIStrategy:
 
         return df
 
+    def _bounded_stop_loss_price(
+        self,
+        side: Side,
+        price: float,
+        atr: float,
+        kc_mid: Optional[float] = None,
+    ) -> float:
+        """Compute stop-loss price bounded to [min_sl_pct, hard_stop_loss_pct].
+
+        Prevents ultra-low-ATR chop (e.g. 0.27%) from triggering premature stop-outs
+        while capping high-ATR stops at hard_stop_loss_pct (default 2%) to avoid
+        oversized single-trade drawdowns.
+        """
+        max_sl_pct = max(0.005, float(self.config.hard_stop_loss_pct))
+        min_sl_pct = min(0.008, max_sl_pct)
+        raw_dist = 3.0 * atr if atr > 0 else price * min_sl_pct
+        bounded_dist = min(price * max_sl_pct, max(raw_dist, price * min_sl_pct))
+        if side == Side.LONG:
+            sl = price - bounded_dist
+            if kc_mid is not None and kc_mid > 0:
+                sl = min(kc_mid, sl)
+            return max(price * (1.0 - max_sl_pct), sl)
+        sl = price + bounded_dist
+        if kc_mid is not None and kc_mid > 0:
+            sl = max(kc_mid, sl)
+        return min(price * (1.0 + max_sl_pct), sl)
+
     def _create_decision_json(
         self,
         action: str,
@@ -317,30 +344,26 @@ class KCMaOIStrategy:
                 entry_price = float(current_position.entry_price)
                 entry_atr = float(current_position.extra.get("entry_atr") or atr or 0.0)
                 exchange_stop = float(getattr(current_position, "stop_loss_price", 0.0) or 0.0)
-                stop_candidates = [entry_price * (1.0 - self.config.hard_stop_loss_pct)]
-                if entry_atr > 0:
-                    stop_candidates.append(entry_price - self.config.hard_stop_loss_atr * entry_atr)
-                if exchange_stop > 0:
-                    stop_candidates.append(exchange_stop)
-                hard_stop_price = max(stop_candidates)
+                bounded_stop = self._bounded_stop_loss_price(Side.LONG, entry_price, entry_atr)
+                hard_stop_price = max(bounded_stop, exchange_stop) if exchange_stop > 0 else bounded_stop
 
                 current_loss_pct = (entry_price - live_quote) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
                 breach_lower_pct = (kc_lower_in - live_quote) / kc_lower_in * 100.0 if (live_quote < kc_lower_in and kc_lower_in > 0) else 0.0
                 candle_swing_pct = (live_bar_open - live_quote) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
                 live_waterfall_body = live_bar_open - live_quote
+                effective_waterfall_atr = max(atr, live_bar_open * 0.004) if live_bar_open > 0 else atr
                 live_waterfall = (
-                    atr > 0 and kc_mid > 0
-                    and live_waterfall_body >= 1.5 * atr
+                    effective_waterfall_atr > 0 and kc_mid > 0
+                    and live_waterfall_body >= 1.5 * effective_waterfall_atr
                     and live_bar_open >= kc_mid and live_quote < kc_mid
                 )
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # 大瀑布按即時開盤至報價判定，不等待 1m 收線。
+                # 僅保留大瀑布、硬止損與帳戶級浮虧熔斷；1m 單根小插針不繞過大週期持倉保護。
                 is_p1_breach = (
                     live_waterfall
                     or live_quote <= hard_stop_price
-                    or candle_swing_pct >= 1.2
-                    or current_loss_pct >= 2.5
+                    or current_loss_pct >= 10.0
                 )
                 if is_p1_breach:
                     reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平多 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
@@ -522,30 +545,26 @@ class KCMaOIStrategy:
                 entry_price = float(current_position.entry_price)
                 entry_atr = float(current_position.extra.get("entry_atr") or atr or 0.0)
                 exchange_stop = float(getattr(current_position, "stop_loss_price", 0.0) or 0.0)
-                stop_candidates = [entry_price * (1.0 + self.config.hard_stop_loss_pct)]
-                if entry_atr > 0:
-                    stop_candidates.append(entry_price + self.config.hard_stop_loss_atr * entry_atr)
-                if exchange_stop > 0:
-                    stop_candidates.append(exchange_stop)
-                hard_stop_price = min(stop_candidates)
+                bounded_stop = self._bounded_stop_loss_price(Side.SHORT, entry_price, entry_atr)
+                hard_stop_price = min(bounded_stop, exchange_stop) if exchange_stop > 0 else bounded_stop
 
                 current_loss_pct = (live_quote - entry_price) * qty / account_balance * 100.0 if account_balance > 0 else 0.0
                 breach_upper_pct = (live_quote - kc_upper_in) / kc_upper_in * 100.0 if (live_quote > kc_upper_in and kc_upper_in > 0) else 0.0
                 candle_swing_pct = (live_quote - live_bar_open) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
                 live_waterfall_body = live_quote - live_bar_open
+                effective_waterfall_atr = max(atr, live_bar_open * 0.004) if live_bar_open > 0 else atr
                 live_waterfall = (
-                    atr > 0 and kc_mid > 0
-                    and live_waterfall_body >= 1.5 * atr
+                    effective_waterfall_atr > 0 and kc_mid > 0
+                    and live_waterfall_body >= 1.5 * effective_waterfall_atr
                     and live_bar_open <= kc_mid and live_quote > kc_mid
                 )
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # 大瀑布按即時開盤至報價判定，不等待 1m 收線。
+                # 僅保留大瀑布、硬止損與帳戶級浮虧熔斷；1m 單根小插針不繞過大週期持倉保護。
                 is_p1_breach = (
                     live_waterfall
                     or live_quote >= hard_stop_price
-                    or candle_swing_pct >= 1.2
-                    or current_loss_pct >= 2.5
+                    or current_loss_pct >= 10.0
                 )
                 if is_p1_breach:
                     reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平空 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
@@ -727,10 +746,7 @@ class KCMaOIStrategy:
             if direction_ok:
                 side_name = pivot_flip_side.value
                 reason_msg = f"TRUE_PIVOT_FLIP_{side_name} 峰谷確認同向，立即反手"
-                sl_price = (
-                    price - 3.0 * atr if pivot_flip_side == Side.LONG
-                    else price + 3.0 * atr
-                ) if atr > 0 else (price * (0.995 if pivot_flip_side == Side.LONG else 1.005))
+                sl_price = self._bounded_stop_loss_price(pivot_flip_side, price, atr)
                 tp_price = (
                     max(kc_upper_out, price + 1.5 * atr)
                     if pivot_flip_side == Side.LONG
@@ -993,7 +1009,7 @@ class KCMaOIStrategy:
 
         # ── 做空開倉判定 (OPEN_SHORT) ──
         if short_allowed:
-            sl_price = max(kc_mid, price + 3.0 * atr) if atr > 0 else max(kc_mid, price * 1.005)
+            sl_price = self._bounded_stop_loss_price(Side.SHORT, price, atr, kc_mid=kc_mid)
             tp_price = min(kc_lower_out, price - 1.5 * atr) if atr > 0 else price * 0.98
             dec = self._create_decision_json("SHORT", 0.90, kc_pos_ratio_short, short_reason)
             indicator_meta["decision_json"] = dec
@@ -1011,7 +1027,7 @@ class KCMaOIStrategy:
 
         # ── 做多開倉判定 (OPEN_LONG) ──
         if long_allowed:
-            sl_price = min(kc_mid, price - 3.0 * atr) if atr > 0 else min(kc_mid, price * 0.995)
+            sl_price = self._bounded_stop_loss_price(Side.LONG, price, atr, kc_mid=kc_mid)
             tp_price = max(kc_upper_out, price + 1.5 * atr) if atr > 0 else price * 1.02
             dec = self._create_decision_json("LONG", 0.90, kc_pos_ratio_long, long_reason)
             indicator_meta["decision_json"] = dec

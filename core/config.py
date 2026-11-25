@@ -245,8 +245,8 @@ RAPID_PIVOT_IMMEDIATE_REVERSE_BODY_ATR = max(
 
 # 單根反向瀑布出口獨立尺度；不連動雙異常K或送單前異常攔截。
 CHANNEL_WATERFALL_BODY_ATR = 1.5
-# 毫秒級即時成交流大瀑布避險：預設開啟；須同時達 1.5 ATR 並穿越 KC 中軌。
-ENABLE_INSTANT_TICK_WATERFALL_EXIT = os.getenv("ENABLE_INSTANT_TICK_WATERFALL_EXIT", "true").lower() in ("true", "1", "yes")
+# 毫秒級即時成交流大瀑布避險：預設停用，防止秒級插針毛刺誤判平倉；開啟時須同時達 1.5 ATR（含最小波動地板）並穿越 KC 中軌。
+ENABLE_INSTANT_TICK_WATERFALL_EXIT = os.getenv("ENABLE_INSTANT_TICK_WATERFALL_EXIT", "false").lower() in ("true", "1", "yes")
 
 # 啟用後只接受 MA3/MA15 同向延續訊號；峰谷、KC 中軌與急速反手僅可平倉，不可反向開倉。
 CONTINUOUS_TREND_ONLY = os.getenv("CONTINUOUS_TREND_ONLY", "false").lower() == "true"

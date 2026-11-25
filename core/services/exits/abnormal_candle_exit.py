@@ -74,7 +74,10 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
             raise ValueError("invalid price or preceding ATR")
         sign = 1 if side == "LONG" else -1
         body = sign * (opening - price)
-        threshold = 1.5 * atr
+        # 低波動盤整時 1m ATR 可能縮至 0.08% (1-2 ticks)，必須套用最小波動地板
+        # (預設 0.4% ATR 地板 => 1.5 * ATR >= 0.6% 實體)，避免 2 tick 跳動誤觸大瀑布平倉。
+        effective_atr = max(atr, opening * 0.004)
+        threshold = 1.5 * effective_atr
         if body < threshold and not math.isclose(body, threshold, rel_tol=1e-12, abs_tol=0):
             return None
         # 🚨 大瀑布核心鐵律（嚴格遵循 AGENTS.md 與防洗盤協議）：
