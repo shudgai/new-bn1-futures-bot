@@ -121,12 +121,18 @@ def test_can_close_blocks_within_30s_unless_emergency(monkeypatch):
     assert reason_after == "OK"
 
 
-def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(monkeypatch):
+def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(tmp_path, monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     now = [5000.0]
     monkeypatch.setattr("core.services.trade_execution_guard.time.time", lambda: now[0])
 
+    from core.models.paper_account_tracker import PaperAccountTracker
+
     engine = _DummyEngine()
+    engine._paper_tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "paper_trades.jsonl"),
+        auto_resume=False,
+    )
     symbol = "龙虾/USDT"
     frame = _make_bullish_frame(50)
     frame["ma5"] = frame["close"] - 0.1
