@@ -150,10 +150,11 @@ def test_timely_live_breakout_entry_without_waiting_bar_close():
     assert paper_entry_problem(df, "LONG", quote=100.10) is None
 
 
-def test_htf_unchanged_blocks_1m_pivot_exit(monkeypatch):
+def test_htf_unchanged_blocks_1m_pivot_exit(monkeypatch, tmp_path):
     """When 5m/15m HTF trend is still BULLISH, 1m TRUE_PIVOT exit must be blocked."""
     import asyncio
     from types import SimpleNamespace
+    from core.models.paper_account_tracker import PaperAccountTracker
     from core.models.trading_types import IntentType, PositionStateMachine, PositionStatus, TradeIntent
     from core.paper_account import PaperAccount
     from core.services.symbol_runner import _run_step4_dry_run_pipeline
@@ -207,6 +208,10 @@ def test_htf_unchanged_blocks_1m_pivot_exit(monkeypatch):
         open_interest_changes={},
         execution_exchange=None,
         _step4_state_machines={"龙虾/USDT": sm},
+        _paper_tracker=PaperAccountTracker(
+            log_file_path=str(tmp_path / "paper_trades.jsonl"),
+            auto_resume=False,
+        ),
     )
 
     # Force strategy to emit a 1m TRUE_PIVOT_MIDLINE_REVERSAL close intent

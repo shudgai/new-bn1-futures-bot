@@ -563,6 +563,30 @@ class OrderGateway:
             resp = await self.exchange.create_order(
                 market_sym, ccxt_type, ccxt_side, formatted_qty, formatted_price, formatted_params,
             )
+            info = resp.get("info") if isinstance(resp.get("info"), dict) else {}
+            avg_px = float(resp.get("average") or info.get("avgPrice") or resp.get("price") or 0.0)
+            ref_px = float(formatted_price or price or 0.0)
+            if avg_px <= 0:
+                avg_px = ref_px
+            elif ref_px > 0 and abs(avg_px - ref_px) / ref_px > 0.2:
+                logger.warning(
+                    "🛑 [GATEWAY_PRICE_SANITY_REJECT] symbol=%s parsed_px=%.6f ref_px=%.6f (>20%% diff); trying fetch_my_trades",
+                    symbol, avg_px, ref_px,
+                )
+                fallback_px = 0.0
+                if hasattr(self.exchange, "fetch_my_trades"):
+                    try:
+                        recent_trades = await self.exchange.fetch_my_trades(market_sym, limit=5)
+                        order_id = str(resp.get("id") or "")
+                        for t in reversed(recent_trades or []):
+                            if (not order_id or str(t.get("order") or "") == order_id) and float(t.get("price") or 0.0) > 0:
+                                cand = float(t["price"])
+                                if abs(cand - ref_px) / ref_px <= 0.2:
+                                    fallback_px = cand
+                                    break
+                    except Exception:
+                        pass
+                avg_px = fallback_px if fallback_px > 0 else ref_px
             return OrderResult(
                 success=True,
                 order_id=str(resp.get("id") or ""),
@@ -570,7 +594,7 @@ class OrderGateway:
                 side=side,
                 order_type=order_type,
                 qty=float(resp.get("amount") or formatted_qty),
-                price=float(resp.get("price") or formatted_price or 0.0),
+                price=avg_px,
                 status=str(resp.get("status") or "ACK").upper(),
                 is_dry_run=False,
                 message="LIVE_ORDER_PLACED",

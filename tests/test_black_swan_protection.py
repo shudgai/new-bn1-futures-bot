@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pandas as pd
 
 from core.gateway.order_gateway import OrderGateway
+from core.models.paper_account_tracker import PaperAccountTracker
 from core.models.trading_types import IntentType, PositionSnapshot, PositionStateMachine, PositionStatus, Side, TradeIntent
 from core.paper_account import PaperAccount
 from core.services.exits.black_swan_protection import (
@@ -67,7 +68,7 @@ def test_black_swan_roe_hard_stop_and_three_bars_outside_kc():
     assert res_3bar["action"] == "FORCE_CLOSE_LONG"
 
 
-def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch):
+def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch, tmp_path):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
 
     rows = []
@@ -113,6 +114,10 @@ def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch):
         open_interest_changes={},
         execution_exchange=None,
         _step4_state_machines={"龙虾/USDT": sm},
+        _paper_tracker=PaperAccountTracker(
+            log_file_path=str(tmp_path / "paper_trades.jsonl"),
+            auto_resume=False,
+        ),
     )
 
     # 1. Even with 5m/15m BULLISH HTF lock, black swan MUST force close immediately
@@ -202,3 +207,26 @@ def test_dual_line_waterfall_requires_both_kc_mid_and_ma15_and_real_drop():
     dec = intent_real.indicators["decision_json"]
     assert dec["is_waterfall_or_surge"] is True
     assert dec["price_vs_dual_lines"] == "BELOW_BOTH"
+
+
+def test_order_gateway_price_sanity_rejects_notional_and_recovers_trade_price(monkeypatch):
+    """Reject absurd parsed prices (>20% off ref_price) and recover via fetch_my_trades."""
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: True)
+
+    class FakeExchange:
+        async def create_order(self, market_sym, ccxt_type, ccxt_side, qty, price, params):
+            return {
+                "id": "ORD_123",
+                "status": "closed",
+                "amount": qty,
+                "price": 100.32,  # polluted notional-like price (>20% off 0.01557)
+                "info": {},
+            }
+
+        async def fetch_my_trades(self, market_sym, limit=5):
+            return [{"order": "ORD_123", "price": 0.01558}]
+
+    gateway = OrderGateway(exchange=FakeExchange())
+    res = asyncio.run(gateway.place_order("龙虾/USDT", "BUY", "MARKET", 6400.0, price=0.01557))
+    assert res.success is True
+    assert math.isclose(res.price, 0.01558, rel_tol=1e-6)
