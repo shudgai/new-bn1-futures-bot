@@ -11,17 +11,44 @@ from typing import Any, Callable, Dict, List, Optional
 MARKET_REGIME_MAX_AGE_SECONDS = 180
 
 
+def _compute_slope_label(frame_1m: Any, col_candidates: tuple[str, ...]) -> str:
+    """Compare recent 3 candles of an indicator column to classify slope as UP / DOWN / FLAT."""
+    if not (hasattr(frame_1m, "empty") and not frame_1m.empty) or len(frame_1m) < 3:
+        return "FLAT"
+    col_name = next((c for c in col_candidates if c in frame_1m.columns), None)
+    if col_name is None:
+        return "FLAT"
+    try:
+        vals = [float(v) for v in frame_1m[col_name].iloc[-3:].tolist()]
+    except (TypeError, ValueError):
+        return "FLAT"
+    if any(not math.isfinite(v) for v in vals):
+        return "FLAT"
+    v_prev2, v_prev1, v_curr = vals[0], vals[1], vals[2]
+    if v_curr > v_prev1 and v_curr > v_prev2:
+        return "UP"
+    if v_curr < v_prev1 and v_curr < v_prev2:
+        return "DOWN"
+    return "FLAT"
+
+
 def compute_market_metrics_for_qwen(
     frame_1m: Any,
     last_closed_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Compute volume_ratio, bars_since_last_close, and cooldown_active for Qwen prompt input."""
+    """Compute volume_ratio, bars_since_last_close, cooldown_active, and 3-bar slopes for Qwen prompt input."""
     volume_ratio = 1.0
     bars_since_last_close = 999
     cooldown_active = False
+    candle_ts: Optional[int] = None
 
     if hasattr(frame_1m, "empty") and not frame_1m.empty:
         last_row = frame_1m.iloc[-1]
+        if "timestamp" in frame_1m.columns:
+            try:
+                candle_ts = int(float(last_row.get("timestamp") or 0))
+            except (TypeError, ValueError):
+                candle_ts = None
         c_vol = float(last_row.get("volume") or 0.0)
         v_ma20 = float(last_row.get("vol_ma_20") or 0.0)
         if v_ma20 > 0:
@@ -40,6 +67,10 @@ def compute_market_metrics_for_qwen(
         "volume_ratio": volume_ratio,
         "bars_since_last_close": bars_since_last_close,
         "cooldown_active": cooldown_active,
+        "candle_ts": candle_ts,
+        "ma5_slope": _compute_slope_label(frame_1m, ("ma5", "MA5")),
+        "kc_mid_slope": _compute_slope_label(frame_1m, ("kc_middle", "kc_mid", "KC_MID", "ema20")),
+        "ma15_slope": _compute_slope_label(frame_1m, ("ma15", "MA15")),
     }
 
 
@@ -84,6 +115,11 @@ class LocalAIAdvisor:
         self.last_history_model = ""
         self.last_history_summary = ""
         self._market_regimes: Dict[str, dict] = {}
+        self.last_action_candle_ts: Dict[str, int] = {}
+        self._last_close_candle_ts: Dict[str, int] = {}
+        self._last_closed_side: Dict[str, str] = {}
+        self._wave_re_entry_counts: Dict[str, int] = {}
+        self._wave_kc_slopes: Dict[str, str] = {}
 
     def _request(self, payload: dict) -> dict:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -272,12 +308,16 @@ class LocalAIAdvisor:
         frame_1m: Any = None,
         last_closed_at: Optional[float] = None,
         use_engine_prompt: Optional[bool] = None,
+        ma5_slope: Optional[str] = None,
+        kc_mid_slope: Optional[str] = None,
+        ma15_slope: Optional[str] = None,
     ) -> dict:
         """AI 決策引擎：依據 MSB 結構破位、強勢通道續抱與三重一票否決發出極速決策指令"""
         status_label = "大週期牛市 (順勢做多)" if str(macro_trend).upper() in ("BULLISH", "BULL", "LONG", "UP") else "大週期熊市 (順勢做空)"
         is_bull = "牛市" in status_label or str(macro_trend).upper() in ("BULLISH", "BULL", "LONG", "UP")
         is_bear = not is_bull
 
+        candle_ts: Optional[int] = None
         if frame_1m is not None or last_closed_at is not None:
             metrics = compute_market_metrics_for_qwen(frame_1m, last_closed_at)
             if volume_ratio == 1.0 and metrics["volume_ratio"] != 1.0:
@@ -286,6 +326,23 @@ class LocalAIAdvisor:
                 bars_since_last_close = metrics["bars_since_last_close"]
             if cooldown_active is None:
                 cooldown_active = metrics["cooldown_active"]
+            candle_ts = metrics.get("candle_ts")
+            if ma5_slope is None:
+                ma5_slope = metrics.get("ma5_slope", "FLAT")
+            if kc_mid_slope is None:
+                kc_mid_slope = metrics.get("kc_mid_slope", "FLAT")
+            if ma15_slope is None:
+                ma15_slope = metrics.get("ma15_slope", "FLAT")
+        ma5_slope = ma5_slope or "FLAT"
+        kc_mid_slope = kc_mid_slope or "FLAT"
+        ma15_slope = ma15_slope or "FLAT"
+
+        # 管理同一單邊波段（KC中軌未變向）之趨勢延續接回計數
+        prev_wave_slope = self._wave_kc_slopes.get(symbol, "FLAT")
+        if kc_mid_slope != prev_wave_slope or kc_mid_slope == "FLAT":
+            self._wave_re_entry_counts[symbol] = 0
+            self._wave_kc_slopes[symbol] = kc_mid_slope
+        current_re_entry_count = self._wave_re_entry_counts.get(symbol, 0)
 
         if cooldown_active is None:
             if bars_since_last_close is not None:
@@ -358,6 +415,7 @@ class LocalAIAdvisor:
                             "task": "evaluate_trading_decision",
                             "symbol": symbol,
                             "timeframe": timeframe,
+                            "htf_trend": str(macro_trend).upper(),
                             "macro_trend": macro_trend,
                             "position_status": position_status,
                             "entry_price": entry_price,
@@ -366,6 +424,10 @@ class LocalAIAdvisor:
                             "current_ma3": current_ma3,
                             "current_ma15": current_ma15,
                             "ma3_slope": ma3_slope,
+                            "ma5_slope": ma5_slope,
+                            "kc_mid_slope": kc_mid_slope,
+                            "ma15_slope": ma15_slope,
+                            "re_entry_count_in_wave": current_re_entry_count,
                             "volume_ratio": round(float(volume_ratio), 2),
                             "bars_since_last_close": bars_since_last_close,
                             "cooldown_active": bool(cooldown_active),
@@ -389,16 +451,59 @@ class LocalAIAdvisor:
             content = message.get("content") or message.get("reasoning_content", "")
             parsed = self._extract_json(content)
             sig_type = str(parsed.get("signal_type") or parsed.get("entry_type") or "NONE")
+            action = str(parsed.get("action", "HOLD")).upper()
+            exit_trigger_reason = str(parsed.get("exit_trigger_reason", ""))
+            is_waterfall_or_surge = bool(parsed.get("is_waterfall_or_surge", False)) or ("貫穿" in exit_trigger_reason)
+            re_entry_triggered = bool(parsed.get("re_entry_triggered", False))
+            if re_entry_triggered and action in ("OPEN_LONG", "OPEN_SHORT"):
+                self._wave_re_entry_counts[symbol] = current_re_entry_count + 1
+            is_reverse_action = action in ("CLOSE_LONG_AND_OPEN_SHORT", "CLOSE_SHORT_AND_OPEN_LONG")
+            reason = str(parsed.get("reason", "") or exit_trigger_reason)[:300]
+
+            # 單根 K 線動作鎖 (last_action_candle_ts) 與平倉後 2 根 K 線同向冷卻期
+            if candle_ts is not None and action != "HOLD" and not is_waterfall_or_surge and not is_reverse_action:
+                if self.last_action_candle_ts.get(symbol) == candle_ts:
+                    action = "HOLD"
+                    reason = f"單根 K 線動作鎖定 ({candle_ts})，防止同根重複下單"
+                elif action in ("OPEN_LONG", "OPEN_SHORT"):
+                    target_side = "LONG" if action == "OPEN_LONG" else "SHORT"
+                    last_close_ts = self._last_close_candle_ts.get(symbol)
+                    # 配合趨勢延續再進場：僅鎖定平倉當根 K 線 (1 根)，允許回踩結束後次根迅速順勢接回
+                    if (
+                        self._last_closed_side.get(symbol) == target_side
+                        and last_close_ts is not None
+                        and (candle_ts - last_close_ts) < 1 * 60_000
+                    ):
+                        action = "HOLD"
+                        reason = f"平倉當根 K 線冷卻中，等待次根回踩確認順勢接回 ({action})"
+
+            if candle_ts is not None and action != "HOLD":
+                self.last_action_candle_ts[symbol] = candle_ts
+                if action in ("CLOSE_LONG", "CLOSE_SHORT"):
+                    self._last_close_candle_ts[symbol] = candle_ts
+                    self._last_closed_side[symbol] = "LONG" if action == "CLOSE_LONG" else "SHORT"
+
             return {
                 "macro_trend": str(parsed.get("macro_trend", macro_trend)),
+                "htf_trend": str(parsed.get("htf_trend", macro_trend)),
                 "status_label": str(parsed.get("status_label", status_label)),
                 "position_state": str(parsed.get("position_state", position_status)),
+                "is_waterfall_or_surge": is_waterfall_or_surge,
+                "is_wick_washout_delay": bool(parsed.get("is_wick_washout_delay", False)),
+                "price_vs_dual_lines": str(parsed.get("price_vs_dual_lines", "BETWEEN")),
                 "ma3_slope": float(parsed.get("ma3_slope", ma3_slope)),
-                "action": str(parsed.get("action", "HOLD")),
+                "ma5_slope": str(parsed.get("ma5_slope", ma5_slope)),
+                "kc_mid_slope": str(parsed.get("kc_mid_slope", kc_mid_slope)),
+                "ma15_slope": str(parsed.get("ma15_slope", ma15_slope)),
+                "regime": str(parsed.get("regime", "CONSOLIDATION" if kc_mid_slope == "FLAT" else ("UPTREND" if kc_mid_slope == "UP" else "DOWNTREND"))),
+                "re_entry_triggered": re_entry_triggered,
+                "re_entry_count_in_wave": int(parsed.get("re_entry_count_in_wave", self._wave_re_entry_counts.get(symbol, 0))),
+                "take_profit_reason": str(parsed.get("take_profit_reason", "NONE")),
+                "action": action,
                 "entry_type": sig_type,
                 "signal_type": sig_type,
                 "confidence": int(parsed.get("confidence", 0) if str(parsed.get("confidence", "")).isdigit() else 0),
-                "reason": str(parsed.get("reason", ""))[:300],
+                "reason": reason,
             }
         except Exception as exc:
             return {
@@ -409,6 +514,33 @@ class LocalAIAdvisor:
                 "action": "HOLD",
                 "reason": f"AI fallback ({type(exc).__name__}): 保持觀望，維持強勢通道續抱",
             }
+
+    @staticmethod
+    async def execute_compound_reverse_action(
+        action: str,
+        close_fn: Callable[[], Any],
+        open_fn: Callable[[str], Any],
+    ) -> Dict[str, Any]:
+        """Execute CLOSE_LONG_AND_OPEN_SHORT or CLOSE_SHORT_AND_OPEN_LONG:
+        1. Market close current position
+        2. Wait 0.5s for margin release
+        3. Market open reverse position
+        """
+        if action == "CLOSE_LONG_AND_OPEN_SHORT":
+            target_side = "SHORT"
+        elif action == "CLOSE_SHORT_AND_OPEN_LONG":
+            target_side = "LONG"
+        else:
+            raise ValueError(f"Unsupported compound reverse action: {action}")
+
+        close_res = close_fn()
+        if asyncio.iscoroutine(close_res):
+            close_res = await close_res
+        await asyncio.sleep(0.5)
+        open_res = open_fn(target_side)
+        if asyncio.iscoroutine(open_res):
+            open_res = await open_res
+        return {"action": action, "close_result": close_res, "open_result": open_res}
 
     async def rank_symbols(self, metrics: List[dict]) -> List[str]:
         if not self.enabled:

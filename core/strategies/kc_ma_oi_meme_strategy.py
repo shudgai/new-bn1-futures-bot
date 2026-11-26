@@ -139,6 +139,7 @@ class KCMaOIStrategy:
 
     def __init__(self, config: Optional[StrategyConfig] = None):
         self.config = config or StrategyConfig()
+        self._last_decision_context: Dict[str, Any] = {}
 
     def calculate_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         """Enrich OHLCV DataFrame with KC, MA, ATR, and slope indicators."""
@@ -208,20 +209,165 @@ class KCMaOIStrategy:
         reason: str,
         *,
         is_waterfall_or_surge: bool = False,
+        is_wick_washout_delay: bool = False,
         price_vs_dual_lines: str = "BETWEEN",
+        ma5_slope: Optional[str] = None,
+        kc_mid_slope: Optional[str] = None,
+        ma15_slope: Optional[str] = None,
+        position_side: Optional[str] = None,
+        entry_price: Optional[float] = None,
     ) -> Dict[str, Any]:
         """格式化輸出專案標準 JSON 決策結果。"""
+        ctx = getattr(self, "_last_decision_context", {})
         pos_ratio_pct = f"{max(0.0, min(100.0, kc_pos_ratio * 100.0)):.1f}%"
+        regime = "CONSOLIDATION" if ctx.get("kc_mid_slope") == "FLAT" else ("UPTREND" if ctx.get("kc_mid_slope") == "UP" else "DOWNTREND")
         decision = {
+            "symbol": "龙虾/USDT",
             "action": str(action),
+            "regime": regime,
+            "re_entry_triggered": False,
+            "re_entry_count_in_wave": 0,
+            "take_profit_reason": "NONE",
             "confidence": round(float(confidence), 2),
             "kc_position_ratio": pos_ratio_pct,
             "is_waterfall_or_surge": bool(is_waterfall_or_surge),
+            "is_wick_washout_delay": bool(is_wick_washout_delay),
             "price_vs_dual_lines": str(price_vs_dual_lines),
+            "ma5_slope": str(ma5_slope if ma5_slope is not None else ctx.get("ma5_slope", "FLAT")),
+            "kc_mid_slope": str(kc_mid_slope if kc_mid_slope is not None else ctx.get("kc_mid_slope", "FLAT")),
+            "ma15_slope": str(ma15_slope if ma15_slope is not None else ctx.get("ma15_slope", "FLAT")),
+            "position_side": str(position_side if position_side is not None else ctx.get("position_side", "NONE")),
+            "entry_price": float(entry_price if entry_price is not None else ctx.get("entry_price", 0.0)),
             "reason": str(reason),
         }
         logger.info("📊 [DECISION_JSON] %s", json.dumps(decision, ensure_ascii=False))
         return decision
+
+    @staticmethod
+    def is_valid_candle(
+        row: Any,
+        atr: float,
+        expected_color: Optional[str] = None,
+    ) -> bool:
+        """過濾純影線或無實體十字星 (Doji)。
+
+        定義有效實體 K 線 (Valid Candle Body)：
+        - body = abs(close - open)
+        - total_range = high - low
+        - 有效 K 線必須同時滿足：
+          1. body >= max(0.25 * atr, 0.35 * total_range) （若 atr <= 0 則退化為 0.35 * total_range）
+          2. 若指定 expected_color:
+             - "GREEN": close > open
+             - "RED": close < open
+        - 凡不符合者一律視為無效十字星/中性線。
+        """
+        try:
+            c = float(row.get("close", 0.0) if hasattr(row, "get") else getattr(row, "close", 0.0))
+            o = float(row.get("open", c) if hasattr(row, "get") else getattr(row, "open", c))
+            h = float(row.get("high", max(c, o)) if hasattr(row, "get") else getattr(row, "high", max(c, o)))
+            l = float(row.get("low", min(c, o)) if hasattr(row, "get") else getattr(row, "low", min(c, o)))
+            body = abs(c - o)
+            total_range = max(0.0, h - l)
+
+            min_body = 0.35 * total_range
+            if atr > 0:
+                min_body = max(0.25 * atr, min_body)
+
+            if body < min_body or body <= 1e-12:
+                return False
+
+            if expected_color == "GREEN" and c <= o:
+                return False
+            if expected_color == "RED" and c >= o:
+                return False
+
+            return True
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    @staticmethod
+    def _evaluate_drift_and_wick_delay(
+        side: Side,
+        df: pd.DataFrame,
+        entry_price: float,
+        price: float,
+        candle_body: float,
+        upper_wick: float,
+        lower_wick: float,
+        kc_upper: float,
+        kc_lower: float,
+        kc_mid: float,
+        prev_kc_mid: float,
+        ma5: float,
+        ma15: float,
+        prev_ma15: float,
+    ) -> tuple[bool, bool, str]:
+        """Evaluate non-consecutive drift exit (4-bar >=2 dual-line breaks) and wick washout delay."""
+        is_long = side == Side.LONG
+        # Washout wick exemption: long adverse wick that closes back inside the outer KC rail
+        if is_long:
+            wick_delay = (
+                candle_body > 0
+                and lower_wick > 1.5 * candle_body
+                and price > kc_lower
+            )
+            dual_turning = (kc_mid <= prev_kc_mid) and (ma15 <= prev_ma15)
+            below_both = (price < kc_mid) and (price < ma15)
+            in_loss = entry_price > 0 and price < entry_price
+        else:
+            wick_delay = (
+                candle_body > 0
+                and upper_wick > 1.5 * candle_body
+                and price < kc_upper
+            )
+            dual_turning = (kc_mid >= prev_kc_mid) and (ma15 >= prev_ma15)
+            below_both = (price > kc_mid) and (price > ma15)
+            in_loss = entry_price > 0 and price > entry_price
+
+        if wick_delay:
+            return False, True, "洗盤插針豁免：長影線收回通道內，延後1根K線確認"
+
+        if not dual_turning:
+            return False, False, ""
+
+        # Condition 2: broken dual lines + turned into unrealized loss
+        # 必須當根為有效順向/實體 K 線，無實體十字星不得觸發破線轉虧離場
+        last_row = df.iloc[-1]
+        c_atr = float(last_row.get("atr", 0.0) or 0.0)
+        curr_is_valid = KCMaOIStrategy.is_valid_candle(last_row, c_atr)
+        if below_both and in_loss and curr_is_valid:
+            return True, False, (
+                "破線轉虧無條件離場：雙防線轉向且跌破開倉均價"
+                if is_long else
+                "破線轉虧無條件離場：雙防線轉向且漲破開倉均價"
+            )
+
+        # Condition 1: >= 2 out of last 4 bars closed across dual lines (allows interleaved small counter bars)
+        # 僅計算具備有效實體 (Valid Candle Body) 的 K 棒，無實體十字星 (Doji) 嚴禁計入
+        recent4 = df.tail(4)
+        if len(recent4) >= 4:
+            if is_long:
+                break_count = int(sum(
+                    1 for _, r in recent4.iterrows()
+                    if float(r["close"]) < float(r["kc_middle"])
+                    and float(r["close"]) < float(r["ma15"])
+                    and KCMaOIStrategy.is_valid_candle(r, float(r.get("atr", c_atr) or c_atr), expected_color="RED")
+                ))
+                not_reclaimed = price <= ma5
+                if break_count >= 2 and not_reclaimed:
+                    return True, False, f"趨勢反轉＋重心下移平多：近4根有{break_count}根有效實體紅K收破雙防線且未站回MA5"
+            else:
+                break_count = int(sum(
+                    1 for _, r in recent4.iterrows()
+                    if float(r["close"]) > float(r["kc_middle"])
+                    and float(r["close"]) > float(r["ma15"])
+                    and KCMaOIStrategy.is_valid_candle(r, float(r.get("atr", c_atr) or c_atr), expected_color="GREEN")
+                ))
+                not_reclaimed = price >= ma5
+                if break_count >= 2 and not_reclaimed:
+                    return True, False, f"趨勢反轉＋重心上移平空：近4根有{break_count}根有效實體綠K收破雙防線且未跌破MA5"
+
+        return False, False, ""
 
     def evaluate(
         self,
@@ -253,6 +399,24 @@ class KCMaOIStrategy:
             return TradeIntent(intent_type=IntentType.NONE, symbol=sym, reason="INSUFFICIENT_BARS")
 
         df = self.calculate_indicators(df)
+        from core.ai_advisor import _compute_slope_label
+        pos_side_str = (
+            current_position.side.value
+            if current_position is not None and getattr(current_position, "is_active", False)
+            else "NONE"
+        )
+        pos_entry_px = (
+            float(getattr(current_position, "entry_price", 0.0) or 0.0)
+            if current_position is not None and getattr(current_position, "is_active", False)
+            else 0.0
+        )
+        self._last_decision_context = {
+            "ma5_slope": _compute_slope_label(df, ("ma5", "MA5")),
+            "kc_mid_slope": _compute_slope_label(df, ("kc_middle", "kc_mid", "KC_MID", "ema20")),
+            "ma15_slope": _compute_slope_label(df, ("ma15", "MA15")),
+            "position_side": pos_side_str,
+            "entry_price": pos_entry_px,
+        }
         curr = df.iloc[-1]
         prev = df.iloc[-2]
 
@@ -374,16 +538,26 @@ class KCMaOIStrategy:
                     and ma5 < prev_ma5
                 )
 
-                # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # 僅保留大瀑布、硬止損與帳戶級浮虧熔斷；1m 單根小插針不繞過大週期持倉保護。
+                # 【P1 最高優先級】硬性止損與急跌插針保護（無條件優先，不被任何大週期阻擋）
+                single_candle_mid_drop = (
+                    live_bar_open >= kc_mid and live_quote < kc_mid and (live_bar_open - live_quote) >= 0.8 * atr
+                ) if atr > 0 else False
                 is_p1_breach = (
                     live_waterfall
+                    or single_candle_mid_drop
                     or live_quote <= hard_stop_price
                     or current_loss_pct >= 10.0
                 )
                 if is_p1_breach:
-                    reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平多 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
-                                  if live_waterfall else f"P1秒級暴力反向插針熔斷平多 (KC外軌={breach_lower_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)")
+                    reason_msg = (
+                        f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平多 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
+                        if live_waterfall
+                        else (
+                            f"STOP_LOSS 單根急跌破KC中軌止損平多 (open={live_bar_open:.4f}, quote={live_quote:.4f}, mid={kc_mid:.4f})"
+                            if single_candle_mid_drop
+                            else f"STOP_LOSS 硬性止損平多 (quote={live_quote:.4f} <= stop={hard_stop_price:.4f}, 浮虧={current_loss_pct:.2f}%)"
+                        )
+                    )
                     dual_pos = (
                         "BELOW_BOTH" if (live_quote < kc_mid and live_quote < ma15)
                         else ("ABOVE_BOTH" if (live_quote > kc_mid and live_quote > ma15) else "BETWEEN")
@@ -413,6 +587,27 @@ class KCMaOIStrategy:
                         intent_type=IntentType.CLOSE_ALL, symbol=symbol,
                         side=Side.LONG, price=live_quote, close_ratio=1.0,
                         reason=reason_msg, indicators=indicator_meta,
+                    )
+
+                # 【明確止盈（見好就收）】短線動能衰竭即出場，不死等大週期
+                # 條件：持倉已有實質利潤 (ROE >= 3.0% 或 價格漲幅 >= 0.5 ATR)，只要 1m 均線動能衰竭即平倉
+                pos_gain_atr = (live_quote - entry_price) / entry_atr if entry_atr > 0 else 0.0
+                pos_gain_pct = (live_quote - entry_price) / entry_price if entry_price > 0 else 0.0
+                has_substantive_profit = (pos_gain_atr >= 0.5) or (pos_gain_pct >= 0.006) or (current_loss_pct <= -3.0)
+                ma5_momentum_exhausted = (price < ma5 and ma5 <= prev_ma5)
+                upper_kc_stagnation = (high_price >= kc_upper and upper_wick >= 0.5 * candle_body and price < high_price)
+                if has_substantive_profit and (ma5_momentum_exhausted or upper_kc_stagnation):
+                    tp_reason = (
+                        "TAKE_PROFIT 見好就收平多 (跌破MA5且MA5走平/下彎，鎖定利潤)"
+                        if ma5_momentum_exhausted
+                        else "TAKE_PROFIT 見好就收平多 (觸及KC上軌長上影線滯漲，落袋為安)"
+                    )
+                    dec = self._create_decision_json("CLOSE_LONG", 0.95, kc_pos_ratio_long, tp_reason)
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                        side=Side.LONG, price=live_quote, close_ratio=1.0,
+                        reason=tp_reason, indicators=indicator_meta,
                     )
 
                 # 【P2 次高優先級】移動鎖利機制（Profit Locking）
@@ -484,6 +679,33 @@ class KCMaOIStrategy:
                             reason=reason_msg,
                             indicators=indicator_meta,
                         )
+
+                # 【防陰跌緩降（紅紅綠）＋下軌洗盤針豁免】
+                drift_exit, wick_delay, drift_reason = self._evaluate_drift_and_wick_delay(
+                    Side.LONG, df, entry_price, price, candle_body, upper_wick, lower_wick,
+                    kc_upper, kc_lower, kc_mid, prev_kc_mid, ma5, ma15, prev_ma15,
+                )
+                if wick_delay:
+                    dec = self._create_decision_json(
+                        "HOLD", 0.85, kc_pos_ratio_long, drift_reason,
+                        is_wick_washout_delay=True,
+                        price_vs_dual_lines="BELOW_BOTH" if (price < kc_mid and price < ma15) else "BETWEEN",
+                    )
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.NONE, symbol=symbol, side=Side.LONG,
+                        price=live_quote, reason=drift_reason, indicators=indicator_meta,
+                    )
+                if drift_exit:
+                    dec = self._create_decision_json(
+                        "CLOSE_LONG", 0.92, kc_pos_ratio_long, drift_reason,
+                        price_vs_dual_lines="BELOW_BOTH" if (price < kc_mid and price < ma15) else "BETWEEN",
+                    )
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol, side=Side.LONG,
+                        price=live_quote, close_ratio=1.0, reason=drift_reason, indicators=indicator_meta,
+                    )
 
                 # 【未達鎖利門檻前（gross_roi_pct < 5.0%）拔除中途保本砍單】：
                 # 嚴禁因回踩開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
@@ -594,16 +816,26 @@ class KCMaOIStrategy:
                     and ma5 > prev_ma5
                 )
 
-                # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
-                # 僅保留大瀑布、硬止損與帳戶級浮虧熔斷；1m 單根小插針不繞過大週期持倉保護。
+                # 【P1 最高優先級】硬性止損與急跌插針保護（無條件優先，不被任何大週期阻擋）
+                single_candle_mid_surge = (
+                    live_bar_open <= kc_mid and live_quote > kc_mid and (live_quote - live_bar_open) >= 0.8 * atr
+                ) if atr > 0 else False
                 is_p1_breach = (
                     live_waterfall
+                    or single_candle_mid_surge
                     or live_quote >= hard_stop_price
                     or current_loss_pct >= 10.0
                 )
                 if is_p1_breach:
-                    reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平空 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
-                                  if live_waterfall else f"P1秒級暴力反向插針熔斷平空 (KC外軌={breach_upper_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)")
+                    reason_msg = (
+                        f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平空 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
+                        if live_waterfall
+                        else (
+                            f"STOP_LOSS 單根急漲破KC中軌止損平空 (open={live_bar_open:.4f}, quote={live_quote:.4f}, mid={kc_mid:.4f})"
+                            if single_candle_mid_surge
+                            else f"STOP_LOSS 硬性止損平空 (quote={live_quote:.4f} >= stop={hard_stop_price:.4f}, 浮虧={current_loss_pct:.2f}%)"
+                        )
+                    )
                     dual_pos = (
                         "ABOVE_BOTH" if (live_quote > kc_mid and live_quote > ma15)
                         else ("BELOW_BOTH" if (live_quote < kc_mid and live_quote < ma15) else "BETWEEN")
@@ -633,6 +865,27 @@ class KCMaOIStrategy:
                         intent_type=IntentType.CLOSE_ALL, symbol=symbol,
                         side=Side.SHORT, price=live_quote, close_ratio=1.0,
                         reason=reason_msg, indicators=indicator_meta,
+                    )
+
+                # 【明確止盈（見好就收）】短線動能衰竭即出場，不死等大週期
+                # 條件：持倉已有實質利潤 (ROE >= 3.0% 或 價格跌幅 >= 0.5 ATR)，只要 1m 均線動能衰竭即平倉
+                pos_gain_atr = (entry_price - live_quote) / entry_atr if entry_atr > 0 else 0.0
+                pos_gain_pct = (entry_price - live_quote) / entry_price if entry_price > 0 else 0.0
+                has_substantive_profit = (pos_gain_atr >= 0.5) or (pos_gain_pct >= 0.006) or (current_loss_pct <= -3.0)
+                ma5_momentum_exhausted = (price > ma5 and ma5 >= prev_ma5)
+                lower_kc_stagnation = (low_price <= kc_lower and lower_wick >= 0.5 * candle_body and price > low_price)
+                if has_substantive_profit and (ma5_momentum_exhausted or lower_kc_stagnation):
+                    tp_reason = (
+                        "TAKE_PROFIT 見好就收平空 (突破MA5且MA5走平/上勾，鎖定利潤)"
+                        if ma5_momentum_exhausted
+                        else "TAKE_PROFIT 見好就收平空 (觸及KC下軌長下影線止跌，落袋為安)"
+                    )
+                    dec = self._create_decision_json("CLOSE_SHORT", 0.95, kc_pos_ratio_short, tp_reason)
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                        side=Side.SHORT, price=live_quote, close_ratio=1.0,
+                        reason=tp_reason, indicators=indicator_meta,
                     )
 
                 # 【P2 次高優先級】移動鎖利機制（Profit Locking）
@@ -704,6 +957,33 @@ class KCMaOIStrategy:
                             reason=reason_msg,
                             indicators=indicator_meta,
                         )
+
+                # 【防陽漲緩升（綠綠紅）＋上軌洗盤針豁免】
+                drift_exit, wick_delay, drift_reason = self._evaluate_drift_and_wick_delay(
+                    Side.SHORT, df, entry_price, price, candle_body, upper_wick, lower_wick,
+                    kc_upper, kc_lower, kc_mid, prev_kc_mid, ma5, ma15, prev_ma15,
+                )
+                if wick_delay:
+                    dec = self._create_decision_json(
+                        "HOLD", 0.85, kc_pos_ratio_short, drift_reason,
+                        is_wick_washout_delay=True,
+                        price_vs_dual_lines="ABOVE_BOTH" if (price > kc_mid and price > ma15) else "BETWEEN",
+                    )
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.NONE, symbol=symbol, side=Side.SHORT,
+                        price=live_quote, reason=drift_reason, indicators=indicator_meta,
+                    )
+                if drift_exit:
+                    dec = self._create_decision_json(
+                        "CLOSE_SHORT", 0.92, kc_pos_ratio_short, drift_reason,
+                        price_vs_dual_lines="ABOVE_BOTH" if (price > kc_mid and price > ma15) else "BETWEEN",
+                    )
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol, side=Side.SHORT,
+                        price=live_quote, close_ratio=1.0, reason=drift_reason, indicators=indicator_meta,
+                    )
 
                 # 【未達鎖利門檻前（gross_roi_pct < 5.0%）拔除中途保本砍單】：
                 # 嚴禁因回彈開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
@@ -894,11 +1174,10 @@ class KCMaOIStrategy:
         half_kc_lower = kc_mid - kc_lower
         kc_pos_ratio_short = (price - kc_lower) / half_kc_lower if half_kc_lower > 0 else 0.0
 
-        # 1. K 線顏色強制同向：
-        # 做多：必須為實體綠 K (Close > Open)，嚴禁在紅 K 回跌時接刀做多
-        is_green_k = price > open_price
-        # 做空：必須為實體紅 K (Close < Open)，嚴禁在綠 K 反彈時開空
-        is_red_k = price < open_price
+        # 1. K 線顏色強制同向與有效實體過濾：
+        # 凡是無明顯實體之十字星 (Doji) 或純影線 K 線，一律視為無效中性線，禁止開倉
+        is_green_k = self.is_valid_candle(curr, atr, expected_color="GREEN")
+        is_red_k = self.is_valid_candle(curr, atr, expected_color="RED")
 
         # 3. 均線動能與交叉時效（防滯後追單）：
         # 多頭動能：MA3 > MA5 > MA15 呈多頭發散，且 MA5 具備明顯向上斜率
@@ -925,8 +1204,8 @@ class KCMaOIStrategy:
         )
         non_chop_long_cross = cross_long_ok and not is_consolidation_chop and is_green_k
         non_chop_short_cross = cross_short_ok and not is_consolidation_chop and is_red_k
-        long_room_required = float(cross_long_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(symbol)))
-        short_room_required = float(cross_short_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(symbol)))
+        long_room_required = max(0.25, float(cross_long_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(symbol))))
+        short_room_required = max(0.25, float(cross_short_details.get("required_room_ratio", minimum_kc_half_channel_room_ratio(symbol))))
         kc_space_ok_long = (
             (price < kc_upper)
             and kc_pos_ratio_long >= long_room_required
@@ -959,11 +1238,34 @@ class KCMaOIStrategy:
             or bool(chop_evidence.get("is_consolidation"))
         )
 
+        # 斜率與均線嚴格排列檢查（盤整區強制禁止開倉）
+        ctx_slopes = getattr(self, "_last_decision_context", {})
+        ma5_s = str(ctx_slopes.get("ma5_slope") or "FLAT")
+        kc_mid_s = str(ctx_slopes.get("kc_mid_slope") or "FLAT")
+        ma15_s = str(ctx_slopes.get("ma15_slope") or "FLAT")
+
+        # 開空條件：kc_mid 與 ma15 斜率皆須向下 (DOWN)，且 MA3 < MA5 < MA15 < KC中軌 明確空頭排列
+        strict_short_alignment = (
+            kc_mid_s == "DOWN"
+            and ma15_s == "DOWN"
+            and ma5_s == "DOWN"
+            and (ma3 < ma5 < ma15 < kc_mid)
+        )
+
+        # 開多條件：kc_mid 與 ma15 斜率皆須向上 (UP)，且 MA3 > MA5 > MA15 > KC中軌 明確多頭排列
+        strict_long_alignment = (
+            kc_mid_s == "UP"
+            and ma15_s == "UP"
+            and ma5_s == "UP"
+            and (ma3 > ma5 > ma15 > kc_mid)
+        )
+
         # ─────────────────────────────────────────────────────────────────
         # 【中軌轉向開倉（Midline Turn Entry）】
         # ─────────────────────────────────────────────────────────────────
         midline_turn_short = (
             not is_in_cooldown
+            and strict_short_alignment
             and kc_mid < prev_kc_mid
             and price < kc_mid
             and price < ma15
@@ -975,6 +1277,7 @@ class KCMaOIStrategy:
         )
         midline_turn_long = (
             not is_in_cooldown
+            and strict_long_alignment
             and kc_mid > prev_kc_mid
             and price > kc_mid
             and price > ma15
@@ -991,12 +1294,13 @@ class KCMaOIStrategy:
         short_allowed = (
             not is_in_cooldown
             and not is_consolidation_chop
+            and strict_short_alignment
             and dual_bar_spread_ok_short
             and is_red_k
             and kc_space_ok_short
             and short_momentum_ok
             and cross_short_ok
-        ) or (non_chop_short_cross and not is_in_cooldown) or midline_turn_short
+        ) or (non_chop_short_cross and strict_short_alignment and not is_in_cooldown) or midline_turn_short
         short_reason = (
             "非盤整死亡交叉+實體紅K"
             if non_chop_short_cross and not is_in_cooldown
@@ -1009,12 +1313,13 @@ class KCMaOIStrategy:
         long_allowed = (
             not is_in_cooldown
             and not is_consolidation_chop
+            and strict_long_alignment
             and dual_bar_spread_ok_long
             and is_green_k
             and kc_space_ok_long
             and long_momentum_ok
             and cross_long_ok
-        ) or (non_chop_long_cross and not is_in_cooldown) or midline_turn_long
+        ) or (non_chop_long_cross and strict_long_alignment and not is_in_cooldown) or midline_turn_long
         long_reason = (
             "非盤整黃金交叉+實體綠K"
             if non_chop_long_cross and not is_in_cooldown

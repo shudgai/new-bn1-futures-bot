@@ -11,9 +11,24 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_log_file_path(log_file_path: str) -> str:
+    """Resolve relative tracker paths from the repository root, not process CWD.
+
+    Services may be launched by systemd, a shell, or a supervisor with different
+    working directories. Keeping the paper ledger anchored beside this package
+    makes reads, resume, and appends use the same persistent JSONL file.
+    """
+    path = Path(log_file_path).expanduser()
+    if not path.is_absolute():
+        repository_root = Path(__file__).resolve().parents[2]
+        path = repository_root / path
+    return str(path.resolve())
 
 
 @dataclass
@@ -69,7 +84,7 @@ class PaperAccountTracker:
         self.order_fraction: float = float(order_fraction)
         self.min_order_usdt: float = float(min_order_usdt)
         self.max_order_usdt: float = float(max_order_usdt)
-        self.log_file_path: str = log_file_path
+        self.log_file_path: str = resolve_log_file_path(log_file_path)
         self.trade_history: List[PaperTradeRecord] = []
         if auto_resume:
             self._load_from_jsonl()

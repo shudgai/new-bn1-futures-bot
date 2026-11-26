@@ -662,6 +662,44 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     entry_leverage = float(get_leverage(symbol) or 5)
     dynamic_notional = paper_tracker.calculate_order_notional(leverage=entry_leverage)
 
+    # 3a. 統一持倉來源：若 Step4 狀態機為空手，但 PaperAccount/交易所帳本仍有未平倉位，
+    # 立即同步為 sm.current_position 並進入持倉出場/反手評估，避免 status=NONE 卻被跨帳本鎖死。
+    now_ts = time.time()
+    if sm.current_position is None:
+        acct = getattr(engine, "account", None)
+        acct_positions = getattr(acct, "positions", {}) if acct is not None else {}
+        if isinstance(acct_positions, dict) and acct_positions:
+            from core.symbol_aliases import to_canonical_display_symbol
+            from core.models.trading_types import PositionSnapshot, PositionStatus
+            target_sym = to_canonical_display_symbol(symbol)
+            for p_sym, p_data in acct_positions.items():
+                if not isinstance(p_data, dict):
+                    continue
+                if to_canonical_display_symbol(p_data.get("symbol") or p_sym) != target_sym:
+                    continue
+                p_qty = float(p_data.get("qty", p_data.get("amount", 0.0)) or 0.0)
+                if abs(p_qty) <= 0.0:
+                    continue
+                p_side_raw = str(p_data.get("side") or ("LONG" if p_qty > 0 else "SHORT")).upper()
+                p_side = Side.LONG if p_side_raw == "LONG" else Side.SHORT
+                p_entry = float(p_data.get("entry_price") or p_data.get("avgPrice") or 0.0)
+                p_open_ts = int(float(p_data.get("open_timestamp_ms") or p_data.get("timestamp") or (now_ts * 1000) or 0))
+                sm.current_position = PositionSnapshot(
+                    symbol=symbol,
+                    side=p_side,
+                    status=PositionStatus.OPEN,
+                    entry_price=p_entry,
+                    qty=abs(p_qty),
+                    leverage=entry_leverage,
+                    open_timestamp_ms=p_open_ts,
+                )
+                sm.status = PositionStatus.OPEN
+                logger.info(
+                    "🔄 [STEP4_POSITION_SYNCED_FROM_ACCOUNT] symbol=%s side=%s entry_price=%.6f qty=%.4f",
+                    symbol, p_side.value, p_entry, abs(p_qty),
+                )
+                break
+
     # 空倉評估進場時，將未收線即時 K 棒納入運算，避免死等 1m 收線而錯過最佳進場時機；
     # 持倉中則維持使用已收線 decision_frame 評估常規出場，防止被盤中毛刺洗出場。
     eval_df = decision_frame
@@ -892,6 +930,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             reason_upper = str(intent.reason or "").upper()
             emergency = any(token in reason_upper for token in (
                 "HARD_STOP", "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY",
+            )) or any(token in str(intent.reason or "") for token in (
+                "破線轉虧無條件離場", "趨勢反轉＋重心", "TRUE_PIVOT_MIDLINE_REVERSAL",
             ))
             if not emergency:
                 logger.info(
@@ -1070,6 +1110,72 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     )
                     return
 
+            # 4a. 4道鐵律審查（波段上限鎖、見好就收二次接回真回踩、平倉冷卻鎖、單根K線唯一開倉鎖、已收盤K線確認）
+            closed_row = frame.iloc[-2] if len(frame) >= 2 else curr_row
+            unclosed_live_row = frame.iloc[-1]
+            c_open = float(closed_row.get("open", 0.0))
+            c_close = float(closed_row.get("close", 0.0))
+            c_ma5 = float(closed_row.get("ma5", 0.0))
+            c_kc_mid = float(closed_row.get("kc_middle", 0.0))
+            c_ma15 = float(closed_row.get("ma15", 0.0))
+
+            # 大週期趨勢方向判定（由 KC 中軌斜率與 MA15 決定）
+            p_kc_mid = float(frame.iloc[-3].get("kc_middle", c_kc_mid)) if len(frame) >= 3 else c_kc_mid
+            curr_macro_trend = "UPTREND" if c_kc_mid > p_kc_mid else ("DOWNTREND" if c_kc_mid < p_kc_mid else getattr(sm, "wave_trend_direction", None))
+            if getattr(sm, "wave_trend_direction", None) != curr_macro_trend and curr_macro_trend is not None:
+                # 大週期翻轉方向，重置波段開倉次數
+                sm.wave_trend_direction = curr_macro_trend
+                sm.wave_trade_count = 0
+                logger.info("🌊 [WAVE_RESET] %s 大週期趨勢翻轉為 %s，波段計數歸零重置", symbol, curr_macro_trend)
+
+            # 鐵律 1: 波段次數上限鎖 (同一波大趨勢內最多 2 次)
+            if getattr(sm, "wave_trade_count", 0) >= 2:
+                logger.info("🛡️ [LOCK] symbol=%s 本波段已滿2單 (count=%d)，等待大週期轉向", symbol, sm.wave_trade_count)
+                return
+
+            # 鐵律 2: 上一筆止損平倉直接鎖死本波段同向開倉
+            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
+                if (intent.side == Side.LONG and curr_macro_trend == "UPTREND") or (intent.side == Side.SHORT and curr_macro_trend == "DOWNTREND"):
+                    logger.info("🛡️ [LOCK] symbol=%s 上一筆止損平倉，本波段鎖死同方向開倉禁止接飛刀", symbol)
+                    return
+
+            # 鐵律 2b: 若上一筆是見好就收 (TAKE_PROFIT)，必須「真回踩」才准二次接回
+            if getattr(sm, "last_exit_reason", "") == "TAKE_PROFIT" and getattr(sm, "last_exit_price", 0.0) > 0:
+                last_ep = sm.last_exit_price
+                if intent.side == Side.LONG:
+                    # 做多接回：價格必須先實質回調（低於 last_exit_price 至少 0.4% 且靠近中軌或 MA15），上一根已收盤K線翻紅站回 MA5
+                    pullback_dist_ok = (last_ep - quote) / last_ep >= 0.004
+                    near_support_ok = (quote <= max(c_kc_mid, c_ma15) * 1.003)
+                    closed_bar_confirmed = (c_close > c_open) and (c_close > c_ma5)
+                    if not (pullback_dist_ok and near_support_ok and closed_bar_confirmed):
+                        logger.info(
+                            "🛡️ [WAIT_PULLBACK] symbol=%s 見好就收後等待回踩中軌，禁止原位追單 (dist_ok=%s near_mid=%s bar_green=%s)",
+                            symbol, pullback_dist_ok, near_support_ok, closed_bar_confirmed,
+                        )
+                        return
+                elif intent.side == Side.SHORT:
+                    # 做空接回：價格必須先實質反彈（高於 last_exit_price 至少 0.4% 且靠近中軌或 MA15），上一根已收盤K線翻黑跌破 MA5
+                    bounce_dist_ok = (quote - last_ep) / last_ep >= 0.004
+                    near_res_ok = (quote >= min(c_kc_mid, c_ma15) * 0.997)
+                    closed_bar_confirmed = (c_close < c_open) and (c_close < c_ma5)
+                    if not (bounce_dist_ok and near_res_ok and closed_bar_confirmed):
+                        logger.info(
+                            "🛡️ [WAIT_PULLBACK] symbol=%s 見好就收後等待回踩中軌，禁止原位追單 (dist_ok=%s near_mid=%s bar_red=%s)",
+                            symbol, bounce_dist_ok, near_res_ok, closed_bar_confirmed,
+                        )
+                        return
+
+            # 鐵律 4: 防盤中未收盤 K 線逆勢大陰/大陽線 (以已收盤 df.iloc[-2] 為基準，未收盤大逆向一票否決)
+            unclosed_open = float(unclosed_live_row.get("open", quote))
+            live_atr = float(closed_row.get("atr", 0.0))
+            if live_atr > 0:
+                if intent.side == Side.LONG and (unclosed_open - quote) >= 0.6 * live_atr and quote < unclosed_open:
+                    logger.info("🛡️ [VETO] symbol=%s 當前盤中出現逆勢大陰線，一票否決開多", symbol)
+                    return
+                elif intent.side == Side.SHORT and (quote - unclosed_open) >= 0.6 * live_atr and quote > unclosed_open:
+                    logger.info("🛡️ [VETO] symbol=%s 當前盤中出現逆勢大陽線，一票否決開空", symbol)
+                    return
+
             canonical_symbol = to_canonical_display_symbol(symbol)
             # 冷卻期明確日誌（與 STATE_COOLDOWN_ACTIVE 格式對齊）
             if sm.cooldown_remaining_bars > 0 and not (
@@ -1197,6 +1303,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         take_profit_price=intent.suggested_tp_price,
                         extra=extra,
                     )
+                    sm.wave_trade_count = getattr(sm, "wave_trade_count", 0) + 1
                     if persist_enabled:
                         sm.save()
                     # 統一帳務：開倉成交即時扣除開倉手續費（與手動共用同一 tracker）。
@@ -1253,9 +1360,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             paper_midline_skip_reason = None
             if isinstance(getattr(engine, "account", None), PaperAccount):
                 from core.gates.holding_protection_gate import is_safety_exit_reason
-                from core.gates.htf_trend_lock import has_htf_trend_data, htf_reversal_evidence
                 from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
 
+                is_tp_or_sl = any(k in reason_upper for k in ("TAKE_PROFIT", "STOP_LOSS", "PROFIT_LOCK"))
                 is_staged_lock = is_profit_lock_reason(intent.reason) or intent.reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
                 is_emergency = (
                     is_safety_exit_reason(intent.reason)
@@ -1264,26 +1371,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     or "OPPOSITE_KC_BAND_BREACH" in reason_upper
                     or "CIRCUIT_BREAKER" in reason_upper
                 )
-                paper_policy_exempt = is_staged_lock or is_emergency or "MANUAL" in reason_upper
+                is_reversal_stop = (
+                    "TREND_REVERSAL_STOP" in reason_upper
+                    or "破線轉虧無條件離場" in str(intent.reason or "")
+                    or "TRUE_PIVOT_MIDLINE_REVERSAL" in str(intent.reason or "")
+                    or "趨勢反轉＋重心" in str(intent.reason or "")
+                )
+                # 徹底移除「大週期不變就死扛不平倉」：見好就收(TAKE_PROFIT)與急跌硬止損(STOP_LOSS)均直接放行，不受大週期阻擋
+                paper_policy_exempt = is_tp_or_sl or is_staged_lock or is_emergency or is_reversal_stop or "MANUAL" in reason_upper
 
                 if not paper_policy_exempt:
                     pos_side = sm.current_position.side.value if sm.current_position else ""
-                    acct = getattr(engine, "account", None)
-                    frame_5m = getattr(acct, "_macro_trend_frame_5m", {}).get(symbol) if acct else None
-                    frame_15m = getattr(acct, "_macro_trend_frame_15m", {}).get(symbol) if acct else None
-
-                    # 大週期 (5m/15m) 尚未反轉前，禁止因 1m 回調或小週期樞紐而提前平倉
-                    if has_htf_trend_data(frame, frame_5m, frame_15m):
-                        htf_rev = htf_reversal_evidence(frame, pos_side, frame_5m, frame_15m)
-                        if htf_rev is None:
-                            logger.info(
-                                "🛡️ [STEP4_HTF_TREND_UNCHANGED_HOLD] symbol=%s side=%s reason=%s — 大週期趨勢不變，攔截平倉續抱",
-                                symbol,
-                                pos_side,
-                                intent.reason,
-                            )
-                            return
-
                     from core.services.candle_data import kc_midline_exit_hold_evidence
 
                     paper_midline_guard_applied = True
@@ -1311,10 +1409,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         return
                 else:
                     paper_midline_skip_reason = (
-                        "SAFETY_EXIT_OR_PROFIT_LOCK"
-                        if is_safety_exit_reason(intent.reason)
-                        or is_profit_lock_reason(intent.reason)
-                        else "MANUAL_EXIT"
+                        "TAKE_PROFIT_OR_STOP_LOSS"
+                        if is_tp_or_sl
+                        else ("SAFETY_EXIT_OR_PROFIT_LOCK"
+                              if is_safety_exit_reason(intent.reason) or is_profit_lock_reason(intent.reason)
+                              else "MANUAL_EXIT")
                     )
                     logger.info(
                         "📋 [STEP4_PAPER_EXIT_MIDLINE_AUDIT] symbol=%s side=%s reason=%s applied=false skip_reason=%s",
@@ -1416,7 +1515,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             close_fee=sm.current_position.qty * intent.price * TAKER_FEE_RATE,
                         )
                     closed_side = sm.current_position.side.value if sm.current_position else ""
-                    sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason)
+                    sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason, exit_price=intent.price)
                     exec_guard.record_close(closed_side)
                     if persist_enabled:
                         sm.save()
@@ -1430,8 +1529,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
 
 def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side):
-    """#20 修正：Step4 平倉真峰谷硬門禁（Fail-Closed）；安全原因（①緊急/④鎖利等）放行。"""
+    """#20 修正：Step4 平倉真峰谷硬門禁（Fail-Closed）；安全原因（①緊急/④鎖利等）及雙防線反轉/破線轉虧放行。"""
     try:
+        reason_str = str(reason or "")
+        if reason_str.startswith(("破線轉虧無條件離場", "趨勢反轉＋重心")):
+            return False
         from core.gates.holding_protection_gate import is_safety_exit_reason
         if is_safety_exit_reason(reason):
             return False

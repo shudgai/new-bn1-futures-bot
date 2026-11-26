@@ -2167,3 +2167,4 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
         import traceback
         traceback.print_exc()
         return None
+

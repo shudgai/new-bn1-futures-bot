@@ -167,13 +167,21 @@ class PositionStateMachine:
         self.last_closed_side: Optional[Side] = None
         self.last_closed_timestamp_ms: int = 0
         self.last_closed_reason: str = ""
+        self.last_close_ts: float = 0.0
+        self.last_entry_candle_ts: float = 0.0
+        self.entry_ts: float = 0.0
+        # 波段次數上限鎖與二次接回狀態追蹤
+        self.wave_trade_count: int = 0
+        self.wave_trend_direction: Optional[str] = None  # "UPTREND" or "DOWNTREND"
+        self.last_exit_price: float = 0.0
+        self.last_exit_reason: str = ""
 
     @property
     def is_active(self) -> bool:
         """Returns True if position is active (OPEN with a non-null current_position)."""
         return self.status == PositionStatus.OPEN and self.current_position is not None and self.current_position.is_active
 
-    def can_open(self, side: Side) -> Tuple[bool, str]:
+    def can_open(self, side: Side, current_candle_ts: Optional[float] = None) -> Tuple[bool, str]:
         """Check whether opening a new position for the given side is authorized."""
         if self.status == PositionStatus.CIRCUIT_BREAKER:
             return False, f"CIRCUIT_BREAKER_ACTIVE: 連續虧損達 {self.consecutive_losses} 次熔斷"
@@ -184,8 +192,19 @@ class PositionStateMachine:
         if self.status == PositionStatus.CLOSING:
             return False, "POSITION_CLOSING_IN_PROGRESS: 平倉處理中，禁止直接反手"
 
+        now = time.time()
+        # 1. 平倉後強制冷卻鎖（至少 120 秒 / 2 根 1m K 線）
+        if getattr(self, "last_close_ts", 0.0) > 0 and (now - self.last_close_ts < 120.0):
+            remain = int(120.0 - (now - self.last_close_ts))
+            return False, f"[COOLDOWN] COOLDOWN_LOCK: 距離上次平倉未滿 120 秒，禁止開倉 (剩餘 {remain} 秒)"
+
+        # 2. 單一 K 線唯一開倉鎖
+        if current_candle_ts is not None and current_candle_ts > 0:
+            if getattr(self, "last_entry_candle_ts", 0.0) > 0 and current_candle_ts == self.last_entry_candle_ts:
+                return False, f"[LOCK] ONE_ENTRY_PER_CANDLE_LOCK: 當前 1m K 線 ({int(current_candle_ts)}) 已開過倉，禁止同根重複開倉"
+
         if self.status in (PositionStatus.COOLDOWN, PositionStatus.CIRCUIT_BREAKER) or self.cooldown_remaining_bars > 0:
-            return False, f"STATE_COOLDOWN_ACTIVE (Remaining: {self.cooldown_remaining_bars} K-lines)"
+            return False, f"[COOLDOWN] STATE_COOLDOWN_ACTIVE (Remaining: {self.cooldown_remaining_bars} K-lines)"
 
         return True, "AUTHORIZED"
 
@@ -204,6 +223,11 @@ class PositionStateMachine:
         """Transitions state to OPEN when an entry order is filled."""
         now_ms = timestamp_ms or int(time.time() * 1000)
         calc_margin = margin if margin > 0 else (qty * entry_price / max(leverage, 1.0))
+        extra_dict = dict(extra or {})
+        candle_open_ts = float(extra_dict.get("candle_open_time") or extra_dict.get("candle_timestamp") or 0.0)
+        self.entry_ts = float(now_ms) / 1000.0
+        if candle_open_ts > 0:
+            self.last_entry_candle_ts = candle_open_ts
         snapshot = PositionSnapshot(
             symbol=self.symbol,
             side=side,
@@ -255,14 +279,20 @@ class PositionStateMachine:
         realized_pnl: float,
         timestamp_ms: Optional[int] = None,
         reason: str = "",
+        exit_price: float = 0.0,
     ) -> None:
         """Finalizes position closure, tracks losses, and enters cooldown."""
         now_ms = timestamp_ms or int(time.time() * 1000)
+        now_sec = float(now_ms) / 1000.0
         if self.current_position:
             self.last_closed_side = self.current_position.side
 
         self.last_closed_timestamp_ms = now_ms
+        self.last_close_ts = now_sec
         self.last_closed_reason = str(reason or "")
+        self.last_exit_reason = "STOP_LOSS" if realized_pnl < 0 or any(k in str(reason).upper() for k in ("STOP_LOSS", "HARD_STOP", "SL")) else "TAKE_PROFIT"
+        if exit_price > 0:
+            self.last_exit_price = float(exit_price)
         self.current_position = None
 
         if realized_pnl < 0:
@@ -287,8 +317,7 @@ class PositionStateMachine:
             self.status = PositionStatus.CIRCUIT_BREAKER
             self.cooldown_remaining_bars = self.chop_cooldown_bars
         elif self.cooldown_bars_config > 0:
-            # 2026-11-22 最新授權：P2 鎖利平倉 / P3 常規波段平倉後強制冷卻 2 根 K 線
-            # 避免頻繁開倉；P1 秒級熔斷由上方 CIRCUIT_BREAKER 路徑管理（chop_cooldown_bars 根）
+            # P2 鎖利平倉 / P3 常規波段平倉後強制冷卻 2 根 K 線 (120 秒)
             self.cooldown_remaining_bars = max(2, self.cooldown_bars_config)
             self.status = PositionStatus.COOLDOWN
         else:
@@ -322,6 +351,13 @@ class PositionStateMachine:
         self.last_closed_side = None
         self.last_closed_timestamp_ms = 0
         self.last_closed_reason = ""
+        self.last_close_ts = 0.0
+        self.last_entry_candle_ts = 0.0
+        self.entry_ts = 0.0
+        self.wave_trade_count = 0
+        self.wave_trend_direction = None
+        self.last_exit_price = 0.0
+        self.last_exit_reason = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -338,6 +374,13 @@ class PositionStateMachine:
             "last_closed_side": self.last_closed_side.value if isinstance(self.last_closed_side, Side) else (str(self.last_closed_side) if self.last_closed_side else None),
             "last_closed_timestamp_ms": self.last_closed_timestamp_ms,
             "last_closed_reason": getattr(self, "last_closed_reason", ""),
+            "last_close_ts": float(getattr(self, "last_close_ts", 0.0) or 0.0),
+            "last_entry_candle_ts": float(getattr(self, "last_entry_candle_ts", 0.0) or 0.0),
+            "entry_ts": float(getattr(self, "entry_ts", 0.0) or 0.0),
+            "wave_trade_count": int(getattr(self, "wave_trade_count", 0) or 0),
+            "wave_trend_direction": getattr(self, "wave_trend_direction", None),
+            "last_exit_price": float(getattr(self, "last_exit_price", 0.0) or 0.0),
+            "last_exit_reason": str(getattr(self, "last_exit_reason", "")),
         }
 
     @classmethod
@@ -360,6 +403,13 @@ class PositionStateMachine:
         last_closed = data.get("last_closed_side")
         sm.last_closed_side = Side(last_closed) if last_closed else None
         sm.last_closed_timestamp_ms = int(data.get("last_closed_timestamp_ms", 0))
+        sm.last_close_ts = float(data.get("last_close_ts", 0.0) or 0.0)
+        sm.last_entry_candle_ts = float(data.get("last_entry_candle_ts", 0.0) or 0.0)
+        sm.entry_ts = float(data.get("entry_ts", 0.0) or 0.0)
+        sm.wave_trade_count = int(data.get("wave_trade_count", 0) or 0)
+        sm.wave_trend_direction = data.get("wave_trend_direction", None)
+        sm.last_exit_price = float(data.get("last_exit_price", 0.0) or 0.0)
+        sm.last_exit_reason = str(data.get("last_exit_reason", ""))
         return sm
 
     def save_to_file(self, filepath: str) -> None:

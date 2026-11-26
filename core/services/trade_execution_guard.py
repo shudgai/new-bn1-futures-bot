@@ -10,15 +10,15 @@ from typing import Any, Optional
 class TradeExecutionGuard:
     """Enforces open/close cooldowns and anti-instant-close protection."""
 
-    def __init__(self, cooldown_seconds: float = 120.0):
+    def __init__(self, cooldown_seconds: float = 90.0):
         self._lock = threading.Lock()
         self.last_open_ts: float = 0.0
         self.last_close_ts: float = 0.0
         self.last_closed_side: Optional[str] = None  # "LONG" or "SHORT"
-        self.cooldown_seconds: float = float(cooldown_seconds)  # 1m K線預設冷卻 120 秒（2根K線）
+        self.cooldown_seconds: float = float(cooldown_seconds)  # 強制平倉後冷卻 90 秒
 
     def can_open(self, side: str, current_pos_amt: float) -> tuple[bool, str]:
-        """開倉前嚴格檢查：已有持倉、剛開倉、或同方向剛平倉冷卻期內，一律阻擋"""
+        """開倉前嚴格檢查：已有持倉、剛開倉、或平倉冷卻期內，一律阻擋"""
         now = time.time()
         norm_side = str(side or "").upper()
         with self._lock:
@@ -26,13 +26,10 @@ class TradeExecutionGuard:
                 return False, f"已有持倉 ({current_pos_amt})，禁止重複開倉"
             if self.last_open_ts > 0 and (now - self.last_open_ts < 15.0):
                 return False, "距離上次開倉不足 15 秒，防重複下單鎖定中"
-            if (
-                self.last_closed_side == norm_side
-                and self.last_close_ts > 0
-                and (now - self.last_close_ts < self.cooldown_seconds)
-            ):
+            # 依使用者規則1：平倉後 90 秒內禁止任何新開倉（包含同向與反向）
+            if self.last_close_ts > 0 and (now - self.last_close_ts < self.cooldown_seconds):
                 remain = int(self.cooldown_seconds - (now - self.last_close_ts))
-                return False, f"同方向 ({norm_side}) 平倉冷卻中，剩餘 {remain} 秒"
+                return False, f"COOLDOWN_LOCK: 距離上次平倉未滿 {int(self.cooldown_seconds)} 秒，禁止開倉 (剩餘 {remain} 秒)"
             return True, "OK"
 
     def can_close(self, current_pos_amt: float, is_emergency: bool = False) -> tuple[bool, str]:

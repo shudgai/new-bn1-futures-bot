@@ -1506,7 +1506,13 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 act = str(trade.get("action") or "")
                 if act in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT", "PARTIAL_CLOSE_LONG", "PARTIAL_CLOSE_SHORT"):
                     ts = float(trade.get("id") or 0.0)
-                    p = float(trade.get("price") or 0.0)
+                    p = float(
+                        trade.get("avgPrice")
+                        or trade.get("avg_price")
+                        or trade.get("fill_price")
+                        or trade.get("price")
+                        or 0.0
+                    )
                     if ts > 0 and p > 0:
                         marker_events.append({
                             "action": act,
