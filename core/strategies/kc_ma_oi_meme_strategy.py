@@ -206,6 +206,9 @@ class KCMaOIStrategy:
         confidence: float,
         kc_pos_ratio: float,
         reason: str,
+        *,
+        is_waterfall_or_surge: bool = False,
+        price_vs_dual_lines: str = "BETWEEN",
     ) -> Dict[str, Any]:
         """格式化輸出專案標準 JSON 決策結果。"""
         pos_ratio_pct = f"{max(0.0, min(100.0, kc_pos_ratio * 100.0)):.1f}%"
@@ -213,6 +216,8 @@ class KCMaOIStrategy:
             "action": str(action),
             "confidence": round(float(confidence), 2),
             "kc_position_ratio": pos_ratio_pct,
+            "is_waterfall_or_surge": bool(is_waterfall_or_surge),
+            "price_vs_dual_lines": str(price_vs_dual_lines),
             "reason": str(reason),
         }
         logger.info("📊 [DECISION_JSON] %s", json.dumps(decision, ensure_ascii=False))
@@ -351,11 +356,22 @@ class KCMaOIStrategy:
                 breach_lower_pct = (kc_lower_in - live_quote) / kc_lower_in * 100.0 if (live_quote < kc_lower_in and kc_lower_in > 0) else 0.0
                 candle_swing_pct = (live_bar_open - live_quote) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
                 live_waterfall_body = live_bar_open - live_quote
-                effective_waterfall_atr = max(atr, live_bar_open * 0.004) if live_bar_open > 0 else atr
+                kc_width = max(0.0, kc_upper - kc_lower)
+                real_drop_ok = (
+                    live_bar_open > 0
+                    and (
+                        (live_waterfall_body / live_bar_open) > 0.004
+                        or (kc_width > 0 and live_waterfall_body > 0.5 * kc_width)
+                    )
+                )
+                dual_line_broken = live_quote < kc_mid and live_quote < ma15
                 live_waterfall = (
-                    effective_waterfall_atr > 0 and kc_mid > 0
-                    and live_waterfall_body >= 1.5 * effective_waterfall_atr
-                    and live_bar_open >= kc_mid and live_quote < kc_mid
+                    atr > 0 and kc_mid > 0 and ma15 > 0
+                    and live_waterfall_body > 2.0 * atr
+                    and real_drop_ok
+                    and dual_line_broken
+                    and live_bar_open >= min(kc_mid, ma15)
+                    and ma5 < prev_ma5
                 )
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
@@ -368,7 +384,15 @@ class KCMaOIStrategy:
                 if is_p1_breach:
                     reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平多 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
                                   if live_waterfall else f"P1秒級暴力反向插針熔斷平多 (KC外軌={breach_lower_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)")
-                    dec = self._create_decision_json("CLOSE_LONG", 0.99, kc_pos_ratio_long, reason_msg)
+                    dual_pos = (
+                        "BELOW_BOTH" if (live_quote < kc_mid and live_quote < ma15)
+                        else ("ABOVE_BOTH" if (live_quote > kc_mid and live_quote > ma15) else "BETWEEN")
+                    )
+                    dec = self._create_decision_json(
+                        "CLOSE_LONG", 0.99, kc_pos_ratio_long, reason_msg,
+                        is_waterfall_or_surge=bool(live_waterfall),
+                        price_vs_dual_lines=dual_pos,
+                    )
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,
@@ -552,11 +576,22 @@ class KCMaOIStrategy:
                 breach_upper_pct = (live_quote - kc_upper_in) / kc_upper_in * 100.0 if (live_quote > kc_upper_in and kc_upper_in > 0) else 0.0
                 candle_swing_pct = (live_quote - live_bar_open) / live_bar_open * 100.0 if live_bar_open > 0 else 0.0
                 live_waterfall_body = live_quote - live_bar_open
-                effective_waterfall_atr = max(atr, live_bar_open * 0.004) if live_bar_open > 0 else atr
+                kc_width = max(0.0, kc_upper - kc_lower)
+                real_surge_ok = (
+                    live_bar_open > 0
+                    and (
+                        (live_waterfall_body / live_bar_open) > 0.004
+                        or (kc_width > 0 and live_waterfall_body > 0.5 * kc_width)
+                    )
+                )
+                dual_line_broken = live_quote > kc_mid and live_quote > ma15
                 live_waterfall = (
-                    effective_waterfall_atr > 0 and kc_mid > 0
-                    and live_waterfall_body >= 1.5 * effective_waterfall_atr
-                    and live_bar_open <= kc_mid and live_quote > kc_mid
+                    atr > 0 and kc_mid > 0 and ma15 > 0
+                    and live_waterfall_body > 2.0 * atr
+                    and real_surge_ok
+                    and dual_line_broken
+                    and live_bar_open <= max(kc_mid, ma15)
+                    and ma5 > prev_ma5
                 )
 
                 # 【P1 最高優先級】WebSocket 秒級反向暴力插針熔斷
@@ -569,7 +604,15 @@ class KCMaOIStrategy:
                 if is_p1_breach:
                     reason_msg = (f"EXIT_BY_EXTREME_WATERFALL 即時大瀑布平空 (body={live_waterfall_body:.8f}, ATR={atr:.8f})"
                                   if live_waterfall else f"P1秒級暴力反向插針熔斷平空 (KC外軌={breach_upper_pct:.2f}%未單獨觸發, 單根波動={candle_swing_pct:.2f}%, 浮虧={current_loss_pct:.2f}%)")
-                    dec = self._create_decision_json("CLOSE_SHORT", 0.99, kc_pos_ratio_short, reason_msg)
+                    dual_pos = (
+                        "ABOVE_BOTH" if (live_quote > kc_mid and live_quote > ma15)
+                        else ("BELOW_BOTH" if (live_quote < kc_mid and live_quote < ma15) else "BETWEEN")
+                    )
+                    dec = self._create_decision_json(
+                        "CLOSE_SHORT", 0.99, kc_pos_ratio_short, reason_msg,
+                        is_waterfall_or_surge=bool(live_waterfall),
+                        price_vs_dual_lines=dual_pos,
+                    )
                     indicator_meta["decision_json"] = dec
                     return TradeIntent(
                         intent_type=IntentType.CLOSE_ALL,

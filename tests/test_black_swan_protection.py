@@ -7,13 +7,14 @@ from types import SimpleNamespace
 import pandas as pd
 
 from core.gateway.order_gateway import OrderGateway
-from core.models.trading_types import IntentType, PositionStateMachine, PositionStatus, Side, TradeIntent
+from core.models.trading_types import IntentType, PositionSnapshot, PositionStateMachine, PositionStatus, Side, TradeIntent
 from core.paper_account import PaperAccount
 from core.services.exits.black_swan_protection import (
     check_black_swan_protection,
     is_black_swan_cooldown_active,
 )
 from core.services.symbol_runner import _run_step4_dry_run_pipeline
+from core.strategies.kc_ma_oi_meme_strategy import KCMaOIStrategy, StrategyInput
 
 
 def _make_df(rows):
@@ -156,3 +157,48 @@ def test_order_gateway_places_fallback_2_2_pct_stop_loss(monkeypatch):
     assert res.success is True
     assert "stop_loss_order_id" in res.raw_response
     assert math.isclose(res.raw_response["stop_price"], 97.8, rel_tol=1e-6)
+
+
+def test_dual_line_waterfall_requires_both_kc_mid_and_ma15_and_real_drop():
+    """Waterfall/surge must break BOTH KC middle and MA15 AND drop/surge > 0.4% (or > 50% KC width)."""
+    strategy = KCMaOIStrategy()
+    rows = []
+    # Build 30 bars trending up so ma15 < kc_mid (or vice versa)
+    for i in range(30):
+        c = 100.0 + i * 0.05
+        rows.append({
+            "timestamp": (1700000000 + i * 60) * 1000,
+            "open": c - 0.02, "high": c + 0.03, "low": c - 0.03, "close": c, "volume": 1000.0,
+        })
+    df = pd.DataFrame(rows)
+    enriched = strategy.calculate_indicators(df)
+    last_kc_mid = float(enriched.iloc[-1]["kc_middle"])
+    last_ma15 = float(enriched.iloc[-1]["ma15"])
+
+    pos_long = PositionSnapshot(
+        symbol="龙虾/USDT", side=Side.LONG, entry_price=101.4, qty=10.0,
+        leverage=5, bars_held=2, extra={"account_balance": 1000.0, "entry_atr": 0.1},
+    )
+    # 1. Small drop (< 0.4% and < 50% KC width) even if below midline must NOT trigger waterfall
+    small_drop_quote = min(last_kc_mid, last_ma15) - 0.05
+    inp_small = StrategyInput(
+        symbol="龙虾/USDT", df=df, live_quote=small_drop_quote,
+        live_bar_open=small_drop_quote + 0.25, current_position=pos_long,
+    )
+    intent_small = strategy.evaluate(inp_small)
+    assert "EXIT_BY_EXTREME_WATERFALL" not in intent_small.reason
+
+    # 2. Real drop (> 2.0 * ATR, > 0.4%, below BOTH KC middle & MA15, with MA5 turning down) MUST trigger waterfall
+    real_drop_quote = min(last_kc_mid, last_ma15) - 0.60
+    df_real = df.copy()
+    df_real.at[df_real.index[-1], "close"] = real_drop_quote
+    inp_real = StrategyInput(
+        symbol="龙虾/USDT", df=df_real, live_quote=real_drop_quote,
+        live_bar_open=max(last_kc_mid, last_ma15) + 0.20, current_position=pos_long,
+    )
+    intent_real = strategy.evaluate(inp_real)
+    assert intent_real.is_close
+    assert "EXIT_BY_EXTREME_WATERFALL" in intent_real.reason
+    dec = intent_real.indicators["decision_json"]
+    assert dec["is_waterfall_or_surge"] is True
+    assert dec["price_vs_dual_lines"] == "BELOW_BOTH"
