@@ -1535,7 +1535,6 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             marker_key = (
                 int(marker_index),
                 str(event.get("action") or ""),
-                round(float(event.get("price") or 0.0), 8),
             )
             if marker_key in seen_marker_events:
                 continue

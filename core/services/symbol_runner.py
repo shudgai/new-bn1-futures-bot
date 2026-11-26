@@ -1519,6 +1519,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     exec_guard.record_close(closed_side)
                     if persist_enabled:
                         sm.save()
+
+                    # 徹底同步並清除 engine.account 上的部位，防止下一個 tick 被當作幽靈部位再次復活
+                    if hasattr(engine, "account") and engine.account is not None:
+                        acct_positions = getattr(engine.account, "positions", None)
+                        if isinstance(acct_positions, dict):
+                            acct_positions.pop(symbol, None)
+                            from core.symbol_aliases import to_canonical_display_symbol
+                            canon_sym = to_canonical_display_symbol(symbol)
+                            for k in list(acct_positions.keys()):
+                                if to_canonical_display_symbol(k) == canon_sym:
+                                    acct_positions.pop(k, None)
+                        if hasattr(engine.account, "position_meta") and isinstance(engine.account.position_meta, dict):
+                            engine.account.position_meta.pop(symbol, None)
+
                     logger.info(
                         "⚡ [STEP4_DRY_RUN_CLOSE_ALL] symbol=%s price=%.6f realized_pnl=%.4f bal=%.2f peak=%.2f max_dd=%.2f%% reason=%s status=%s cooldown_left=%d",
                         symbol, intent.price, realized_pnl, paper_tracker.current_balance, paper_tracker.peak_balance,
