@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -538,6 +539,29 @@ class KCMaOIStrategy:
                     and ma5 < prev_ma5
                 )
 
+                # 【P0 絕對優先：持倉時間止損與超時鈍化逃生機制 (Max Holding Time)】
+                open_ts_ms = float(getattr(current_position, "open_timestamp_ms", 0.0) or 0.0)
+                now_sec = time.time()
+                holding_hours = ((now_sec * 1000.0 - open_ts_ms) / 3600000.0) if open_ts_ms > 0 else 0.0
+                unrealized_change_pct = (live_quote - entry_price) / entry_price if entry_price > 0 else 0.0
+
+                if holding_hours >= 4.0:
+                    timeout_reason = f"FORCE_TIME_EXIT 多單持倉已達 {holding_hours:.1f} 小時，超過4小時上限強制平倉釋放資金"
+                    dec = self._create_decision_json("CLOSE_LONG", 0.99, kc_pos_ratio_long, timeout_reason)
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol, side=Side.LONG,
+                        price=live_quote, close_ratio=1.0, reason=timeout_reason, indicators=indicator_meta,
+                    )
+                elif holding_hours >= 2.0 and unrealized_change_pct >= 0.0025:
+                    stale_tp_reason = f"STALE_PROFIT_EXIT 多單持倉達 {holding_hours:.1f} 小時且微利 ({unrealized_change_pct*100:.2f}%)，微利落袋避險"
+                    dec = self._create_decision_json("CLOSE_LONG", 0.95, kc_pos_ratio_long, stale_tp_reason)
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol, side=Side.LONG,
+                        price=live_quote, close_ratio=1.0, reason=stale_tp_reason, indicators=indicator_meta,
+                    )
+
                 # 【P1 最高優先級】硬性止損與急跌插針保護（無條件優先，不被任何大週期阻擋）
                 single_candle_mid_drop = (
                     live_bar_open >= kc_mid and live_quote < kc_mid and (live_bar_open - live_quote) >= 0.8 * atr
@@ -815,6 +839,29 @@ class KCMaOIStrategy:
                     and live_bar_open <= max(kc_mid, ma15)
                     and ma5 > prev_ma5
                 )
+
+                # 【P0 絕對優先：持倉時間止損與超時鈍化逃生機制 (Max Holding Time)】
+                open_ts_ms = float(getattr(current_position, "open_timestamp_ms", 0.0) or 0.0)
+                now_sec = time.time()
+                holding_hours = ((now_sec * 1000.0 - open_ts_ms) / 3600000.0) if open_ts_ms > 0 else 0.0
+                unrealized_change_pct = (entry_price - live_quote) / entry_price if entry_price > 0 else 0.0
+
+                if holding_hours >= 4.0:
+                    timeout_reason = f"FORCE_TIME_EXIT 空單持倉已達 {holding_hours:.1f} 小時，超過4小時上限強制平倉釋放資金"
+                    dec = self._create_decision_json("CLOSE_SHORT", 0.99, kc_pos_ratio_short, timeout_reason)
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol, side=Side.SHORT,
+                        price=live_quote, close_ratio=1.0, reason=timeout_reason, indicators=indicator_meta,
+                    )
+                elif holding_hours >= 2.0 and unrealized_change_pct >= 0.0025:
+                    stale_tp_reason = f"STALE_PROFIT_EXIT 空單持倉達 {holding_hours:.1f} 小時且微利 ({unrealized_change_pct*100:.2f}%)，微利落袋避險"
+                    dec = self._create_decision_json("CLOSE_SHORT", 0.95, kc_pos_ratio_short, stale_tp_reason)
+                    indicator_meta["decision_json"] = dec
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol, side=Side.SHORT,
+                        price=live_quote, close_ratio=1.0, reason=stale_tp_reason, indicators=indicator_meta,
+                    )
 
                 # 【P1 最高優先級】硬性止損與急跌插針保護（無條件優先，不被任何大週期阻擋）
                 single_candle_mid_surge = (
