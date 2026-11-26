@@ -711,6 +711,72 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         ) if same_bar_pivot_flip else None,
     )
 
+    # 3b. 【第零優先級】黑天鵝物理熔斷層（最高權限，直接無視大週期 VETO 鎖）
+    if sm.current_position is not None and sm.current_position.is_active and quote > 0:
+        from core.services.exits.black_swan_protection import (
+            activate_black_swan_cooldown,
+            check_black_swan_protection,
+        )
+
+        pos_now = sm.current_position
+        bs_res = check_black_swan_protection(
+            position_side=pos_now.side.value,
+            entry_price=float(pos_now.entry_price or 0.0),
+            current_price=float(quote),
+            df=frame,
+            leverage=int(getattr(pos_now, "leverage", entry_leverage) or entry_leverage),
+        )
+        if bs_res.get("triggered"):
+            bs_reason = f"BLACK_SWAN_CIRCUIT_BREAKER {bs_res.get('reason', '')}"
+            logger.critical(
+                "🚨 [BLACK_SWAN_TRIGGERED] symbol=%s side=%s action=%s price=%.6f reason=%s",
+                symbol, pos_now.side.value, bs_res.get("action"), quote, bs_reason,
+            )
+            bs_intent = TradeIntent(
+                intent_type=IntentType.CLOSE_ALL,
+                symbol=symbol,
+                side=pos_now.side,
+                price=float(quote),
+                close_ratio=1.0,
+                reason=bs_reason,
+            )
+            sm.on_close_initiated()
+            bs_exec = await gateway.execute_intent(bs_intent, position=pos_now, current_price=float(quote))
+            if bs_exec.success:
+                diff = (
+                    (float(quote) - pos_now.entry_price)
+                    if pos_now.side == Side.LONG
+                    else (pos_now.entry_price - float(quote))
+                )
+                bs_pnl = diff * pos_now.qty
+                paper_tracker.on_realized_pnl(
+                    symbol=symbol,
+                    side=pos_now.side.value,
+                    entry_price=pos_now.entry_price,
+                    exit_price=float(quote),
+                    qty=pos_now.qty,
+                    realized_pnl=bs_pnl,
+                    reason=bs_reason,
+                    extra={
+                        "action": "CLOSE_ALL",
+                        "black_swan": True,
+                        "open_timestamp_ms": pos_now.open_timestamp_ms,
+                    },
+                    close_fee=pos_now.qty * float(quote) * TAKER_FEE_RATE,
+                )
+                sm.on_close_completed(realized_pnl=bs_pnl, reason=bs_reason)
+                exec_guard.record_close(pos_now.side.value)
+                activate_black_swan_cooldown(
+                    sm, getattr(engine, "account", None), symbol,
+                    cooldown_sec=int(bs_res.get("cooldown_sec", 300)),
+                )
+                if persist_enabled:
+                    sm.save()
+            else:
+                sm.status = PositionStatus.OPEN
+                pos_now.status = PositionStatus.OPEN
+            return
+
     # 4. 產生決策意圖 TradeIntent
     position_before = sm.current_position
     extrema_before = None
@@ -970,6 +1036,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         if intent.is_open:
             from core.symbol_aliases import to_canonical_display_symbol
             from core.paper_account import PaperAccount
+            from core.services.exits.black_swan_protection import is_black_swan_cooldown_active
+
+            bs_frozen, bs_rem = is_black_swan_cooldown_active(
+                sm, getattr(engine, "account", None), symbol,
+            )
+            if bs_frozen:
+                logger.info(
+                    "🧊 [BLACK_SWAN_COOLDOWN] symbol=%s side=%s remaining=%.0fs — 黑天鵝熔斷冷卻期內禁止任何新開倉",
+                    symbol, intent.side.value if intent.side else "", bs_rem,
+                )
+                return
 
             # Step4 strategy exceptions (including breakout entries) must not
             # authorize a paper entry while the shared closed-candle classifier

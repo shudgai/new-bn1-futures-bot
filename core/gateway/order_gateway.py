@@ -382,28 +382,35 @@ class OrderGateway:
                     params={"reason": intent.reason},
                 )
 
-                # 開倉成交後立即補掛交易所原生 STOP_MARKET 止損單
-                if order_res.success and intent.suggested_sl_price > 0:
+                # 開倉成交後立即補掛交易所原生 STOP_MARKET 止損單（未指定時預設反向 2.2% 終極保險）
+                if order_res.success:
+                    sl_price = float(intent.suggested_sl_price or 0.0)
+                    if sl_price <= 0:
+                        ref_px = float(getattr(order_res, "price", 0.0) or intent.price or 0.0)
+                        if ref_px > 0:
+                            is_long_entry = (intent.side == Side.LONG) if intent.side else (order_side == "BUY")
+                            sl_price = ref_px * (0.978 if is_long_entry else 1.022)
+                if order_res.success and sl_price > 0:
                     await self.cancel_active_stop_loss(intent.symbol)
                     sl_res = await self.place_stop_loss(
                         symbol=intent.symbol,
                         side=intent.side.value if intent.side else order_side,
                         qty=order_res.qty,
-                        stop_price=intent.suggested_sl_price,
+                        stop_price=sl_price,
                     )
                     if sl_res.success:
                         self._active_stop_losses[intent.symbol] = sl_res.order_id
                         order_res.raw_response["stop_loss_order_id"] = sl_res.order_id
-                        order_res.raw_response["stop_price"] = intent.suggested_sl_price
+                        order_res.raw_response["stop_price"] = sl_price
                         if not is_live_trading_allowed():
                             logger.info(
                                 "🛡️ [ORDER_GATEWAY_DRY_RUN] 開倉成交，模擬補掛 STOP_MARKET 止損: symbol=%s stop_price=%.6f qty=%.4f sl_order_id=%s",
-                                intent.symbol, intent.suggested_sl_price, order_res.qty, sl_res.order_id,
+                                intent.symbol, sl_price, order_res.qty, sl_res.order_id,
                             )
                         else:
                             logger.info(
                                 "🛡️ [GATEWAY_STOP_LOSS_PLACED] symbol=%s stop_price=%.6f qty=%.4f sl_order_id=%s",
-                                intent.symbol, intent.suggested_sl_price, order_res.qty, sl_res.order_id,
+                                intent.symbol, sl_price, order_res.qty, sl_res.order_id,
                             )
 
                 return order_res

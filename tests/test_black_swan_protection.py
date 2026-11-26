@@ -1,0 +1,158 @@
+"""Tests for the Black Swan physical circuit-breaker layer and cooldown freeze."""
+
+import asyncio
+import math
+from types import SimpleNamespace
+
+import pandas as pd
+
+from core.gateway.order_gateway import OrderGateway
+from core.models.trading_types import IntentType, PositionStateMachine, PositionStatus, Side, TradeIntent
+from core.paper_account import PaperAccount
+from core.services.exits.black_swan_protection import (
+    check_black_swan_protection,
+    is_black_swan_cooldown_active,
+)
+from core.services.symbol_runner import _run_step4_dry_run_pipeline
+
+
+def _make_df(rows):
+    df = pd.DataFrame(rows)
+    df.attrs["timeframe_ms"] = 60_000
+    return df
+
+
+def test_black_swan_single_candle_3x_atr_and_low_atr_noise_guard():
+    # Low-ATR 2-tick noise (0.128%) must NOT trigger black swan
+    df_noise = _make_df([
+        dict(timestamp=1700000000000, open=0.01557, high=0.01558, low=0.01556, close=0.01557, atr=1.2e-5, kc_lower=0.01552, kc_upper=0.01560),
+        dict(timestamp=1700000060000, open=0.01557, high=0.01557, low=0.01555, close=0.01555, atr=1.2e-5, kc_lower=0.01552, kc_upper=0.01560),
+    ])
+    res_noise = check_black_swan_protection("LONG", 0.01557, 0.01555, df_noise, leverage=5)
+    assert res_noise["triggered"] is False
+
+    # 1.5% sudden single-candle drop (> 3.0 * ATR and >= 1.2%) triggers LONG force close
+    df_crash = _make_df([
+        dict(timestamp=1700000000000, open=100.0, high=100.2, low=99.8, close=100.0, atr=0.4, kc_lower=99.0, kc_upper=101.0),
+        dict(timestamp=1700000060000, open=100.0, high=100.0, low=98.5, close=98.5, atr=0.4, kc_lower=99.0, kc_upper=101.0),
+    ])
+    res_crash = check_black_swan_protection("LONG", 100.0, 98.5, df_crash, leverage=5)
+    assert res_crash["triggered"] is True
+    assert res_crash["action"] == "FORCE_CLOSE_LONG"
+    assert res_crash["cooldown_sec"] == 300
+
+
+def test_black_swan_roe_hard_stop_and_three_bars_outside_kc():
+    df_roe = _make_df([
+        dict(timestamp=1700000000000, open=98.2, high=98.4, low=98.0, close=98.1, atr=0.5, kc_lower=97.0, kc_upper=101.0),
+    ])
+    # 5x leverage, -2.0% spot adverse move => -10% ROE
+    res_long = check_black_swan_protection("LONG", 100.0, 98.0, df_roe, leverage=5)
+    assert res_long["triggered"] is True
+    assert res_long["action"] == "FORCE_CLOSE_LONG"
+
+    res_short = check_black_swan_protection("SHORT", 100.0, 102.0, df_roe, leverage=5)
+    assert res_short["triggered"] is True
+    assert res_short["action"] == "FORCE_CLOSE_SHORT"
+
+    # 3 consecutive bars closing below KC lower (LONG)
+    df_3bar_down = _make_df([
+        dict(timestamp=1700000000000, open=99.2, high=99.3, low=98.7, close=98.8, atr=0.5, kc_lower=99.0, kc_upper=101.0),
+        dict(timestamp=1700000060000, open=98.8, high=98.9, low=98.5, close=98.6, atr=0.5, kc_lower=99.0, kc_upper=101.0),
+        dict(timestamp=1700000120000, open=98.6, high=98.7, low=98.3, close=98.4, atr=0.5, kc_lower=99.0, kc_upper=101.0),
+    ])
+    res_3bar = check_black_swan_protection("LONG", 99.0, 98.4, df_3bar_down, leverage=5)
+    assert res_3bar["triggered"] is True
+    assert res_3bar["action"] == "FORCE_CLOSE_LONG"
+
+
+def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+
+    rows = []
+    for i in range(29):
+        c = 100.0 + i * 0.02
+        rows.append({
+            "timestamp": 1700000000000 + i * 60000,
+            "open": c - 0.01, "high": c + 0.05, "low": c - 0.05, "close": c,
+            "volume": 1000.0, "kc_middle": c, "kc_upper": c + 0.8, "kc_lower": c - 0.8,
+            "ma5": c, "ma15": c - 0.02, "atr": 0.2, "is_closed": True,
+        })
+    # Sudden black swan flash crash on current bar (-2.2% below entry)
+    rows.append({
+        "timestamp": 1700000000000 + 29 * 60000,
+        "open": 100.5, "high": 100.5, "low": 97.8, "close": 97.8,
+        "volume": 5000.0, "kc_middle": 100.4, "kc_upper": 101.2, "kc_lower": 99.6,
+        "ma5": 100.2, "ma15": 100.3, "atr": 0.2, "is_closed": False,
+    })
+    frame = _make_df(rows)
+    htf_bull = {
+        "prev_mid": 99.5, "mid": 100.0,
+        "prev_lower": 99.0, "lower": 99.5,
+        "prev_upper": 100.0, "upper": 100.5,
+        "ma5": 100.2, "ma15": 99.8,
+        "prev_close": 99.9, "close": 100.1, "open": 99.9,
+    }
+    frame.attrs["htf_trend_summary"] = {"5m": dict(htf_bull), "15m": dict(htf_bull)}
+
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm.on_entry(side=Side.LONG, entry_price=100.0, qty=10.0, leverage=5, margin=200.0, stop_loss_price=97.0)
+
+    account = object.__new__(PaperAccount)
+    account.balance = 1000.0
+    account.positions = {}
+    account._step4_entry_in_progress = set()
+    account._step4_close_in_progress = set()
+    account._paper_cross_entry_locks = {}
+
+    engine = SimpleNamespace(
+        account=account,
+        persist_state=False,
+        funding_rates={},
+        open_interest_changes={},
+        execution_exchange=None,
+        _step4_state_machines={"龙虾/USDT": sm},
+    )
+
+    # 1. Even with 5m/15m BULLISH HTF lock, black swan MUST force close immediately
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, 97.8))
+    assert sm.status == PositionStatus.NONE
+    assert sm.current_position is None
+
+    # 2. Cooldown freeze (300s) is active and blocks subsequent OPEN intents
+    frozen, rem = is_black_swan_cooldown_active(sm, account, "龙虾/USDT")
+    assert frozen is True
+    assert rem > 250
+
+    monkeypatch.setattr(
+        "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
+        lambda self, strategy_input=None, **kw: TradeIntent(
+            intent_type=IntentType.OPEN_LONG,
+            symbol="龙虾/USDT",
+            side=Side.LONG,
+            price=98.0,
+            amount_usdt=100.0,
+            suggested_sl_price=96.0,
+            reason="REBOUND_OPEN",
+        ),
+    )
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, 98.0))
+    assert sm.status == PositionStatus.NONE
+
+
+def test_order_gateway_places_fallback_2_2_pct_stop_loss(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    gateway = OrderGateway(exchange=None)
+    intent = TradeIntent(
+        intent_type=IntentType.OPEN_LONG,
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        price=100.0,
+        amount_usdt=100.0,
+        suggested_sl_price=0.0,
+        reason="FALLBACK_SL_TEST",
+    )
+    res = asyncio.run(gateway.execute_intent(intent, position=None, current_price=100.0))
+    assert res.success is True
+    assert "stop_loss_order_id" in res.raw_response
+    assert math.isclose(res.raw_response["stop_price"], 97.8, rel_tol=1e-6)
