@@ -412,7 +412,7 @@ def test_paper_account_manual_open_does_not_fail_atr_or_leak_balance(tmp_path, m
     assert "龙虾/USDT" in acc.positions
 
 
-def test_paper_entry_problem_allows_midline_turn_short_without_outer_band_touch():
+def test_paper_entry_problem_allows_core_three_line_short_without_outer_band_touch():
     from core.services.paper_dual_trend_policy import paper_entry_problem
 
     rows = []
@@ -422,7 +422,7 @@ def test_paper_entry_problem_allows_midline_turn_short_without_outer_band_touch(
             "timestamp": 1700000000000 + i * 60000,
             "open": c + 0.04,
             "high": c + 0.08,
-            "low": c - 0.06,
+            "low": c - 0.02,
             "close": c,
             "ma3": c + 0.05,
             "ma5": c + 0.10,

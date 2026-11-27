@@ -28,6 +28,7 @@ from core.gates.entry_pattern_permitted_gate import EntryPatternPermittedGate
 from core.gates.meme_entry_policy import is_exhausted_wick, uses_relaxed_entry_limits
 
 MTF_KC_DIRECTIONAL_ENTRY = "MTF_KC_DIRECTIONAL_ENTRY"
+CORE_THREE_LINE_ENTRY = "CORE_THREE_LINE_ENTRY"
 
 
 class MacroCandleStructureGate:
@@ -135,6 +136,58 @@ class MacroCandleStructureGate:
         confirmation = str(structure_confirmation or "").upper()
         relaxed = uses_relaxed_entry_limits(symbol)
         relaxed_outer = relaxed and mode in {"BREAKOUT", "CONTINUATION"}
+        if (
+            mode == "CONTINUATION"
+            and confirmation == CORE_THREE_LINE_ENTRY
+            and structure_confirmed
+        ):
+            try:
+                middle_previous = float(indicators["kc_middle_previous"])
+                ma5_current = float(indicators["ma5_current"])
+                ma5_previous = float(indicators["ma5_previous"])
+                ma15_current = float(indicators["ma15"])
+                ma15_previous = float(indicators["ma15_previous"])
+                ma3_current = float(indicators["ma3_current"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return False, "VETO_CORE_THREE_LINE_DIRECTION_DATA_INVALID"
+            if not all(math.isfinite(value) for value in (
+                middle_previous, ma5_current, ma5_previous, ma15_current,
+                ma15_previous, ma3_current,
+            )):
+                return False, "VETO_CORE_THREE_LINE_DIRECTION_DATA_INVALID"
+            if side == "LONG":
+                aligned = (
+                    kc_middle > middle_previous
+                    and ma5_current > ma5_previous
+                    and ma15_current > ma15_previous
+                    and ma3_current > ma5_current
+                    and close > kc_middle
+                    and close > ma15_current
+                    and close > open_price
+                )
+                wick_exhausted = upper_wick > body and close < high
+            else:
+                aligned = (
+                    kc_middle < middle_previous
+                    and ma5_current < ma5_previous
+                    and ma15_current < ma15_previous
+                    and ma3_current < ma5_current
+                    and close < kc_middle
+                    and close < ma15_current
+                    and close < open_price
+                )
+                wick_exhausted = lower_wick > body and close > low
+            if not aligned:
+                return False, f"VETO_CORE_THREE_LINE_CONFIRMATION_{side}"
+            if bias_atr > self.max_bias_atr:
+                return False, (
+                    f"VETO_CORE_THREE_LINE_MA15_BIAS: Bias {bias_atr:.2f}x ATR "
+                    f"exceeds {self.max_bias_atr:.2f}x ATR"
+                )
+            if wick_exhausted:
+                return False, f"VETO_CORE_THREE_LINE_{side}_WICK_EXHAUSTION"
+            return True, f"PASSED_MACRO_{side}_CORE_THREE_LINE_GATE"
+
         if (
             mode == "CONTINUATION"
             and confirmation == MTF_KC_DIRECTIONAL_ENTRY

@@ -127,6 +127,18 @@ def _set_macro_location(df: pd.DataFrame, side: str) -> pd.DataFrame:
     return df
 
 
+def _set_core_short_entry(df: pd.DataFrame) -> pd.DataFrame:
+    row_index = df.index[-2]
+    values = {
+        "open": 100.7, "high": 100.72, "low": 100.42, "close": 100.5,
+        "kc_upper": 101.0, "kc_middle": 100.6, "kc_lower": 99.0,
+        "ma3": 100.55, "ma5": 100.65, "ma15": 100.7, "atr": 1.0,
+    }
+    for column, value in values.items():
+        df.at[row_index, column] = value
+    return df
+
+
 def test_htf_cycle_exits_only_after_all_five_lines_reverse():
     df = _make_1m_df()
 
@@ -173,7 +185,7 @@ def test_htf_cycle_exits_only_after_all_five_lines_reverse():
     assert htf_cycle_ended_evidence(df, "SHORT") is not None
 
 
-def test_entry_requires_fresh_two_close_five_line_cycle_and_macro_veto():
+def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate():
     df = _set_macro_location(_make_1m_df(), "LONG")
 
     # Pure FLAT on both 5m and 15m -> must NOT enter LONG or SHORT
@@ -186,8 +198,8 @@ def test_entry_requires_fresh_two_close_five_line_cycle_and_macro_veto():
     assert ok_long is False
     assert ok_short is False
     assert reason_long == "BLOCKED_HTF_NO_FRESH_FIVE_LINE_CYCLE_START"
-    assert paper_entry_problem(df, "LONG", quote=101.4) == "BLOCKED_HTF_NO_FRESH_FIVE_LINE_CYCLE_START"
-    assert paper_entry_problem(df, "SHORT", quote=101.4) == "BLOCKED_HTF_NO_FRESH_FIVE_LINE_CYCLE_START"
+    assert paper_entry_problem(df, "LONG", quote=101.4).startswith("BLOCKED_CORE_THREE_LINE_")
+    assert paper_entry_problem(df, "SHORT", quote=101.4).startswith("BLOCKED_CORE_THREE_LINE_")
 
     # Confirmed reversal to BEARISH -> SHORT is permitted, LONG is blocked
     df = _set_macro_location(df, "SHORT")
@@ -268,7 +280,7 @@ def test_step4_closes_on_five_line_reversal_and_waits_for_new_cycle(monkeypatch,
     assert sm.current_position is None
 
     # Same 1m candle cannot immediately reverse after the HTF exit.
-    df_bear = _set_macro_location(_make_1m_df(offset_bars=5), "SHORT")
+    df_bear = _set_core_short_entry(_make_1m_df(offset_bars=5))
     df_bear.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("BEARISH"),
         "15m": _htf_snapshot("BEARISH"),
@@ -279,7 +291,7 @@ def test_step4_closes_on_five_line_reversal_and_waits_for_new_cycle(monkeypatch,
             intent_type=IntentType.OPEN_SHORT,
             symbol="龙虾/USDT",
             side=Side.SHORT,
-            price=101.2,
+            price=100.5,
             amount_usdt=100.0,
             suggested_sl_price=103.0,
             reason="HTF_REVERSAL_OPEN_SHORT",
@@ -294,18 +306,26 @@ def test_step4_closes_on_five_line_reversal_and_waits_for_new_cycle(monkeypatch,
     )
     assert validate_htf_entry_trend(df_bear, "SHORT")[0] is True
 
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_bear, 101.2))
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_bear, 100.5))
     assert sm.status == PositionStatus.NONE
     assert sm.wave_trend_direction == "DOWNTREND"
 
-    # A new macro-cycle confirmation on a later 1m candle may open the SHORT.
+    # The same close minute remains locked; a later minute may use the closed
+    # core-three-line signal without requiring a new five-line HTF cycle.
+    from core.services.trade_execution_guard import get_symbol_exec_guard
     import time
+
+    guard = get_symbol_exec_guard(engine, "龙虾/USDT")
+    guard.last_close_ts = time.time() - 61.0
     sm.last_closed_timestamp_ms = (time.time() - 180.0) * 1000.0
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_bear, 101.2))
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_bear, 100.5))
     assert sm.wave_trend_direction == "DOWNTREND"
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position is not None
     assert sm.current_position.side == Side.SHORT
+    assert sm.current_position.extra["entry_reason"].startswith(
+        "CORE_THREE_LINE_SHORT_CONFIRMED"
+    )
 
 
 def test_mtf_pipeline_closes_managed_position_on_five_line_reversal(monkeypatch):

@@ -283,29 +283,34 @@ def test_paper_exit_requires_two_consecutive_adverse_midline_slopes(
 
 
 @pytest.mark.parametrize(
-    "evidence,expected",
+    "problem,expected",
     [
-        (None, (False, "BLOCKED_INVALID_CONSOLIDATION_HISTORY")),
-        ({"is_consolidation": True, "reason": "CHOP"}, (False, "CHOP")),
-        ({"is_consolidation": False}, (True, "AUTHORIZED_NON_CONSOLIDATING_MARKET")),
+        (
+            "PAPER_CORE_THREE_LINE_DATA_INSUFFICIENT",
+            (False, "PAPER_CORE_THREE_LINE_DATA_INSUFFICIENT"),
+        ),
+        ("BLOCKED_CORE_THREE_LINE_CHOP", (False, "BLOCKED_CORE_THREE_LINE_CHOP")),
+        (None, (True, "AUTHORIZED_NON_CONSOLIDATING_MARKET")),
     ],
 )
-def test_paper_entry_paths_share_fail_closed_12_bar_precondition(
-    monkeypatch, evidence, expected,
+def test_paper_entry_precondition_uses_core_three_line_market_validation(
+    monkeypatch, problem, expected,
 ):
-    from core.services import candle_data
+    from core.services import paper_dual_trend_policy
 
     calls = []
 
-    def classify(frame, lookback):
-        calls.append((frame, lookback))
-        return evidence
+    def classify(frame):
+        calls.append(frame)
+        return problem
 
-    monkeypatch.setattr(candle_data, "closed_consolidation_evidence", classify)
-    frame = pd.DataFrame()
+    monkeypatch.setattr(
+        paper_dual_trend_policy, "paper_core_three_line_market_problem", classify
+    )
+    frame = object()
 
     assert paper_entry_precondition(frame) == expected
-    assert calls == [(frame, 12)]
+    assert calls == [frame]
 
 
 @pytest.mark.parametrize(

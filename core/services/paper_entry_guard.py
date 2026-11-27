@@ -9,19 +9,22 @@ import numpy as np
 
 
 def paper_entry_precondition(frame: Any) -> tuple[bool, str]:
-    """Require valid shared closed-candle consolidation evidence and a non-chop market."""
-    from core.services.candle_data import closed_consolidation_evidence
+    """Apply the core-three-line Paper path's closed-bar chop and data checks."""
+    from core.services.paper_dual_trend_policy import paper_core_three_line_market_problem
 
-    evidence = closed_consolidation_evidence(frame, 12)
-    if evidence is None:
-        return False, "BLOCKED_INVALID_CONSOLIDATION_HISTORY"
-    if evidence.get("is_consolidation"):
-        return False, str(evidence.get("reason") or "BLOCKED_PAPER_ENTRY_CONSOLIDATION")
+    problem = paper_core_three_line_market_problem(frame)
+    if problem:
+        return False, problem
     return True, "AUTHORIZED_NON_CONSOLIDATING_MARKET"
 
 
 def paper_short_entry_problem(frame: Any, quote: Any, reason: Any = "") -> Optional[str]:
     """Fail closed unless a paper SHORT has closed-bar trend and live confirmation."""
+    if "CORE_THREE_LINE" in str(reason or "").upper():
+        from core.services.paper_dual_trend_policy import paper_entry_problem
+
+        return paper_entry_problem(frame, "SHORT", quote=quote)
+
     from core.services.paper_dual_trend_policy import paper_swing_signal
 
     swing_signal = paper_swing_signal(frame)

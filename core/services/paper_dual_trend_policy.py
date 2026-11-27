@@ -27,118 +27,233 @@ def _closed_frame(frame: Any) -> pd.DataFrame:
     return closed
 
 
+CORE_THREE_LINE_MAX_DEVIATION_RATIO = 0.012
+CORE_THREE_LINE_MAX_CANDLE_RANGE_RATIO = 0.02
+
+
+def _paper_core_three_line_data(frame: Any) -> dict:
+    try:
+        timeframe_ms = float(getattr(frame, "attrs", {}).get("timeframe_ms", 60_000))
+    except (TypeError, ValueError, OverflowError):
+        timeframe_ms = 0.0
+    if not math.isfinite(timeframe_ms) or timeframe_ms != 60_000:
+        return {"reason": "PAPER_CORE_THREE_LINE_TIMEFRAME_INVALID"}
+
+    closed = _closed_frame(frame)
+    required = (
+        "timestamp", "open", "high", "low", "close", "ma3", "ma5", "ma15",
+        "kc_middle", "kc_upper", "kc_lower", "atr",
+    )
+    if len(closed) < 15 or not set(required).issubset(closed.columns):
+        return {"reason": "PAPER_CORE_THREE_LINE_DATA_INSUFFICIENT"}
+
+    try:
+        recent = closed.tail(15).copy()
+        values = recent[list(required)].apply(pd.to_numeric, errors="coerce")
+        array = values.to_numpy(dtype=float)
+        if not np.isfinite(array).all() or (array <= 0).any():
+            return {"reason": "PAPER_CORE_THREE_LINE_DATA_INVALID"}
+        timestamps = values["timestamp"].to_numpy(dtype=float)
+        if not np.all(np.diff(timestamps) == 60_000.0):
+            return {"reason": "PAPER_CORE_THREE_LINE_DATA_INVALID"}
+
+        recent.loc[:, list(required)] = values
+        for _, bar in recent.iterrows():
+            if (
+                bar.high < max(bar.open, bar.close, bar.low)
+                or bar.low > min(bar.open, bar.close, bar.high)
+                or bar.kc_upper <= bar.kc_lower
+                or not bar.kc_lower < bar.kc_middle < bar.kc_upper
+            ):
+                return {"reason": "PAPER_CORE_THREE_LINE_DATA_INVALID"}
+
+        current = recent.iloc[-1]
+        previous = recent.iloc[-2]
+        lines = ("kc_middle", "ma5", "ma15")
+        slopes = {
+            name: float(current[name]) - float(previous[name])
+            for name in lines
+        }
+        direction = (
+            "UPTREND" if all(value > 0 for value in slopes.values())
+            else "DOWNTREND" if all(value < 0 for value in slopes.values())
+            else None
+        )
+
+        flat_window = recent.tail(6)
+        middle_start = float(flat_window.iloc[0]["kc_middle"])
+        from core.services.candle_data import (
+            CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS,
+        )
+
+        middle_move = abs(float(current["kc_middle"]) - middle_start)
+        middle_move_ratio = middle_move / middle_start
+        is_middle_flat = (
+            middle_move
+            <= CONSOLIDATION_MAX_MIDLINE_MOVE_ATR_5_BARS * float(current["atr"])
+        )
+        ma_pairs = (
+            ("ma3", "ma5"), ("ma3", "ma15"), ("ma3", "kc_middle"),
+            ("ma5", "ma15"), ("ma5", "kc_middle"), ("ma15", "kc_middle"),
+        )
+        cross_count = 0
+        cross_window = recent.tail(5)
+        for fast, slow in ma_pairs:
+            spread = (
+                cross_window[fast].to_numpy(dtype=float)
+                - cross_window[slow].to_numpy(dtype=float)
+            )
+            cross_count += sum(
+                (left < 0 < right) or (right < 0 < left)
+                for left, right in zip(spread, spread[1:])
+            )
+
+        return {
+            "reason": None,
+            "direction": direction,
+            "slopes": slopes,
+            "is_kc_middle_flat": is_middle_flat,
+            "kc_middle_move_ratio_5_bars": middle_move_ratio,
+            "cross_count_5_bars": cross_count,
+            "closed_bar": current.to_dict(),
+            "previous_bar": previous.to_dict(),
+        }
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return {"reason": "PAPER_CORE_THREE_LINE_DATA_INVALID"}
+
+
+def paper_core_three_line_direction(frame: Any) -> Optional[str]:
+    """Return a direction only when closed KC middle, MA5, and MA15 all slope together."""
+    data = _paper_core_three_line_data(frame)
+    return data.get("direction") if not data.get("reason") else None
+
+
+def paper_core_three_line_market_problem(frame: Any) -> Optional[str]:
+    """Reject invalid, flat, or tangled closed-bar data before Paper entry evaluation."""
+    data = _paper_core_three_line_data(frame)
+    if data.get("reason"):
+        return str(data["reason"])
+    if data["is_kc_middle_flat"]:
+        return "BLOCKED_CORE_THREE_LINE_KC_MIDLINE_FLAT"
+    if data["cross_count_5_bars"] >= 2 and data["direction"] is None:
+        return "BLOCKED_CORE_THREE_LINE_CHOP"
+    return None
+
+
+def paper_core_three_line_signal(frame: Any) -> dict:
+    """Evaluate the Paper-only core-three-line entry using completed 1m candles."""
+    data = _paper_core_three_line_data(frame)
+    if data.get("reason"):
+        return {**data, "target_side": None}
+    if data["is_kc_middle_flat"]:
+        return {
+            **data,
+            "target_side": None,
+            "reason": "BLOCKED_CORE_THREE_LINE_KC_MIDLINE_FLAT",
+        }
+    if data["direction"] is None:
+        reason = (
+            "BLOCKED_CORE_THREE_LINE_CHOP"
+            if data["cross_count_5_bars"] >= 2
+            else "BLOCKED_CORE_THREE_LINE_SLOPES_NOT_ALIGNED"
+        )
+        return {**data, "target_side": None, "reason": reason}
+
+    bar = data["closed_bar"]
+    side = "LONG" if data["direction"] == "UPTREND" else "SHORT"
+    close = float(bar["close"])
+    opened = float(bar["open"])
+    middle = float(bar["kc_middle"])
+    ma3 = float(bar["ma3"])
+    ma5 = float(bar["ma5"])
+    ma15 = float(bar["ma15"])
+    candle_range_ratio = (float(bar["high"]) - float(bar["low"])) / close
+    deviation_ratio = abs(close - middle) / middle
+
+    if candle_range_ratio > CORE_THREE_LINE_MAX_CANDLE_RANGE_RATIO:
+        reason = "BLOCKED_CORE_THREE_LINE_EXTREME_CANDLE_RANGE"
+    elif deviation_ratio > CORE_THREE_LINE_MAX_DEVIATION_RATIO:
+        reason = "BLOCKED_CORE_THREE_LINE_MIDLINE_DEVIATION"
+    elif side == "LONG" and ma3 <= ma5:
+        reason = "BLOCKED_CORE_THREE_LINE_MA3_NOT_ABOVE_MA5"
+    elif side == "SHORT" and ma3 >= ma5:
+        reason = "BLOCKED_CORE_THREE_LINE_MA3_NOT_BELOW_MA5"
+    elif side == "LONG" and not (close > middle and close > ma15 and close > opened):
+        reason = "BLOCKED_CORE_THREE_LINE_LONG_CLOSE_CONFIRMATION"
+    elif side == "SHORT" and not (close < middle and close < ma15 and close < opened):
+        reason = "BLOCKED_CORE_THREE_LINE_SHORT_CLOSE_CONFIRMATION"
+    else:
+        reason = None
+
+    return {
+        **data,
+        "target_side": side if reason is None else None,
+        "reason": reason or f"CORE_THREE_LINE_{side}_CONFIRMED",
+        "candle_range_ratio": candle_range_ratio,
+        "deviation_ratio": deviation_ratio,
+    }
+
+
 def paper_entry_problem(frame: Any, side: Any, quote: Optional[float] = None) -> Optional[str]:
-    """Authorize a closed-bar KC extreme pivot, a confirmed midline turn, or a live breakout."""
+    """Authorize the Paper-only core-three-line entry from a completed 1m candle."""
     side = str(getattr(side, "value", side) or "").upper()
     if side not in {"LONG", "SHORT"}:
-        return "PAPER_TREND_ENTRY_INVALID_SIDE"
-    from core.gates.htf_trend_lock import validate_htf_entry_trend
-    htf_ok, htf_reason, _ = validate_htf_entry_trend(frame, side)
-    if not htf_ok:
-        return htf_reason
-    signal = paper_swing_signal(frame)
-    if signal.get("target_side") == side and signal.get("market_regime") != "RANGING":
-        return None
-    if signal.get("reason") in {
-        "PAPER_SWING_TIMEFRAME_INVALID",
-        "PAPER_SWING_DATA_INSUFFICIENT",
-        "PAPER_SWING_DATA_INVALID",
-    }:
-        return str(signal.get("reason"))
-
-    # Allow confirmed KC midline + MA15 turn entries even without a 4-bar outer-band touch,
-    # provided the market is not in tangled/narrow consolidation.
-    closed = _closed_frame(frame)
-    if len(closed) >= 4:
-        curr = closed.iloc[-1]
-        prev = closed.iloc[-2]
-        try:
-            c_close = float(curr["close"])
-            c_open = float(curr["open"])
-            c_kc = float(curr["kc_middle"])
-            p_kc = float(prev["kc_middle"])
-            c_ma5 = float(curr["ma5"])
-            p_ma5 = float(prev["ma5"])
-            c_ma15 = float(curr["ma15"])
-            c_upper = float(curr["kc_upper"])
-            c_lower = float(curr["kc_lower"])
-            is_not_dead_chop = not bool(signal.get("tangled_flat") or signal.get("narrow_flat"))
-            if is_not_dead_chop and all(
-                math.isfinite(v) and v > 0
-                for v in (c_close, c_open, c_kc, p_kc, c_ma5, p_ma5, c_ma15, c_upper, c_lower)
-            ):
-                if side == "SHORT":
-                    if (
-                        c_kc < p_kc
-                        and c_close < c_kc
-                        and c_close < c_ma15
-                        and c_close < c_open
-                        and c_ma5 < c_ma15
-                        and c_ma5 < p_ma5
-                        and c_close < c_ma5
-                        and c_close > c_lower
-                    ):
-                        return None
-                else:
-                    if (
-                        c_kc > p_kc
-                        and c_close > c_kc
-                        and c_close > c_ma15
-                        and c_close > c_open
-                        and c_ma5 > c_ma15
-                        and c_ma5 > p_ma5
-                        and c_close > c_ma5
-                        and c_close < c_upper
-                    ):
-                        return None
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
-
-    # Timely live-bar entry: when the forming 1m candle clearly breaks out with
-    # momentum across KC middle & MA15 in a non-chop market, authorize immediately
-    # instead of waiting up to 60 seconds for the candle to close.
-    if (
-        quote is not None
-        and math.isfinite(float(quote))
-        and float(quote) > 0
-        and isinstance(frame, pd.DataFrame)
-        and len(frame) >= 2
-        and not bool(signal.get("tangled_flat") or signal.get("narrow_flat"))
-    ):
-        try:
-            live = frame.iloc[-1]
-            prev = closed.iloc[-1] if not closed.empty else frame.iloc[-2]
-            if not bool(live.get("is_closed", True)):
-                q = float(quote)
-                l_open = float(live["open"])
-                l_kc = float(live.get("kc_middle") or prev["kc_middle"])
-                l_upper = float(live.get("kc_upper") or prev["kc_upper"])
-                l_lower = float(live.get("kc_lower") or prev["kc_lower"])
-                l_atr = float(prev.get("atr") or live.get("atr") or 0.0)
-                p_ma5 = float(prev["ma5"])
-                p_ma15 = float(prev["ma15"])
-                l_ma15 = float(live.get("ma15") or p_ma15)
-                closing_4 = [float(v) for v in closed["close"].tail(4)] if len(closed) >= 4 else []
-                l_ma5 = (sum(closing_4) + q) / 5.0 if len(closing_4) == 4 else float(live.get("ma5") or p_ma5)
-                if all(math.isfinite(v) and v > 0 for v in (q, l_open, l_kc, l_upper, l_lower, p_ma5, l_ma5, l_ma15)):
-                    from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
-
-                    htf_ok = True
-                    if has_htf_trend_data(frame):
-                        htf_ok, _, _ = validate_htf_entry_trend(frame, side)
-                    body_ok = (l_atr <= 0) or (abs(q - l_open) >= 0.20 * l_atr)
-                    if htf_ok and body_ok:
-                        if side == "LONG" and q > l_open and q > l_kc and q > l_ma15 and l_ma5 > p_ma5 and q < l_upper:
-                            return None
-                        if side == "SHORT" and q < l_open and q < l_kc and q < l_ma15 and l_ma5 < p_ma5 and q > l_lower:
-                            return None
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
-
-    if signal.get("market_regime") == "RANGING":
-        return str(signal.get("reason") or "PAPER_SWING_RANGING_LOCK")
+        return "PAPER_CORE_THREE_LINE_INVALID_SIDE"
+    signal = paper_core_three_line_signal(frame)
+    if signal.get("reason") and signal.get("target_side") is None:
+        return str(signal["reason"])
     if signal.get("target_side") != side:
-        return str(signal.get("reason") or "PAPER_SWING_PIVOT_NOT_CONFIRMED")
+        return "BLOCKED_CORE_THREE_LINE_DIRECTION_MISMATCH"
+
+    bar = signal["closed_bar"]
+    middle = float(bar["kc_middle"])
+    ma15 = float(bar["ma15"])
+    if quote is not None:
+        try:
+            executable_quote = float(quote)
+        except (TypeError, ValueError, OverflowError):
+            return "BLOCKED_CORE_THREE_LINE_QUOTE_INVALID"
+        if not math.isfinite(executable_quote) or executable_quote <= 0:
+            return "BLOCKED_CORE_THREE_LINE_QUOTE_INVALID"
+        live_deviation = abs(executable_quote - middle) / middle
+        if live_deviation > CORE_THREE_LINE_MAX_DEVIATION_RATIO:
+            return "BLOCKED_CORE_THREE_LINE_LIVE_DEVIATION"
+        if side == "LONG" and not (executable_quote > middle and executable_quote > ma15):
+            return "BLOCKED_CORE_THREE_LINE_LIVE_SUPPORT_LOST"
+        if side == "SHORT" and not (executable_quote < middle and executable_quote < ma15):
+            return "BLOCKED_CORE_THREE_LINE_LIVE_RESISTANCE_LOST"
+
+    from core.gates.macro_candle_structure_gate import (
+        CORE_THREE_LINE_ENTRY,
+        MacroCandleStructureGate,
+    )
+
+    previous = signal["previous_bar"]
+    indicators = {
+        "kc_upper": float(bar["kc_upper"]),
+        "kc_lower": float(bar["kc_lower"]),
+        "kc_middle": middle,
+        "kc_middle_current": middle,
+        "kc_middle_previous": float(previous["kc_middle"]),
+        "ma15": ma15,
+        "ma15_previous": float(previous["ma15"]),
+        "ma5": float(bar["ma5"]),
+        "ma5_current": float(bar["ma5"]),
+        "ma5_previous": float(previous["ma5"]),
+        "ma3_current": float(bar["ma3"]),
+        "atr": float(bar["atr"]),
+    }
+    allowed, reason = MacroCandleStructureGate(max_bias_atr=1.2).can_open(
+        side,
+        bar,
+        indicators,
+        symbol=getattr(frame, "attrs", {}).get("symbol"),
+        entry_pattern="CONTINUATION",
+        structure_confirmation=CORE_THREE_LINE_ENTRY,
+        structure_confirmed=True,
+    )
+    if not allowed:
+        return f"BLOCKED_MACRO_CANDLE_STRUCTURE:{reason}"
     return None
 
 
