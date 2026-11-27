@@ -293,3 +293,153 @@ def test_htf_validator_passes_symbol_so_meme_kc_pos_above_midline_is_not_blocked
     assert ok is True, reason
     assert reason == "PERMIT_HTF_TREND_OR_TURN"
 
+
+def test_htf_validator_allows_early_turn_when_5m_turned_and_15m_turning_not_pure_flat():
+    """大週期剛轉向初期：5m 已明確轉空且 15m 已出現轉空動能（不再反向），即使 15m 尚未五線全齊，也應放行開空；純水平 FLAT 仍阻擋。"""
+    from core.gates.htf_trend_lock import htf_direction, validate_htf_entry_trend
+
+    frame = _build_flip_frame(side="SHORT", bias_atr=0.80, htf_trend="DOWNTREND")
+    closed_idx = frame.index[-2]
+    kc_mid = float(frame.at[closed_idx, "kc_middle"])
+    kc_upper = float(frame.at[closed_idx, "kc_upper"])
+    kc_lower = float(frame.at[closed_idx, "kc_lower"])
+    target_close = kc_lower + 0.30 * (kc_upper - kc_lower)
+    frame.at[closed_idx, "close"] = target_close
+    frame.at[closed_idx, "open"] = kc_mid - 0.01
+    frame.at[closed_idx, "high"] = kc_mid
+    frame.at[closed_idx, "low"] = target_close - 0.02
+
+    # 5m 已明確轉空（mid/ma5 皆下移且 close < mid），15m 剛開始轉弱（ma5 下移但 ma15 尚未翻轉 -> htf_direction == FLAT）
+    frame.attrs["htf_trend_summary"] = {
+        "5m": {
+            "mid": 100.0, "prev_mid": 100.2,
+            "upper": 101.0, "prev_upper": 101.2,
+            "lower": 99.0, "prev_lower": 99.2,
+            "ma5": 99.8, "prev_ma5": 100.1,
+            "ma15": 100.1, "prev_ma15": 100.2,
+            "close": 99.7, "prev_close": 100.1, "open": 100.0,
+        },
+        "15m": {
+            "mid": 100.0, "prev_mid": 100.0,
+            "upper": 101.0, "prev_upper": 101.0,
+            "lower": 99.0, "prev_lower": 99.0,
+            "ma5": 99.9, "prev_ma5": 100.1,
+            "ma15": 100.0, "prev_ma15": 99.95,  # 15m ma15 仍微升 -> five_line_direction=MIXED -> FLAT
+            "close": 99.8, "prev_close": 100.1, "open": 100.0,
+        },
+    }
+    assert htf_direction(frame) == "FLAT"
+    ok, reason, _ = validate_htf_entry_trend(frame, "SHORT", symbol="龙虾/USDT")
+    assert ok is True, reason
+    assert reason == "PERMIT_HTF_TREND_OR_TURN"
+
+    # 若為純水平死水 FLAT（5m/15m 皆無斜率轉向），仍必須阻擋
+    flat_snap = {
+        "mid": 100.0, "prev_mid": 100.0,
+        "upper": 101.0, "prev_upper": 101.0,
+        "lower": 99.0, "prev_lower": 99.0,
+        "ma5": 100.0, "prev_ma5": 100.0,
+        "ma15": 100.0, "prev_ma15": 100.0,
+        "close": 100.0, "prev_close": 100.0, "open": 100.0,
+    }
+    frame.attrs["htf_trend_summary"] = {"5m": dict(flat_snap), "15m": dict(flat_snap)}
+    ok_flat, reason_flat, _ = validate_htf_entry_trend(frame, "SHORT", symbol="龙虾/USDT")
+    assert ok_flat is False
+    assert reason_flat == "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN"
+
+
+def test_step4_paper_allows_true_pivot_exit_even_when_htf_still_aligned(monkeypatch, tmp_path):
+    """真峰頂確認 (TRUE_PIVOT_MIDLINE_REVERSAL) 必須立即平倉，不可被 STEP4_PAPER_EXIT_BLOCKED_HTF_ALIGNED 阻擋。"""
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from core.models.paper_account_tracker import PaperAccountTracker
+    from core.models.trading_types import IntentType, PositionStateMachine, PositionStatus, Side, TradeIntent
+    from core.paper_account import PaperAccount
+    from core.services.symbol_runner import _run_step4_dry_run_pipeline
+
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", False)
+
+    now_min_sec = (int(time.time()) // 60) * 60
+    start_sec = now_min_sec - 29 * 60
+    rows = []
+    for i in range(30):
+        c = 99.80 + i * 0.01
+        rows.append({
+            "timestamp": (start_sec + i * 60) * 1000,
+            "open": c - 0.005,
+            "high": c + 0.01,
+            "low": c - 0.01,
+            "close": c,
+            "volume": 1000.0,
+            "kc_middle": c - 0.005,
+            "kc_upper": c + 0.06,
+            "kc_lower": c - 0.06,
+            "ma3": c,
+            "ma5": c,
+            "ma15": c - 0.01,
+            "atr": 0.02,
+            "is_closed": i < 29,
+        })
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = 60_000
+    bullish_snap = {
+        "mid": 100.2, "prev_mid": 100.0,
+        "upper": 101.2, "prev_upper": 101.0,
+        "lower": 99.2, "prev_lower": 99.0,
+        "ma5": 100.3, "prev_ma5": 100.1,
+        "ma15": 100.1, "prev_ma15": 99.95,
+        "close": 100.4, "prev_close": 100.1, "open": 100.1,
+    }
+    frame.attrs["htf_trend_summary"] = {"5m": dict(bullish_snap), "15m": dict(bullish_snap)}
+
+    monkeypatch.setattr(
+        "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
+        lambda self, strategy_input=None, **kw: TradeIntent(
+            intent_type=IntentType.CLOSE_ALL,
+            symbol="龙虾/USDT",
+            side=Side.LONG,
+            price=100.0,
+            close_ratio=1.0,
+            reason="TRUE_PIVOT_MIDLINE_REVERSAL 真峰頂確認，立即平多並評估反手",
+        ),
+    )
+
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    entry_ts_ms = (now_min_sec - 120) * 1000
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=99.8,
+        qty=100.0,
+        leverage=5,
+        margin=200.0,
+        stop_loss_price=None,
+        timestamp_ms=entry_ts_ms,
+        extra={"entry_candle_open_ts": now_min_sec - 120, "initial_margin": 200.0, "entry_fee": 0.2},
+    )
+
+    account = object.__new__(PaperAccount)
+    account.balance = 1000.0
+    account.positions = {}
+    account._step4_entry_in_progress = set()
+    account._step4_close_in_progress = set()
+    account._paper_cross_entry_locks = {}
+
+    engine = SimpleNamespace(
+        account=account,
+        persist_state=False,
+        funding_rates={},
+        open_interest_changes={},
+        execution_exchange=None,
+        _step4_state_machines={"龙虾/USDT": sm},
+        _paper_tracker=PaperAccountTracker(
+            log_file_path=str(tmp_path / "paper_trades.jsonl"),
+            auto_resume=False,
+        ),
+    )
+
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, 100.0))
+    assert sm.status == PositionStatus.NONE
+    assert sm.current_position is None
+

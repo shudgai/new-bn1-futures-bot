@@ -169,6 +169,32 @@ def htf_cycle_start_evidence(
     }
 
 
+def _is_htf_early_turn_aligned(pairs: Dict[str, Any], side: str) -> bool:
+    """Allow entry when 5m has clearly turned in `side` and 15m is no longer opposing and shows initial turn."""
+    want_up = side == "LONG"
+    p5 = pairs.get("5m")
+    p15 = pairs.get("15m")
+    if not isinstance(p5, dict):
+        return False
+    if want_up:
+        p5_turned = (p5["mid"] > p5["prev_mid"]) and (p5["ma5"] > p5["prev_ma5"]) and (p5["close"] > p5["mid"])
+    else:
+        p5_turned = (p5["mid"] < p5["prev_mid"]) and (p5["ma5"] < p5["prev_ma5"]) and (p5["close"] < p5["mid"])
+    if not p5_turned:
+        return False
+    if isinstance(p15, dict):
+        opposite_dir = "DOWNTREND" if want_up else "UPTREND"
+        if _five_line_direction(p15) == opposite_dir:
+            return False
+        if want_up:
+            p15_turning = (p15["ma5"] > p15["prev_ma5"]) or (p15["mid"] > p15["prev_mid"] and p15["close"] > p15["mid"])
+        else:
+            p15_turning = (p15["ma5"] < p15["prev_ma5"]) or (p15["mid"] < p15["prev_mid"] and p15["close"] < p15["mid"])
+        if not p15_turning:
+            return False
+    return True
+
+
 def validate_htf_entry_trend(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
     *, symbol: Any = None,
@@ -210,11 +236,13 @@ def validate_htf_entry_trend(
         }
     # 只有當整體方向明確反向（DOWNTREND 要做多 / UPTREND 要做空）時才算真正對抗趨勢。
     # 若 overall_dir == "FLAT"，代表大週期尚無明確方向，不應誤判為「反向趨勢」；
-    # 此時改回傳 BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN，等待趨勢確立後再進場。
+    # 若 5m 已明確轉向目標方向且 15m 已解除反向趨勢並出現轉向動能（非純水平 FLAT 震盪），
+    # 允許進入下一關 MacroCandleStructureGate 審查，避免轉向第一波延誤 15~45 分鐘。
     opposite_dir = "DOWNTREND" if want_up else "UPTREND"
     if opposing and overall_dir == opposite_dir:
         return False, "BLOCKED_HTF_OPPOSING_TREND", details
-    if overall_dir != expected_dir:
+    early_turn_ok = (overall_dir == "FLAT") and _is_htf_early_turn_aligned(pairs, side)
+    if overall_dir != expected_dir and not early_turn_ok:
         return False, "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN", details
 
     try:

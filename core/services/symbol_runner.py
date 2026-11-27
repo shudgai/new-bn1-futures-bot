@@ -1382,12 +1382,27 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             elif not any(token in reason_upper for token in (
                 "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY",
             )):
-                is_1m_strategy_exit = any(token in str(intent.reason or "") for token in (
+                reason_str = str(intent.reason or "")
+                # 結構性反轉訊號：真峰谷（TRUE_PIVOT_MIDLINE_REVERSAL）或大週期結束（HTF_CYCLE_END）
+                # 不管 HTF 是否仍對齊，都應立即放行平倉，不阻擋！
+                # 1m 小週期反彈雜訊（如「破線轉虧無條件離場」「趨勢反轉＋重心」）仍受 HTF 對齊續抱保護。
+                is_structural_reversal = (
+                    "TRUE_PIVOT_MIDLINE_REVERSAL" in reason_str
+                    or any(token in reason_upper for token in (
+                        "HTF_CYCLE_END", "CYCLE_END_EXIT", "EXIT_BY_HTF_CYCLE_END",
+                    ))
+                )
+                is_1m_strategy_exit = any(token in reason_str for token in (
                     "破線轉虧無條件離場", "趨勢反轉＋重心", "TRUE_PIVOT_MIDLINE_REVERSAL",
                 ))
                 from core.gates.htf_trend_lock import is_htf_aligned_with_position
                 htf_aligned = is_htf_aligned_with_position(frame, position_before.side.value)
-                if not is_1m_strategy_exit or htf_aligned:
+                if is_structural_reversal:
+                    logger.info(
+                        "✅ [STEP4_PAPER_EXIT_STRUCTURAL_REVERSAL_ALLOWED] symbol=%s side=%s reason=%s htf_aligned=%s",
+                        symbol, position_before.side.value, intent.reason, htf_aligned,
+                    )
+                elif not is_1m_strategy_exit or htf_aligned:
                     logger.info(
                         "🛡️ [%s] symbol=%s side=%s reason=%s",
                         "STEP4_PAPER_EXIT_BLOCKED_HTF_ALIGNED" if (is_1m_strategy_exit and htf_aligned) else "STEP4_PAPER_EXIT_BLOCKED",
@@ -1662,10 +1677,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
             last_closed_side = getattr(sm, "last_closed_side", None)
             last_closed_side = getattr(last_closed_side, "value", last_closed_side)
+            last_closed_reason_str = str(getattr(sm, "last_closed_reason", "") or "")
+            is_reversal_exit_reason = (
+                last_closed_reason_str == "EXIT_BY_HTF_CYCLE_END"
+                or "TRUE_PIVOT_MIDLINE_REVERSAL" in last_closed_reason_str
+            )
+            last_closed_bar_open_ms = (int(last_closed_ts // 60_000) * 60_000) if last_closed_ts > 0 else 0
+            passed_at_least_one_bar = (
+                last_closed_bar_open_ms <= 0
+                or current_bar_open_ms > last_closed_bar_open_ms
+            )
             is_new_core_cycle_after_exit = (
                 paper_core_three_line_entry
-                and getattr(sm, "last_closed_reason", "") == "EXIT_BY_HTF_CYCLE_END"
+                and is_reversal_exit_reason
                 and last_closed_side != intent.side.value
+                and passed_at_least_one_bar
             )
 
             # 鐵律 2b: 若上一筆是見好就收 (TAKE_PROFIT)，必須「真回踩」才准二次接回
