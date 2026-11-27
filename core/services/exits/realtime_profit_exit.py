@@ -24,6 +24,10 @@ from core.services.exits.net_roe_profit_lock import (
     should_arm_breakeven_lock,
     tiered_net_roe_floor,
 )
+from core.services.exits.entry_candle_exit_lock import (
+    adverse_price_loss_pct,
+    is_entry_candle_exit_locked,
+)
 from core.services.strategies.pure_trend_v2 import PureTrendStrategyV2
 
 PROFIT_LOCK_STATE_KEY = 'three_tier_net_roe_lock_state'
@@ -494,6 +498,29 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
         meta = account.position_meta.setdefault(symbol, {})
         saved = position.get(STATE_KEY) or meta.get(STATE_KEY) or {}
         if stamp < ident[1]*1000 or (saved.get('identity') == ident and stamp < saved.get('last_ms',0)):
+            return False
+        if is_entry_candle_exit_locked(position, stamp):
+            frame = getattr(engine, '_channel_exit_frames', {}).get(symbol)
+            from core.services.exits.abnormal_candle_exit import (
+                live_adverse_waterfall_evidence,
+            )
+            waterfall = live_adverse_waterfall_evidence(position, frame, price)
+            if waterfall is not None:
+                account.log(
+                    f"ENTRY_CANDLE_WATERFALL_EXIT symbol={symbol} "
+                    f"side={position.get('side')} evidence={waterfall}",
+                    "CRITICAL",
+                )
+                return await account.close_position(
+                    symbol, price, "EXIT_BY_EXTREME_WATERFALL", is_manual=False,
+                )
+            loss_pct = adverse_price_loss_pct(position, price)
+            account.log(
+                f"ENTRY_CANDLE_EXIT_LOCK symbol={symbol} "
+                f"side={position.get('side')} loss_pct="
+                f"{loss_pct if loss_pct is not None else 'UNKNOWN'}",
+                "INFO",
+            )
             return False
         if await enforce_hard_stop(account, symbol, price):
             return True

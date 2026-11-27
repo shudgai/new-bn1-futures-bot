@@ -389,6 +389,27 @@ class PaperAccount:
                     ),
                     "level": "WARNING",
                 })
+
+        # ── 自動對帳修復：與持久化 PaperAccountTracker 同步，嚴防平倉未加回保證金導致餘額異常縮水 ──
+        try:
+            from core.models.paper_account_tracker import PaperAccountTracker
+            tracker = PaperAccountTracker(auto_resume=True)
+            if tracker.current_balance > 0:
+                remaining_margins = sum(float(p.get("margin", 0.0)) for p in self.positions.values())
+                expected_balance = max(0.0, float(tracker.current_balance) - remaining_margins)
+                if abs(self.balance - expected_balance) > 0.1:
+                    self.log(
+                        f"🔧 [紙上帳戶餘額自癒] 偵測到帳戶餘額與交易記錄不一致 (原 {self.balance:.4f} USDT)，已自交易追蹤器修復為 {expected_balance:.4f} USDT (錢包總額 {tracker.current_balance:.4f} USDT)",
+                        "WARNING",
+                    )
+                    self.balance = expected_balance
+                    self.realized_pnl = float(tracker.current_balance - tracker.initial_balance)
+                    if not self.positions:
+                        self.available_balance = self.balance
+                    self.save_state()
+        except Exception:
+            pass
+
         self.available_balance = self.get_available_balance()
         if stored_accounting_version < ACCOUNTING_VERSION:
             self.save_state()
@@ -537,10 +558,32 @@ class PaperAccount:
 
     def get_available_balance(self) -> float:
         # self.balance 已在開倉時扣除保證金；不可再扣一次持倉 margin。
+        if self.balance < 5.0 and not self.positions:
+            try:
+                from core.models.paper_account_tracker import PaperAccountTracker
+                tracker = PaperAccountTracker(auto_resume=True)
+                if tracker.current_balance >= 5.0:
+                    self.balance = float(tracker.current_balance)
+                    self.realized_pnl = float(tracker.current_balance - tracker.initial_balance)
+                    self.available_balance = self.balance
+                    self.save_state()
+            except Exception:
+                pass
         return max(0.0, self.balance)
 
     def get_wallet_balance(self) -> float:
         # 錢包餘額 = 可用餘額 (self.balance) + 已使用保證金
+        if self.balance < 5.0 and not self.positions:
+            try:
+                from core.models.paper_account_tracker import PaperAccountTracker
+                tracker = PaperAccountTracker(auto_resume=True)
+                if tracker.current_balance >= 5.0:
+                    self.balance = float(tracker.current_balance)
+                    self.realized_pnl = float(tracker.current_balance - tracker.initial_balance)
+                    self.available_balance = self.balance
+                    self.save_state()
+            except Exception:
+                pass
         return self.balance + sum(float(p.get("margin", 0.0)) for p in self.positions.values())
 
     async def open_position(
@@ -2223,6 +2266,21 @@ class PaperAccount:
             return False
         position = self.positions[symbol]
         meta = self.position_meta.get(symbol, {})
+        from core.services.exits.entry_candle_exit_lock import entry_candle_exit_allowed
+
+        if not entry_candle_exit_allowed(
+            position,
+            current_price,
+            time.time() * 1000.0,
+            close_reason,
+            is_manual=is_manual,
+        ):
+            self.log(
+                f"ENTRY_CANDLE_EXIT_LOCK symbol={symbol} "
+                f"side={position.get('side')} reason={close_reason}",
+                "INFO",
+            )
+            return False
         if not is_manual:
             reason_upper = str(close_reason or "").upper()
             emergency = any(token in reason_upper for token in (

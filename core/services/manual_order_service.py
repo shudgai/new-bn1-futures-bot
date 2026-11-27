@@ -90,6 +90,20 @@ async def process_manual_order(
                 return {"success": False, "status_code": 400, "detail": "Invalid Price Format"}
 
         leverage = get_leverage(canonical_symbol)
+        tracker = getattr(engine, "_paper_tracker", None)
+        if tracker is None:
+            try:
+                from core.models.paper_account_tracker import PaperAccountTracker
+                tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+            except Exception:
+                pass
+        if tracker is not None and getattr(tracker, "current_balance", 0.0) > 0:
+            remaining_margins = sum(float(p.get("margin", 0.0)) for p in getattr(engine.account, "positions", {}).values())
+            tracker_bal = float(tracker.current_balance)
+            expected_avail = max(0.0, tracker_bal - remaining_margins)
+            if hasattr(engine.account, "balance") and engine.account.balance < expected_avail:
+                engine.account.balance = expected_avail
+                engine.account.available_balance = expected_avail
         available_balance = max(0.0, float(engine.account.get_available_balance()))
         wallet_balance = float(engine.account.get_wallet_balance())
         max_margin = engine._full_wallet_entry_margin(

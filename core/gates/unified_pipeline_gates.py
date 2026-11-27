@@ -358,6 +358,8 @@ class ExitGate:
             }
         if not should_exit:
             return result
+        if reason == "EXIT_BY_HTF_CYCLE_END":
+            return result
         from core.gates.holding_protection_gate import bar_color_exit_block
         frame = (
             market_data.raw_df if isinstance(market_data, MarketDataSnapshot)
@@ -401,6 +403,11 @@ class ExitGate:
         evidence = live_adverse_waterfall_evidence(pos, frame, quote)
         if evidence is not None:
             return True, "EXIT_BY_EXTREME_WATERFALL", evidence
+        from core.gates.htf_trend_lock import htf_cycle_ended_evidence
+        pos_side_for_htf = str(pos.get("side") or "").upper()
+        htf_ended = htf_cycle_ended_evidence(frame, pos_side_for_htf)
+        if htf_ended is not None:
+            return True, "EXIT_BY_HTF_CYCLE_END", htf_ended
         priority_result = ExitGate._evaluate_core(
             pos, market_data, current_price, atr, kc_slope,
         )

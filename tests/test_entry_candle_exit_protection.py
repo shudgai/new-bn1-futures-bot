@@ -24,6 +24,7 @@ REASONS = [
 @pytest.fixture(autouse=True)
 def clock(monkeypatch):
     monkeypatch.setattr("core.services.exits.authorized_position_exit.time.time", lambda: NOW + 30)
+    monkeypatch.setattr("core.services.math_execution_gate.time.time", lambda: NOW + 30)
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
@@ -78,7 +79,11 @@ def test_verified_disaster_allowed_even_on_entry_bar_but_never_pullback(side, mo
     assert ExitGate.evaluate(pos, {"current_price": 90})[1] == "EXIT_BY_EXTREME_WATERFALL"
     monkeypatch.setattr(
         "core.services.math_execution_gate.validate_exit_math",
-        lambda *_a, **_k: (True, "EMERGENCY_EXIT_ABNORMAL_CANDLE_CONFIRMED", {}),
+        lambda *_a, close_reason="", **_k: (
+            (True, "EMERGENCY_EXIT_ABNORMAL_CANDLE_CONFIRMED", {})
+            if "WATERFALL" in str(close_reason).upper()
+            else (False, "EXIT_EVIDENCE_INVALID", {})
+        ),
     )
     assert automated_position_exit_allowed("CAP/USDT", pos, {}, "EXIT_BY_EXTREME_WATERFALL", 90)
     assert not automated_position_exit_allowed("CAP/USDT", pos, {}, "OPPOSITE_KC_BAND_BREACH", 90)

@@ -36,12 +36,17 @@ def state_paths(testnet_state_file):
 
 @pytest.fixture
 def live_env():
-    with patch("core.config.PAPER_TRADING", False), patch("core.config.USE_DEMO_TRADING", False):
+    with (
+        patch("core.config.PAPER_TRADING", False),
+        patch("core.config.USE_DEMO_TRADING", False),
+        patch("core.config.TRADING_ENABLED", True),
+        patch("core.config.DRY_RUN", False),
+    ):
         yield
 
 
 @pytest.fixture
-def account(state_paths):
+def account(state_paths, live_env):
     acct = BinanceTestnetAccount(_make_exchange(), state_file=state_paths)
     acct.live_session_start_equity = "10000"
     acct.live_session_equity_available = True
@@ -75,7 +80,7 @@ def test_3_8499_99_triggers(account, live_env):
 
 def test_refresh_invokes_breaker_before_other_work(account, live_env):
     _set_equity(account, "8000")
-    account.exchange.fapiPrivateV2GetBalance.side_effect = RuntimeError("stop after breaker")
+    account.exchange.fetch_balance = AsyncMock(side_effect=RuntimeError("stop after breaker"))
     with patch("core.services.exits.staged_risk_service.refresh_staged_runtimes", AsyncMock()):
         with pytest.raises(RuntimeError):
             _run(account.refresh(force=True))

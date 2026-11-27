@@ -1060,6 +1060,43 @@ class ExecutionManager:
                     "success": bool(closed),
                 }
 
+            # 開倉後大週期結束就要平倉：優先於 1m priority_exit HOLD，避免被 HOLD_WAVE_STRUCTURE_UNCONFIRMED 鎖死
+            from core.gates.htf_trend_lock import htf_cycle_ended_evidence
+
+            pos_side_early = str(position.get("side") or "").upper()
+            reversed_trend_early = "DOWNTREND" if pos_side_early == "LONG" else "UPTREND"
+            htf_ended_early = htf_cycle_ended_evidence(
+                frame_1m, pos_side_early, frame_5m=frame_5m, frame_15m=frame_15m,
+            )
+            if htf_ended_early is not None:
+                cycle_exit_reason = (
+                    f"{MTF_KC_EXIT_REASON_PREFIX}{reversed_trend_early}_REVERSAL_EXIT"
+                )
+                cycle_evidence = {
+                    **(htf_ended_early or {}),
+                    "valid": True,
+                    "state": reversed_trend_early,
+                    "forced_state_mismatch": True,
+                }
+                if not authorize_mtf_exit(
+                    account, symbol, cycle_exit_reason, quote,
+                    cycle_evidence, allow_direction_mismatch=True,
+                ):
+                    return {
+                        "status": "HOLD", "symbol": symbol,
+                        "reason": "BLOCKED_MTF_CYCLE_END_EXIT_AUTHORITY",
+                        "success": False,
+                    }
+                closed = await cls.close_position(
+                    account, symbol, quote, cycle_exit_reason,
+                    meta={"raw_df": frame_1m, "is_bar_closed": False, "htf_cycle_ended": cycle_evidence},
+                )
+                return {
+                    "status": "EXIT_EXECUTED" if closed else "HOLD",
+                    "symbol": symbol, "reason": cycle_exit_reason,
+                    "success": bool(closed),
+                }
+
             from core.services.exits.priority_exit_manager import (
                 evaluate_and_execute_exit,
             )
@@ -1157,14 +1194,53 @@ class ExecutionManager:
             if frame_15m is not None
             else {"valid": False, "reason": "BLOCKED_HTF_KC_FRAME_UNAVAILABLE"}
         )
-        if isinstance(frame_1m, pd.DataFrame):
+        if isinstance(frame_1m, pd.DataFrame) and (frame_5m is not None or frame_15m is not None):
             from core.gates.htf_trend_lock import summarize_htf_frames
             frame_1m.attrs["htf_trend_summary"] = summarize_htf_frames(
                 frame_5m, frame_15m,
             )
 
-        # P1/waterfall and verified P2 locks run above this point. Every other
-        # ordinary exit for managed positions requires synchronized 1m/5m/15m P3.
+        # P1/waterfall and verified P2 locks run above this point.
+        # 開倉後僅在主大週期五線全數反向時平倉，不以中性或單線走平提早離場。
+        if position is not None:
+            from core.gates.htf_trend_lock import htf_cycle_ended_evidence
+
+            side = str(position.get("side") or "").upper()
+            reversed_trend = "DOWNTREND" if side == "LONG" else "UPTREND"
+            htf_ended = htf_cycle_ended_evidence(
+                frame_1m, side, frame_5m=frame_5m, frame_15m=frame_15m,
+            )
+            if htf_ended is not None:
+                cycle_exit_reason = (
+                    f"{MTF_KC_EXIT_REASON_PREFIX}{reversed_trend}_REVERSAL_EXIT"
+                )
+                cycle_evidence = {
+                    **(htf if isinstance(htf, dict) else {}),
+                    **(htf_ended or {}),
+                    "valid": True,
+                    "state": reversed_trend,
+                    "forced_state_mismatch": True,
+                }
+                if not authorize_mtf_exit(
+                    account, symbol, cycle_exit_reason, quote,
+                    cycle_evidence, allow_direction_mismatch=True,
+                ):
+                    return {
+                        "status": "HOLD", "symbol": symbol,
+                        "reason": "BLOCKED_MTF_CYCLE_END_EXIT_AUTHORITY",
+                        "success": False,
+                    }
+                closed = await cls.close_position(
+                    account, symbol, quote, cycle_exit_reason,
+                    meta={"raw_df": frame_1m, "is_bar_closed": False, "htf_cycle_ended": cycle_evidence},
+                )
+                return {
+                    "status": "EXIT_EXECUTED" if closed else "HOLD",
+                    "symbol": symbol, "reason": cycle_exit_reason,
+                    "success": bool(closed),
+                }
+
+        # 大週期仍同向維持時，若為 managed_position 仍需 1m/5m/15m P3 才可平倉
         if managed_position and position is not None:
             from core.gates.p3_midline_exit_gate import p3_midline_exit_evidence
             side = str(position.get("side") or "").upper()
@@ -1473,15 +1549,20 @@ class ExecutionManager:
                             "success": False,
                         }
                     if closed_direction == ("UPTREND" if side == "LONG" else "DOWNTREND"):
-                        hold_reason = "MTF_KC_CYCLE_CONTINUES"
-                    else:
-                        hold_reason = "MTF_KC_REVERSAL_NOT_CONFIRMED"
-                    return {
-                        "status": "HOLD",
-                        "symbol": symbol,
-                        "reason": hold_reason,
-                        "success": False,
+                        return {
+                            "status": "HOLD",
+                            "symbol": symbol,
+                            "reason": "MTF_KC_CYCLE_CONTINUES",
+                            "success": False,
+                        }
+                    exit_reason = f"{MTF_KC_EXIT_REASON_PREFIX}CYCLE_END_EXIT"
+                    exit_evidence = {
+                        **htf,
+                        "macro_state": htf["state"],
+                        "closed_midline_direction": closed_direction,
+                        "forced_state_mismatch": True,
                     }
+                    reverse_after_close = False
 
             exit_decision = evaluate_mtf_exit_confirmation(
                 frame_1m,
@@ -1999,10 +2080,11 @@ class ExecutionManager:
                 return {"status": "NO_KLINES", "symbol": symbol}
 
         if isinstance(klines_df, pd.DataFrame):
-            from core.gates.htf_trend_lock import summarize_htf_frames
-            klines_df.attrs["htf_trend_summary"] = summarize_htf_frames(
-                frame_5m, frame_15m,
-            )
+            if frame_5m is not None or frame_15m is not None:
+                from core.gates.htf_trend_lock import summarize_htf_frames
+                klines_df.attrs["htf_trend_summary"] = summarize_htf_frames(
+                    frame_5m, frame_15m,
+                )
             if isinstance(frame_5m, pd.DataFrame):
                 cache_5m = getattr(account, "_macro_trend_frame_5m", None)
                 if not isinstance(cache_5m, dict):
@@ -2454,6 +2536,7 @@ class ExecutionManager:
                 "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE",
                 "EXIT_BY_1_2_ATR_TRAILING_LOCK",
                 "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+                "EXIT_BY_HTF_CYCLE_END",
             }
             if (
                 isinstance(account, PaperAccount)
@@ -8010,9 +8093,9 @@ class ExecutionManager:
                 try:
                     amount_usdt = engine._full_wallet_entry_margin(wallet, available, leverage, symbol)
                 except Exception:
-                    amount_usdt = min((wallet / 2.0) * 0.98, fee_safe_available)
+                    amount_usdt = min(wallet * 0.98, fee_safe_available)
             else:
-                amount_usdt = min((wallet / 2.0) * 0.98, fee_safe_available)
+                amount_usdt = min(wallet * 0.98, fee_safe_available)
 
             # 依據 stepSize 進行向下截斷（Floor Truncate），嚴防超額保證金或 LOT_SIZE 拒單
             step_size = float((meta or {}).get("step_size") or (meta or {}).get("stepSize") or 0.0)

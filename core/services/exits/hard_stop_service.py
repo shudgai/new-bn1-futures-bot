@@ -1,17 +1,17 @@
-"""Account-level circuit breakers are separate from position exit rules."""
+"""Account-level circuit breakers are separate from disabled position hard stops."""
 from typing import Dict, Any, Optional
 from collections.abc import Mapping
 import pandas as pd
 from core.interfaces.exit_interface import IExitStrategy
 
-POSITION_HARD_STOPS_ENABLED = True
+POSITION_HARD_STOPS_ENABLED = False
 NEW_POSITION_LOSS_POLICY = "INITIAL_ATR_HARD_STOP_V1"
 
 
 def price_atr_stop_disabled(
     position: Mapping[str, Any], metadata: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    """Use the exchange/local initial stop for every managed position."""
+    """Return whether per-position hard stops are disabled."""
     if not POSITION_HARD_STOPS_ENABLED:
         return True
     return False
@@ -35,7 +35,9 @@ def hard_stop_reason(position, price):
 
 
 async def enforce_hard_stop(account, symbol, price):
-    """Enforce real-time market circuit breaker / hard stop on incoming price."""
+    """Apply per-position hard stops when enabled; account breakers run separately."""
+    if not POSITION_HARD_STOPS_ENABLED:
+        return False
     from core.symbol_aliases import to_canonical_display_symbol
     canonical_sym = to_canonical_display_symbol(symbol)
     positions = getattr(account, "positions", {})

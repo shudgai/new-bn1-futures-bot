@@ -5,6 +5,12 @@ from core.services.exits.hard_stop_service import (
     enforce_hard_stop,
 )
 from core.services.exits.dual_track_exit_service import DUAL_TRACK_STATE_KEYS
+from core.services.exits.entry_candle_exit_lock import (
+    adverse_price_loss_pct,
+    current_candle_open_ms,
+    entry_candle_exit_allowed,
+    initialize_synced_position_state,
+)
 import asyncio
 import copy
 import json
@@ -142,6 +148,7 @@ ENTRY_CONTEXT_KEYS = (
     "entry_source",
     "entry_method_authority", "entry_method_signal", "entry_method_bar_id",
     "entry_method_event_id", "entry_method_last_exit_timestamp",
+    "entry_kline_open_time",
 )
 
 
@@ -967,6 +974,44 @@ class BinanceTestnetAccount:
             side = "LONG" if signed_qty > 0 else "SHORT"
             qty = abs(signed_qty)
             entry_price = float(row.get("entryPrice") or 0.0)
+            old_position = previous.get(symbol)
+            same_position = bool(
+                old_position
+                and str(old_position.get("side") or "").upper() == side
+                and math.isclose(
+                    float(old_position.get("entry_price") or 0.0),
+                    entry_price,
+                    rel_tol=1e-10,
+                    abs_tol=0.0,
+                )
+            )
+            meta = self.position_meta.setdefault(symbol, {})
+            if not same_position:
+                entry_bar = initialize_synced_position_state(
+                    meta,
+                    side=side,
+                    entry_price=entry_price,
+                    observed_at_ms=int(now * 1000),
+                    state_keys=DUAL_TRACK_STATE_KEYS,
+                )
+                self.log(
+                    f"POSITION_SYNC_NEW symbol={symbol} side={side} "
+                    f"entry_price={entry_price:.8g} entry_bar_ms={entry_bar} "
+                    "exit_state=RESET",
+                    "INFO",
+                )
+            else:
+                entry_bar = current_candle_open_ms(
+                    meta.get("entry_kline_open_time")
+                    or old_position.get("entry_kline_open_time")
+                    or meta.get("open_timestamp")
+                    or old_position.get("open_timestamp")
+                    or now * 1000
+                )
+                if entry_bar is None:
+                    entry_bar = current_candle_open_ms(now * 1000)
+                meta.setdefault("open_timestamp", float(old_position.get("open_timestamp") or now))
+                meta.setdefault("entry_kline_open_time", entry_bar)
             raw_mark_price = row.get("markPrice")
             try:
                 mark_price = float(raw_mark_price)
@@ -1015,7 +1060,6 @@ class BinanceTestnetAccount:
             elif mark_price_is_missing:
                 mark_price = entry_price
             leverage = int(float(row.get("leverage") or get_leverage(symbol)))
-            meta = self.position_meta.get(symbol, {})
             # 獲利了結參考提醒（純顯示，不影響三階段自動移動停利）：目前
             # 無槓桿浮盈跟至今最高浮盈（跟 update_positions() 的
             # highest_pnl_pct 共用同一個 meta 欄位）比較，回吐超過
@@ -1041,6 +1085,7 @@ class BinanceTestnetAccount:
                 "tp": float(meta.get("tp") or 0.0),
                 "atr": float(meta.get("atr") or entry_price * 0.015),
                 "open_timestamp": float(meta.get("open_timestamp") or (float(row.get("updateTime", now * 1000)) / 1000.0)),
+                "entry_kline_open_time": meta.get("entry_kline_open_time", entry_bar),
                 "open_time": meta.get("open_time") or get_taipei_now_str(),
                 "reason": meta.get("reason") or "Binance Demo Trading existing position",
                 "signal_score": meta.get("signal_score"),
@@ -2818,6 +2863,12 @@ class BinanceTestnetAccount:
             or str(reason or "").upper().startswith("手動開倉")
             or str(reason or "").upper() == "MANUAL"
         )
+        if not is_ui_force_manual and eval_frame is None:
+            self.log(
+                f"ENTRY_MATH_GATE {symbol} BLOCKED_ENTRY_MATH_SNAPSHOT_UNAVAILABLE",
+                "WARNING",
+            )
+            return False
         if not is_ui_force_manual:
             from core.services.post_exit_reentry_guard import post_exit_reentry_problem
             post_exit_problem = post_exit_reentry_problem(
@@ -2913,7 +2964,6 @@ class BinanceTestnetAccount:
         if not is_manual_request and not _is_wild_swing_source:
             provider = getattr(self, "entry_frame_provider", None)
             if callable(provider) and entry_context.get("entry_gate_frame") is None:
-                import asyncio
                 import time
                 started = time.monotonic()
                 self.log(f"ENTRY_FINAL_SNAPSHOT_START symbol={symbol}", "INFO")
@@ -4464,6 +4514,8 @@ class BinanceTestnetAccount:
                     "INFO",
                 )
                 return False
+        else:
+            swing_authority = None
         wave_end_authorized = swing_authority in (
             "VERIFIED_TRUE_SWING_END", "VERIFIED_FIRST_SWING_REVERSAL",
         )
@@ -4727,6 +4779,20 @@ class BinanceTestnetAccount:
             return False
         position = self.positions[symbol]
         meta = self.position_meta.get(symbol, {})
+        if not entry_candle_exit_allowed(
+            position,
+            current_price,
+            time.time() * 1000.0,
+            close_reason,
+            is_manual=is_manual,
+        ):
+            loss_pct = adverse_price_loss_pct(position, current_price)
+            self.log(
+                f"ENTRY_CANDLE_EXIT_LOCK symbol={symbol} side={position.get('side')} "
+                f"reason={close_reason} loss_pct={loss_pct if loss_pct is not None else 'UNKNOWN'}",
+                "INFO",
+            )
+            return False
         state = str(position.get("state") or meta.get("state") or "").upper()
         if state in ("MANUAL_REVIEW", "RECONCILIATION_REQUIRED", "HALT") or position.get("manual_review") or meta.get("manual_review"):
             self.log(

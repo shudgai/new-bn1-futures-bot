@@ -1519,6 +1519,40 @@ def validate_exit_at_execution(
     if str(close_reason or "").strip() == "手動平倉":
         return True, "MANUAL_EXIT_APPROVED", {"exit_type": "MANUAL"}
 
+    opened = position.get("open_timestamp") or position.get("entry_timestamp")
+    if opened is None:
+        opened = metadata.get("open_timestamp") or metadata.get("entry_timestamp")
+    if opened is not None:
+        from core.services.exits.authorized_position_exit import (
+            strategy_exit_bar_block_reason,
+        )
+        entry_bar_block = strategy_exit_bar_block_reason(position, metadata)
+        if entry_bar_block == "VETO_HOLD_ENTRY_CANDLE":
+            normalized = str(close_reason or "").upper()
+            account_safety_exit = any(token in normalized for token in (
+                "ACCOUNT_CIRCUIT_BREAKER", "ACCOUNT_HARD_STOP", "LIQUIDATION",
+            ))
+            if not account_safety_exit:
+                from core.services.exits.authorized_position_exit import (
+                    swing_exit_authorization,
+                )
+                allowed, authority = swing_exit_authorization(
+                    account, symbol, position, close_reason, price, frame, metadata,
+                )
+                if not (
+                    allowed
+                    and authority == "VERIFIED_WATERFALL"
+                    and any(token in normalized for token in ("WATERFALL", "CATASTROPHIC"))
+                ):
+                    return False, "VETO_HOLD_ENTRY_CANDLE", {
+                        "exit_type": "BLOCKED",
+                        "reason": entry_bar_block,
+                    }
+                return True, authority, {
+                    "exit_type": authority,
+                    "swing_exit_authorized": True,
+                }
+
     # PaperAccount's dual-trend policy is the authority for its normal exits.
     # Re-validate the exact reason here before bypassing legacy pivot gates;
     # otherwise the policy-approved exit can be blocked by an unrelated gate.

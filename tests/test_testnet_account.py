@@ -1,8 +1,10 @@
 import pytest
 import ccxt.async_support as ccxt
+import pandas as pd
 from unittest.mock import AsyncMock
 
 import core.testnet_account as testnet_module
+from core.gates.central_entry_gate import CentralEntryGate, GateCheckResult
 from core.testnet_account import BinanceTestnetAccount
 
 
@@ -19,7 +21,14 @@ def anyio_backend():
 def _account_transport_policy(monkeypatch):
     """Isolate account transport from strategy authorization tested separately."""
     from core.services import entry_contract, entry_firewall, math_execution_gate
+    from core.services import post_exit_reentry_guard
+    from core.gates import direction_master_lock
 
+    monkeypatch.setattr("core.config.TRADING_ENABLED", True)
+    monkeypatch.setattr("core.config.DRY_RUN", False)
+    monkeypatch.setattr("core.config.PAPER_TRADING", False)
+    monkeypatch.setattr("core.config.ENTRY_SUBMISSION_ENABLED", True)
+    monkeypatch.setattr("core.config.CLOSE_ONLY_MODE", False)
     original_gates = (
         (
             math_execution_gate, "validate_entry_at_execution",
@@ -30,12 +39,28 @@ def _account_transport_policy(monkeypatch):
             entry_firewall.validate_account_entry,
         ),
         (
+            entry_firewall, "require_ma5_ma15_entry_gates",
+            entry_firewall.require_ma5_ma15_entry_gates,
+        ),
+        (
             entry_contract, "enforce_final_order_wick_gate",
             entry_contract.enforce_final_order_wick_gate,
         ),
         (
             entry_contract, "automatic_entry_kc_structure_problem",
             entry_contract.automatic_entry_kc_structure_problem,
+        ),
+        (
+            post_exit_reentry_guard, "post_exit_reentry_problem",
+            post_exit_reentry_guard.post_exit_reentry_problem,
+        ),
+        (
+            entry_contract, "post_close_reentry_problem",
+            entry_contract.post_close_reentry_problem,
+        ),
+        (
+            direction_master_lock, "extract_direction_metrics_from_frame",
+            direction_master_lock.extract_direction_metrics_from_frame,
         ),
     )
     monkeypatch.setattr(
@@ -47,6 +72,10 @@ def _account_transport_policy(monkeypatch):
         AsyncMock(return_value={}),
     )
     monkeypatch.setattr(
+        "core.services.entry_firewall.require_ma5_ma15_entry_gates",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
         "core.services.entry_contract.enforce_final_order_wick_gate",
         AsyncMock(return_value=None),
     )
@@ -55,9 +84,46 @@ def _account_transport_policy(monkeypatch):
         lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
+        "core.services.post_exit_reentry_guard.post_exit_reentry_problem",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "core.services.entry_contract.post_close_reentry_problem",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "core.gates.direction_master_lock.extract_direction_metrics_from_frame",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        CentralEntryGate,
+        "verify_and_authorize",
+        classmethod(
+            lambda cls, **kwargs: GateCheckResult(
+                True, "TEST_ACCOUNT_TRANSPORT_AUTHORIZED",
+                str(kwargs.get("signal_id") or "TEST"),
+            )
+        ),
+    )
+    monkeypatch.setattr(
         BinanceTestnetAccount, "credentials_configured", staticmethod(lambda: True),
     )
     return original_gates
+
+
+async def _open_account_transport(account, *args, **kwargs):
+    """Direct account tests exercise execution, not strategy authorization."""
+    context = dict(kwargs.get("entry_context") or {})
+    side = str(kwargs.get("side") or (args[1] if len(args) > 1 else "")).upper()
+    open_price = 99.0 if side == "LONG" else 101.0
+    frame = pd.DataFrame([
+        {"open": open_price, "high": 101.0, "low": 99.0, "close": 100.0},
+        {"open": open_price, "high": 101.0, "low": 99.0, "close": 100.0},
+    ])
+    context.setdefault("frame", frame)
+    context.setdefault("entry_gate_frame", frame)
+    kwargs["entry_context"] = context
+    return await account.open_position(*args, **kwargs)
 
 
 class FakeTestnetExchange:
@@ -173,12 +239,14 @@ async def test_new_fill_loss_policy_survives_refresh_and_restart(side, tmp_path,
     exchange = FakeTestnetExchange()
     account = BinanceTestnetAccount(exchange, state_file=state_file)
     await account.initialize()
-    assert await account.open_position(
+    opened = await _open_account_transport(
+        account,
         "DOGE/USDT", side, 100.0, 50.0,
         95.0 if side == "LONG" else 105.0,
         110.0 if side == "LONG" else 90.0,
         "TEST_NEW_FILL_POLICY", atr=1.0, leverage=5, signal_score=88,
     )
+    assert opened, account.logs
     assert account.positions["DOGE/USDT"]["position_loss_policy"] == NEW_POSITION_LOSS_POLICY
     assert account.position_meta["DOGE/USDT"]["position_loss_policy"] == NEW_POSITION_LOSS_POLICY
     account.save_state()
@@ -202,7 +270,8 @@ async def test_testnet_account_places_entry_stop_and_take_profit(tmp_path, monke
     account = BinanceTestnetAccount(exchange)
 
     await account.initialize()
-    success = await account.open_position(
+    success = await _open_account_transport(
+        account,
         "DOGE/USDT",
         "LONG",
         100.0,
@@ -245,7 +314,8 @@ async def test_disabled_exchange_initial_stop_waits_until_local_max_loss(
     account = BinanceTestnetAccount(exchange)
 
     await account.initialize()
-    success = await account.open_position(
+    success = await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, 50.0, 99.5, 103.0,
         "MA5_Reversal_LONG", atr=1.0, leverage=5, signal_score=88,
     )
@@ -297,7 +367,8 @@ async def test_dynamic_margin_loss_guard_scales_with_actual_margin(
     account = BinanceTestnetAccount(exchange)
 
     await account.initialize()
-    success = await account.open_position(
+    success = await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, 50.0, 95.0, 110.0,
         "MA5_Reversal_LONG", atr=1.0, leverage=5, signal_score=88,
     )
@@ -404,7 +475,8 @@ async def test_non_post_only_entry_executes_immediately_as_market(tmp_path, monk
     success = await account.place_limit_entry(
         "DOGE/USDT", "LONG", 100.0, amount_usdt=50.0, sl=98.0, tp=103.0,
         reason="MA5_Reversal_LONG", atr=1.0, leverage=5, signal_score=89,
-        post_only=False, entry_context={"entry_mode": "MA5_REVERSAL"},
+        post_only=False,
+        entry_context={"entry_mode": "MA5_REVERSAL", "source": "MANUAL"},
     )
 
     assert success is True
@@ -424,7 +496,8 @@ async def test_testnet_account_manual_close_is_reduce_only(tmp_path, monkeypatch
     exchange = FakeTestnetExchange()
     account = BinanceTestnetAccount(exchange)
     await account.initialize()
-    await account.open_position(
+    await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, 50.0, 98.0, 103.0, "test", leverage=5
     )
 
@@ -694,7 +767,8 @@ async def test_open_position_rejects_zero_amount(tmp_path, monkeypatch):
     account = BinanceTestnetAccount(exchange)
     await account.initialize()
 
-    success = await account.open_position(
+    success = await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, 0.0, 98.0, 103.0, "test",
         atr=1.0, leverage=5, signal_score=100,
     )
@@ -721,6 +795,9 @@ async def test_refresh_flags_profit_alert_when_giveback_from_peak(tmp_path, monk
 
     # 進場 100，目前標記價 105（浮盈 5%），但歷史最高浮盈曾到 10%，
     # 回吐 = (10%-5%)/10% = 50% >= 20% 門檻，應該觸發提醒。
+    account.positions["DOGE/USDT"] = {
+        "side": "LONG", "entry_price": 100.0, "qty": 100.0,
+    }
     account.position_meta["DOGE/USDT"] = {"highest_pnl_pct": 0.10}
     exchange.positions = [{
         "symbol": "DOGEUSDT", "positionAmt": "100", "entryPrice": "100",
@@ -748,6 +825,9 @@ async def test_refresh_uses_lobster_quote_when_exchange_mark_is_entry_fallback(
     account = BinanceTestnetAccount(exchange)
     await account.initialize()
     account.tickers = {"龙虾/USDT": 0.0276}
+    account.positions["LOBSTER/USDT"] = {
+        "side": "SHORT", "entry_price": 0.028, "qty": 1000.0,
+    }
     account.position_meta["LOBSTER/USDT"] = {
         "entry_mode": "WILD_SWING",
         "highest_price": 0.0284,
@@ -982,6 +1062,9 @@ async def test_legacy_percentage_trailing_does_not_replace_protection(tmp_path, 
         "highest_pnl_pct": 0.0,
         "outer_run_active": True,
     }
+    account.positions["DOGE/USDT"] = {
+        "side": "LONG", "entry_price": 100.0, "qty": 10.0,
+    }
     exchange.positions = [{
         "symbol": "DOGEUSDT",
         "positionAmt": "10",
@@ -1068,7 +1151,8 @@ async def test_disable_take_profit_prevents_tp_order(tmp_path, monkeypatch):
     account = BinanceTestnetAccount(exchange)
 
     await account.initialize()
-    success = await account.open_position(
+    success = await _open_account_transport(
+        account,
         "DOGE/USDT",
         "LONG",
         100.0,
@@ -1100,7 +1184,8 @@ async def test_partial_close_position(tmp_path, monkeypatch):
     await account.initialize()
 
     # Open LONG position
-    await account.open_position(
+    await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, amount_usdt=50.0, sl=95.0, tp=110.0, reason="test", leverage=5
     )
 
@@ -1161,7 +1246,8 @@ async def test_partial_close_preserves_pending_entry_until_reconciliation(
     exchange = FakeTestnetExchange()
     account = BinanceTestnetAccount(exchange)
     await account.initialize()
-    assert await account.open_position(
+    assert await _open_account_transport(
+        account,
         "DOGE/USDT", side, 100.0, 50.0,
         95.0 if side == "LONG" else 105.0,
         110.0 if side == "LONG" else 90.0, "test",
@@ -1295,7 +1381,8 @@ async def test_testnet_market_entry_rejects_existing_pending_order(tmp_path, mon
     await account.initialize()
     account.pending_limit_orders["DOGE/USDT"] = {"side": "LONG"}
 
-    opened = await account.open_position(
+    opened = await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, 50.0, 95.0, 105.0, "conflict",
         leverage=5, signal_score=80,
     )
@@ -1319,7 +1406,8 @@ async def test_testnet_partial_close_rejects_non_partial_fraction(
     exchange = FakeTestnetExchange()
     account = BinanceTestnetAccount(exchange)
     await account.initialize()
-    assert await account.open_position(
+    assert await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, 50.0, 95.0, 110.0, "open", atr=1.0, leverage=5,
     ), account.logs
     qty_before = account.positions["DOGE/USDT"]["qty"]
@@ -1346,7 +1434,8 @@ async def test_testnet_dca_pending_top_up_requires_stage_two_and_same_side(
     exchange = FakeTestnetExchange()
     account = BinanceTestnetAccount(exchange)
     await account.initialize()
-    assert await account.open_position(
+    assert await _open_account_transport(
+        account,
         "DOGE/USDT", "LONG", 100.0, 50.0, 95.0, 110.0, "open", atr=1.0, leverage=5,
     ), account.logs
 

@@ -3,9 +3,18 @@
 import math
 from typing import Any, Dict, Optional
 
+import numpy as np
 import pandas as pd
 
 from core.services.candle_data import closed_entry_candles
+
+_HTF_LINES = {
+    "kc_upper": ("prev_upper", "upper"),
+    "kc_middle": ("prev_mid", "mid"),
+    "kc_lower": ("prev_lower", "lower"),
+    "ma5": ("prev_ma5", "ma5"),
+    "ma15": ("prev_ma15", "ma15"),
+}
 
 
 def _closed_pair(frame: Any, expected_ms: int):
@@ -26,7 +35,9 @@ def _closed_pair(frame: Any, expected_ms: int):
             "lower": float(curr["kc_lower"]),
             "prev_upper": float(prev["kc_upper"]),
             "upper": float(curr["kc_upper"]),
+            "prev_ma5": float(prev["ma5"]),
             "ma5": float(curr["ma5"]),
+            "prev_ma15": float(prev["ma15"]),
             "ma15": float(curr["ma15"]),
             "prev_close": float(prev["close"]),
             "close": float(curr["close"]),
@@ -34,6 +45,29 @@ def _closed_pair(frame: Any, expected_ms: int):
         }
         if not all(math.isfinite(v) and v > 0 for v in values.values()):
             return None
+        history = closed.iloc[-4:]
+        if len(history) == 4 and "timestamp" in history:
+            timestamps = pd.to_numeric(history["timestamp"], errors="coerce").to_numpy(dtype=float)
+            if (
+                np.isfinite(timestamps).all()
+                and np.all(np.diff(timestamps) == expected_ms)
+            ):
+                for alias, column in (
+                    ("upper", "kc_upper"),
+                    ("mid", "kc_middle"),
+                    ("lower", "kc_lower"),
+                    ("ma5", "ma5"),
+                    ("ma15", "ma15"),
+                ):
+                    line_values = pd.to_numeric(
+                        history[column], errors="coerce",
+                    ).to_numpy(dtype=float)
+                    if not np.isfinite(line_values).all() or (line_values <= 0).any():
+                        return None
+                    values[f"prev3_{alias}"] = float(line_values[0])
+                    values[f"prev2_{alias}"] = float(line_values[1])
+                    values[f"prev_{alias}"] = float(line_values[2])
+                    values[alias] = float(line_values[3])
         return values
     except (KeyError, TypeError, ValueError, OverflowError, IndexError):
         return None
@@ -67,10 +101,78 @@ def _resolve_pairs(frame: Any, frame_5m: Any = None, frame_15m: Any = None):
     return pairs
 
 
+def _five_line_direction(data: Dict[str, Any]) -> str:
+    deltas = []
+    for line, (previous_key, current_key) in _HTF_LINES.items():
+        try:
+            previous = float(data[previous_key])
+            current = float(data[current_key])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return "UNKNOWN"
+        if not math.isfinite(previous) or not math.isfinite(current):
+            return "UNKNOWN"
+        deltas.append(current - previous)
+    if all(delta > 0 for delta in deltas):
+        return "UPTREND"
+    if all(delta < 0 for delta in deltas):
+        return "DOWNTREND"
+    return "MIXED"
+
+
+def htf_cycle_start_evidence(
+    frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Confirm a fresh primary-HTF cycle: one opposite slope, then two aligned closes."""
+    side = str(side or "").upper()
+    if side not in {"LONG", "SHORT"}:
+        return None
+    pairs = _resolve_pairs(frame, frame_5m, frame_15m)
+    primary_label = "15m" if pairs.get("15m") is not None else (
+        "5m" if pairs.get("5m") is not None else None
+    )
+    if primary_label is None:
+        return None
+    primary = pairs[primary_label]
+    target_delta = 1 if side == "LONG" else -1
+    slopes = {}
+    for line, (_, current_key) in _HTF_LINES.items():
+        prefix = current_key
+        try:
+            values = [
+                float(primary[f"prev3_{prefix}"]),
+                float(primary[f"prev2_{prefix}"]),
+                float(primary[f"prev_{prefix}"]),
+                float(primary[prefix]),
+            ]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if not all(math.isfinite(value) and value > 0 for value in values):
+            return None
+        first, second, third = (
+            values[1] - values[0],
+            values[2] - values[1],
+            values[3] - values[2],
+        )
+        aligned = (
+            first < 0 and second > 0 and third > 0
+            if target_delta > 0 else
+            first > 0 and second < 0 and third < 0
+        )
+        if not aligned:
+            return None
+        slopes[line] = (first, second, third)
+    return {
+        "reason": "HTF_FRESH_FIVE_LINE_CYCLE_START",
+        "primary_tf": primary_label,
+        "side": side,
+        "line_slopes": slopes,
+    }
+
+
 def validate_htf_entry_trend(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
 ) -> tuple[bool, str, Dict[str, Any]]:
-    """Require at least one aligned/turning HTF and reject opposing trend evidence."""
+    """Require a fresh, two-close five-line cycle on the primary HTF."""
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"}:
         return False, "BLOCKED_HTF_INVALID_SIDE", {}
@@ -80,30 +182,127 @@ def validate_htf_entry_trend(
             "valid_frames": [key for key, value in pairs.items() if value is not None],
         }
     want_up = side == "LONG"
-    aligned, opposing = [], []
+    primary_label = "15m" if pairs.get("15m") is not None else "5m"
+    cycle_start = htf_cycle_start_evidence(
+        frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
+    )
+    opposing = []
     details = {}
     for label, data in pairs.items():
         up = data["mid"] > data["prev_mid"] and data["ma5"] > data["ma15"]
         down = data["mid"] < data["prev_mid"] and data["ma5"] < data["ma15"]
-        # Reversal confirmation is based on the closed HTF middle-band slope
-        # and MA5/MA15 alignment. Requiring the HTF candle color or outer rail
-        # to turn as well delayed exits after both HTF midlines had reversed.
-        turn_up = data["mid"] >= data["prev_mid"] and data["ma5"] >= data["ma15"]
-        turn_down = data["mid"] <= data["prev_mid"] and data["ma5"] <= data["ma15"]
-        supports = (up or turn_up) if want_up else (down or turn_down)
         opposes = down if want_up else up
-        (aligned if supports else []).append(label)
         (opposing if opposes else []).append(label)
         details[label] = {
             "kc_mid_slope": data["mid"] - data["prev_mid"],
             "ma5": data["ma5"], "ma15": data["ma15"],
-            "supports_entry": supports, "opposes_entry": opposes,
+            "five_line_direction": _five_line_direction(data),
+            "supports_entry": (
+                cycle_start is not None if label == primary_label
+                else ((up and want_up) or (down and not want_up))
+            ),
+            "opposes_entry": opposes,
+            "strict_directional": cycle_start is not None and label == primary_label,
         }
     if opposing:
         return False, "BLOCKED_HTF_OPPOSING_TREND", details
-    if not aligned:
-        return False, "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN", details
+    if cycle_start is None:
+        return False, "BLOCKED_HTF_NO_FRESH_FIVE_LINE_CYCLE_START", details
+
+    try:
+        from core.gates.macro_candle_structure_gate import (
+            MTF_KC_DIRECTIONAL_ENTRY,
+            MacroCandleStructureGate,
+        )
+        closed = closed_entry_candles(frame)
+        if closed.empty:
+            return False, "BLOCKED_MACRO_CANDLE_DATA_UNAVAILABLE", details
+        current = closed.iloc[-1]
+        indicators = {
+            "kc_upper": float(current["kc_upper"]),
+            "kc_lower": float(current["kc_lower"]),
+            "kc_middle": float(current["kc_middle"]),
+            "ma15": float(current["ma15"]),
+            "atr": float(current["atr"]),
+        }
+        if len(closed) >= 2:
+            previous = closed.iloc[-2]
+            indicators["ma15_previous"] = float(previous["ma15"])
+            indicators["kc_middle_previous"] = float(previous["kc_middle"])
+            indicators["ma5_current"] = float(current["ma5"])
+        macro_allowed, macro_reason = MacroCandleStructureGate(
+            max_bias_atr=1.2,
+        ).can_open(
+            side,
+            current.to_dict(),
+            indicators,
+            symbol=None,
+            entry_pattern="CONTINUATION",
+            structure_confirmation=MTF_KC_DIRECTIONAL_ENTRY,
+            structure_confirmed=True,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False, "BLOCKED_MACRO_CANDLE_DATA_INVALID", details
+    if not macro_allowed:
+        return False, "BLOCKED_MACRO_CANDLE_STRUCTURE:" + macro_reason, details
+    details[primary_label]["cycle_start"] = cycle_start
     return True, "PERMIT_HTF_TREND_OR_TURN", details
+
+
+def htf_direction(
+    frame: Any, frame_5m: Any = None, frame_15m: Any = None,
+) -> str:
+    """Return direction only when all five primary-HTF lines agree."""
+    pairs = _resolve_pairs(frame, frame_5m, frame_15m)
+    primary = pairs.get("15m") or pairs.get("5m")
+    if primary is None:
+        return "UNKNOWN"
+    direction = _five_line_direction(primary)
+    up = direction == "UPTREND"
+    down = direction == "DOWNTREND"
+    if up:
+        other = pairs.get("5m") if primary is pairs.get("15m") else None
+        if other is not None and _five_line_direction(other) == "DOWNTREND":
+            return "FLAT"
+        return "UPTREND"
+    if down:
+        other = pairs.get("5m") if primary is pairs.get("15m") else None
+        if other is not None and _five_line_direction(other) == "UPTREND":
+            return "FLAT"
+        return "DOWNTREND"
+    return "FLAT"
+
+
+def htf_cycle_ended_evidence(
+    frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Return evidence when the HTF cycle supporting `side` has ended (flat or reversed)."""
+    side = str(side or "").upper()
+    if side not in {"LONG", "SHORT"}:
+        return None
+    pairs = _resolve_pairs(frame, frame_5m, frame_15m)
+    primary_label = "15m" if pairs.get("15m") is not None else ("5m" if pairs.get("5m") is not None else None)
+    if primary_label is None:
+        return None
+    primary = pairs[primary_label]
+    direction = _five_line_direction(primary)
+    opposite_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
+    if direction != opposite_direction:
+        return None
+    line_slopes = {
+        line: float(primary[current]) - float(primary[previous])
+        for line, (previous, current) in _HTF_LINES.items()
+    }
+    return {
+        "reason": "HTF_FIVE_LINE_REVERSAL",
+        "primary_tf": primary_label,
+        "side": side,
+        "kc_middle": primary["mid"],
+        "prev_kc_middle": primary["prev_mid"],
+        "ma5": primary["ma5"],
+        "ma15": primary["ma15"],
+        "line_slopes": line_slopes,
+    }
 
 
 def has_htf_trend_data(
@@ -117,7 +316,7 @@ def has_htf_trend_data(
 def htf_reversal_evidence(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    """Require both 5m and 15m KC middle and MA5/MA15 to reverse the position."""
+    """Require all five lines on both 5m and 15m to reverse the position."""
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"}:
         return None
@@ -125,16 +324,16 @@ def htf_reversal_evidence(
     if any(value is None for value in pairs.values()):
         return None
     evidence: Dict[str, Any] = {}
+    expected = "DOWNTREND" if side == "LONG" else "UPTREND"
     for label, data in pairs.items():
-        reversed_now = (
-            data["mid"] <= data["prev_mid"] and data["ma5"] <= data["ma15"]
-            if side == "LONG" else
-            data["mid"] >= data["prev_mid"] and data["ma5"] >= data["ma15"]
-        )
-        if not reversed_now:
+        if _five_line_direction(data) != expected:
             return None
         evidence[f"htf_{label}"] = {
             "kc_middle": data["mid"], "prev_kc_middle": data["prev_mid"],
             "ma5": data["ma5"], "ma15": data["ma15"],
+            "line_slopes": {
+                line: float(data[current]) - float(data[previous])
+                for line, (previous, current) in _HTF_LINES.items()
+            },
         }
     return evidence

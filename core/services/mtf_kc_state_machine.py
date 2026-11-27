@@ -18,6 +18,7 @@ MTF_KC_EXIT_REASON_PREFIX = "MTF_KC_STATE_MACHINE_"
 MTF_CYCLE_EXIT_REASONS = frozenset({
     "MTF_KC_STATE_MACHINE_UPTREND_REVERSAL_EXIT",
     "MTF_KC_STATE_MACHINE_DOWNTREND_REVERSAL_EXIT",
+    "MTF_KC_STATE_MACHINE_CYCLE_END_EXIT",
 })
 
 
@@ -777,6 +778,7 @@ def mtf_cycle_reverse_reentry_ticket_valid(
         "MTF_KC_STATE_MACHINE_DOWNTREND_REVERSAL_EXIT"
         if source_side == "LONG"
         else "MTF_KC_STATE_MACHINE_UPTREND_REVERSAL_EXIT",
+        "MTF_KC_STATE_MACHINE_CYCLE_END_EXIT",
         "EXIT_BY_EXTREME_WATERFALL",
     }
     try:
@@ -1138,9 +1140,15 @@ def evaluate_mtf_entry(
         _detect_ltf_outer_band_turn_state(data[0]) if data is not None else None
     )
     ltf_turn_override = False
-    # 檢查 Mode B (帶量突破) 或 Mode A (順勢回踩站穩) 豁免
-    is_mode_exempt, exempt_mode = check_1m_volume_breakout_or_rebound(
-        frame_1m, frame_15m, side or "LONG", quote
+    htf_directional = (
+        htf.get("state") in ("UPTREND", "DOWNTREND")
+        or closed_trend in ("UPTREND", "DOWNTREND")
+    )
+    # 檢查 Mode B (帶量突破) 或 Mode A (順勢回踩站穩) 豁免 — 僅在大週期已有明確方向時允許
+    is_mode_exempt, exempt_mode = (
+        check_1m_volume_breakout_or_rebound(frame_1m, frame_15m, side or "LONG", quote)
+        if htf_directional
+        else (False, None)
     )
     if is_mode_exempt:
         if side is None or str(side).upper() == "LONG":
@@ -1151,7 +1159,7 @@ def evaluate_mtf_entry(
             closed_trend = "DOWNTREND"
             htf = {**htf, "state": "DOWNTREND", "closed_trend": "DOWNTREND"}
             ltf_turn_override = True
-    elif ltf_turn_state in ("UPTREND", "DOWNTREND"):
+    elif htf_directional and ltf_turn_state in ("UPTREND", "DOWNTREND"):
         closed_trend = ltf_turn_state
         htf = {**htf, "state": ltf_turn_state, "closed_trend": ltf_turn_state}
         ltf_turn_override = True
@@ -1645,16 +1653,17 @@ def authorize_mtf_exit(
         side = str(position.get("side") or "").upper()
         state = str(evidence.get("state") or "").upper()
         expected_state = "UPTREND" if side == "SHORT" else "DOWNTREND"
-        expected_reason = (
-            f"{MTF_KC_EXIT_REASON_PREFIX}{expected_state}_REVERSAL_EXIT"
-        )
+        expected_reasons = {
+            f"{MTF_KC_EXIT_REASON_PREFIX}{expected_state}_REVERSAL_EXIT",
+            f"{MTF_KC_EXIT_REASON_PREFIX}CYCLE_END_EXIT",
+        }
         if (
             not allow_direction_mismatch
             or evidence.get("forced_state_mismatch") is not True
             or evidence.get("valid") is not True
             or side not in ("LONG", "SHORT")
-            or state != expected_state
-            or reason != expected_reason
+            or reason not in expected_reasons
+            or (reason != f"{MTF_KC_EXIT_REASON_PREFIX}CYCLE_END_EXIT" and state != expected_state)
         ):
             return False
     meta["mtf_kc_exit_authority"] = {

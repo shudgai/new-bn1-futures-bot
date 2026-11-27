@@ -1049,6 +1049,32 @@ async def validate_account_entry(account, symbol, side, context):
         fresh_frame = fresh_meme_frame if fresh_meme_frame is not None else provider(symbol)
         if hasattr(fresh_frame, "__await__"):
             fresh_frame = await fresh_frame
+        if str(context.get("entry_authority") or "").upper() != "WAIT":
+            import pandas as pd
+
+            def cached_htf_frame(context_key, cache_name):
+                supplied = context.get(context_key)
+                if isinstance(supplied, pd.DataFrame) and not supplied.empty:
+                    return supplied
+                cache = getattr(account, cache_name, None)
+                cached = cache.get(symbol) if isinstance(cache, dict) else None
+                return cached if isinstance(cached, pd.DataFrame) and not cached.empty else None
+
+            frame_5m = cached_htf_frame("frame_5m", "_macro_trend_frame_5m")
+            frame_15m = cached_htf_frame("frame_15m", "_macro_trend_frame_15m")
+            from core.gates.htf_trend_lock import validate_htf_entry_trend
+
+            htf_allowed, htf_reason, _ = validate_htf_entry_trend(
+                fresh_frame,
+                side,
+                frame_5m=frame_5m,
+                frame_15m=frame_15m,
+            )
+            if not htf_allowed:
+                raise ValueError(
+                    "[FORBIDDEN_ENTRY] HTF_CYCLE_START_REVALIDATION: "
+                    + htf_reason
+                )
         method_quote = context.get("entry_gate_quote")
         if method in (KC_TWO_BAR_BREAKOUT, MTF_KC_STATE_MACHINE):
             quote_provider = getattr(account, "wait_quote_provider", None)

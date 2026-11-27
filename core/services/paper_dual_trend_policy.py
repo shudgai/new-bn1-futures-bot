@@ -32,6 +32,10 @@ def paper_entry_problem(frame: Any, side: Any, quote: Optional[float] = None) ->
     side = str(getattr(side, "value", side) or "").upper()
     if side not in {"LONG", "SHORT"}:
         return "PAPER_TREND_ENTRY_INVALID_SIDE"
+    from core.gates.htf_trend_lock import validate_htf_entry_trend
+    htf_ok, htf_reason, _ = validate_htf_entry_trend(frame, side)
+    if not htf_ok:
+        return htf_reason
     signal = paper_swing_signal(frame)
     if signal.get("target_side") == side and signal.get("market_regime") != "RANGING":
         return None
@@ -306,26 +310,32 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
         decision_close = float(closed.iloc[-1].close)
         if not math.isfinite(decision_close) or decision_close <= 0:
             return None
-        frozen_stop = float(
-            position.get("initial_sl") or extra.get("initial_sl") or 0.0
-        )
-        if frozen_stop <= 0 and math.isfinite(entry_atr) and entry_atr > 0:
-            hard_stop_dist = max(3.0 * entry_atr, entry * 0.015)
-            hard_stop_dist = min(hard_stop_dist, entry * 0.02)
-            frozen_stop = (
-                entry - hard_stop_dist
-                if side == "LONG" else entry + hard_stop_dist
+        from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+        if POSITION_HARD_STOPS_ENABLED:
+            frozen_stop = float(
+                position.get("initial_sl") or extra.get("initial_sl") or 0.0
             )
-        if (
-            frozen_stop > 0
-            and (side == "LONG" and decision_close <= frozen_stop
-                 or side == "SHORT" and decision_close >= frozen_stop)
-        ):
-            return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
+            if frozen_stop <= 0 and math.isfinite(entry_atr) and entry_atr > 0:
+                hard_stop_dist = max(3.0 * entry_atr, entry * 0.015)
+                hard_stop_dist = min(hard_stop_dist, entry * 0.02)
+                frozen_stop = (
+                    entry - hard_stop_dist
+                    if side == "LONG" else entry + hard_stop_dist
+                )
+            if (
+                frozen_stop > 0
+                and (side == "LONG" and decision_close <= frozen_stop
+                     or side == "SHORT" and decision_close >= frozen_stop)
+            ):
+                return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
 
         staged_lock_reason = paper_staged_profit_lock(position, frame)
         if staged_lock_reason:
             return staged_lock_reason
+
+        from core.gates.htf_trend_lock import has_htf_trend_data, htf_cycle_ended_evidence
+        if has_htf_trend_data(frame) and htf_cycle_ended_evidence(frame, side) is not None:
+            return "EXIT_BY_HTF_CYCLE_END"
 
         signal = paper_swing_signal(frame)
         reverse_side = "SHORT" if side == "LONG" else "LONG"

@@ -45,3 +45,10 @@
 - **Latest Scope**: Final user instruction supersedes the unshipped three-stage/TP1 proposal. Full-close peak trailing arms at 1.5 entry ATR or 5% estimated net return on opening margin, then closes beyond 0.4 ATR or at 20% peak net drawdown.
 - **Change**: Shared tick/account evaluator; remove midpoint, MA3, doji and closed-swing authorities and legacy state initialization. Migrate position/metadata, preserve verified peaks and independent hard risks; ticker no longer waits for REST or scan locks. Update dashboard and reason logs.
 - **Validation**: 219 relevant tests pass, including 23 new policy cases and real account classes with isolated paper/fake-testnet persistence/concurrency. Retired-rule tests now assert no exit authority. Missing AIDAN/legacy suite limitations remain; no exchange test orders.
+
+### [2026-11-27 03:38:02 UTC+8] - Modification Phase: HTF cycle and entry-candle exit protection
+- **Author**: shudgai999 / Copilot
+- **Target Files & Lines**: `core/gates/htf_trend_lock.py`; `core/services/symbol_runner.py`; `core/services/exits/entry_candle_exit_lock.py`; `core/services/exits/hard_stop_service.py`; `core/testnet_account.py`; related account, exit, HTF-cycle and breaker tests.
+- **Modification Description**: Enforce new higher-timeframe five-line cycle entry/exit validation, prevent ordinary exits on the actual entry candle while preserving verified catastrophe/account-level exits, disable per-position hard stops, reset stale exit state for newly synchronized exchange positions, block automatic entries without a market snapshot, and initialize manual partial-close authorization state.
+- **Trigger Reason & Requirement**: User requested the next HTF cycle entry after five-line reversal exits, no same-candle hard stop except waterfall, repair of failing tests, and deployment/restart/commit.
+- **Verification & Test Status**: Focused account, breaker, HTF-cycle and entry-candle suites: 180 passed, 2 skipped; `compileall` and `git diff --check` passed. No exchange orders were sent. WAIT implementation/safety gates remain BLOCK or NOT_TESTED, so deployment/restart is withheld.

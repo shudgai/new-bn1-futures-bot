@@ -128,11 +128,12 @@ def test_ai_advisor_system_prompt_payload():
 
         assert res["action"] == "HOLD"
         system_msg = captured_payload["messages"][0]["content"]
-        assert "MSB 結構破位極速切換標籤" in system_msg
-        assert "強勢通道續抱（廢除中軌與峰頂/谷底平倉）" in system_msg
-        assert "雙向動態斜率/偏離過大否決" in system_msg
-        assert "CLOSE_SHORT_AND_OPEN_LONG" in system_msg
-        assert "CLOSE_LONG_AND_OPEN_SHORT" in system_msg
+        assert "加密貨幣永續合約 1 分鐘線交易決策引擎規範" in system_msg
+        assert "中軌實體防守規則" in system_msg
+        assert "浮盈回吐保本線" in system_msg
+        assert "BREAKEVEN_PROTECT" in system_msg
+        assert "FORCE_TIME_EXIT" in system_msg
+        assert "HARD_STOP_LOSS" in system_msg
 
     asyncio.run(_run())
 

@@ -1,0 +1,149 @@
+"""Entry-candle protection for exchange-synchronized positions."""
+
+import math
+from typing import Any, Mapping, MutableMapping, Sequence
+
+
+ENTRY_CANDLE_TIMEFRAME_MS = 60_000
+
+_RESET_EXIT_STATE_KEYS = (
+    "highest_price",
+    "lowest_price",
+    "highest_pnl_pct",
+    "peak_pnl_pct",
+    "peak_roe",
+    "peak_profit_updated_at",
+    "breakeven_armed",
+    "breakeven_locked",
+    "profit_floor_armed",
+    "is_breakeven_moved",
+    "profit_lock_usdt_v2",
+    "three_tier_net_roe_lock_state",
+    "staged_profit_lock_state",
+    "profit_true_pivot_exit_pending_v1",
+    "channel_peak_profit_exit_state",
+    "open_timestamp",
+    "entry_kline_open_time",
+)
+
+_PRESERVE_RISK_STATE_KEYS = frozenset({
+    "sl",
+    "tp",
+    "stop_loss",
+    "atr",
+    "entry_atr",
+    "atr_sl",
+    "atr_tp",
+    "atr_protection_version",
+    "initial_sl",
+    "initial_risk",
+})
+
+
+def _timestamp_ms(value: Any) -> float | None:
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(timestamp) or timestamp <= 0:
+        return None
+    return timestamp * 1000.0 if timestamp < 1e11 else timestamp
+
+
+def current_candle_open_ms(timestamp_ms: Any) -> int | None:
+    stamp = _timestamp_ms(timestamp_ms)
+    if stamp is None:
+        return None
+    return int(stamp // ENTRY_CANDLE_TIMEFRAME_MS * ENTRY_CANDLE_TIMEFRAME_MS)
+
+
+def entry_candle_open_ms(position: Mapping[str, Any]) -> int | None:
+    stored = _timestamp_ms(position.get("entry_kline_open_time"))
+    if stored is not None:
+        return int(stored // ENTRY_CANDLE_TIMEFRAME_MS * ENTRY_CANDLE_TIMEFRAME_MS)
+    opened = _timestamp_ms(
+        position.get("open_timestamp") or position.get("entry_timestamp")
+    )
+    if opened is None:
+        return None
+    return int(opened // ENTRY_CANDLE_TIMEFRAME_MS * ENTRY_CANDLE_TIMEFRAME_MS)
+
+
+def is_entry_candle_exit_locked(
+    position: Mapping[str, Any], timestamp_ms: Any,
+) -> bool:
+    entry_bar = entry_candle_open_ms(position)
+    current_bar = current_candle_open_ms(timestamp_ms)
+    return entry_bar is not None and current_bar is not None and current_bar <= entry_bar
+
+
+def adverse_price_loss_pct(position: Mapping[str, Any], price: Any) -> float | None:
+    try:
+        side = str(position.get("side") or "").upper()
+        entry = float(position.get("entry_price") or 0.0)
+        current = float(price)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        side not in ("LONG", "SHORT")
+        or not math.isfinite(entry)
+        or not math.isfinite(current)
+        or entry <= 0
+        or current <= 0
+    ):
+        return None
+    return max(
+        0.0,
+        (entry - current) / entry if side == "LONG"
+        else (current - entry) / entry,
+    )
+
+
+def entry_candle_exit_allowed(
+    position: Mapping[str, Any],
+    price: Any,
+    timestamp_ms: Any,
+    close_reason: str,
+    *,
+    is_manual: bool = False,
+) -> bool:
+    if not is_entry_candle_exit_locked(position, timestamp_ms):
+        return True
+    if is_manual and str(close_reason or "").strip() == "手動平倉":
+        return True
+    reason = str(close_reason or "").upper()
+    return any(token in reason for token in (
+        "WATERFALL", "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP",
+        "ACCOUNT_CIRCUIT_BREAKER", "ACCOUNT_HARD_STOP", "LIQUIDATION",
+    ))
+
+
+def initialize_synced_position_state(
+    metadata: MutableMapping[str, Any],
+    *,
+    side: str,
+    entry_price: float,
+    observed_at_ms: int,
+    state_keys: Sequence[str] = (),
+) -> int:
+    """Discard prior-position exit state and anchor a newly discovered position."""
+    for key in set(_RESET_EXIT_STATE_KEYS).union(
+        key for key in state_keys if key not in _PRESERVE_RISK_STATE_KEYS
+    ):
+        metadata.pop(key, None)
+
+    entry_bar = current_candle_open_ms(observed_at_ms)
+    if entry_bar is None:
+        raise ValueError("invalid exchange position observation timestamp")
+    metadata.update({
+        "side": str(side).upper(),
+        "entry_price": float(entry_price),
+        "open_timestamp": float(observed_at_ms) / 1000.0,
+        "entry_kline_open_time": entry_bar,
+        "highest_price": float(entry_price),
+        "lowest_price": float(entry_price),
+        "highest_pnl_pct": 0.0,
+        "breakeven_armed": False,
+        "breakeven_locked": False,
+    })
+    return entry_bar

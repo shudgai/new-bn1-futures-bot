@@ -43,7 +43,8 @@ def compute_market_metrics_for_qwen(
     candle_ts: Optional[int] = None
 
     if hasattr(frame_1m, "empty") and not frame_1m.empty:
-        last_row = frame_1m.iloc[-1]
+        # ⚠️ 關鍵防護：優先傳入已收盤上一根 K 線 (iloc[-2]) 作為 closed_candle，避免盤中跳動或影線未定型誤判
+        last_row = frame_1m.iloc[-2] if len(frame_1m) >= 2 else frame_1m.iloc[-1]
         if "timestamp" in frame_1m.columns:
             try:
                 candle_ts = int(float(last_row.get("timestamp") or 0))
@@ -63,14 +64,51 @@ def compute_market_metrics_for_qwen(
                 bars_since_last_close = int(elapsed // 60)
             cooldown_active = bool(bars_since_last_close < 2)
 
+    kc_upper_slope = _compute_slope_label(frame_1m, ("kc_upper", "KC_UPPER"))
+    kc_mid_slope = _compute_slope_label(frame_1m, ("kc_middle", "kc_mid", "KC_MID", "ema20"))
+    kc_lower_slope = _compute_slope_label(frame_1m, ("kc_lower", "KC_LOWER"))
+    ma5_slope = _compute_slope_label(frame_1m, ("ma5", "MA5"))
+    ma15_slope = _compute_slope_label(frame_1m, ("ma15", "MA15"))
+
+    five_slopes = [kc_upper_slope, kc_mid_slope, kc_lower_slope, ma5_slope, ma15_slope]
+    if all(s == "UP" for s in five_slopes):
+        five_lines_alignment = "ALL_UP"
+    elif all(s == "DOWN" for s in five_slopes):
+        five_lines_alignment = "ALL_DOWN"
+    else:
+        five_lines_alignment = "MIXED"
+
+    closed_close = float(last_row.get("close", 0.0)) if hasattr(frame_1m, "empty") and not frame_1m.empty else 0.0
+    closed_high = float(last_row.get("high", 0.0)) if hasattr(frame_1m, "empty") and not frame_1m.empty else 0.0
+    closed_low = float(last_row.get("low", 0.0)) if hasattr(frame_1m, "empty") and not frame_1m.empty else 0.0
+    closed_mid = float(last_row.get("kc_middle", 0.0)) if hasattr(frame_1m, "empty") and not frame_1m.empty else 0.0
+    closed_ma15 = float(last_row.get("ma15", 0.0)) if hasattr(frame_1m, "empty") and not frame_1m.empty else 0.0
+    if closed_close > closed_mid:
+        candle_body_vs_midband = "ABOVE"
+    elif closed_close < closed_mid:
+        candle_body_vs_midband = "BELOW"
+    else:
+        candle_body_vs_midband = "WICK_TOUCH_ONLY"
+
     return {
         "volume_ratio": volume_ratio,
         "bars_since_last_close": bars_since_last_close,
         "cooldown_active": cooldown_active,
         "candle_ts": candle_ts,
-        "ma5_slope": _compute_slope_label(frame_1m, ("ma5", "MA5")),
-        "kc_mid_slope": _compute_slope_label(frame_1m, ("kc_middle", "kc_mid", "KC_MID", "ema20")),
-        "ma15_slope": _compute_slope_label(frame_1m, ("ma15", "MA15")),
+        "kc_upper_slope": kc_upper_slope,
+        "kc_mid_slope": kc_mid_slope,
+        "kc_lower_slope": kc_lower_slope,
+        "ma5_slope": ma5_slope,
+        "ma15_slope": ma15_slope,
+        "five_lines_alignment": five_lines_alignment,
+        "candle_body_vs_midband": candle_body_vs_midband,
+        "closed_candle": {
+            "close": closed_close,
+            "high": closed_high,
+            "low": closed_low,
+            "kc_middle": closed_mid,
+            "ma15": closed_ma15,
+        },
     }
 
 
@@ -311,6 +349,9 @@ class LocalAIAdvisor:
         ma5_slope: Optional[str] = None,
         kc_mid_slope: Optional[str] = None,
         ma15_slope: Optional[str] = None,
+        max_favorable_price: Optional[float] = None,
+        holding_hours: Optional[float] = None,
+        re_entry_count_in_wave: Optional[int] = None,
     ) -> dict:
         """AI 決策引擎：依據 MSB 結構破位、強勢通道續抱與三重一票否決發出極速決策指令"""
         status_label = "大週期牛市 (順勢做多)" if str(macro_trend).upper() in ("BULLISH", "BULL", "LONG", "UP") else "大週期熊市 (順勢做空)"
@@ -418,8 +459,10 @@ class LocalAIAdvisor:
                             "htf_trend": str(macro_trend).upper(),
                             "macro_trend": macro_trend,
                             "position_status": position_status,
-                            "entry_price": entry_price,
-                            "current_price": current_price,
+                            "entry_price": float(entry_price or 0.0),
+                            "current_price": float(current_price or 0.0),
+                            "max_favorable_price": float(max_favorable_price if max_favorable_price is not None else current_price),
+                            "holding_hours": float(holding_hours or 0.0),
                             "highest_profit_margin": highest_profit_margin,
                             "current_ma3": current_ma3,
                             "current_ma15": current_ma15,
@@ -427,7 +470,7 @@ class LocalAIAdvisor:
                             "ma5_slope": ma5_slope,
                             "kc_mid_slope": kc_mid_slope,
                             "ma15_slope": ma15_slope,
-                            "re_entry_count_in_wave": current_re_entry_count,
+                            "re_entry_count_in_wave": int(re_entry_count_in_wave if re_entry_count_in_wave is not None else current_re_entry_count),
                             "volume_ratio": round(float(volume_ratio), 2),
                             "bars_since_last_close": bars_since_last_close,
                             "cooldown_active": bool(cooldown_active),
