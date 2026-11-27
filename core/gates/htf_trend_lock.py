@@ -207,7 +207,11 @@ def validate_htf_entry_trend(
             "opposes_entry": opposes,
             "strict_directional": overall_dir == expected_dir and label == primary_label,
         }
-    if opposing:
+    # 只有當整體方向明確反向（DOWNTREND 要做多 / UPTREND 要做空）時才算真正對抗趨勢。
+    # 若 overall_dir == "FLAT"，代表大週期尚無明確方向，不應誤判為「反向趨勢」；
+    # 此時改回傳 BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN，等待趨勢確立後再進場。
+    opposite_dir = "DOWNTREND" if want_up else "UPTREND"
+    if opposing and overall_dir == opposite_dir:
         return False, "BLOCKED_HTF_OPPOSING_TREND", details
     if overall_dir != expected_dir:
         return False, "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN", details

@@ -313,7 +313,16 @@ class LocalAIAdvisor:
         return dict(self._market_regimes[symbol])
 
     def market_regime_for(self, symbol: str) -> str:
-        """Return only a fresh, successfully classified regime; otherwise fail closed."""
+        """Return only a fresh, successfully classified regime; otherwise fail closed.
+
+        When the advisor is disabled (self.enabled is False), there is no AI opinion
+        available.  Treat this as TRENDING (passthrough) so that the technical-indicator
+        HTF gates alone decide entry eligibility — the AI regime gate must not veto.
+        When the advisor is enabled but the regime is stale / unavailable, fail closed
+        with UNKNOWN so that the pipeline can apply the normal chop lockout.
+        """
+        if not self.enabled:
+            return "TRENDING"
         result = self._market_regimes.get(symbol)
         if not result or result.get("status") != "ok":
             return "UNKNOWN"
