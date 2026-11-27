@@ -356,7 +356,7 @@ def paper_entry_problem(frame: Any, side: Any, quote: Optional[float] = None) ->
         "ma3_current": float(bar["ma3"]),
         "atr": float(bar["atr"]),
     }
-    allowed, reason = MacroCandleStructureGate(max_bias_atr=1.2).can_open(
+    allowed, reason = MacroCandleStructureGate(max_bias_atr=2.0).can_open(
         side,
         bar,
         indicators,

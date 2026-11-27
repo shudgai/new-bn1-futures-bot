@@ -231,7 +231,7 @@ def validate_htf_entry_trend(
             indicators["kc_middle_previous"] = float(previous["kc_middle"])
             indicators["ma5_current"] = float(current["ma5"])
         macro_allowed, macro_reason = MacroCandleStructureGate(
-            max_bias_atr=1.2,
+            max_bias_atr=2.0,
         ).can_open(
             side,
             current.to_dict(),

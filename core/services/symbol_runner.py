@@ -1522,10 +1522,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     last_log_ts = getattr(sm, "_last_eval_log_ts", 0.0)
     if (now_ts - last_log_ts) >= 15.0:
         sm._last_eval_log_ts = now_ts
+        intent_reason = str(getattr(intent, "reason", "") or "")
         logger.info(
-            "🔭 [STEP4_DRY_RUN_EVAL] symbol=%s quote=%.6f ema20=%.6f atr=%.6f ma5=%.6f ma15=%.6f oi_chg=%.2f%% fr=%.4f%% bal=%.2f notional=%.2f intent=%s status=%s",
+            "🔭 [STEP4_DRY_RUN_EVAL] symbol=%s quote=%.6f ema20=%.6f atr=%.6f ma5=%.6f ma15=%.6f oi_chg=%.2f%% fr=%.4f%% bal=%.2f notional=%.2f intent=%s reason=%s status=%s",
             symbol, inp.close, inp.ema20, inp.atr, inp.ma5, inp.ma15, inp.oi_change_pct, inp.funding_rate * 100,
-            paper_tracker.current_balance, dynamic_notional, intent.intent_type.value, sm.status.value,
+            paper_tracker.current_balance, dynamic_notional, intent.intent_type.value, intent_reason, sm.status.value,
         )
         if "decision_json" in intent.indicators:
             logger.info("📊 [DECISION_JSON] %s", json.dumps(intent.indicators["decision_json"], ensure_ascii=False))
