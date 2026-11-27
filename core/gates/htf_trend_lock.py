@@ -171,6 +171,7 @@ def htf_cycle_start_evidence(
 
 def validate_htf_entry_trend(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
+    *, symbol: Any = None,
 ) -> tuple[bool, str, Dict[str, Any]]:
     """Require HTF state (15m/5m) to be aligned with `side` and not opposed."""
     side = str(side or "").upper()
@@ -237,13 +238,14 @@ def validate_htf_entry_trend(
             indicators["ma15_previous"] = float(previous["ma15"])
             indicators["kc_middle_previous"] = float(previous["kc_middle"])
             indicators["ma5_current"] = float(current["ma5"])
+        resolved_symbol = symbol or (getattr(frame, "attrs", {}) or {}).get("symbol")
         macro_allowed, macro_reason = MacroCandleStructureGate(
             max_bias_atr=2.0,
         ).can_open(
             side,
             current.to_dict(),
             indicators,
-            symbol=None,
+            symbol=resolved_symbol,
             entry_pattern="CONTINUATION",
             structure_confirmation=MTF_KC_DIRECTIONAL_ENTRY,
             structure_confirmed=True,

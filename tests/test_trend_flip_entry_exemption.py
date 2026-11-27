@@ -252,3 +252,44 @@ def test_ai_prompt_includes_bidirectional_trend_flip_rule():
     prompt = get_qwen_trading_engine_prompt()
     assert "不得因均線落後而輸出 `HOLD`" in prompt or "不得因均線落後而輸出 HOLD" in prompt
     assert "轉折破位豁免" in prompt
+
+
+def test_htf_validator_passes_symbol_so_meme_kc_pos_above_midline_is_not_blocked():
+    """回歸測試：龙虾/USDT 站上中軌 (KC_Pos ~ 0.70 > 0.35) 時，validate_htf_entry_trend 必須帶入 symbol 啟用放寬限制，不能被 VETO_MTF_MIDLINE_HOLD_LONG 擋死。"""
+    from core.gates.htf_trend_lock import validate_htf_entry_trend
+
+    frame = _build_flip_frame(side="LONG", bias_atr=0.80, htf_trend="UPTREND")
+    # Place close at KC_Pos = 0.70 (strictly above middle=0.50, below upper=1.0)
+    closed_idx = frame.index[-2]
+    kc_mid = float(frame.at[closed_idx, "kc_middle"])
+    kc_upper = float(frame.at[closed_idx, "kc_upper"])
+    kc_lower = float(frame.at[closed_idx, "kc_lower"])
+    target_close = kc_lower + 0.70 * (kc_upper - kc_lower)
+    frame.at[closed_idx, "close"] = target_close
+    frame.at[closed_idx, "open"] = kc_mid + 0.01
+    frame.at[closed_idx, "high"] = target_close + 0.02
+    frame.at[closed_idx, "low"] = kc_mid
+    htf_rows = [
+        {
+            "timestamp": 1_700_000_000_000 + i * 300_000,
+            "open": 100.0 + i * 0.2,
+            "high": 100.3 + i * 0.2,
+            "low": 99.9 + i * 0.2,
+            "close": 100.2 + i * 0.2,
+            "kc_upper": 101.0 + i * 0.2,
+            "kc_middle": 100.0 + i * 0.2,
+            "kc_lower": 99.0 + i * 0.2,
+            "ma5": 100.15 + i * 0.2,
+            "ma15": 99.95 + i * 0.15,
+            "atr": 0.5,
+            "is_closed": True,
+        }
+        for i in range(4)
+    ]
+    htf_df = pd.DataFrame(htf_rows)
+    ok, reason, _ = validate_htf_entry_trend(
+        frame, "LONG", frame_5m=htf_df, frame_15m=htf_df, symbol="龙虾/USDT",
+    )
+    assert ok is True, reason
+    assert reason == "PERMIT_HTF_TREND_OR_TURN"
+

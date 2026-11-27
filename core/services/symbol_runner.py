@@ -1537,7 +1537,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 else ("LONG" if htf_dir == "UPTREND" else ("SHORT" if htf_dir == "DOWNTREND" else "LONG"))
             )
             if has_htf_trend_data(frame):
-                diag_htf_ok, diag_htf_reason, _ = validate_htf_entry_trend(frame, diag_side)
+                diag_htf_ok, diag_htf_reason, _ = validate_htf_entry_trend(
+                    frame, diag_side, symbol=symbol,
+                )
             else:
                 diag_htf_ok, diag_htf_reason = False, "HTF_DATA_UNAVAILABLE"
             diag_ltf_side = paper_core_signal.get("target_side") if isinstance(paper_core_signal, dict) else None
@@ -1628,7 +1630,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     return
                 from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
                 if has_htf_trend_data(frame):
-                    htf_ok, htf_reason, _ = validate_htf_entry_trend(frame, intent.side.value)
+                    htf_ok, htf_reason, _ = validate_htf_entry_trend(
+                        frame, intent.side.value, symbol=symbol,
+                    )
                     if not htf_ok:
                         logger.info(
                             "🛡️ [STEP4_HTF_STATE_D_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
