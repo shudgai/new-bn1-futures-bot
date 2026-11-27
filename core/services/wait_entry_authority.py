@@ -228,6 +228,31 @@ class WaitEntryAuthority:
     def _set_state(self, symbol: str, state: WaitSymbolState) -> None:
         self._data["symbols"][symbol] = asdict(state)
 
+    def suspend_for_position(self, symbol: str) -> None:
+        with self._lock:
+            symbol_key = self._symbol_key(symbol)
+            self._set_state(
+                symbol_key,
+                WaitSymbolState(
+                    position_active=True,
+                    suspended=True,
+                    diagnostic="WAIT_POSITION_OPEN",
+                ),
+            )
+            for trigger_id, claim in self._data["claims"].items():
+                if (
+                    claim.get("symbol") == symbol_key
+                    and claim.get("status") == "AVAILABLE"
+                ):
+                    claim["status"] = "EXPIRED_POSITION"
+                    self._append_event(
+                        "TRIGGER_EXPIRED_POSITION",
+                        symbol_key,
+                        trigger_id,
+                        {"trigger_id": trigger_id},
+                    )
+            self._save()
+
     @staticmethod
     def _symbol_key(symbol: str) -> str:
         from core.symbol_aliases import is_lobster_symbol
@@ -254,8 +279,11 @@ class WaitEntryAuthority:
         if any(value is None for value in values.values()):
             return None
         candle = {name: float(value) for name, value in values.items()}
+        timestamp = candle["timestamp"]
         if (
-            candle["timestamp"] < 0
+            timestamp <= 0
+            or not math.isclose(timestamp, round(timestamp), rel_tol=0.0, abs_tol=0.0)
+            or int(timestamp) % TIMEFRAME_MS != 0
             or min(candle["open"], candle["high"], candle["low"], candle["close"], candle["atr"]) <= 0
             or candle["high"] <= candle["low"]
             or candle["high"] < max(candle["open"], candle["close"], candle["low"])
@@ -748,6 +776,47 @@ class WaitEntryAuthority:
                 if claim.get("symbol") == symbol_key
                 and claim.get("status") == "UNKNOWN"
             ]
+
+    def is_arbitration_blocked(self, trigger_id: str) -> bool:
+        with self._lock:
+            record = self._data["arbitrations"].get(trigger_id)
+            return bool(
+                isinstance(record, dict)
+                and record.get("status") == "BLOCKED_OPPOSITE_AUTHORITIES"
+            )
+
+    def block_conflicting_authorities(
+        self, authorities: Sequence[Mapping[str, Any]],
+    ) -> None:
+        with self._lock:
+            valid = [
+                item for item in authorities
+                if item.get("side") in {"LONG", "SHORT"}
+                and isinstance(item.get("trigger_id"), str)
+                and item.get("trigger_id")
+            ]
+            trigger_ids = sorted({str(item["trigger_id"]) for item in valid})
+            if len({item["side"] for item in valid}) < 2 or not trigger_ids:
+                return
+            for item in valid:
+                trigger_id = str(item["trigger_id"])
+                symbol_key = self._symbol_key(str(item.get("symbol") or ""))
+                self._data["arbitrations"][trigger_id] = {
+                    "symbol": symbol_key,
+                    "side": item["side"],
+                    "status": "BLOCKED_OPPOSITE_AUTHORITIES",
+                    "conflicting_trigger_ids": trigger_ids,
+                }
+                self._append_event(
+                    "AUTHORITY_ARBITRATION_BLOCKED",
+                    symbol_key,
+                    trigger_id,
+                    {
+                        "trigger_id": trigger_id,
+                        "conflicting_trigger_ids": trigger_ids,
+                    },
+                )
+            self._save()
 
     def bind_order_identity(self, trigger_id: str, client_order_id: str) -> bool:
         with self._lock:

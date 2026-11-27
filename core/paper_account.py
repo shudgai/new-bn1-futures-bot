@@ -785,6 +785,9 @@ class PaperAccount:
                 except Exception:
                     eval_frame = None
 
+        is_authority_entry = entry_context.get("entry_authority") in {
+            "WAIT", "KC2BAR",
+        }
         is_ui_force_manual = bool(
             entry_context.get("manual_entry") in (True, "true", "TRUE")
             or entry_context.get("is_manual") in (True, "true", "TRUE")
@@ -792,7 +795,7 @@ class PaperAccount:
             or str(reason or "").upper().startswith("手動開倉")
             or str(reason or "").upper() == "MANUAL"
         )
-        if not is_ui_force_manual:
+        if not is_ui_force_manual and not is_authority_entry:
             from core.services.paper_entry_guard import paper_entry_precondition
 
             chop_allowed, chop_reason = paper_entry_precondition(eval_frame)
@@ -824,7 +827,7 @@ class PaperAccount:
                         "WARNING",
                     )
                     return False
-        if not is_ui_force_manual:
+        if not is_ui_force_manual and not is_authority_entry:
             from core.services.post_exit_reentry_guard import post_exit_reentry_problem
             post_exit_problem = post_exit_reentry_problem(
                 self, symbol, side, eval_frame, float(price or 0.0),
@@ -835,7 +838,7 @@ class PaperAccount:
                     "WARNING",
                 )
                 return False
-        if not is_ui_force_manual:
+        if not is_ui_force_manual and not is_authority_entry:
 
             if eval_frame is not None:
                 if isinstance(eval_frame, pd.DataFrame):
@@ -1101,7 +1104,7 @@ class PaperAccount:
 
         if (
             not is_manual
-            and entry_context.get("entry_authority") != "WAIT"
+            and entry_context.get("entry_authority") not in {"WAIT", "KC2BAR"}
             and 'snapshot' in entry_context
         ):
             snapshot = entry_context['snapshot']

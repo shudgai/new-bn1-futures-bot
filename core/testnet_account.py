@@ -2769,6 +2769,9 @@ class BinanceTestnetAccount:
         from core.services.order_audit_trail import OrderAuditTrail
 
         entry_context = dict(entry_context or {})
+        is_authority_entry = entry_context.get("entry_authority") in {
+            "WAIT", "KC2BAR",
+        }
         try:
             await asyncio.sleep(0.5)
             await self._sync_exchange_balance()
@@ -2869,7 +2872,7 @@ class BinanceTestnetAccount:
                 "WARNING",
             )
             return False
-        if not is_ui_force_manual:
+        if not is_ui_force_manual and not is_authority_entry:
             from core.services.post_exit_reentry_guard import post_exit_reentry_problem
             post_exit_problem = post_exit_reentry_problem(
                 self, symbol, side, eval_frame, float(price or 0.0),
@@ -2880,10 +2883,9 @@ class BinanceTestnetAccount:
                     "WARNING",
                 )
                 return False
-        if not is_ui_force_manual:
+        if not is_ui_force_manual and not is_authority_entry:
 
             if eval_frame is not None:
-                import pandas as pd
                 if isinstance(eval_frame, pd.DataFrame):
                     from core.services.low_latency_exit import wrap_frame_ref as _wrap_frame_ref
                     for k in ("direction_override", "is_agile_trigger", "is_cross_mid", "entry_type", "strategy_mode", "allow_kc_internal", "is_v_shape_recovery", "is_v_shape_breakdown", "is_peak_valley_inflection", "is_pv_flip", "pv_flip_bar_id", "pv_flip_origin_exit_reason", "pv_flip_watch_state", "frame_5m"):
@@ -2946,10 +2948,11 @@ class BinanceTestnetAccount:
                 entry_context["_central_gate_passed"] = True
         else:
             entry_context["_central_gate_passed"] = True
-            self.log(
-                f"⚡ [MANUAL_ORDER] {symbol} {side} 手動開倉指令，直接放行中央策略門禁審查 | signal_id={signal_id}",
-                "INFO",
-            )
+            if is_ui_force_manual:
+                self.log(
+                    f"⚡ [MANUAL_ORDER] {symbol} {side} 手動開倉指令，直接放行中央策略門禁審查 | signal_id={signal_id}",
+                    "INFO",
+                )
 
         is_manual_request = (
             entry_context.get("is_manual") in [True, "true", "TRUE"]
@@ -3031,7 +3034,7 @@ class BinanceTestnetAccount:
             )
             return False
 
-        if not is_manual:
+        if not is_manual and not is_authority_entry:
             if (
                 symbol in self.positions
                 or symbol in self.pending_limit_orders
@@ -3590,12 +3593,14 @@ class BinanceTestnetAccount:
         try:
             await self._prepare_leverage(symbol, leverage)
             order_params = {"newOrderRespType": "RESULT"}
-            if is_d0:
-                order_params["newClientOrderId"] = client_order_id
             authority_client_order_id = (
                 entry_context.get("entry_client_order_id")
                 or entry_context.get("wait_client_order_id")
             )
+            if authority_client_order_id:
+                order_params["newClientOrderId"] = str(authority_client_order_id)
+            elif is_d0:
+                order_params["newClientOrderId"] = client_order_id
             # ──【全鏈路審計階段 3：下單入口二次校驗與分發】──
             OrderAuditTrail.record_order_dispatch(
                 symbol=symbol,

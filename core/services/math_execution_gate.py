@@ -1135,6 +1135,35 @@ async def validate_entry_at_execution(
             and account._trend_lock_native_exit_cleanup_complete is not True):
         return False, "BLOCKED_TREND_LOCK_NATIVE_EXIT_CLEANUP_UNVERIFIED"
 
+    if payload.get("entry_authority") in {"WAIT", "KC2BAR"}:
+        attrs = getattr(frame, "attrs", {})
+        authority = payload.get("entry_authority")
+        expected_source = "WAIT_1M" if authority == "WAIT" else "KC2BAR_1M"
+        context_valid = (
+            payload.get("entry_mode") == "CHANNEL_SWING"
+            and payload.get("source") == expected_source
+            and attrs.get("entry_finality_verified")
+            and attrs.get("timeframe_ms") == 60_000
+            and _number(execution_price or payload.get("entry_gate_quote")) is not None
+        )
+        if authority == "KC2BAR":
+            signal = payload.get("kc2bar_signal")
+            claim_id = str(payload.get("entry_authority_claim_id") or "")
+            context_valid = bool(
+                context_valid
+                and isinstance(signal, dict)
+                and signal.get("side") == side
+                and signal.get("type") == f"KC_2BAR_CONFIRM_{side}"
+                and signal.get("entry_phase") == "KC_2BAR_CLOSED_CONFIRM"
+                and claim_id
+                and payload.get("kc2bar_signal_id") == claim_id
+                and payload.get("entry_client_order_id")
+                == "KC2BAR" + claim_id[:30]
+            )
+        if not context_valid:
+            return False, f"BLOCKED_{authority}_EXECUTION_CONTEXT_INVALID"
+        return True, f"{authority}_AUTHORITY_STRATEGY_GATES_BYPASSED"
+
     from core.gates.master_gate_funnel import evaluate_meme_entry_frame
     rows = _rows(frame)
     meme_quote = execution_price or payload.get("entry_gate_quote") or (rows[-1].get("close") if rows else None)

@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import time
+from decimal import Decimal, ROUND_DOWN
 from types import SimpleNamespace
 
 import pandas as pd
@@ -17,6 +18,16 @@ from core.services.symbol_runner import (
 from core.engine import TradingEngine
 import core.paper_account as paper_account
 from core.testnet_account import BinanceTestnetAccount
+
+
+@pytest.fixture(autouse=True)
+def enable_wait_test_submissions(monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(config, "DRY_RUN", False)
+    monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
+    monkeypatch.setattr(config, "CLOSE_ONLY_MODE", False)
 
 
 def _signal(side="LONG"):
@@ -121,6 +132,33 @@ def test_authority_arbitration_fails_closed_opposite_and_selects_one_same_side()
     assert opposite["status"] == "BLOCKED_OPPOSITE_AUTHORITIES"
 
 
+def test_opposite_authority_arbitration_block_survives_restart(tmp_path):
+    state_file = tmp_path / "authority.json"
+    authorities = [
+        {
+            "symbol": "LOBSTER/USDT",
+            "authority": "WAIT",
+            "side": "LONG",
+            "trigger_id": "wait-trigger",
+        },
+        {
+            "symbol": "龍蝦/USDT",
+            "authority": "KC2BAR",
+            "side": "SHORT",
+            "trigger_id": "kc-trigger",
+        },
+    ]
+    authority = WaitEntryAuthority(state_file)
+
+    authority.block_conflicting_authorities(authorities)
+
+    assert authority.is_arbitration_blocked("wait-trigger")
+    assert authority.is_arbitration_blocked("kc-trigger")
+    restarted = WaitEntryAuthority(state_file)
+    assert restarted.is_arbitration_blocked("wait-trigger")
+    assert restarted.is_arbitration_blocked("kc-trigger")
+
+
 @pytest.mark.parametrize(
     ("previous", "current", "expected"),
     [(100.0, 101.0, "LONG"), (101.0, 100.0, "SHORT"), (100.0, 100.0, None)],
@@ -180,8 +218,9 @@ def test_kc2bar_producer_has_stable_identity_and_rejects_non_authorized_shape(
     candidates = symbol_runner._kc2bar_candidates(frame, "龙虾/USDT", 101.0)
     assert len(candidates) == 1
     candidate = candidates[0]
+    canonical = WaitEntryAuthority.canonical_symbol("龙虾/USDT")
     expected = hashlib.sha256(
-        b"KC2BAR|LOBSTER/USDT|LONG|120000|180000|240000",
+        f"KC2BAR|{canonical}|LONG|120000|180000|240000".encode("utf-8"),
     ).hexdigest()
     assert candidate["trigger_id"] == expected
     assert candidate["authority"] == "KC2BAR"
@@ -221,8 +260,24 @@ def test_kc2bar_final_firewall_revalidates_signal_and_claim(
     tmp_path, monkeypatch, side,
 ):
     from core import config
+    from core.gates import master_gate_funnel
 
     monkeypatch.setattr(config, "ENTRY_DISABLED_SYMBOLS", ())
+    monkeypatch.setattr(
+        master_gate_funnel,
+        "evaluate_meme_entry_frame",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            can_execute=True, reason="TEST_AUTHORIZED",
+        ),
+    )
+    monkeypatch.setattr(
+        entry_firewall, "require_final_trend_alignment",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        entry_firewall, "require_macro_candle_structure",
+        lambda *_args, **_kwargs: None,
+    )
     signal = _signal(side)
     authority = WaitEntryAuthority(tmp_path / f"{side}.json")
     claim_id, client_order_id = _claim(
@@ -373,6 +428,13 @@ class _TestnetEntryExchange:
     async def load_markets(self):
         return {}
 
+    async def fapiPrivateV2GetBalance(self):
+        return [{
+            "asset": "USDT",
+            "balance": "200",
+            "availableBalance": "200",
+        }]
+
     def market(self, _symbol):
         return {
             "linear": True,
@@ -400,7 +462,9 @@ class _TestnetEntryExchange:
         }
 
     def amount_to_precision(self, _symbol, amount):
-        return f"{float(amount):.3f}"
+        return str(
+            Decimal(str(amount)).quantize(Decimal("0.001"), rounding=ROUND_DOWN),
+        )
 
     def price_to_precision(self, _symbol, price):
         return f"{float(price):.4f}"
@@ -415,6 +479,7 @@ class _TestnetEntryExchange:
         self, symbol, _order_type, side, amount, _price=None, params=None,
     ):
         requested = float(amount)
+        average_price = 101.0 if side == "buy" else 99.0
         filled = requested if self.outcome == "filled" else requested * 0.4
         status = "closed" if self.outcome == "filled" else "open"
         self.order = {
@@ -423,7 +488,7 @@ class _TestnetEntryExchange:
             "side": side,
             "amount": requested,
             "filled": filled,
-            "average": 101.0,
+            "average": average_price,
             "status": status,
             "params": dict(params or {}),
         }
@@ -431,7 +496,7 @@ class _TestnetEntryExchange:
             self.position = {
                 "side": "LONG" if side == "buy" else "SHORT",
                 "qty": filled,
-                "entry_price": 101.0,
+                "entry_price": average_price,
             }
         return dict(self.order)
 
@@ -456,8 +521,17 @@ class _TestnetEntryExchange:
         ("ambiguous_partial", False, "UNKNOWN"),
     ],
 )
+@pytest.mark.parametrize(
+    ("symbol", "side"),
+    [
+        ("LOBSTER/USDT", "LONG"),
+        ("LOBSTER/USDT", "SHORT"),
+        ("CAP/USDT", "LONG"),
+        ("CAP/USDT", "SHORT"),
+    ],
+)
 def test_wait_testnet_submission_reconciles_fills_before_consuming_claim(
-    tmp_path, monkeypatch, outcome, opened, claim_status,
+    tmp_path, monkeypatch, outcome, opened, claim_status, symbol, side,
 ):
     from core import config
 
@@ -478,9 +552,10 @@ def test_wait_testnet_submission_reconciles_fills_before_consuming_claim(
     async def refresh(*, force=False):
         assert force is True
         account.last_sync_at = time.time()
+        account._trend_lock_native_exit_cleanup_complete = True
         if exchange.position is not None:
-            account.positions["CAP/USDT"] = {
-                **account.position_meta.get("CAP/USDT", {}),
+            account.positions[symbol] = {
+                **account.position_meta.get(symbol, {}),
                 **exchange.position,
             }
         return 0.0
@@ -489,50 +564,41 @@ def test_wait_testnet_submission_reconciles_fills_before_consuming_claim(
     authority = WaitEntryAuthority(tmp_path / f"authority_{outcome}.json")
     account.wait_entry_authority = authority
     first = {
-        "timestamp": 60_000, "open": 100.0, "high": 100.5, "low": 99.5,
+        "timestamp": 1_020_000, "open": 100.0, "high": 100.5, "low": 99.5,
         "close": 100.0, "atr": 2.0, "is_closed": True,
     }
     setup = {
-        "timestamp": 120_000, "open": 100.0, "high": 100.2, "low": 99.4,
-        "close": 99.6, "atr": 2.0, "is_closed": True,
+        "timestamp": 1_080_000, "open": 100.0,
+        "high": 100.6 if side == "SHORT" else 100.2,
+        "low": 99.8 if side == "SHORT" else 99.4,
+        "close": 100.4 if side == "SHORT" else 99.6,
+        "atr": 2.0, "is_closed": True,
     }
     live = {
-        "timestamp": 180_000, "open": 100.0, "high": 101.2, "low": 99.8,
-        "close": 101.0, "atr": 2.0, "is_closed": False,
+        "timestamp": 1_140_000, "open": 100.0,
+        "high": 100.2 if side == "SHORT" else 101.2,
+        "low": 98.8 if side == "SHORT" else 99.8,
+        "close": 100.0, "atr": 2.0, "is_closed": False,
     }
     authority.observe(
-        "CAP/USDT", [first],
-        {**first, "timestamp": 120_000, "is_closed": False},
+        symbol, [first],
+        {**first, "timestamp": 1_080_000, "is_closed": False},
         100.0, quote_fresh=True, position_open=False,
         authoritative_position_state=True,
     )
     candidate = authority.observe(
-        "CAP/USDT", [first, setup], live, 101.0,
+        symbol, [first, setup], live, 101.0 if side == "LONG" else 99.0,
         quote_fresh=True, position_open=False,
         authoritative_position_state=True,
     )
-    frame = pd.DataFrame([
-        {
-            **row,
-            "kc_upper": 110.0,
-            "kc_lower": 90.0,
-            "kc_middle": 99.9 if row["timestamp"] == 60_000 else 100.1,
-            "ma15": 100.0,
-            "ma5": (
-                99.0 if row["timestamp"] == 60_000 else
-                101.0 if row["timestamp"] == 180_000 else 100.5
-            ),
-        }
-        for row in (first, setup, live)
-    ])
+    frame = pd.DataFrame([first, setup, live])
     frame.attrs.update({
         "entry_finality_verified": True,
         "timeframe_ms": 60_000,
     })
-    frame = _add_market_structure_history(frame, "LONG")
     account.entry_frame_provider = lambda _symbol: _resolved(frame)
     account.wait_quote_provider = lambda _symbol: {
-        "price": 101.0,
+        "price": 101.0 if side == "LONG" else 99.0,
         "observed_at": time.monotonic(),
     }
     engine = TradingEngine.__new__(TradingEngine)
@@ -543,7 +609,7 @@ def test_wait_testnet_submission_reconciles_fills_before_consuming_claim(
     )
 
     submitted = asyncio.run(
-        _submit_wait_entry(engine, "CAP/USDT", frame, candidate),
+        _submit_wait_entry(engine, symbol, frame, candidate),
     )
 
     assert submitted is opened, account_logs
@@ -554,10 +620,10 @@ def test_wait_testnet_submission_reconciles_fills_before_consuming_claim(
         claim_status
     )
     if outcome == "ambiguous_partial":
-        assert "CAP/USDT" in account.positions
+        assert symbol in account.positions
         assert authority.has_unknown_claims()
     else:
-        assert account.positions["CAP/USDT"]["position_uuid"] == (
+        assert account.positions[symbol]["position_uuid"] == (
             authority.position_uuid_for_trigger(candidate["trigger_id"])
         )
 
@@ -566,73 +632,75 @@ async def _async_noop(*_args, **_kwargs):
     return None
 
 
+@pytest.mark.parametrize(
+    ("symbol", "side"),
+    [
+        ("LOBSTER/USDT", "LONG"),
+        ("LOBSTER/USDT", "SHORT"),
+        ("CAP/USDT", "LONG"),
+        ("CAP/USDT", "SHORT"),
+    ],
+)
 def test_wait_runner_to_paper_account_revalidates_and_consumes_claim(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, symbol, side,
 ):
     from core import config
 
     monkeypatch.setattr(config, "ENTRY_DISABLED_SYMBOLS", ())
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
     monkeypatch.setattr(
-        paper_account, "STATE_FILE", str(tmp_path / "paper_account.json"),
+        paper_account, "STATE_FILE",
+        str(tmp_path / f"paper_{symbol.replace('/', '_')}_{side}.json"),
     )
     authority = WaitEntryAuthority(tmp_path / "wait.json")
     first = {
-        "timestamp": 60_000, "open": 100.0, "high": 100.5, "low": 99.5,
+        "timestamp": 1_020_000, "open": 100.0, "high": 100.5, "low": 99.5,
         "close": 100.0, "atr": 2.0, "is_closed": True,
     }
     setup = {
-        "timestamp": 120_000, "open": 100.0, "high": 100.2, "low": 99.4,
-        "close": 99.6, "atr": 2.0, "is_closed": True,
+        "timestamp": 1_080_000, "open": 100.0,
+        "high": 100.6 if side == "SHORT" else 100.2,
+        "low": 99.8 if side == "SHORT" else 99.4,
+        "close": 100.4 if side == "SHORT" else 99.6,
+        "atr": 2.0, "is_closed": True,
     }
     live = {
-        "timestamp": 180_000, "open": 100.0, "high": 101.2, "low": 99.8,
-        "close": 101.0, "atr": 2.0, "is_closed": False,
+        "timestamp": 1_140_000, "open": 100.0,
+        "high": 100.2 if side == "SHORT" else 101.2,
+        "low": 98.8 if side == "SHORT" else 99.8,
+        "close": 100.0, "atr": 2.0, "is_closed": False,
     }
     assert authority.observe(
-        "CAP/USDT",
+        symbol,
         [first],
-        {**first, "timestamp": 120_000, "is_closed": False},
+        {**first, "timestamp": 1_080_000, "is_closed": False},
         100.0,
         quote_fresh=True,
         position_open=False,
         authoritative_position_state=True,
     )["status"] == "WAIT_BASELINE_ESTABLISHED"
     candidate = authority.observe(
-        "CAP/USDT",
+        symbol,
         [first, setup],
         live,
-        101.0,
+        101.0 if side == "LONG" else 99.0,
         quote_fresh=True,
         position_open=False,
         authoritative_position_state=True,
     )
     assert candidate["status"] == "TRIGGER_AVAILABLE"
 
-    frame = pd.DataFrame([
-        {
-            **row,
-            "kc_upper": 110.0,
-            "kc_lower": 90.0,
-            "kc_middle": 99.9 if row["timestamp"] == 60_000 else 100.1,
-            "ma15": 100.0,
-            "ma5": (
-                99.0 if row["timestamp"] == 60_000 else
-                101.0 if row["timestamp"] == 180_000 else 100.5
-            ),
-        }
-        for row in (first, setup, live)
-    ])
+    frame = pd.DataFrame([first, setup, live])
     frame.attrs.update({
         "entry_finality_verified": True,
         "timeframe_ms": 60_000,
     })
-    frame = _add_market_structure_history(frame, "LONG")
     account = paper_account.PaperAccount()
     account.balance = 200.0
     account.available_balance = 200.0
     account.entry_frame_provider = lambda _symbol: _resolved(frame)
     account.wait_quote_provider = lambda _symbol: {
-        "price": 101.0,
+        "price": 101.0 if side == "LONG" else 99.0,
         "observed_at": time.monotonic(),
     }
     account.wait_entry_authority = authority
@@ -644,11 +712,11 @@ def test_wait_runner_to_paper_account_revalidates_and_consumes_claim(
     )
 
     opened = asyncio.run(_submit_wait_entry(
-        engine, "CAP/USDT", frame, candidate,
+        engine, symbol, frame, candidate,
     ))
 
     assert opened is True
-    position = account.positions["CAP/USDT"]
+    position = account.positions[symbol]
     assert position["entry_authority_claim_id"] == candidate["trigger_id"]
     assert position["position_uuid"] == authority.position_uuid_for_trigger(
         candidate["trigger_id"],
@@ -661,12 +729,20 @@ def test_kc2bar_runner_to_paper_account_revalidates_and_consumes_claim(
     tmp_path, monkeypatch, side,
 ):
     from core import config
+    from core.gates import master_gate_funnel
 
     monkeypatch.setattr(config, "ENTRY_DISABLED_SYMBOLS", ())
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
     monkeypatch.setattr(
         paper_account, "STATE_FILE", str(tmp_path / f"paper_{side}.json"),
     )
     signal = _signal(side)
+    signal.update({
+        "breakout_bar_id": 1_020_000,
+        "pair_confirmation_bar_id": 1_080_000,
+        "confirmation_bar_id": 1_140_000,
+        "pending_signal_id": f"{side}:1020000:1080000",
+    })
     monkeypatch.setattr(
         entry_contract, "evaluate_entry_contract",
         lambda _frame, **_kwargs: signal,
@@ -674,6 +750,21 @@ def test_kc2bar_runner_to_paper_account_revalidates_and_consumes_claim(
     monkeypatch.setattr(
         entry_firewall, "evaluate_entry_contract",
         lambda _frame, **_kwargs: signal,
+    )
+    monkeypatch.setattr(
+        master_gate_funnel,
+        "evaluate_meme_entry_frame",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            can_execute=True, reason="TEST_AUTHORIZED",
+        ),
+    )
+    monkeypatch.setattr(
+        entry_firewall, "require_final_trend_alignment",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        entry_firewall, "require_macro_candle_structure",
+        lambda *_args, **_kwargs: None,
     )
     if side == "LONG":
         previous_middle, current_middle = 99.0, 100.3
@@ -691,7 +782,7 @@ def test_kc2bar_runner_to_paper_account_revalidates_and_consumes_claim(
         live_high, live_low = 100.5, 98.5
     frame = pd.DataFrame([
         {
-                "timestamp": 120_000, "open": 100.0,
+                "timestamp": 1_020_000, "open": 100.0,
                 "high": 102.2 if side == "LONG" else 100.5,
                 "low": 99.5 if side == "LONG" else 97.8,
                 "close": 102.0 if side == "LONG" else 98.0, "atr": 2.0,
@@ -700,7 +791,7 @@ def test_kc2bar_runner_to_paper_account_revalidates_and_consumes_claim(
             "ma15": previous_ma15, "is_closed": True,
         },
         {
-                "timestamp": 180_000, "open": 100.0, "high": 101.2,
+                "timestamp": 1_080_000, "open": 100.0, "high": 101.2,
                 "low": 98.8, "close": 100.8 if side == "LONG" else 99.2,
                 "atr": 2.0, "kc_upper": 100.5 if side == "LONG" else 101.0,
                 "kc_lower": 99.0 if side == "LONG" else 99.5,
@@ -708,7 +799,7 @@ def test_kc2bar_runner_to_paper_account_revalidates_and_consumes_claim(
             "ma15": current_ma15, "is_closed": True,
         },
         {
-            "timestamp": 240_000, "open": 100.0, "high": live_high,
+            "timestamp": 1_140_000, "open": 100.0, "high": live_high,
                 "low": live_low, "close": signal["price"], "atr": 2.0,
             "kc_upper": live_upper, "kc_lower": live_lower,
                 "kc_middle": live_middle,
@@ -737,6 +828,18 @@ def test_kc2bar_runner_to_paper_account_revalidates_and_consumes_claim(
         "observed_at": time.monotonic(),
     }
     account.wait_entry_authority = authority
+    account_logs = []
+    account.log = lambda message, *_args: account_logs.append(str(message))
+    original_open_position = account.open_position
+
+    async def record_entry_context(**kwargs):
+        account_logs.append(
+            f"ENTRY_CONTEXT {kwargs['entry_context'].get('entry_authority')} "
+            f"{kwargs['entry_context'].get('source')}"
+        )
+        return await original_open_position(**kwargs)
+
+    account.open_position = record_entry_context
     engine = TradingEngine.__new__(TradingEngine)
     engine.account = account
     engine.wait_entry_authority = authority
@@ -748,6 +851,8 @@ def test_kc2bar_runner_to_paper_account_revalidates_and_consumes_claim(
         engine, "CAP/USDT", frame, candidate,
     ))
 
+    assert "CAP/USDT" in account.positions, account_logs
+    assert "ENTRY_CONTEXT KC2BAR KC2BAR_1M" in account_logs
     position = account.positions["CAP/USDT"]
     assert position["entry_authority_claim_id"] == candidate["trigger_id"]
     assert position["position_uuid"] == authority.position_uuid_for_trigger(

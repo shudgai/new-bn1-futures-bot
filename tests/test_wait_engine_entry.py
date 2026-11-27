@@ -1,12 +1,24 @@
 import asyncio
 import hashlib
+import time
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
 from core.engine import TradingEngine
+from core.services.symbol_runner import _run_wait_authorities
 from core.services.wait_entry_authority import WaitEntryAuthority
+
+
+@pytest.fixture(autouse=True)
+def enable_wait_test_submissions(monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(config, "DRY_RUN", False)
+    monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
+    monkeypatch.setattr(config, "CLOSE_ONLY_MODE", False)
 
 
 class _Account:
@@ -201,6 +213,96 @@ def test_authority_entry_skips_strategy_only_gates(
     assert result is True
     assert engine.account.calls
     assert called == []
+
+
+@pytest.mark.parametrize(
+    "symbol,side",
+    [
+        ("LOBSTER/USDT", "LONG"),
+        ("LOBSTER/USDT", "SHORT"),
+        ("CAP/USDT", "LONG"),
+        ("CAP/USDT", "SHORT"),
+    ],
+)
+def test_runner_reaches_wait_order_authority_for_all_symbol_directions(
+    tmp_path, monkeypatch, symbol, side,
+):
+    from core import config
+
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
+    authority = WaitEntryAuthority(tmp_path / f"wait_{symbol}_{side}.json")
+    engine = _engine(authority)
+    baseline = {
+        "timestamp": 1_020_000, "open": 100.0, "high": 100.5,
+        "low": 99.5, "close": 100.0, "atr": 2.0, "is_closed": True,
+    }
+    setup = {
+        "timestamp": 1_080_000, "open": 100.0,
+        "high": 100.6 if side == "SHORT" else 100.2,
+        "low": 99.8 if side == "SHORT" else 99.4,
+        "close": 100.4 if side == "SHORT" else 99.6,
+        "atr": 2.0, "is_closed": True,
+    }
+    live = {
+        "timestamp": 1_140_000, "open": 100.0,
+        "high": 100.2 if side == "SHORT" else 101.2,
+        "low": 98.8 if side == "SHORT" else 99.8,
+        "close": 100.0, "atr": 2.0, "is_closed": False,
+    }
+    assert authority.observe(
+        symbol,
+        [baseline],
+        {**baseline, "timestamp": setup["timestamp"], "is_closed": False},
+        100.0,
+        quote_fresh=True,
+        position_open=False,
+        authoritative_position_state=True,
+    )["status"] == "WAIT_BASELINE_ESTABLISHED"
+    frame = pd.DataFrame([baseline, setup, live])
+    frame.attrs.update({
+        "entry_finality_verified": True,
+        "timeframe_ms": 60_000,
+    })
+    submitted = []
+
+    async def entry_boundary(_symbol, *, timeframe_ms):
+        assert timeframe_ms == 60_000
+        return frame
+
+    async def execute_dual_tf_entry(**kwargs):
+        submitted.append(kwargs)
+        metadata = kwargs["meta_dict"]
+        engine.account.positions[kwargs["symbol"]] = {
+            "side": kwargs["side"],
+            "qty": 1.0,
+            "entry_authority_claim_id": metadata["entry_authority_claim_id"],
+            "position_uuid": metadata["position_uuid"],
+        }
+        return True
+
+    engine._entry_boundary_frame = entry_boundary
+    engine._wait_quote_snapshot = lambda _symbol: {
+        "price": 101.0 if side == "LONG" else 99.0,
+        "observed_at": time.monotonic(),
+    }
+    engine.execute_dual_tf_entry = execute_dual_tf_entry
+
+    result = asyncio.run(_run_wait_authorities(
+        engine,
+        symbol,
+        frame,
+        100.0,
+        daily_halt=False,
+        exit_only=False,
+        position_was_open=False,
+    ))
+
+    assert result is True
+    assert len(submitted) == 1
+    assert submitted[0]["side"] == side
+    assert submitted[0]["meta_dict"]["entry_authority"] == "WAIT"
+    trigger_id = submitted[0]["meta_dict"]["wait_trigger_id"]
+    assert authority._data["claims"][trigger_id]["status"] == "CONSUMED"
 
 
 def test_wait_engine_rejects_mismatched_trigger_before_account_submit(tmp_path):

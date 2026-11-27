@@ -30,7 +30,7 @@ def _kc2bar_candidates(frame, symbol, quote):
         frame is None
         or frame.empty
         or not frame.attrs.get("entry_finality_verified")
-        or frame.attrs.get("timeframe_ms") not in (60_000, 180_000)
+        or frame.attrs.get("timeframe_ms") != 60_000
     ):
         return []
     candidates = []
@@ -196,35 +196,47 @@ def _dispatch_wait_outbox(authority, symbol):
     authority.acknowledge_events([event["event_id"] for event in events])
 
 
+def _fresh_wait_quote(engine, symbol):
+    from core.config import WATCHDOG_MAX_TIMEOUT_SECONDS
+
+    quote_provider = getattr(engine, "_wait_quote_snapshot", None)
+    if not callable(quote_provider):
+        return None
+    snapshot = quote_provider(symbol)
+    try:
+        price = float(snapshot["price"])
+        observed_at = float(snapshot["observed_at"])
+        age = time.monotonic() - observed_at
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if (
+        not math.isfinite(price)
+        or price <= 0
+        or not math.isfinite(observed_at)
+        or age < 0
+        or age > WATCHDOG_MAX_TIMEOUT_SECONDS
+    ):
+        return None
+    return price
+
+
 def _observe_wait_entry(engine, symbol, frame, quote, position_open):
-    from core.config import PAPER_TRADING, WATCHDOG_MAX_TIMEOUT_SECONDS
+    from core.config import PAPER_TRADING
     from core.services.candle_data import closed_entry_candles
 
     authority = getattr(engine, "wait_entry_authority", None)
     if authority is None or frame is None or frame.empty:
         return None
-    if frame.attrs.get("timeframe_ms") not in (60_000, 180_000):
+    if (
+        not frame.attrs.get("entry_finality_verified")
+        or frame.attrs.get("timeframe_ms") != 60_000
+    ):
         return None
     closed = closed_entry_candles(frame)
-    quote_provider = getattr(engine, "_wait_quote_snapshot", None)
-    if not callable(quote_provider):
-        return None
-    quote_snapshot = quote_provider(symbol)
-    quote_fresh = False
-    try:
-        observed_at = float(quote_snapshot["observed_at"])
-        quote = float(quote_snapshot["price"])
-        quote_age = time.monotonic() - observed_at
-        quote_fresh = (
-            math.isfinite(quote)
-            and quote > 0
-            and math.isfinite(observed_at)
-            and 0 <= quote_age <= WATCHDOG_MAX_TIMEOUT_SECONDS
-        )
-    except (KeyError, TypeError, ValueError, OverflowError):
-        quote_fresh = False
-    if quote_fresh:
-        quote = float(quote_snapshot["price"])
+    fresh_quote = _fresh_wait_quote(engine, symbol)
+    quote_fresh = fresh_quote is not None
+    if fresh_quote is not None:
+        quote = fresh_quote
     live_row = frame.iloc[-1].to_dict()
     if quote_fresh and not bool(live_row.get("is_closed", False)):
         live_row["close"] = quote
@@ -264,6 +276,98 @@ def _observe_wait_entry(engine, symbol, frame, quote, position_open):
         )
         return result
     return None
+
+
+async def _run_wait_authorities(
+    engine, symbol, frame, quote, daily_halt, exit_only, position_was_open,
+):
+    authority = getattr(engine, "wait_entry_authority", None)
+    if authority is None:
+        return False
+    account = engine.account
+    await _reconcile_wait_claims(engine, symbol)
+    if symbol in getattr(account, "positions", {}):
+        authority.suspend_for_position(symbol)
+        _dispatch_wait_outbox(authority, symbol)
+        return False
+
+    boundary_provider = getattr(engine, "_entry_boundary_frame", None)
+    if not callable(boundary_provider):
+        logger.warning(
+            "WAIT_ENTRY_BLOCK symbol=%s reason=FINALITY_PROVIDER_MISSING",
+            symbol,
+        )
+        return False
+    try:
+        entry_frame = await boundary_provider(symbol, timeframe_ms=60_000)
+    except Exception:
+        logger.exception(
+            "WAIT_ENTRY_BLOCK symbol=%s reason=FINALITY_REFRESH_FAILED",
+            symbol,
+        )
+        return False
+    if (
+        entry_frame is None
+        or entry_frame.empty
+        or not entry_frame.attrs.get("entry_finality_verified")
+        or entry_frame.attrs.get("timeframe_ms") != 60_000
+    ):
+        logger.warning(
+            "WAIT_ENTRY_BLOCK symbol=%s reason=UNVERIFIED_FINALITY_FRAME",
+            symbol,
+        )
+        return False
+
+    wait_candidate = _observe_wait_entry(
+        engine, symbol, entry_frame, quote, position_open=False,
+    )
+    _dispatch_wait_outbox(authority, symbol)
+    if position_was_open:
+        return False
+
+    current_quote = _fresh_wait_quote(engine, symbol)
+    if current_quote is None:
+        return False
+    candidates = []
+    if wait_candidate is not None:
+        candidates.append({**wait_candidate, "authority": "WAIT"})
+    candidates.extend(_kc2bar_candidates(entry_frame, symbol, current_quote))
+    candidates = [
+        item for item in candidates
+        if not authority.is_arbitration_blocked(str(item.get("trigger_id") or ""))
+    ]
+    arbitration = authority.arbitrate(candidates)
+    if arbitration["status"] == "BLOCKED_OPPOSITE_AUTHORITIES":
+        authority.block_conflicting_authorities(candidates)
+        logger.warning(
+            "ENTRY_AUTHORITY_ARBITRATION_BLOCK symbol=%s sides=%s",
+            symbol, sorted({item["side"] for item in candidates}),
+        )
+        return False
+    if arbitration["status"] == "NO_AUTHORITY":
+        return False
+    if (
+        daily_halt
+        or exit_only
+        or symbol in getattr(account, "closing_lock", set())
+        or symbol in getattr(account, "pending_limit_orders", {})
+        or authority.has_unknown_claims()
+    ):
+        return False
+
+    winner = arbitration["winner"]
+    if winner["authority"] == "WAIT":
+        submitted = await _submit_wait_entry(
+            engine, symbol, entry_frame, winner,
+        )
+    else:
+        submitted = await _submit_kc2bar_entry(
+            engine, symbol, entry_frame, winner,
+        )
+    if symbol in getattr(account, "positions", {}):
+        authority.suspend_for_position(symbol)
+    _dispatch_wait_outbox(authority, symbol)
+    return bool(submitted)
 
 
 async def _reconcile_wait_claims(engine, symbol):
@@ -1753,10 +1857,14 @@ async def _process_wild_swing_symbol(
         engine.account._step4_close_in_progress = engine._step4_close_in_progress
 
     from core.services.execution_manager import ExecutionManager
+    position_before = symbol in getattr(engine.account, "positions", {})
     paper_position_before = (
-        symbol in getattr(engine.account, "positions", {})
+        position_before
         if isinstance(getattr(engine, "account", None), PaperAccount) else False
     )
+    wait_authority = getattr(engine, "wait_entry_authority", None)
+    if position_before and wait_authority is not None:
+        wait_authority.suspend_for_position(symbol)
     held_symbols = set()
     if isinstance(getattr(engine, "account", None), PaperAccount):
         held_symbols = getattr(engine.account, "_kc_midline_hold_this_cycle", None)
@@ -1771,6 +1879,18 @@ async def _process_wild_swing_symbol(
         frame_15m=frame_15m,
         frame_5m=frame_5m,
     )
+
+    wait_entry_submitted = await _run_wait_authorities(
+        engine,
+        symbol,
+        frame,
+        quote,
+        daily_halt,
+        exit_only,
+        position_was_open=position_before,
+    )
+    if wait_entry_submitted:
+        return [], []
 
     if isinstance(getattr(engine, "account", None), PaperAccount) and symbol in held_symbols:
         held_symbols.discard(symbol)

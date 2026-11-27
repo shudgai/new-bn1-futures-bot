@@ -370,7 +370,7 @@ def automatic_entry_kc_structure_problem(
         context.get("manual_entry") in (True, "true", "TRUE")
         or context.get("is_manual") in (True, "true", "TRUE")
         or context.get("source") == "MANUAL"
-        or context.get("entry_authority") == "WAIT"
+        or context.get("entry_authority") in {"WAIT", "KC2BAR"}
         or str(reason or "").upper() == "MANUAL"
     ):
         return None
@@ -480,7 +480,7 @@ def dual_timeframe_entry_problem(
         context.get("manual_entry") in (True, "true", "TRUE")
         or context.get("is_manual") in (True, "true", "TRUE")
         or context.get("source") == "MANUAL"
-        or context.get("entry_authority") == "WAIT"
+        or context.get("entry_authority") in {"WAIT", "KC2BAR"}
     ):
         return None
     source_name = str(context.get("source") or "").upper()
@@ -614,6 +614,7 @@ def post_close_reentry_problem(
         context.get("manual_entry") in (True, "true", "TRUE")
         or context.get("is_manual") in (True, "true", "TRUE")
         or context.get("source") == "MANUAL"
+        or context.get("entry_authority") in {"WAIT", "KC2BAR"}
         or str(reason or "").upper() == "MANUAL"
     ):
         return None
@@ -3558,6 +3559,8 @@ async def enforce_final_order_wick_gate(account, symbol, side, entry_context=Non
     side = str(side or "").upper()
     if isinstance(entry_context, dict):
         if (
+            entry_context.get("entry_authority") in {"WAIT", "KC2BAR"}
+            or
             entry_context.get("manual_entry") is True
             or str(entry_context.get("source") or "").upper() == "MANUAL"
         ):

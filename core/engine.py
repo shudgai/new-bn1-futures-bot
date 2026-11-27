@@ -2547,6 +2547,17 @@ class TradingEngine:
         target_capital = wallet * 0.98
         return min(target_capital, fee_safe_available)
 
+    @staticmethod
+    def _wait_authority_entry_margin(wallet, available, leverage):
+        if not all(math.isfinite(v) and v > 0 for v in (wallet, available, leverage)):
+            return 0.0
+        from core.config import TAKER_FEE_RATE
+
+        fee_safe_available = (
+            available / (1.0 + leverage * TAKER_FEE_RATE)
+        ) * 0.95
+        return min(wallet * 0.5, fee_safe_available)
+
     def _wait_quote_snapshot(self, symbol):
         aliases = [symbol]
         if symbol in ("龙虾/USDT", "龍蝦/USDT", "龙虾/USDT:USDT", "龍蝦/USDT:USDT"):
@@ -3273,13 +3284,17 @@ class TradingEngine:
 
         # 2. 資金與槓桿
         leverage = self.symbol_rotation.get_dynamic_leverage(symbol, 100) if hasattr(self, 'symbol_rotation') else 10
-        wallet = float(self.account.get_wallet_balance())
-        available = float(self.account.get_available_balance())
-        amount = self._full_wallet_entry_margin(wallet, available, leverage, symbol)
-
-        if not math.isfinite(amount) or amount < MIN_TRADE_USDT:
-            self.account.log(f"🛑 [EXECUTION_FAIL] {symbol} 可用保證金不足: amount={amount}, available={available}", "WARNING")
-            return False
+        if not is_authority_entry:
+            wallet = float(self.account.get_wallet_balance())
+            available = float(self.account.get_available_balance())
+            amount = self._full_wallet_entry_margin(wallet, available, leverage, symbol)
+            if not math.isfinite(amount) or amount < MIN_TRADE_USDT:
+                self.account.log(
+                    f"🛑 [EXECUTION_FAIL] {symbol} 可用保證金不足: "
+                    f"amount={amount}, available={available}",
+                    "WARNING",
+                )
+                return False
 
         # 3. 提取 ATR
         atr = (
@@ -3419,6 +3434,13 @@ class TradingEngine:
         if submit_lock is None:
             submit_lock = self._account_entry_submit_lock = asyncio.Lock()
         async with submit_lock:
+            if is_authority_entry and hasattr(self.account, "last_sync_at"):
+                try:
+                    await self.account.refresh(force=True)
+                except Exception as exc:
+                    raise ValueError(
+                        "[FORBIDDEN_ENTRY] AUTHORITY_ACCOUNT_REFRESH_FAILED"
+                    ) from exc
             positions = self.account.positions
             pending_orders = getattr(self.account, "pending_limit_orders", {})
             if (
@@ -3427,24 +3449,25 @@ class TradingEngine:
                 or symbol in pending_orders
             ):
                 return False
-            from core.gates.ma5_ma15_cross_entry_gate import (
-                store_pending_retest_ticket,
-                validate_ma5_ma15_cross_entry,
-            )
-            cross_allowed, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
-                frame, side, price=price, symbol=symbol,
-            )
-            if not cross_allowed and cross_details.get("pending_retest_eligible"):
-                store_pending_retest_ticket(
-                    self.account, symbol, side, frame, cross_details,
+            if not is_authority_entry:
+                from core.gates.ma5_ma15_cross_entry_gate import (
+                    store_pending_retest_ticket,
+                    validate_ma5_ma15_cross_entry,
                 )
-            if not cross_allowed:
-                self.account.log(
-                    f"ENTRY_PIVOT_CROSS_GATE_BLOCK symbol={symbol} side={side} "
-                    f"reason={cross_reason}",
-                    "WARNING",
+                cross_allowed, cross_reason, cross_details = validate_ma5_ma15_cross_entry(
+                    frame, side, price=price, symbol=symbol,
                 )
-                return False
+                if not cross_allowed and cross_details.get("pending_retest_eligible"):
+                    store_pending_retest_ticket(
+                        self.account, symbol, side, frame, cross_details,
+                    )
+                if not cross_allowed:
+                    self.account.log(
+                        f"ENTRY_PIVOT_CROSS_GATE_BLOCK symbol={symbol} side={side} "
+                        f"reason={cross_reason}",
+                        "WARNING",
+                    )
+                    return False
             occupied_symbols = set(positions).union(pending_orders)
             authority = getattr(self, "wait_entry_authority", None)
             claim_id = (
@@ -3505,8 +3528,12 @@ class TradingEngine:
 
             wallet = float(self.account.get_wallet_balance())
             available = float(self.account.get_available_balance())
-            amount = self._full_wallet_entry_margin(
-                wallet, available, leverage, symbol,
+            amount = (
+                self._wait_authority_entry_margin(wallet, available, leverage)
+                if is_authority_entry
+                else self._full_wallet_entry_margin(
+                    wallet, available, leverage, symbol,
+                )
             )
             size_ratio = float(wild_signal.get("size_ratio", 1.0) or 1.0)
             size_ratio = max(0.30, min(1.0, size_ratio))

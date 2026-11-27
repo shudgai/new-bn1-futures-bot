@@ -108,7 +108,8 @@ def test_doji_precedes_small_setup_and_invalid_ohlc_is_rejected(tmp_path):
     )
     assert result["status"] == "WAIT_NO_ACTIVE_SETUP"
     state = json.loads((tmp_path / "wait.json").read_text())
-    assert state["symbols"]["LOBSTER/USDT"]["active_side"] is None
+    symbol_key = WaitEntryAuthority.canonical_symbol("LOBSTER/USDT")
+    assert state["symbols"][symbol_key]["active_side"] is None
 
     invalid = dict(doji, high=99.0)
     result = _observe(
@@ -135,6 +136,17 @@ def test_zero_range_candle_is_invalid_not_doji(tmp_path, symbol):
     }
     result = _observe(
         authority, symbol, [zero_range],
+        _candle(120_000, is_closed=False), 100.0,
+    )
+    assert result["status"] == "WAIT_INVALID_MARKET_DATA"
+
+
+@pytest.mark.parametrize("timestamp", [0, 60_001, 60_000.5])
+def test_unknown_or_misaligned_candle_identity_is_rejected(tmp_path, timestamp):
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    candle = _candle(timestamp)
+    result = _observe(
+        authority, "CAP/USDT", [candle],
         _candle(120_000, is_closed=False), 100.0,
     )
     assert result["status"] == "WAIT_INVALID_MARKET_DATA"
@@ -464,7 +476,8 @@ def test_partial_fill_with_position_consumes_wait_and_position_close_rebuilds(tm
         position_open=False,
     )
     assert flat["status"] == "WAIT_REBUILD_AFTER_FLAT"
-    state = json.loads((tmp_path / "wait.json").read_text())["symbols"]["LOBSTER/USDT"]
+    symbol_key = WaitEntryAuthority.canonical_symbol("LOBSTER/USDT")
+    state = json.loads((tmp_path / "wait.json").read_text())["symbols"][symbol_key]
     assert state["active_side"] is None
 
 

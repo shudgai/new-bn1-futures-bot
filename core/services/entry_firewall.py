@@ -1491,13 +1491,8 @@ async def validate_account_entry(account, symbol, side, context):
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_QUOTE_INVALID") from exc
         if not quote_fresh:
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_QUOTE_STALE")
-        require_final_trend_alignment(
-            fresh_frame,
-            side,
-            symbol,
-            quote=quote,
-            entry_confirmation="WAIT_LIVE_BIG_TRIGGER",
-        )
+        live_candle["high"] = max(float(live_candle["high"]), quote)
+        live_candle["low"] = min(float(live_candle["low"]), quote)
         position_verified = isinstance(getattr(account, "positions", None), dict)
         if hasattr(account, "last_sync_at"):
             position_verified = (
@@ -1524,13 +1519,7 @@ async def validate_account_entry(account, symbol, side, context):
         latest_atr = finite_bar_id(closed.iloc[-1]["atr"])
         if latest_atr is None or latest_atr <= 0:
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_ATR_INVALID")
-        require_macro_candle_structure(
-            fresh_frame,
-            side,
-            quote,
-            symbol,
-            entry_pattern="CONTINUATION",
-        )
+        # WAIT is an independent authority; do not apply KC/MA strategy gates.
         logger.info(
             "WAIT_ENTRY_FIREWALL_PASS symbol=%s side=%s trigger=%s",
             symbol, side, trigger_id,
