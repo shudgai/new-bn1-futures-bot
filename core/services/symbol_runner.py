@@ -1528,6 +1528,49 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             symbol, inp.close, inp.ema20, inp.atr, inp.ma5, inp.ma15, inp.oi_change_pct, inp.funding_rate * 100,
             paper_tracker.current_balance, dynamic_notional, intent.intent_type.value, intent_reason, sm.status.value,
         )
+        # 3. 開倉條件診斷日誌 (大週期狀態 / 小週期觸發 / 風控倉位檢查)
+        try:
+            from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
+            from core.services.exits.black_swan_protection import is_black_swan_cooldown_active
+            diag_side = (
+                intent.side.value if getattr(intent, "side", None)
+                else ("LONG" if htf_dir == "UPTREND" else ("SHORT" if htf_dir == "DOWNTREND" else "LONG"))
+            )
+            if has_htf_trend_data(frame):
+                diag_htf_ok, diag_htf_reason, _ = validate_htf_entry_trend(frame, diag_side)
+            else:
+                diag_htf_ok, diag_htf_reason = False, "HTF_DATA_UNAVAILABLE"
+            diag_ltf_side = paper_core_signal.get("target_side") if isinstance(paper_core_signal, dict) else None
+            diag_ltf_ok = diag_ltf_side in ("LONG", "SHORT")
+            diag_ltf_reason = (
+                paper_core_signal.get("reason")
+                if isinstance(paper_core_signal, dict)
+                else intent_reason
+            )
+            diag_bs_frozen, diag_bs_rem = is_black_swan_cooldown_active(
+                sm, getattr(engine, "account", None), symbol,
+            )
+            diag_risk_reasons = []
+            if sm.status != PositionStatus.NONE or position_before is not None:
+                diag_risk_reasons.append(f"IN_POSITION({sm.status.value})")
+            if diag_bs_frozen:
+                diag_risk_reasons.append(f"BS_COOLDOWN({diag_bs_rem:.0f}s)")
+            if getattr(sm, "wave_trade_count", 0) >= 2:
+                diag_risk_reasons.append(f"WAVE_MAX({sm.wave_trade_count}/2)")
+            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
+                diag_risk_reasons.append("LAST_EXIT_SL_LOCK")
+            diag_risk_ok = len(diag_risk_reasons) == 0
+            logger.info(
+                "🔬 [ENTRY_DIAG] symbol=%s htf_ok=%s(dir=%s,reason=%s) ltf_ok=%s(side=%s,reason=%s) risk_pos_ok=%s(status=%s,wave=%d/2,last_exit=%s,reason=%s)",
+                symbol,
+                diag_htf_ok, htf_dir, diag_htf_reason,
+                diag_ltf_ok, diag_ltf_side, diag_ltf_reason,
+                diag_risk_ok, sm.status.value, int(getattr(sm, "wave_trade_count", 0) or 0),
+                getattr(sm, "last_exit_reason", "") or "NONE",
+                ",".join(diag_risk_reasons) if diag_risk_reasons else "OK",
+            )
+        except Exception as diag_err:
+            logger.debug("ENTRY_DIAG_ERROR symbol=%s err=%s", symbol, diag_err)
         if "decision_json" in intent.indicators:
             logger.info("📊 [DECISION_JSON] %s", json.dumps(intent.indicators["decision_json"], ensure_ascii=False))
 

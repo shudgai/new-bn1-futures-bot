@@ -204,7 +204,7 @@ def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate(
     ok_short, reason_short, _ = validate_htf_entry_trend(df, "SHORT")
     assert ok_long is False
     assert ok_short is False
-    assert reason_long == "BLOCKED_HTF_NO_FRESH_FIVE_LINE_CYCLE_START"
+    assert reason_long == "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN"
     assert paper_entry_problem(df, "LONG", quote=101.4).startswith("BLOCKED_CORE_THREE_LINE_")
     assert paper_entry_problem(df, "SHORT", quote=101.4).startswith("BLOCKED_CORE_THREE_LINE_")
 
@@ -220,14 +220,15 @@ def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate(
     assert ok_long_rev is False
     assert htf_cycle_start_evidence(df, "SHORT") is not None
 
-    # A fully aligned but already-established trend is not a new cycle.
+    # An aligned HTF state (BULLISH_CONTINUED) is permitted; HTF uses state, LTF uses trigger.
+    df = _set_macro_location(df, "LONG")
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("BULLISH_CONTINUED"),
         "15m": _htf_snapshot("BULLISH_CONTINUED"),
     }
     ok_continued, reason_continued, _ = validate_htf_entry_trend(df, "LONG")
-    assert ok_continued is False
-    assert reason_continued == "BLOCKED_HTF_NO_FRESH_FIVE_LINE_CYCLE_START"
+    assert ok_continued is True
+    assert reason_continued == "PERMIT_HTF_TREND_OR_TURN"
 
     # A valid cycle signal still fails the mandatory macro-candle location veto.
     df = _set_macro_location(df, "SHORT")

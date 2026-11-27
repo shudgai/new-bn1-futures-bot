@@ -134,10 +134,11 @@ def is_entry_candle_locked(
 
 
 def update_wave_direction(state_machine: Any, direction: str) -> bool:
-    """Reset the per-wave count only when a valid higher-timeframe direction changes."""
-    if direction not in ("UPTREND", "DOWNTREND"):
+    """Reset the per-wave count when the higher-timeframe direction changes or turns FLAT."""
+    if direction not in ("UPTREND", "DOWNTREND", "FLAT"):
         return False
-    if getattr(state_machine, "wave_trend_direction", None) == direction:
+    prev_dir = getattr(state_machine, "wave_trend_direction", None)
+    if prev_dir == direction:
         return False
     state_machine.wave_trend_direction = direction
     state_machine.wave_trade_count = 0

@@ -172,7 +172,7 @@ def htf_cycle_start_evidence(
 def validate_htf_entry_trend(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
 ) -> tuple[bool, str, Dict[str, Any]]:
-    """Require a fresh, two-close five-line cycle on the primary HTF."""
+    """Require HTF state (15m/5m) to be aligned with `side` and not opposed."""
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"}:
         return False, "BLOCKED_HTF_INVALID_SIDE", {}
@@ -183,6 +183,8 @@ def validate_htf_entry_trend(
         }
     want_up = side == "LONG"
     primary_label = "15m" if pairs.get("15m") is not None else "5m"
+    overall_dir = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
+    expected_dir = "UPTREND" if want_up else "DOWNTREND"
     cycle_start = htf_cycle_start_evidence(
         frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
     )
@@ -193,21 +195,22 @@ def validate_htf_entry_trend(
         down = data["mid"] < data["prev_mid"] and data["ma5"] < data["ma15"]
         opposes = down if want_up else up
         (opposing if opposes else []).append(label)
+        five_dir = _five_line_direction(data)
         details[label] = {
             "kc_mid_slope": data["mid"] - data["prev_mid"],
             "ma5": data["ma5"], "ma15": data["ma15"],
-            "five_line_direction": _five_line_direction(data),
+            "five_line_direction": five_dir,
             "supports_entry": (
-                cycle_start is not None if label == primary_label
+                (overall_dir == expected_dir) if label == primary_label
                 else ((up and want_up) or (down and not want_up))
             ),
             "opposes_entry": opposes,
-            "strict_directional": cycle_start is not None and label == primary_label,
+            "strict_directional": overall_dir == expected_dir and label == primary_label,
         }
     if opposing:
         return False, "BLOCKED_HTF_OPPOSING_TREND", details
-    if cycle_start is None:
-        return False, "BLOCKED_HTF_NO_FRESH_FIVE_LINE_CYCLE_START", details
+    if overall_dir != expected_dir:
+        return False, "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN", details
 
     try:
         from core.gates.macro_candle_structure_gate import (
