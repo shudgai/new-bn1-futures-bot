@@ -26,6 +26,10 @@ ANTI_BOTTOM_SHORT_COOLDOWN_BARS = 3
 ANTI_BOTTOM_SHORT_TREND_LOOKBACK_BARS = 3
 ANTI_BOTTOM_SHORT_MIN_KC_DROP_ATR = 0.10
 
+# 多空雙向 MA15_BIAS 乖離保護閾值（ATR 倍數）
+NORMAL_MA15_BIAS_MAX_ATR = 1.80
+TREND_FLIP_MA15_BIAS_MAX_ATR = 2.50
+
 logger = logging.getLogger(__name__)
 logger.info(
     "TREND_CONTINUATION_REENTRY_READY sides=LONG,SHORT confirmation=closed_1m "
@@ -33,12 +37,13 @@ logger.info(
     "outer_rail_chase_exempt=true routine_cooldown_bars=0 spike_cooldown=preserved"
 )
 
-# 合法入場信號：三大純粹模式 (TREND_BREAKOUT, MA_CROSS_FAST, MOMENTUM_GUILLOTINE)
+# 合法入場信號：三大純粹模式 (TREND_BREAKOUT, MA_CROSS_FAST, MOMENTUM_GUILLOTINE) + 雙向轉折破位
 RULE_CODES = frozenset(
     [f"CLOSED_{rule}_{side}" for rule in "ABCDEF" for side in ("LONG", "SHORT")] +
     [f"CLOSED_TREND_BREAKOUT_{side}" for side in ("LONG", "SHORT")] +
     [f"CLOSED_MA_CROSS_FAST_{side}" for side in ("LONG", "SHORT")] +
-    [f"CLOSED_MOMENTUM_GUILLOTINE_{side}" for side in ("LONG", "SHORT")]
+    [f"CLOSED_MOMENTUM_GUILLOTINE_{side}" for side in ("LONG", "SHORT")] +
+    [f"CLOSED_TREND_FLIP_BREAKOUT_{side}" for side in ("LONG", "SHORT")]
 )
 # TREND_CRAWLING 已永久停用，嚴禁恢復。
 
@@ -97,6 +102,210 @@ def validate_channel_expansion(indicators: dict, side: str, rule: str, bypass_lo
             return False, "BLOCKED_LOWER_RAIL_NOT_FALLING"
 
     return True, "PASSED"
+
+
+def _resolve_htf_direction(frame, htf_trend=None) -> str:
+    """Resolve higher-timeframe direction into UPTREND / DOWNTREND / FLAT."""
+    if htf_trend:
+        raw = str(htf_trend).strip().upper()
+        if raw in ("UPTREND", "BULLISH", "BULL", "LONG", "UP"):
+            return "UPTREND"
+        if raw in ("DOWNTREND", "BEARISH", "BEAR", "SHORT", "DOWN"):
+            return "DOWNTREND"
+        if raw in ("FLAT", "NEUTRAL", "UNKNOWN"):
+            return "FLAT"
+    if frame is not None:
+        attrs = getattr(frame, "attrs", {}) or {}
+        if attrs.get("htf_trend"):
+            return _resolve_htf_direction(None, attrs.get("htf_trend"))
+        summary = attrs.get("htf_trend_summary")
+        if isinstance(summary, dict):
+            for key in ("15m", "5m"):
+                entry = summary.get(key)
+                if isinstance(entry, dict) and entry.get("direction"):
+                    resolved = _resolve_htf_direction(None, entry.get("direction"))
+                    if resolved in ("UPTREND", "DOWNTREND"):
+                        return resolved
+        try:
+            from core.gates.htf_trend_lock import has_htf_trend_data, htf_direction
+            if has_htf_trend_data(frame):
+                return htf_direction(frame)
+        except Exception:
+            pass
+    return "FLAT"
+
+
+def _bars_since_last_opposite_close(
+    closed,
+    account,
+    symbol: str,
+    target_side: str,
+    *,
+    last_closed_side=None,
+    last_closed_timestamp_ms=None,
+) -> tuple[bool, str]:
+    """Ensure at least 1 full closed 1m bar has elapsed since the opposite close."""
+    if closed is None or closed.empty:
+        return True, "OPPOSITE_CLOSE_COOLDOWN_OK"
+    opposite_close_action = "CLOSE_SHORT" if target_side == "LONG" else "CLOSE_LONG"
+    opposite_side = "SHORT" if target_side == "LONG" else "LONG"
+
+    latest_opposite_ms = None
+    if last_closed_timestamp_ms is not None and float(last_closed_timestamp_ms) > 0:
+        lc_side = str(getattr(last_closed_side, "value", last_closed_side) or "").upper()
+        if lc_side in (opposite_side, opposite_close_action):
+            ts_val = float(last_closed_timestamp_ms)
+            latest_opposite_ms = ts_val * 1000.0 if ts_val < 1e11 else ts_val
+
+    if account is not None:
+        for trade in getattr(account, "trades", []):
+            if symbol and trade.get("symbol") != symbol:
+                continue
+            if trade.get("action") == opposite_close_action:
+                ts_raw = trade.get("timestamp_ms") or trade.get("closed_at_ms") or trade.get("id")
+                try:
+                    ts_val = float(ts_raw)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(ts_val) and ts_val > 0:
+                    ts_ms = ts_val * 1000.0 if ts_val < 1e11 else ts_val
+                    if latest_opposite_ms is None or ts_ms > latest_opposite_ms:
+                        latest_opposite_ms = ts_ms
+
+        lc_side_map = getattr(account, "last_closed_side", None)
+        lc_at_map = getattr(account, "last_closed_at", None)
+        if isinstance(lc_side_map, dict) and isinstance(lc_at_map, dict) and symbol:
+            acc_side = str(lc_side_map.get(symbol, "") or "").upper()
+            acc_ts = lc_at_map.get(symbol)
+            if acc_side in (opposite_side, opposite_close_action) and acc_ts:
+                ts_val = float(acc_ts)
+                ts_ms = ts_val * 1000.0 if ts_val < 1e11 else ts_val
+                if latest_opposite_ms is None or ts_ms > latest_opposite_ms:
+                    latest_opposite_ms = ts_ms
+
+    if latest_opposite_ms is None:
+        return True, "OPPOSITE_CLOSE_COOLDOWN_OK"
+
+    curr_bar_ts = float(closed.iloc[-1].get("timestamp", 0.0) or 0.0)
+    if curr_bar_ts <= 0 or not math.isfinite(curr_bar_ts):
+        return True, "OPPOSITE_CLOSE_COOLDOWN_OK"
+    curr_bar_ms = curr_bar_ts * 1000.0 if curr_bar_ts < 1e11 else curr_bar_ts
+    close_bar_ms = math.floor(latest_opposite_ms / 60_000.0) * 60_000.0
+    if curr_bar_ms - close_bar_ms < 60_000.0:
+        return False, "BLOCKED_SAME_BAR_OPPOSITE_CLOSE"
+    return True, "OPPOSITE_CLOSE_COOLDOWN_OK"
+
+
+def evaluate_trend_flip_breakout_exemption(
+    frame,
+    side: str,
+    *,
+    price: float = None,
+    account=None,
+    symbol: str = "",
+    htf_trend=None,
+    last_closed_side=None,
+    last_closed_timestamp_ms=None,
+) -> tuple[bool, str, dict]:
+    """Evaluate bidirectional trend-flip breakout exemption (LONG / SHORT).
+
+    Satisfied when ALL 3 conditions hold:
+      1. HTF trend is confirmed in the target direction (UPTREND for LONG, DOWNTREND for SHORT).
+      2. Latest closed 1m bar is directional (green for LONG, red for SHORT) and closes decisively
+         beyond KC middle (or outer rail) and short-term MAs (MA3, MA5).
+      3. At least 1 full closed 1m bar has elapsed since the previous opposite close.
+    """
+    side = str(getattr(side, "value", side) or "").upper()
+    if side not in ("LONG", "SHORT") or frame is None or frame.empty:
+        return False, "TREND_FLIP_INVALID_INPUT", {}
+
+    closed = closed_entry_candles(frame)
+    if closed is None or closed.empty:
+        return False, "TREND_FLIP_NO_CLOSED_BAR", {}
+
+    cooldown_ok, cooldown_reason = _bars_since_last_opposite_close(
+        closed,
+        account,
+        symbol,
+        side,
+        last_closed_side=last_closed_side,
+        last_closed_timestamp_ms=last_closed_timestamp_ms,
+    )
+    if not cooldown_ok:
+        return False, cooldown_reason, {"cooldown_ok": False}
+
+    resolved_htf = _resolve_htf_direction(frame, htf_trend=htf_trend)
+    expected_htf = "UPTREND" if side == "LONG" else "DOWNTREND"
+    if resolved_htf != expected_htf:
+        return False, "TREND_FLIP_HTF_NOT_CONFIRMED", {"htf_direction": resolved_htf}
+
+    bar = closed.iloc[-1]
+    try:
+        c_open = float(bar["open"])
+        c_close = float(bar["close"])
+        kc_middle = float(bar["kc_middle"])
+        ma3 = float(bar.get("ma3", c_close))
+        ma5 = float(bar.get("ma5", c_close))
+    except (KeyError, TypeError, ValueError):
+        return False, "TREND_FLIP_BAR_DATA_INVALID", {}
+
+    if not all(math.isfinite(v) and v > 0 for v in (c_open, c_close, kc_middle, ma3, ma5)):
+        return False, "TREND_FLIP_BAR_DATA_INVALID", {}
+
+    if side == "LONG":
+        candle_ok = c_close > c_open and c_close > kc_middle and c_close > ma3 and c_close > ma5
+    else:
+        candle_ok = c_close < c_open and c_close < kc_middle and c_close < ma3 and c_close < ma5
+
+    details = {
+        "htf_direction": resolved_htf,
+        "candle_ok": candle_ok,
+        "cooldown_ok": True,
+        "close": c_close,
+        "kc_middle": kc_middle,
+        "ma3": ma3,
+        "ma5": ma5,
+    }
+    if not candle_ok:
+        return False, "TREND_FLIP_CANDLE_NOT_CONFIRMED", details
+
+    return True, "TREND_FLIP_EXEMPT", details
+
+
+def evaluate_ma15_bias_protection(
+    close_price: float,
+    ma15_price: float,
+    atr: float,
+    *,
+    trend_flip_exempt: bool = False,
+    symbol: str = "",
+    side: str = "",
+) -> tuple[bool, str, float]:
+    """Check MA15_BIAS protection: 1.80x ATR normally, 2.50x ATR cap under TREND_FLIP_EXEMPT."""
+    if not (math.isfinite(close_price) and math.isfinite(ma15_price) and math.isfinite(atr) and atr > 0):
+        return False, "BLOCKED_MA15_BIAS_INVALID_DATA", 0.0
+    bias_atr = abs(close_price - ma15_price) / atr
+    limit = TREND_FLIP_MA15_BIAS_MAX_ATR if trend_flip_exempt else NORMAL_MA15_BIAS_MAX_ATR
+    if bias_atr <= limit or math.isclose(bias_atr, limit, rel_tol=1e-12, abs_tol=0.0):
+        if trend_flip_exempt:
+            logger.info(
+                "✅ [TREND_FLIP_EXEMPT] symbol=%s side=%s bias=%.2fx ATR <= %.2fx ATR — 轉折破位豁免 MA15_BIAS 放行",
+                symbol, side, bias_atr, limit,
+            )
+            return True, "TREND_FLIP_EXEMPT", bias_atr
+        return True, "MA15_BIAS_OK", bias_atr
+
+    mode_label = "TREND_FLIP_EXTREME" if trend_flip_exempt else "NORMAL"
+    logger.info(
+        "🛡️ [MA15_BIAS_BLOCKED] symbol=%s side=%s mode=%s bias=%.2fx ATR > %.2fx ATR",
+        symbol, side, mode_label, bias_atr, limit,
+    )
+    reason_code = (
+        f"BLOCKED_MA15_BIAS_EXTREME:{bias_atr:.2f}x>{limit:.2f}x"
+        if trend_flip_exempt
+        else f"BLOCKED_MA15_BIAS:{bias_atr:.2f}x>{limit:.2f}x"
+    )
+    return False, reason_code, bias_atr
 
 
 def validate_ma_alignment(frame, side: str, quote: float = None) -> tuple[bool, str]:
@@ -493,30 +702,65 @@ def trend_continuation_reentry_ready(frame, side: str) -> bool:
         return False
 
 
-def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account=None, symbol=''):
+def evaluate_closed_entry(
+    frame,
+    side,
+    price=None,
+    *,
+    after_close=False,
+    account=None,
+    symbol='',
+    htf_trend=None,
+    last_closed_side=None,
+    last_closed_timestamp_ms=None,
+):
     wait = lambda reason: (False, reason, dict(action='WAIT', side=side, reason=reason))
 
     closed = confirmed(frame)
     if closed is None or closed.empty:
         return wait("NOT_READY")
 
+    # 雙向防單根長針上下雙殺：距離上一次反向平倉至少間隔 1 根完整收盤 K 線
+    cooldown_ok, cooldown_reason = _bars_since_last_opposite_close(
+        closed,
+        account,
+        symbol,
+        str(getattr(side, "value", side) or "").upper(),
+        last_closed_side=last_closed_side,
+        last_closed_timestamp_ms=last_closed_timestamp_ms,
+    )
+    if not cooldown_ok:
+        return wait(cooldown_reason)
+
+    flip_exempt, flip_reason, flip_details = evaluate_trend_flip_breakout_exemption(
+        frame,
+        side,
+        price=price,
+        account=account,
+        symbol=symbol,
+        htf_trend=htf_trend,
+        last_closed_side=last_closed_side,
+        last_closed_timestamp_ms=last_closed_timestamp_ms,
+    )
+
     from core.services.candle_data import closed_consolidation_evidence
     consolidation = closed_consolidation_evidence(frame, 12)
     if consolidation is None:
         return wait("BLOCKED_INVALID_CONSOLIDATION_HISTORY")
-    if consolidation.get("is_consolidation"):
+    if consolidation.get("is_consolidation") and not flip_exempt:
         return wait(str(consolidation.get("reason") or "BLOCKED_CONSOLIDATION"))
 
-    # 【均線相對位置的絕對限制】第一道開倉閘門底線
+    # 【均線相對位置的絕對限制】常態需五線/均線排列；若觸發雙向轉折破位豁免則放行至後續檢查
     passed, reason = validate_ma_alignment(frame, side, price)
-    if not passed:
+    if not passed and not flip_exempt:
         return wait(reason)
 
     quote = price if price is not None else float(frame.iloc[-1]['close'])
     from core.gates.strict_cross_kc_gate import MemeSharedProtectionGate
-    shared_ok, shared_reason = MemeSharedProtectionGate.evaluate(frame, side, quote, symbol=symbol)
-    if not shared_ok:
-        return wait(shared_reason)
+    if not flip_exempt:
+        shared_ok, shared_reason = MemeSharedProtectionGate.evaluate(frame, side, quote, symbol=symbol)
+        if not shared_ok:
+            return wait(shared_reason)
 
     c = closed.iloc[-1]
     prev_c = closed.iloc[-2] if len(closed) >= 2 else c
@@ -696,22 +940,38 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
                     selected_rule = 'MOMENTUM_GUILLOTINE'
 
         if not is_mode1_hit and not is_mode_cross_hit and not is_mode2_hit:
-            return wait('WAIT_BREAKOUT_OR_GUILLOTINE_TRIGGER')
+            if flip_exempt:
+                selected_rule = 'TREND_FLIP_BREAKOUT'
+            else:
+                return wait('WAIT_BREAKOUT_OR_GUILLOTINE_TRIGGER')
 
+    # MA15_BIAS 乖離保護（常態 1.80x ATR；觸發轉折豁免放寬至極端上限 2.50x ATR）
+    bias_check_price = float(quote) if quote is not None else c_close
+    bias_ok, bias_reason, bias_atr = evaluate_ma15_bias_protection(
+        bias_check_price,
+        curr_ma15,
+        atr,
+        trend_flip_exempt=flip_exempt,
+        symbol=symbol,
+        side=side,
+    )
+    if not bias_ok:
+        return wait(bias_reason)
 
     # ══════════════════════════════════════════════════════════════════════
     # 【前置硬檢核：MemeSharedProtectionGate 與 StrictCrossAndKcTrendGate】
     # ══════════════════════════════════════════════════════════════════════
     from core.gates.strict_cross_kc_gate import StrictCrossAndKcTrendGate, MemeSharedProtectionGate
-    is_breakout_mode = selected_rule in ('TREND_BREAKOUT', 'MOMENTUM_GUILLOTINE')
+    is_breakout_mode = selected_rule in ('TREND_BREAKOUT', 'MOMENTUM_GUILLOTINE', 'TREND_FLIP_BREAKOUT')
     from core.symbol_aliases import is_lobster_symbol
     is_lobster_cross = is_lobster_symbol(symbol) and selected_rule == 'MA_CROSS_FAST'
-    shared_ok, shared_reason = MemeSharedProtectionGate.evaluate(
-        frame, side, price, symbol=symbol,
-        bypass_spatial_check=is_breakout_mode or is_lobster_cross,
-    )
-    if not shared_ok:
-        return wait(shared_reason)
+    if not flip_exempt:
+        shared_ok, shared_reason = MemeSharedProtectionGate.evaluate(
+            frame, side, price, symbol=symbol,
+            bypass_spatial_check=is_breakout_mode or is_lobster_cross,
+        )
+        if not shared_ok:
+            return wait(shared_reason)
 
     if selected_rule == 'MA_CROSS_FAST':
         gate_ok, gate_reason = StrictCrossAndKcTrendGate.evaluate(
@@ -729,6 +989,9 @@ def evaluate_closed_entry(frame, side, price=None, *, after_close=False, account
         pending_signal_id=f"{selected_rule}:{side}:{int(c.timestamp)}",
         candidate_bar_id=float(c.timestamp),
         bypass_spatial_check=is_breakout_mode,  # 空間豁免：凡收線破軌/貫穿直接標記 bypass_spatial_check = True
+        trend_flip_exempt=flip_exempt,
+        bias_atr=bias_atr,
+        bias_reason=bias_reason,
     )
 
 
@@ -788,28 +1051,72 @@ class UnifiedEntryStrategy(IEntryStrategy):
             except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
                 return False, 'ENTRY_BLOCKED: invalid staged market data', {'action': 'WAIT'}
 
-        # 【均線相對位置的絕對限制】第一道開倉閘門底線
-        passed, reason = validate_ma_alignment(frame, side, price)
-        if not passed:
-            return False, reason, {'action': 'WAIT', 'reason': reason}
-
         if frame is None or frame.empty:
             return False, 'BLOCKED_INVALID_ENTRY_CANDLE', {'action': 'WAIT'}
+
+        engine = kwargs.get('engine')
+        account = kwargs.get('account') or getattr(engine, 'account', None)
+        symbol = kwargs.get('symbol', '')
+        closed_bars = closed_entry_candles(frame)
+        cooldown_ok, cooldown_reason = _bars_since_last_opposite_close(
+            closed_bars,
+            account,
+            symbol,
+            str(getattr(side, 'value', side) or '').upper(),
+            last_closed_side=kwargs.get('last_closed_side'),
+            last_closed_timestamp_ms=kwargs.get('last_closed_timestamp_ms'),
+        )
+        if not cooldown_ok:
+            return False, cooldown_reason, {'action': 'WAIT', 'reason': cooldown_reason}
+
+        flip_exempt, _, _ = evaluate_trend_flip_breakout_exemption(
+            frame,
+            side,
+            price=price,
+            account=account,
+            symbol=symbol,
+            htf_trend=kwargs.get('htf_trend'),
+            last_closed_side=kwargs.get('last_closed_side'),
+            last_closed_timestamp_ms=kwargs.get('last_closed_timestamp_ms'),
+        )
+
+        # 【均線相對位置的絕對限制】常態需五線/均線排列；若符合雙向轉折破位豁免則放行檢查
+        passed, reason = validate_ma_alignment(frame, side, price)
+        if not passed and not flip_exempt:
+            return False, reason, {'action': 'WAIT', 'reason': reason}
+
         live = frame.iloc[-1]
         live_quote = price if not bool(live.get('is_closed', True)) else None
         wick_problem = wick_exhaustion_problem(live, side, quote=live_quote)
         if wick_problem:
             return False, wick_problem, {'action': 'WAIT', 'reason': wick_problem}
 
-        from core.gates.pipeline import ma5_ma15_cross_chop_problem
-        cross_chop_problem = ma5_ma15_cross_chop_problem(
-            frame, price, symbol=kwargs.get('symbol', ''), log_result=True,
-            side=side,
-        )
-        if cross_chop_problem:
-            return False, cross_chop_problem, {'action': 'WAIT'}
+        # MA15_BIAS 保護（常態 1.80x ATR；轉折豁免 2.50x ATR）
+        ref_bar = closed_bars.iloc[-1] if closed_bars is not None and not closed_bars.empty else live
+        try:
+            ref_ma15 = float(ref_bar.get('ma15', price))
+            ref_atr = float(ref_bar.get('atr', 0.0))
+            if ref_atr > 0 and math.isfinite(ref_ma15):
+                bias_ok, bias_reason, _ = evaluate_ma15_bias_protection(
+                    float(price), ref_ma15, ref_atr,
+                    trend_flip_exempt=flip_exempt,
+                    symbol=symbol,
+                    side=str(getattr(side, 'value', side) or '').upper(),
+                )
+                if not bias_ok:
+                    return False, bias_reason, {'action': 'WAIT', 'reason': bias_reason}
+        except (TypeError, ValueError):
+            pass
 
-        engine = kwargs.get('engine')
+        if not flip_exempt:
+            from core.gates.pipeline import ma5_ma15_cross_chop_problem
+            cross_chop_problem = ma5_ma15_cross_chop_problem(
+                frame, price, symbol=symbol, log_result=True,
+                side=side,
+            )
+            if cross_chop_problem:
+                return False, cross_chop_problem, {'action': 'WAIT'}
+
         if engine is not None:
             from core.gates.pipeline import pipeline
             peak_flip = pipeline.authorize(

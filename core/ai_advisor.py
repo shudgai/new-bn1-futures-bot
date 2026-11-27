@@ -127,7 +127,14 @@ def get_qwen_trading_engine_prompt() -> str:
                     return content
         except Exception:
             pass
-    return ""
+    return (
+        "你是專業加密貨幣合約交易決策引擎。請嚴格遵守以下多空雙向轉折規則：\n"
+        "1. 當大週期趨勢已明確翻多（或翻空），且最新收盤 K 線強勢站上（或跌破）通道中軌"
+        "並符合轉折破位豁免條件（距上次反向平倉已間隔至少 1 根完整收盤 K 線）時，"
+        "即使五線共振尚未完全發散排列，不得因均線落後而輸出 HOLD，"
+        "應優先輸出順勢做多（LONG / OPEN_LONG）或做空（SHORT / OPEN_SHORT）訊號。\n"
+        "2. 僅在價格於通道中軌附近無方向反覆糾纏、且大週期處於中性震盪時，才輸出 HOLD。"
+    )
 
 
 class LocalAIAdvisor:
@@ -434,17 +441,35 @@ class LocalAIAdvisor:
                     action = "HOLD"
                     reason = "價格與 MA3 運行於 KC 下半通道，全面廢除中軌與峰谷預測平倉，強勢續抱 (HOLD) 抱緊空單！"
             elif position_status in ("NONE", "FLAT"):
+                trend_flip_long = (
+                    is_bull
+                    and candle_body_vs_midband == "ABOVE"
+                    and ma3_slope > 0
+                    and (bars_since_last_close is None or bars_since_last_close >= 1)
+                )
+                trend_flip_short = (
+                    is_bear
+                    and candle_body_vs_midband == "BELOW"
+                    and ma3_slope < 0
+                    and (bars_since_last_close is None or bars_since_last_close >= 1)
+                )
                 if is_bull:
-                    # 做多三重否決：MA3 < MA15、MA3_Slope <= 0
-                    if current_ma3 < current_ma15 or ma3_slope <= 0:
+                    # 做多：滿足常態均線排列 OR 符合雙向轉折破位豁免
+                    if trend_flip_long:
+                        action = "OPEN_LONG"
+                        reason = "TREND_FLIP_EXEMPT: 大週期明確翻多且收盤強勢站上中軌，優先順勢開多！"
+                    elif current_ma3 < current_ma15 or ma3_slope <= 0:
                         action = "HOLD"
                         reason = "大週期牛市中，觸發開多三重否決 (MA3<MA15 或 MA3斜率<=0)，禁止追高/接飛刀！"
                     elif current_price > current_ma15:
                         action = "OPEN_LONG"
                         reason = "大週期牛市，單根 K 棒實體突破 MA15 且動能充足，授權開多！"
                 elif is_bear:
-                    # 做空三重否決：MA3 > MA15、MA3_Slope >= 0
-                    if current_ma3 > current_ma15 or ma3_slope >= 0:
+                    # 做空：滿足常態均線排列 OR 符合雙向轉折破位豁免
+                    if trend_flip_short:
+                        action = "OPEN_SHORT"
+                        reason = "TREND_FLIP_EXEMPT: 大週期明確翻空且收盤強勢跌破中軌，優先順勢開空！"
+                    elif current_ma3 > current_ma15 or ma3_slope >= 0:
                         action = "HOLD"
                         reason = "大週期熊市中，觸發開空三重否決 (MA3>MA15 或 MA3斜率>=0)，禁止阿呆谷開空！"
                     elif current_price < current_ma15:

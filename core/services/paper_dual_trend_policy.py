@@ -308,16 +308,48 @@ def paper_core_three_line_signal(frame: Any) -> dict:
     }
 
 
-def paper_entry_problem(frame: Any, side: Any, quote: Optional[float] = None) -> Optional[str]:
-    """Authorize the Paper-only core-three-line entry from a completed 1m candle."""
+def paper_entry_problem(
+    frame: Any,
+    side: Any,
+    quote: Optional[float] = None,
+    *,
+    account: Any = None,
+    htf_trend: Optional[str] = None,
+    last_closed_side: Any = None,
+    last_closed_timestamp_ms: Any = None,
+) -> Optional[str]:
+    """Authorize the Paper-only core-three-line entry from a completed 1m candle,
+    or via bidirectional trend-flip breakout exemption when HTF confirms reversal.
+    """
     side = str(getattr(side, "value", side) or "").upper()
     if side not in {"LONG", "SHORT"}:
         return "PAPER_CORE_THREE_LINE_INVALID_SIDE"
+
+    from core.services.strategies.unified_entry_strategy import evaluate_trend_flip_breakout_exemption
+
+    symbol_name = str(getattr(frame, "attrs", {}).get("symbol", "") or "")
+    flip_exempt, flip_reason, _ = evaluate_trend_flip_breakout_exemption(
+        frame,
+        side,
+        price=quote,
+        account=account,
+        symbol=symbol_name,
+        htf_trend=htf_trend,
+        last_closed_side=last_closed_side,
+        last_closed_timestamp_ms=last_closed_timestamp_ms,
+    )
+    if flip_reason == "BLOCKED_SAME_BAR_OPPOSITE_CLOSE":
+        return "BLOCKED_SAME_BAR_OPPOSITE_CLOSE"
+
     signal = paper_core_three_line_signal(frame)
-    if signal.get("reason") and signal.get("target_side") is None:
-        return str(signal["reason"])
-    if signal.get("target_side") != side:
-        return "BLOCKED_CORE_THREE_LINE_DIRECTION_MISMATCH"
+    if not flip_exempt:
+        if signal.get("reason") and signal.get("target_side") is None:
+            return str(signal["reason"])
+        if signal.get("target_side") != side:
+            return "BLOCKED_CORE_THREE_LINE_DIRECTION_MISMATCH"
+    else:
+        if signal.get("reason") and str(signal.get("reason")).startswith("PAPER_CORE_THREE_LINE_"):
+            return str(signal["reason"])
 
     bar = signal["closed_bar"]
     middle = float(bar["kc_middle"])
@@ -330,11 +362,11 @@ def paper_entry_problem(frame: Any, side: Any, quote: Optional[float] = None) ->
         if not math.isfinite(executable_quote) or executable_quote <= 0:
             return "BLOCKED_CORE_THREE_LINE_QUOTE_INVALID"
         live_deviation = abs(executable_quote - middle) / middle
-        if live_deviation > CORE_THREE_LINE_MAX_DEVIATION_RATIO:
+        if live_deviation > CORE_THREE_LINE_MAX_DEVIATION_RATIO and not flip_exempt:
             return "BLOCKED_CORE_THREE_LINE_LIVE_DEVIATION"
-        if side == "LONG" and not (executable_quote > middle and executable_quote > ma15):
+        if side == "LONG" and not (executable_quote > middle and (flip_exempt or executable_quote > ma15)):
             return "BLOCKED_CORE_THREE_LINE_LIVE_SUPPORT_LOST"
-        if side == "SHORT" and not (executable_quote < middle and executable_quote < ma15):
+        if side == "SHORT" and not (executable_quote < middle and (flip_exempt or executable_quote < ma15)):
             return "BLOCKED_CORE_THREE_LINE_LIVE_RESISTANCE_LOST"
 
     from core.gates.macro_candle_structure_gate import (
@@ -357,14 +389,15 @@ def paper_entry_problem(frame: Any, side: Any, quote: Optional[float] = None) ->
         "ma3_current": float(bar["ma3"]),
         "atr": float(bar["atr"]),
     }
-    allowed, reason = MacroCandleStructureGate(max_bias_atr=2.0).can_open(
+    allowed, reason = MacroCandleStructureGate(max_bias_atr=1.8).can_open(
         side,
         bar,
         indicators,
-        symbol=getattr(frame, "attrs", {}).get("symbol"),
+        symbol=symbol_name or None,
         entry_pattern="CONTINUATION",
         structure_confirmation=CORE_THREE_LINE_ENTRY,
         structure_confirmed=True,
+        trend_flip_exempt=flip_exempt,
     )
     if not allowed:
         return f"BLOCKED_MACRO_CANDLE_STRUCTURE:{reason}"

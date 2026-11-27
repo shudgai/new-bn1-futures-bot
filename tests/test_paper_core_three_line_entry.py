@@ -89,14 +89,22 @@ def test_paper_core_three_line_entry_rejects_extreme_candle_and_live_quote_drift
 
 
 def test_paper_core_three_line_entry_keeps_macro_bias_and_wick_vetoes():
+    within_relaxed_bias = _core_frame("SHORT")
+    previous_index = within_relaxed_bias.index[-3]
+    closed_index = within_relaxed_bias.index[-2]
+    within_relaxed_bias.at[previous_index, "ma15"] = 99.2
+    within_relaxed_bias.at[closed_index, "ma15"] = 99.1
+    # 1.50x ATR is now within the relaxed 1.80x ATR normal threshold
+    assert paper_entry_problem(within_relaxed_bias, "SHORT") is None
+
     extended = _core_frame("SHORT")
     previous_index = extended.index[-3]
     closed_index = extended.index[-2]
-    extended.at[previous_index, "ma15"] = 99.2
-    extended.at[closed_index, "ma15"] = 99.1
+    extended.at[previous_index, "ma15"] = 99.38
+    extended.at[closed_index, "ma15"] = 99.30
     assert paper_entry_problem(extended, "SHORT") == (
         "BLOCKED_MACRO_CANDLE_STRUCTURE:VETO_CORE_THREE_LINE_MA15_BIAS: "
-        "Bias 1.50x ATR exceeds 1.20x ATR"
+        "Bias 2.00x ATR exceeds 1.80x ATR"
     )
 
     exhausted = _core_frame("SHORT")

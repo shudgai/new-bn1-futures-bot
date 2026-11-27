@@ -35,7 +35,7 @@ class MacroCandleStructureGate:
     CROSSOVER_BREAKOUT_MAX_BIAS_ATR = 2.8
     MEME_CROSSOVER_BREAKOUT_MAX_BIAS_ATR = 3.8
 
-    def __init__(self, max_bias_atr: float = 1.2):
+    def __init__(self, max_bias_atr: float = 1.8):
         self.max_bias_atr = max_bias_atr
 
     def can_open(
@@ -52,6 +52,7 @@ class MacroCandleStructureGate:
         structure_confirmed: bool = False,
         channel_expanding: bool = False,
         ignore_directional_entry_kc_location: bool = False,
+        trend_flip_exempt: bool = False,
     ) -> tuple[bool, str]:
         """
         AI 開倉前置審查接口
@@ -177,15 +178,18 @@ class MacroCandleStructureGate:
                     and close < open_price
                 )
                 wick_exhausted = lower_wick > body and close > low
-            if not aligned:
+            if not aligned and not trend_flip_exempt:
                 return False, f"VETO_CORE_THREE_LINE_CONFIRMATION_{side}"
-            if bias_atr > self.max_bias_atr:
+            effective_bias_limit = 2.50 if trend_flip_exempt else self.max_bias_atr
+            if bias_atr > effective_bias_limit:
                 return False, (
                     f"VETO_CORE_THREE_LINE_MA15_BIAS: Bias {bias_atr:.2f}x ATR "
-                    f"exceeds {self.max_bias_atr:.2f}x ATR"
+                    f"exceeds {effective_bias_limit:.2f}x ATR"
                 )
             if wick_exhausted:
                 return False, f"VETO_CORE_THREE_LINE_{side}_WICK_EXHAUSTION"
+            if trend_flip_exempt:
+                return True, f"TREND_FLIP_EXEMPT:PASSED_MACRO_{side}_CORE_THREE_LINE_GATE"
             return True, f"PASSED_MACRO_{side}_CORE_THREE_LINE_GATE"
 
         if (

@@ -1611,7 +1611,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.side.value if intent.side else "", chop_reason,
                     )
                     return
-                trend_problem = paper_entry_problem(frame, intent.side, quote=quote)
+                trend_problem = paper_entry_problem(
+                    frame,
+                    intent.side,
+                    quote=quote,
+                    account=getattr(engine, "account", None),
+                    htf_trend=curr_macro_trend,
+                    last_closed_side=getattr(sm, "last_closed_side", None),
+                    last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
+                )
                 if trend_problem:
                     logger.info(
                         "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
