@@ -91,7 +91,7 @@ def test_position_state_machine_lifecycle():
 
     allowed, reason = sm.can_open(Side.LONG)
     assert allowed is False
-    assert "COOLDOWN_ACTIVE" in reason
+    assert "COOLDOWN_LOCK" in reason
 
     # 5. Bar 1 closes -> cooldown decreases to 1
     sm.on_bar_closed()
@@ -103,6 +103,7 @@ def test_position_state_machine_lifecycle():
     sm.on_bar_closed()
     assert sm.cooldown_remaining_bars == 0
     assert sm.status == PositionStatus.NONE
+    sm.last_close_ts = 0.0
     allowed, reason = sm.can_open(Side.LONG)
     assert allowed is True
 
@@ -117,7 +118,10 @@ def test_position_state_machine_circuit_breaker():
     assert sm.status == PositionStatus.COOLDOWN
 
     sm.on_bar_closed()
+    assert sm.cooldown_remaining_bars == 1
+    sm.on_bar_closed()
     assert sm.status == PositionStatus.NONE
+    sm.last_close_ts = 0.0
 
     # Loss 2 (Triggers Circuit Breaker)
     sm.on_entry(Side.SHORT, entry_price=0.014, qty=1000.0)
@@ -132,8 +136,24 @@ def test_position_state_machine_circuit_breaker():
     # Manual reset
     sm.reset_circuit_breaker()
     assert sm.status == PositionStatus.NONE
+    sm.last_close_ts = 0.0
     allowed, _ = sm.can_open(Side.LONG)
     assert allowed is True
+
+
+def test_position_entry_timestamp_is_normalized_to_aligned_milliseconds():
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    entry_open_seconds = 1_700_000_123
+    position = sm.on_entry(
+        Side.LONG,
+        entry_price=0.015,
+        qty=1000.0,
+        timestamp_ms=entry_open_seconds * 1000 + 25_000,
+        extra={"entry_candle_open_time_ms": entry_open_seconds},
+    )
+    expected_open_ms = entry_open_seconds * 1000 // 60_000 * 60_000
+    assert position.extra["entry_candle_open_time_ms"] == expected_open_ms
+    assert sm.last_entry_candle_ts == float(expected_open_ms)
 
 
 def test_position_state_machine_persistence(tmp_path):

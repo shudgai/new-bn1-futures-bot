@@ -1529,6 +1529,12 @@ class TradingEngine:
 
         from core.symbol_aliases import to_canonical_display_symbol
         canonical_sym = to_canonical_display_symbol(symbol)
+        # Step 4 狀態機管理的標的由 _run_step4_dry_run_pipeline 專責出場，Legacy 背景/即時迴圈禁止越權干預
+        step4_sms = getattr(self, "_step4_state_machines", None)
+        if isinstance(step4_sms, dict) and any(
+            to_canonical_display_symbol(s) == canonical_sym for s in step4_sms
+        ):
+            return False
         positions = getattr(self.account, "positions", {})
         pos = positions.get(canonical_sym) or positions.get(symbol)
         if not pos or abs(float(pos.get("amount", 0.0) or pos.get("qty", 0.0))) <= 0:

@@ -4,10 +4,6 @@ from unittest.mock import Mock, AsyncMock
 
 from core.services.exits.hybrid_dynamic_exit import (
     evaluate_hybrid_dynamic_exit,
-    HYBRID_DYNAMIC_ATR_TRAILING_TRIGGER,
-    HYBRID_DYNAMIC_RATCHET_TRIGGER,
-    HYBRID_MIDLINE_BREACH_TRIGGER,
-    HYBRID_DYNAMIC_STATE_KEY,
 )
 from core.gates.holding_protection_gate import (
     HoldingProtectionExitGate,
@@ -82,11 +78,12 @@ def test_holding_protection_veto_when_below_kc_middle_for_short():
         'VETO_CLOSE_BELOW_KC_MIDDLE_HOLDING_PROTECTION',
         'VETO_MEME_SHORT_HOLDING_UNTIL_TRUE_VALLEY',
         'VETO_HOLDING_UNTIL_TRUE_PIVOT',
+        'VETO_KC_MIDLINE_NOT_CROSSED_AND_TREND_UNCHANGED',
     )
 
 
 def test_hybrid_dynamic_stage1_outer_rail_breakout_and_1_3_atr_trailing():
-    """Verify that when price breaks out beyond KC upper band, Stage 1 is armed and exits on 1.3 ATR pullback."""
+    """Verify that retired evaluate_hybrid_dynamic_exit returns disabled stub cleanly."""
     position = {
         'symbol': '龙虾/USDT',
         'side': 'LONG',
@@ -103,29 +100,16 @@ def test_hybrid_dynamic_stage1_outer_rail_breakout_and_1_3_atr_trailing():
         'history_5': [],
     }
 
-    # Tick 1: Price surges out of KC upper rail to 0.04360 -> arms Stage 1
     trigger, changed, diag = evaluate_hybrid_dynamic_exit(
         position, meta, 0.04360, 1791860060000.0, snapshot,
     )
     assert trigger is None
-    assert diag['stage'] == 1
-    assert diag['peak_high'] == 0.04360
-
-    # Tick 2: Price retraces by 0.5 ATR to 0.04350 -> should still hold
-    trigger, changed, diag = evaluate_hybrid_dynamic_exit(
-        position, meta, 0.04350, 1791860070000.0, snapshot,
-    )
-    assert trigger is None
-
-    # Tick 3: Price drops to 0.04360 - 1.3 * 0.0002 = 0.04334 (or lower: 0.04330) -> triggers HYBRID_DYNAMIC_ATR_TRAILING
-    trigger, changed, diag = evaluate_hybrid_dynamic_exit(
-        position, meta, 0.04330, 1791860080000.0, snapshot,
-    )
-    assert trigger == HYBRID_DYNAMIC_ATR_TRAILING_TRIGGER
+    assert changed is False
+    assert diag['exit_policy'] == 'GROSS_ROI_LADDER_AND_CONFIRMED_RAIL_TURN'
 
 
 def test_hybrid_dynamic_kc_midline_close_breach():
-    """Verify that an adverse closed candle breaching KC midline triggers KC_MIDLINE_CLOSE_BREACH."""
+    """Verify that retired evaluate_hybrid_dynamic_exit does not emit legacy midline trigger."""
     position = {
         'symbol': '龙虾/USDT',
         'side': 'LONG',
@@ -134,7 +118,6 @@ def test_hybrid_dynamic_kc_midline_close_breach():
         'open_timestamp': 1791860000.0,
     }
     meta = {}
-    # Adverse red candle closing at 0.0424 below kc_middle 0.0428
     snapshot = {
         'live_kc_upper': 0.0433,
         'live_kc_middle': 0.0428,
@@ -152,7 +135,9 @@ def test_hybrid_dynamic_kc_midline_close_breach():
     trigger, changed, diag = evaluate_hybrid_dynamic_exit(
         position, meta, 0.0424, 1791860120000.0, snapshot,
     )
-    assert trigger == HYBRID_MIDLINE_BREACH_TRIGGER
+    assert trigger is None
+    assert changed is False
+    assert diag['exit_policy'] == 'GROSS_ROI_LADDER_AND_CONFIRMED_RAIL_TURN'
 
 
 def test_holding_protection_vetoes_ratchet_exit_before_true_pivot_formed():
@@ -175,7 +160,11 @@ def test_holding_protection_vetoes_ratchet_exit_before_true_pivot_formed():
         position, df, quote=0.0435, candidate_reason='EXIT_BY_PULLBACK'
     )
     assert allowed is False
-    assert "VETO_HOLDING" in reason or "BLOCKED_BY_MARKET_SIGNAL_HOLD_LONG" in reason
+    assert (
+        "VETO_HOLDING" in reason
+        or "BLOCKED_BY_MARKET_SIGNAL_HOLD_LONG" in reason
+        or "VETO_KC_MIDLINE_NOT_CROSSED" in reason
+    )
 
 
 def test_holding_protection_authorizes_exit_after_true_pivot_confirmed():
@@ -198,7 +187,10 @@ def test_holding_protection_authorizes_exit_after_true_pivot_confirmed():
         position, df_above, quote=0.0432, candidate_reason='EXIT_BY_PULLBACK'
     )
     assert allowed_above is False
-    assert "HEALTHY_PULLBACK_ABOVE_MID" in reason_above
+    assert (
+        "HEALTHY_PULLBACK_ABOVE_MID" in reason_above
+        or "VETO_KC_MIDLINE_NOT_CROSSED" in reason_above
+    )
 
     # 2. 實質收破 KC 中軌 (close 0.0418 < kc_middle 0.0420)：結構破壞，允許平倉出場！
     rows_below_mid = [

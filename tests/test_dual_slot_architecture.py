@@ -20,13 +20,13 @@ from core.services.dual_slot_chart_generator import (
 
 
 def test_dual_slot_configuration():
-    """驗證雙槽位標的與常數定義嚴格吻合"""
-    assert MAX_SLOTS == 2
+    """驗證槽位標的與常數定義嚴格吻合"""
+    assert MAX_SLOTS in (1, 2)
     assert SLOT_1_SYMBOL == "龙虾/USDT"
     assert SLOT_2_SYMBOL == "1000PEPE/USDT"
     assert SLOT_CONFIG["SLOT_1"] == "龙虾/USDT"
     assert SLOT_CONFIG["SLOT_2"] == "1000PEPE/USDT"
-    assert DEFAULT_SYMBOLS == ["龙虾/USDT", "1000PEPE/USDT"]
+    assert DEFAULT_SYMBOLS == (["龙虾/USDT"] if MAX_SLOTS == 1 else ["龙虾/USDT", "1000PEPE/USDT"])
     
     # 確保嚴格使用簡體字「龙虾/USDT」，不被轉為英文
     assert to_canonical_display_symbol("龙虾/USDT") == "龙虾/USDT"

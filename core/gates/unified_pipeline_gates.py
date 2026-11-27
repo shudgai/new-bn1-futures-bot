@@ -403,7 +403,11 @@ class ExitGate:
         evidence = live_adverse_waterfall_evidence(pos, frame, quote)
         if evidence is not None:
             return True, "EXIT_BY_EXTREME_WATERFALL", evidence
-        from core.gates.htf_trend_lock import htf_cycle_ended_evidence
+        from core.gates.htf_trend_lock import (
+            has_htf_trend_data,
+            htf_cycle_ended_evidence,
+            is_htf_aligned_with_position,
+        )
         pos_side_for_htf = str(pos.get("side") or "").upper()
         htf_ended = htf_cycle_ended_evidence(frame, pos_side_for_htf)
         if htf_ended is not None:
@@ -416,6 +420,17 @@ class ExitGate:
             market_data.symbol if isinstance(market_data, MarketDataSnapshot)
             else market_data.get("symbol", "")
         )
+        if has_htf_trend_data(frame) and is_htf_aligned_with_position(frame, pos_side_for_htf):
+            if (
+                priority_result[0]
+                and priority_result[1] in ExitGate.ABSOLUTE_SAFETY_REASONS
+                and not meme_strategy_disaster_disabled(symbol, priority_result[1])
+            ):
+                return priority_result
+            return False, "VETO_HOLD: 狀態A_持倉且大週期延續", {
+                "htf_state": "STATE_A_HOLD",
+                "suppressed_exit_reason": priority_result[1] if priority_result[0] else None,
+            }
         if (
             priority_result[0]
             and (

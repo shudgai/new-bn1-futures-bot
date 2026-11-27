@@ -31,6 +31,119 @@ CORE_THREE_LINE_MAX_DEVIATION_RATIO = 0.012
 CORE_THREE_LINE_MAX_CANDLE_RANGE_RATIO = 0.02
 
 
+def to_epoch_seconds(value: Any) -> Optional[int]:
+    """Normalize epoch seconds or milliseconds into integer seconds."""
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(timestamp) or timestamp <= 0 or timestamp >= 1e14:
+        return None
+    return int(timestamp // 1000.0) if timestamp >= 1e11 else int(timestamp)
+
+
+def align_1m_candle_ts_sec(value: Any) -> Optional[int]:
+    """Align an epoch timestamp (sec or ms) down to its 1m candle open second."""
+    ts_sec = to_epoch_seconds(value)
+    if ts_sec is None:
+        return None
+    return (ts_sec // 60) * 60
+
+
+def _minute_open_timestamp_ms(value: Any) -> Optional[int]:
+    aligned_sec = align_1m_candle_ts_sec(value)
+    return aligned_sec * 1000 if aligned_sec is not None else None
+
+
+def current_1m_candle_open_time_ms(
+    frame: Any, fallback_ms: Optional[int] = None,
+) -> Optional[int]:
+    """Return the aligned open time of the current 1m candle, or None if unknown."""
+    try:
+        if isinstance(frame, pd.DataFrame) and not frame.empty and "timestamp" in frame:
+            row = frame.iloc[-1]
+            row_open_ms = _minute_open_timestamp_ms(row.get("timestamp"))
+            if row_open_ms is not None:
+                if bool(row.get("is_closed", False)):
+                    row_open_ms += 60_000
+                    now_ms = int(fallback_ms or 0)
+                    if now_ms > 0 and now_ms // 60_000 * 60_000 - row_open_ms > 60_000:
+                        return None
+                return row_open_ms
+    except (AttributeError, TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return _minute_open_timestamp_ms(fallback_ms)
+
+
+def position_entry_candle_open_time_ms(position: Any) -> Optional[int]:
+    extra = getattr(position, "extra", None)
+    if isinstance(position, dict):
+        extra = position.get("extra")
+    if not isinstance(extra, dict):
+        extra = {}
+    for key in (
+        "entry_candle_open_ts",
+        "entry_candle_open_time_ms",
+        "entry_candle_open_time",
+        "candle_open_time",
+    ):
+        value = _minute_open_timestamp_ms(extra.get(key))
+        if value is not None:
+            return value
+    opened_at = (
+        position.get("open_timestamp_ms") or position.get("open_timestamp")
+        if isinstance(position, dict)
+        else getattr(position, "open_timestamp_ms", 0)
+    )
+    return _minute_open_timestamp_ms(opened_at)
+
+
+def _position_entry_timestamp_sec(position: Any) -> Optional[int]:
+    extra = getattr(position, "extra", None)
+    if isinstance(position, dict):
+        extra = position.get("extra")
+    if isinstance(extra, dict):
+        sec_val = to_epoch_seconds(extra.get("entry_timestamp_sec"))
+        if sec_val is not None:
+            return sec_val
+    opened_at = (
+        position.get("open_timestamp_ms") or position.get("open_timestamp")
+        if isinstance(position, dict)
+        else getattr(position, "open_timestamp_ms", 0)
+    )
+    return to_epoch_seconds(opened_at)
+
+
+def is_entry_candle_locked(
+    position: Any, frame: Any, now_ms: Optional[int] = None,
+) -> bool:
+    entry_bar_sec = align_1m_candle_ts_sec(position_entry_candle_open_time_ms(position))
+    current_bar_sec = align_1m_candle_ts_sec(current_1m_candle_open_time_ms(frame, now_ms))
+    if entry_bar_sec is None or current_bar_sec is None or current_bar_sec <= entry_bar_sec:
+        return True
+    # Condition (b): latest closed 1m bar's close time must be strictly after entry timestamp.
+    entry_ts_sec = _position_entry_timestamp_sec(position)
+    if entry_ts_sec is not None and isinstance(frame, pd.DataFrame) and not frame.empty and "timestamp" in frame:
+        closed = _closed_frame(frame)
+        if closed.empty:
+            return True
+        last_closed_open_sec = align_1m_candle_ts_sec(closed.iloc[-1].get("timestamp"))
+        if last_closed_open_sec is None or (last_closed_open_sec + 60) <= entry_ts_sec:
+            return True
+    return False
+
+
+def update_wave_direction(state_machine: Any, direction: str) -> bool:
+    """Reset the per-wave count only when a valid higher-timeframe direction changes."""
+    if direction not in ("UPTREND", "DOWNTREND"):
+        return False
+    if getattr(state_machine, "wave_trend_direction", None) == direction:
+        return False
+    state_machine.wave_trend_direction = direction
+    state_machine.wave_trade_count = 0
+    return True
+
+
 def _paper_core_three_line_data(frame: Any) -> dict:
     try:
         timeframe_ms = float(getattr(frame, "attrs", {}).get("timeframe_ms", 60_000))
@@ -402,7 +515,9 @@ def paper_swing_signal(frame: Any) -> dict:
                 "target_side": None, "reason": "PAPER_SWING_DATA_INVALID"}
 
 
-def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
+def paper_exit_reason(
+    position: dict, frame: Any, quote: Any, include_profit_lock: bool = True,
+) -> Optional[str]:
     """Return an authorized exit using completed candle closes only."""
     side = str((position or {}).get("side") or "").upper()
     if side not in {"LONG", "SHORT"}:
@@ -444,13 +559,23 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
             ):
                 return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
 
-        staged_lock_reason = paper_staged_profit_lock(position, frame)
-        if staged_lock_reason:
-            return staged_lock_reason
+        from core.gates.htf_trend_lock import (
+            _resolve_pairs,
+            has_htf_trend_data,
+            htf_cycle_ended_evidence,
+            is_htf_aligned_with_position,
+        )
+        if has_htf_trend_data(frame):
+            if htf_cycle_ended_evidence(frame, side) is not None:
+                return "EXIT_BY_HTF_CYCLE_END"
+            if is_htf_aligned_with_position(frame, side):
+                # State A: HTF trend continues -> strictly hold, ignore LTF pullbacks & profit-lock trims.
+                return None
 
-        from core.gates.htf_trend_lock import has_htf_trend_data, htf_cycle_ended_evidence
-        if has_htf_trend_data(frame) and htf_cycle_ended_evidence(frame, side) is not None:
-            return "EXIT_BY_HTF_CYCLE_END"
+        if include_profit_lock:
+            staged_lock_reason = paper_staged_profit_lock(position, frame, current_price=live_quote)
+            if staged_lock_reason:
+                return staged_lock_reason
 
         signal = paper_swing_signal(frame)
         reverse_side = "SHORT" if side == "LONG" else "LONG"
@@ -467,6 +592,34 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
             pivot_ts_ms = pivot_ts * 1000.0 if pivot_ts < 1e11 else pivot_ts
             if pivot_ts_ms <= opened_at_ms:
                 return None
+
+        # Priority 4 normal-pullback protection: if 15m KC_middle & MA15 remain aligned
+        # with the held position and 1m closed body has not broken both 1m KC_middle & MA15
+        # with MA5 turning, treat as normal pullback and hold.
+        pairs = _resolve_pairs(frame)
+        p15 = pairs.get("15m") if isinstance(pairs, dict) else None
+        if isinstance(p15, dict):
+            p15_aligned = (
+                (p15["mid"] > p15["prev_mid"] and p15["ma15"] > p15["prev_ma15"])
+                if side == "LONG"
+                else (p15["mid"] < p15["prev_mid"] and p15["ma15"] < p15["prev_ma15"])
+            )
+            if p15_aligned and len(closed) >= 2 and {"kc_middle", "ma15", "ma5"}.issubset(closed.columns):
+                curr_c = closed.iloc[-1]
+                prev_c = closed.iloc[-2]
+                c_close = float(curr_c["close"])
+                c_kc_mid = float(curr_c["kc_middle"])
+                c_ma15 = float(curr_c["ma15"])
+                c_ma5 = float(curr_c["ma5"])
+                prev_ma5 = float(prev_c["ma5"])
+                broken_both_and_turned = (
+                    (c_close < c_kc_mid and c_close < c_ma15 and c_ma5 < prev_ma5)
+                    if side == "LONG"
+                    else (c_close > c_kc_mid and c_close > c_ma15 and c_ma5 > prev_ma5)
+                )
+                if not broken_both_and_turned:
+                    return None
+
         # In ranging conditions a confirmed opposite extreme closes the held
         # position, but paper_entry_problem keeps the reverse entry locked.
         return (
@@ -479,40 +632,41 @@ def paper_exit_reason(position: dict, frame: Any, quote: Any) -> Optional[str]:
     return None
 
 
-def paper_staged_profit_lock(position: dict, frame: Any) -> Optional[str]:
-    """Evaluate the existing independent gross-profit floor at the latest closed price."""
+def paper_staged_profit_lock(
+    position: dict, frame: Any, current_price: Any = None,
+) -> Optional[str]:
+    """Evaluate Step 4's initial-margin-based net-ROI profit lock."""
     try:
         if not isinstance(position, dict):
             return None
-        closed = _closed_frame(frame)
-        if closed.empty or "close" not in closed:
-            return None
-        close_price = float(closed.iloc[-1].close)
+        if current_price is None:
+            closed = _closed_frame(frame)
+            if closed.empty or "close" not in closed:
+                return None
+            close_price = float(closed.iloc[-1].close)
+        else:
+            close_price = float(current_price)
         if not math.isfinite(close_price) or close_price <= 0:
             return None
         extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
         payload = dict(extra)
         payload.update({key: value for key, value in position.items() if key != "extra"})
-        from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
+        from core.services.exits.staged_profit_lock import (
+            evaluate_net_roi_staged_profit_lock,
+        )
 
-        hit, reason, _meta = evaluate_staged_profit_lock(
+        hit, reason, _meta = evaluate_net_roi_staged_profit_lock(
             payload, close_price, side=str(payload.get("side") or "").upper(),
         )
-        if not hit:
-            # Persist the peak/floor watermark so the independent lock survives
-            # the next evaluation and service restart in either paper ledger.
-            state_keys = (
-                "account_balance", "equity_at_entry", "peak_gross_pnl",
-                "current_gross_pnl", "locked_gross_pnl", "profit_lock_step",
-                "peak_trailing_state", "gross_profit_lock_state",
-                "profit_lock_display_label",
-            )
-            for key in state_keys:
-                if key in payload:
-                    if key in position:
-                        position[key] = payload[key]
-                    if isinstance(extra, dict):
-                        extra[key] = payload[key]
+        state_keys = (
+            "initial_margin", "entry_fee", "peak_net_roi", "locked_roi_floor",
+            "current_net_roi", "current_net_pnl", "net_roi_profit_lock_state",
+        )
+        for key in state_keys:
+            if key in payload:
+                position[key] = payload[key]
+                if isinstance(extra, dict):
+                    extra[key] = payload[key]
         return str(reason or "EXIT_BY_GROSS_STAGED_PROFIT_LOCK") if hit else None
-    except (TypeError, ValueError, KeyError, OverflowError):
+    except (TypeError, ValueError, KeyError, OverflowError, ZeroDivisionError):
         return None

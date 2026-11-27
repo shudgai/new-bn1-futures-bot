@@ -17,7 +17,12 @@ class TradeExecutionGuard:
         self.last_closed_side: Optional[str] = None  # "LONG" or "SHORT"
         self.cooldown_seconds: float = float(cooldown_seconds)  # 強制平倉後冷卻 90 秒
 
-    def can_open(self, side: str, current_pos_amt: float) -> tuple[bool, str]:
+    def can_open(
+        self,
+        side: str,
+        current_pos_amt: float,
+        allow_opposite_waterfall_reversal: bool = False,
+    ) -> tuple[bool, str]:
         """開倉前嚴格檢查：已有持倉、剛開倉、或平倉冷卻期內，一律阻擋"""
         now = time.time()
         norm_side = str(side or "").upper()
@@ -26,8 +31,18 @@ class TradeExecutionGuard:
                 return False, f"已有持倉 ({current_pos_amt})，禁止重複開倉"
             if self.last_open_ts > 0 and (now - self.last_open_ts < 15.0):
                 return False, "距離上次開倉不足 15 秒，防重複下單鎖定中"
-            # 依使用者規則1：平倉後 90 秒內禁止任何新開倉（包含同向與反向）
-            if self.last_close_ts > 0 and (now - self.last_close_ts < self.cooldown_seconds):
+            # 依使用者規則1：平倉後冷卻期內禁止任何新開倉（單根極端大瀑布/暴漲平倉進入下一根 K 棒後允許反向解除冷卻）
+            opposite_waterfall_bypass = (
+                allow_opposite_waterfall_reversal
+                and norm_side in ("LONG", "SHORT")
+                and self.last_closed_side in ("LONG", "SHORT")
+                and norm_side != self.last_closed_side
+            )
+            if (
+                not opposite_waterfall_bypass
+                and self.last_close_ts > 0
+                and (now - self.last_close_ts < self.cooldown_seconds)
+            ):
                 remain = int(self.cooldown_seconds - (now - self.last_close_ts))
                 return False, f"COOLDOWN_LOCK: 距離上次平倉未滿 {int(self.cooldown_seconds)} 秒，禁止開倉 (剩餘 {remain} 秒)"
             return True, "OK"

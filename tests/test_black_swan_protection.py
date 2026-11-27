@@ -68,6 +68,34 @@ def test_black_swan_roe_hard_stop_and_three_bars_outside_kc():
     assert res_3bar["action"] == "FORCE_CLOSE_LONG"
 
 
+def test_same_candle_mode_allows_only_extreme_live_bar_move():
+    df_roe_only = _make_df([
+        dict(timestamp=1700000000000, open=98.0, high=98.1, low=97.9, close=98.0,
+             atr=0.5, kc_lower=97.0, kc_upper=101.0, is_closed=False),
+    ])
+    roe_only = check_black_swan_protection(
+        "LONG", 100.0, 98.0, df_roe_only, leverage=5, single_candle_only=True,
+    )
+    assert roe_only["triggered"] is False
+
+    df_extreme = _make_df([
+        dict(timestamp=1700000000000, open=100.0, high=100.1, low=98.5, close=98.5,
+             atr=0.4, kc_lower=99.0, kc_upper=101.0, is_closed=False),
+    ])
+    extreme = check_black_swan_protection(
+        "LONG", 100.0, 98.5, df_extreme, leverage=5, single_candle_only=True,
+    )
+    assert extreme["triggered"] is True
+    assert extreme["trigger_type"] == "EXTREME_SINGLE_CANDLE"
+
+    df_closed = df_extreme.copy()
+    df_closed.at[df_closed.index[-1], "is_closed"] = True
+    closed_bar = check_black_swan_protection(
+        "LONG", 100.0, 98.5, df_closed, leverage=5, single_candle_only=True,
+    )
+    assert closed_bar["triggered"] is False
+
+
 def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch, tmp_path):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
 
@@ -98,7 +126,11 @@ def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch, tmp_
     frame.attrs["htf_trend_summary"] = {"5m": dict(htf_bull), "15m": dict(htf_bull)}
 
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
-    sm.on_entry(side=Side.LONG, entry_price=100.0, qty=10.0, leverage=5, margin=200.0, stop_loss_price=97.0)
+    sm.on_entry(
+        side=Side.LONG, entry_price=100.0, qty=10.0, leverage=5,
+        margin=200.0, stop_loss_price=97.0,
+        extra={"entry_candle_open_time_ms": int(frame.iloc[-1]["timestamp"])},
+    )
 
     account = object.__new__(PaperAccount)
     account.balance = 1000.0
@@ -124,6 +156,7 @@ def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch, tmp_
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, 97.8))
     assert sm.status == PositionStatus.NONE
     assert sm.current_position is None
+    assert "BLACK_SWAN_CIRCUIT_BREAKER" in sm.last_closed_reason
 
     # 2. Cooldown freeze (300s) is active and blocks subsequent OPEN intents
     frozen, rem = is_black_swan_cooldown_active(sm, account, "龙虾/USDT")
@@ -148,6 +181,7 @@ def test_black_swan_overrides_htf_veto_and_freezes_new_entries(monkeypatch, tmp_
 
 def test_order_gateway_places_fallback_2_2_pct_stop_loss(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
     gateway = OrderGateway(exchange=None)
     intent = TradeIntent(
         intent_type=IntentType.OPEN_LONG,

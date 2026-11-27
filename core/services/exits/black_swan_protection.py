@@ -21,6 +21,7 @@ def check_black_swan_protection(
     current_price: float,
     df: pd.DataFrame,
     leverage: int = 5,
+    single_candle_only: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate black-swan circuit-breaker conditions (overrides all VETO hold locks).
 
@@ -33,6 +34,14 @@ def check_black_swan_protection(
 
     if not isinstance(df, pd.DataFrame) or df.empty:
         return {"triggered": False, "action": "NONE", "cooldown_sec": 0, "reason": ""}
+    if single_candle_only:
+        if "is_closed" not in df.columns:
+            return {"triggered": False, "action": "NONE", "cooldown_sec": 0, "reason": ""}
+        try:
+            if bool(df["is_closed"].iloc[-1]):
+                return {"triggered": False, "action": "NONE", "cooldown_sec": 0, "reason": ""}
+        except (TypeError, ValueError, IndexError):
+            return {"triggered": False, "action": "NONE", "cooldown_sec": 0, "reason": ""}
 
     try:
         candle_open = float(df["open"].iloc[-1])
@@ -59,13 +68,17 @@ def check_black_swan_protection(
                 "triggered": True,
                 "action": "FORCE_CLOSE_LONG",
                 "cooldown_sec": BLACK_SWAN_COOLDOWN_SECONDS,
+                "trigger_type": "EXTREME_SINGLE_CANDLE",
                 "reason": f"黑天鵝熔斷：單根K線暴跌超過 3x ATR 或 {BLACK_SWAN_SINGLE_MOVE_MIN_PCT:.1%} ({single_drop_pct:.2%})",
             }
+        if single_candle_only:
+            return {"triggered": False, "action": "NONE", "cooldown_sec": 0, "reason": ""}
         if roe_pct <= BLACK_SWAN_ROE_HARD_STOP:
             return {
                 "triggered": True,
                 "action": "FORCE_CLOSE_LONG",
                 "cooldown_sec": BLACK_SWAN_COOLDOWN_SECONDS,
+                "trigger_type": "POSITION_ROE",
                 "reason": f"黑天鵝熔斷：多單浮虧達 {roe_pct:.1%}",
             }
         if len(df) >= 3 and "kc_lower" in df.columns and "close" in df.columns:
@@ -80,6 +93,7 @@ def check_black_swan_protection(
                         "triggered": True,
                         "action": "FORCE_CLOSE_LONG",
                         "cooldown_sec": BLACK_SWAN_COOLDOWN_SECONDS,
+                        "trigger_type": "CONSECUTIVE_KC_BREACH",
                         "reason": "黑天鵝熔斷：連續 3 根跌破 KC 下軌",
                     }
             except (TypeError, ValueError, IndexError):
@@ -96,13 +110,17 @@ def check_black_swan_protection(
                 "triggered": True,
                 "action": "FORCE_CLOSE_SHORT",
                 "cooldown_sec": BLACK_SWAN_COOLDOWN_SECONDS,
+                "trigger_type": "EXTREME_SINGLE_CANDLE",
                 "reason": f"黑天鵝熔斷：單根K線暴漲超過 3x ATR 或 {BLACK_SWAN_SINGLE_MOVE_MIN_PCT:.1%} ({single_surge_pct:.2%})",
             }
+        if single_candle_only:
+            return {"triggered": False, "action": "NONE", "cooldown_sec": 0, "reason": ""}
         if roe_pct <= BLACK_SWAN_ROE_HARD_STOP:
             return {
                 "triggered": True,
                 "action": "FORCE_CLOSE_SHORT",
                 "cooldown_sec": BLACK_SWAN_COOLDOWN_SECONDS,
+                "trigger_type": "POSITION_ROE",
                 "reason": f"黑天鵝熔斷：空單浮虧達 {roe_pct:.1%}",
             }
         if len(df) >= 3 and "kc_upper" in df.columns and "close" in df.columns:
@@ -117,6 +135,7 @@ def check_black_swan_protection(
                         "triggered": True,
                         "action": "FORCE_CLOSE_SHORT",
                         "cooldown_sec": BLACK_SWAN_COOLDOWN_SECONDS,
+                        "trigger_type": "CONSECUTIVE_KC_BREACH",
                         "reason": "黑天鵝熔斷：連續 3 根突破 KC 上軌",
                     }
             except (TypeError, ValueError, IndexError):

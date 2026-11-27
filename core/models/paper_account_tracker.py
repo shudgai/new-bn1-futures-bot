@@ -48,6 +48,8 @@ class PaperTradeRecord:
     reason: str
     record_type: str = "CLOSE"  # "OPEN" | "CLOSE"
     extra: Dict[str, Any] = field(default_factory=dict)
+    position_id: Optional[str] = None
+    trade_uid: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -86,6 +88,9 @@ class PaperAccountTracker:
         self.max_order_usdt: float = float(max_order_usdt)
         self.log_file_path: str = resolve_log_file_path(log_file_path)
         self.trade_history: List[PaperTradeRecord] = []
+        self._records_by_trade_uid: Dict[str, PaperTradeRecord] = {}
+        self._open_positions_by_id: Dict[str, PaperTradeRecord] = {}
+        self._closed_positions_by_id: Dict[str, PaperTradeRecord] = {}
         if auto_resume:
             self._load_from_jsonl()
 
@@ -107,6 +112,37 @@ class PaperAccountTracker:
                     self.current_balance = bal
                     self.peak_balance = max(self.peak_balance, peak)
                     self.max_drawdown_pct = max(self.max_drawdown_pct, max_dd)
+                    record = PaperTradeRecord(
+                        timestamp=int(data.get("timestamp", 0) or 0),
+                        datetime=str(data.get("datetime", "")),
+                        symbol=str(data.get("symbol", "")),
+                        side=str(data.get("side", "")),
+                        entry_price=float(data.get("entry_price", 0.0) or 0.0),
+                        exit_price=float(data.get("exit_price", 0.0) or 0.0),
+                        qty=float(data.get("qty", 0.0) or 0.0),
+                        realized_pnl=pnl,
+                        balance_after=bal,
+                        peak_balance=peak,
+                        drawdown_pct=float(data.get("drawdown_pct", 0.0) or 0.0),
+                        max_drawdown_pct=float(data.get("max_drawdown_pct", 0.0) or 0.0),
+                        reason=str(data.get("reason", "")),
+                        record_type=str(data.get("record_type", "CLOSE")).upper(),
+                        extra=dict(data.get("extra") or {}),
+                        position_id=data.get("position_id"),
+                        trade_uid=data.get("trade_uid"),
+                    )
+                    if record.trade_uid:
+                        self._records_by_trade_uid[record.trade_uid] = record
+                    if record.position_id:
+                        if record.record_type == "OPEN":
+                            self._open_positions_by_id[record.position_id] = record
+                            self._closed_positions_by_id.pop(record.position_id, None)
+                        elif str(record.extra.get("action", "CLOSE_ALL")).upper() == "CLOSE_PARTIAL":
+                            if isinstance(record.extra.get("position_snapshot"), dict):
+                                self._open_positions_by_id[record.position_id] = record
+                        else:
+                            self._open_positions_by_id.pop(record.position_id, None)
+                            self._closed_positions_by_id[record.position_id] = record
                     # OPEN 行：開倉費即時扣除已反映在 balance_after；
                     # 僅累加 total_realized_pnl（手動=自動同一帳務），不計入成交數。
                     if str(data.get("record_type", "CLOSE")).upper() == "OPEN":
@@ -138,6 +174,9 @@ class PaperAccountTracker:
         self.breakeven_trades = 0
         self.total_realized_pnl = 0.0
         self.trade_history.clear()
+        self._records_by_trade_uid.clear()
+        self._open_positions_by_id.clear()
+        self._closed_positions_by_id.clear()
 
     def calculate_order_notional(
         self,
@@ -176,6 +215,8 @@ class PaperAccountTracker:
         reason: str,
         extra: Optional[Dict[str, Any]] = None,
         close_fee: float = 0.0,
+        position_id: Optional[str] = None,
+        trade_uid: Optional[str] = None,
     ) -> PaperTradeRecord:
         """
         Settle trade PnL, update balance, peak, drawdown, and append record to JSONL.
@@ -185,28 +226,19 @@ class PaperAccountTracker:
         同時 current_balance 精確累加 (realized_pnl - close_fee)，確保
         account_balance = initial_balance + total_pnl 恆成立。
         """
+        if trade_uid and trade_uid in self._records_by_trade_uid:
+            return self._records_by_trade_uid[trade_uid]
+
         net_pnl = realized_pnl - float(close_fee)
-        self.total_trades += 1
-        self.total_realized_pnl += net_pnl
-        self.current_balance += net_pnl
-
-        if net_pnl > 0.0001:
-            self.winning_trades += 1
-        elif net_pnl < -0.0001:
-            self.losing_trades += 1
-        else:
-            self.breakeven_trades += 1
-
-        if self.current_balance > self.peak_balance:
-            self.peak_balance = self.current_balance
+        next_balance = self.current_balance + net_pnl
+        next_peak = max(self.peak_balance, next_balance)
 
         current_dd = (
-            (self.peak_balance - self.current_balance) / self.peak_balance
-            if self.peak_balance > 0
+            (next_peak - next_balance) / next_peak
+            if next_peak > 0
             else 0.0
         )
-        if current_dd > self.max_drawdown_pct:
-            self.max_drawdown_pct = current_dd
+        next_max_drawdown = max(self.max_drawdown_pct, current_dd)
 
         now = datetime.now(timezone.utc)
         record = PaperTradeRecord(
@@ -218,16 +250,39 @@ class PaperAccountTracker:
             exit_price=round(exit_price, 6),
             qty=round(qty, 4),
             realized_pnl=round(net_pnl, 4),
-            balance_after=round(self.current_balance, 4),
-            peak_balance=round(self.peak_balance, 4),
+            balance_after=round(next_balance, 4),
+            peak_balance=round(next_peak, 4),
             drawdown_pct=round(current_dd * 100, 2),
-            max_drawdown_pct=round(self.max_drawdown_pct * 100, 2),
+            max_drawdown_pct=round(next_max_drawdown * 100, 2),
             reason=reason,
             record_type="CLOSE",
             extra=extra or {},
+            position_id=position_id,
+            trade_uid=trade_uid,
         )
-        self.trade_history.append(record)
         self._append_to_jsonl(record)
+
+        self.total_trades += 1
+        self.total_realized_pnl += net_pnl
+        self.current_balance = next_balance
+        self.peak_balance = next_peak
+        self.max_drawdown_pct = next_max_drawdown
+        if net_pnl > 0.0001:
+            self.winning_trades += 1
+        elif net_pnl < -0.0001:
+            self.losing_trades += 1
+        else:
+            self.breakeven_trades += 1
+        self.trade_history.append(record)
+        if trade_uid:
+            self._records_by_trade_uid[trade_uid] = record
+        if position_id:
+            if str((extra or {}).get("action", "CLOSE_ALL")).upper() == "CLOSE_PARTIAL":
+                if isinstance((extra or {}).get("position_snapshot"), dict):
+                    self._open_positions_by_id[position_id] = record
+            else:
+                self._open_positions_by_id.pop(position_id, None)
+                self._closed_positions_by_id[position_id] = record
 
         logger.info(
             "💰 [PAPER_TRADE_SETTLED] symbol=%s side=%s entry=%.6f exit=%.6f qty=%.4f pnl=%.4f fee=%.4f bal=%.2f peak=%.2f dd=%.2f%% max_dd=%.2f%% reason=%s",
@@ -245,6 +300,8 @@ class PaperAccountTracker:
         open_fee: float,
         reason: str,
         extra: Optional[Dict[str, Any]] = None,
+        position_id: Optional[str] = None,
+        trade_uid: Optional[str] = None,
     ) -> PaperTradeRecord:
         """開倉成交結算：即時扣除開倉手續費（手動=自動共用）。
 
@@ -252,21 +309,20 @@ class PaperAccountTracker:
         確保看板餘額與下次開倉 98% 可用餘額計算即時反映成本。
         realized_pnl 欄位記為 -open_fee（當筆淨損益），balance_after 為扣費後餘額。
         """
+        if trade_uid and trade_uid in self._records_by_trade_uid:
+            return self._records_by_trade_uid[trade_uid]
+
         fee = float(open_fee)
         net_pnl = -fee
-        self.total_realized_pnl += net_pnl
-        self.current_balance += net_pnl
-
-        if self.current_balance > self.peak_balance:
-            self.peak_balance = self.current_balance
+        next_balance = self.current_balance + net_pnl
+        next_peak = max(self.peak_balance, next_balance)
 
         current_dd = (
-            (self.peak_balance - self.current_balance) / self.peak_balance
-            if self.peak_balance > 0
+            (next_peak - next_balance) / next_peak
+            if next_peak > 0
             else 0.0
         )
-        if current_dd > self.max_drawdown_pct:
-            self.max_drawdown_pct = current_dd
+        next_max_drawdown = max(self.max_drawdown_pct, current_dd)
 
         now = datetime.now(timezone.utc)
         record = PaperTradeRecord(
@@ -278,16 +334,28 @@ class PaperAccountTracker:
             exit_price=round(entry_price, 6),
             qty=round(qty, 4),
             realized_pnl=round(net_pnl, 4),
-            balance_after=round(self.current_balance, 4),
-            peak_balance=round(self.peak_balance, 4),
+            balance_after=round(next_balance, 4),
+            peak_balance=round(next_peak, 4),
             drawdown_pct=round(current_dd * 100, 2),
-            max_drawdown_pct=round(self.max_drawdown_pct * 100, 2),
+            max_drawdown_pct=round(next_max_drawdown * 100, 2),
             reason=reason,
             record_type="OPEN",
             extra=extra or {},
+            position_id=position_id,
+            trade_uid=trade_uid,
         )
-        self.trade_history.append(record)
         self._append_to_jsonl(record)
+
+        self.total_realized_pnl += net_pnl
+        self.current_balance = next_balance
+        self.peak_balance = next_peak
+        self.max_drawdown_pct = next_max_drawdown
+        self.trade_history.append(record)
+        if trade_uid:
+            self._records_by_trade_uid[trade_uid] = record
+        if position_id:
+            self._open_positions_by_id[position_id] = record
+            self._closed_positions_by_id.pop(position_id, None)
 
         logger.info(
             "📈 [PAPER_OPEN_SETTLED] symbol=%s side=%s entry=%.6f qty=%.4f open_fee=%.4f bal=%.2f reason=%s",
@@ -297,13 +365,21 @@ class PaperAccountTracker:
 
     def _append_to_jsonl(self, record: PaperTradeRecord) -> None:
         """Append trade settlement record to JSONL log file."""
-        try:
-            target_path = os.path.abspath(self.log_file_path)
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            with open(target_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
-        except Exception as exc:
-            logger.error("Failed to append paper trade to %s: %s", self.log_file_path, exc)
+        target_path = os.path.abspath(self.log_file_path)
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        with open(target_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def get_open_position_records(self, symbol: Optional[str] = None) -> List[PaperTradeRecord]:
+        records = list(self._open_positions_by_id.values())
+        if symbol is None:
+            return records
+        return [record for record in records if record.symbol == symbol]
+
+    def get_closed_position_record(self, position_id: str) -> Optional[PaperTradeRecord]:
+        return self._closed_positions_by_id.get(str(position_id))
 
     def get_summary(self) -> Dict[str, Any]:
         """Return a structured performance summary dictionary."""

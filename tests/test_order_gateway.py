@@ -1,9 +1,12 @@
 """Unit tests for OrderGateway dry run, kill-switch, margin setup, slippage, and STOP_MARKET stop loss."""
 
 import asyncio
+import time
 import pytest
 from core.gateway.order_gateway import OrderGateway, OrderResult
-from core.models.trading_types import IntentType, PositionSnapshot, Side, TradeIntent
+from core.models.trading_types import (
+    IntentType, PositionSnapshot, PositionStateMachine, PositionStatus, Side, TradeIntent,
+)
 
 
 class MockExchange:
@@ -49,6 +52,7 @@ class MockExchange:
 def test_order_gateway_dry_run_interception(monkeypatch):
     # Ensure DRY_RUN is active
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
     mock_ex = MockExchange()
     gateway = OrderGateway(exchange=mock_ex, max_order_usdt=100.0)
 
@@ -166,6 +170,7 @@ def test_order_gateway_slippage_protection(monkeypatch):
 def test_order_gateway_open_auto_places_stop_market(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: True)
     monkeypatch.setattr("core.gateway.order_gateway.CLOSE_ONLY_MODE", False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
     mock_ex = MockExchange()
     gateway = OrderGateway(exchange=mock_ex, max_order_usdt=100.0)
 
@@ -270,18 +275,26 @@ def test_order_gateway_partial_close_adjusts_stop_market(monkeypatch):
 
 def test_reconciliation_dry_run_sl_triggered(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
     from core.models.trading_types import PositionStateMachine, PositionStatus
 
     gateway = OrderGateway()
     gateway._active_stop_losses["龙虾/USDT"] = "dry_sl_123"
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=2)
+    entry_bar_ms = int(time.time() * 1000) // 60_000 * 60_000
 
     # 1. State machine has open long at 100.0 with SL at 95.0
-    sm.on_entry(side=Side.LONG, entry_price=100.0, qty=10.0, stop_loss_price=95.0)
+    sm.on_entry(
+        side=Side.LONG, entry_price=100.0, qty=10.0, stop_loss_price=95.0,
+        extra={"entry_candle_open_time_ms": entry_bar_ms},
+    )
     assert sm.status == PositionStatus.OPEN
 
     # 2. Market price drops to 94.5 (SL breached)
-    res = asyncio.run(gateway.reconcile_position("龙虾/USDT", sm, current_quote=94.5))
+    res = asyncio.run(gateway.reconcile_position(
+        "龙虾/USDT", sm, current_quote=94.5,
+        current_candle_open_time_ms=entry_bar_ms + 60_000,
+    ))
     assert res["reconciled"] is True
     assert res["event"] == "STOP_LOSS_TRIGGERED"
     assert res["realized_pnl"] < 0
@@ -294,43 +307,100 @@ def test_reconciliation_dry_run_sl_triggered(monkeypatch):
 
 def test_reconciliation_profit_lock_stop_uses_short_reentry_cooldown(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
     from core.models.trading_types import PositionStateMachine, PositionStatus
 
     gateway = OrderGateway()
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=2)
-    sm.on_entry(side=Side.SHORT, entry_price=100.0, qty=10.0, stop_loss_price=95.0)
+    entry_bar_ms = int(time.time() * 1000) // 60_000 * 60_000
+    sm.on_entry(
+        side=Side.SHORT, entry_price=100.0, qty=10.0, stop_loss_price=95.0,
+        extra={"entry_candle_open_time_ms": entry_bar_ms},
+    )
 
     result = asyncio.run(
-        gateway.reconcile_position("龙虾/USDT", sm, current_quote=96.0)
+        gateway.reconcile_position(
+            "龙虾/USDT", sm, current_quote=96.0,
+            current_candle_open_time_ms=entry_bar_ms + 60_000,
+        )
     )
 
     assert result["realized_pnl"] > 0
     assert result["reason"] == "PROFIT_LOCK_STOP"
     assert sm.last_closed_reason == "PROFIT_LOCK_STOP"
-    assert sm.cooldown_remaining_bars == 1
+    assert sm.cooldown_remaining_bars == 2
+    allowed, _ = sm.can_open(Side.SHORT)
+    assert allowed is False
+    sm.on_bar_closed()
+    sm.on_bar_closed()
+    sm.last_close_ts = 0.0
     allowed, _ = sm.can_open(Side.SHORT)
     assert allowed is True
 
 
 def test_reconciliation_dry_run_circuit_breaker(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
     from core.models.trading_types import PositionStateMachine, PositionStatus
 
     gateway = OrderGateway()
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=2, max_consecutive_losses=3)
+    entry_bar_ms = int(time.time() * 1000) // 60_000 * 60_000
 
     # Trigger 3 consecutive stop losses
     for i in range(3):
         sm.reset_circuit_breaker() if i == 0 else None
         sm.status = PositionStatus.NONE
-        sm.on_entry(side=Side.LONG, entry_price=100.0, qty=10.0, stop_loss_price=95.0)
-        asyncio.run(gateway.reconcile_position("龙虾/USDT", sm, current_quote=94.0))
+        sm.on_entry(
+            side=Side.LONG, entry_price=100.0, qty=10.0, stop_loss_price=95.0,
+            extra={"entry_candle_open_time_ms": entry_bar_ms},
+        )
+        asyncio.run(gateway.reconcile_position(
+            "龙虾/USDT", sm, current_quote=94.0,
+            current_candle_open_time_ms=entry_bar_ms + 60_000,
+        ))
 
     assert sm.consecutive_losses == 3
     assert sm.status == PositionStatus.CIRCUIT_BREAKER
     can_open, reason = sm.can_open(Side.LONG)
     assert can_open is False
     assert "CIRCUIT_BREAKER" in reason
+
+
+def test_dry_run_hard_stop_respects_switch_and_same_candle_lock(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", False)
+    gateway = OrderGateway()
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    entry_bar_ms = int(time.time() * 1000) // 60_000 * 60_000
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=1.0,
+        stop_loss_price=99.0,
+        extra={"entry_candle_open_time_ms": entry_bar_ms},
+    )
+
+    disabled = asyncio.run(gateway.reconcile_position(
+        "龙虾/USDT", sm, current_quote=98.0,
+        current_candle_open_time_ms=entry_bar_ms + 60_000,
+    ))
+    assert disabled["reconciled"] is False
+    assert sm.status == PositionStatus.OPEN
+
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
+    same_bar = asyncio.run(gateway.reconcile_position(
+        "龙虾/USDT", sm, current_quote=98.0,
+        current_candle_open_time_ms=entry_bar_ms,
+    ))
+    assert same_bar["reconciled"] is False
+    assert sm.status == PositionStatus.OPEN
+
+    next_bar = asyncio.run(gateway.reconcile_position(
+        "龙虾/USDT", sm, current_quote=98.0,
+        current_candle_open_time_ms=entry_bar_ms + 60_000,
+    ))
+    assert next_bar["reconciled"] is True
 
 
 def test_reconciliation_live_external_close_sync(monkeypatch):

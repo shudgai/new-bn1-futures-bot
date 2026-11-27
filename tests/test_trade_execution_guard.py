@@ -85,16 +85,20 @@ def test_can_open_same_side_cooldown_and_opposite_side_allowed(monkeypatch):
     now[0] = 2030.0
     ok_same, reason_same = guard.can_open("SHORT", 0.0)
     assert ok_same is False
-    assert "同方向 (SHORT)" in reason_same
+    assert "COOLDOWN_LOCK" in reason_same
 
     ok_opp, reason_opp = guard.can_open("LONG", 0.0)
-    assert ok_opp is True
-    assert reason_opp == "OK"
+    assert ok_opp is False
+    assert "COOLDOWN_LOCK" in reason_opp
 
     now[0] = 2121.0
     ok_after, reason_after = guard.can_open("SHORT", 0.0)
     assert ok_after is True
     assert reason_after == "OK"
+
+    ok_opp_after, reason_opp_after = guard.can_open("LONG", 0.0)
+    assert ok_opp_after is True
+    assert reason_opp_after == "OK"
 
 
 def test_can_close_blocks_within_30s_unless_emergency(monkeypatch):
@@ -189,17 +193,21 @@ def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(tmp_path
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position is not None
 
-    # 3. After 30s -> close succeeds and records last_closed_side
+    # 3. After 30s (on a new 1m bar so SAME_CANDLE_LOCK_HOLD does not block) -> close succeeds and records last_closed_side
     now[0] = 5035.0
-    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+    frame_next = frame.copy()
+    frame_next["timestamp"] = frame_next["timestamp"] + 60_000
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame_next, quote))
     assert sm.status != PositionStatus.OPEN
     assert sm.current_position is None
 
     guard = get_symbol_exec_guard(engine, symbol)
     assert guard.last_closed_side == "LONG"
 
-    # 4. Same-side re-entry within 120s -> blocked by TradeExecutionGuard
+    # 4. Re-entry within 120s -> blocked by TradeExecutionGuard
     now[0] = 5096.0  # different 1m bar so POST_EXIT_SAME_BAR_BLOCK doesn't trigger
+    frame_reentry = frame_next.copy()
+    frame_reentry["timestamp"] = frame_reentry["timestamp"] + 60_000
     next_intent[0] = TradeIntent(
         intent_type=IntentType.OPEN_LONG,
         symbol=symbol,
@@ -209,11 +217,35 @@ def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(tmp_path
         reason="非盤整黃金交叉+實體綠K",
         suggested_sl_price=quote * 0.98,
     )
-    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame_reentry, quote))
     assert sm.status != PositionStatus.OPEN
 
-    # 5. Opposite-side entry within 120s -> allowed
-    short_quote = bar_open - 1.0
+    # 5. Opposite-side entry after 120s cooldown -> allowed
+    now[0] = 5160.0
+    short_quote = quote + 0.50  # >= +0.4% bounce from last_exit_price for WAIT_PULLBACK
+    frame_short = frame_reentry.copy()
+    frame_short["timestamp"] = frame_short["timestamp"] + 60_000
+    frame_short.iloc[-2, frame_short.columns.get_loc("open")] = short_quote + 0.30
+    frame_short.iloc[-2, frame_short.columns.get_loc("close")] = short_quote - 0.05
+    frame_short.iloc[-2, frame_short.columns.get_loc("low")] = short_quote - 0.10
+    frame_short.iloc[-2, frame_short.columns.get_loc("ma5")] = short_quote + 0.10
+    frame_short.iloc[-2, frame_short.columns.get_loc("ma15")] = short_quote + 0.05
+    if "kc_middle" not in frame_short.columns:
+        frame_short["kc_middle"] = short_quote + 0.08
+        frame_short["kc_lower"] = short_quote - 1.0
+        frame_short["kc_upper"] = short_quote + 1.2
+        frame_short["ema20"] = short_quote + 0.08
+    else:
+        frame_short.iloc[-2:, frame_short.columns.get_loc("kc_middle")] = short_quote + 0.08
+        frame_short.iloc[-2:, frame_short.columns.get_loc("kc_lower")] = short_quote - 1.0
+        frame_short.iloc[-2:, frame_short.columns.get_loc("kc_upper")] = short_quote + 1.2
+        if "ema20" in frame_short.columns:
+            frame_short.iloc[-2:, frame_short.columns.get_loc("ema20")] = short_quote + 0.08
+    frame_short.iloc[-1, frame_short.columns.get_loc("open")] = short_quote + 0.05
+    frame_short.iloc[-1, frame_short.columns.get_loc("close")] = short_quote
+    frame_short.iloc[-1, frame_short.columns.get_loc("low")] = short_quote - 0.10
+    frame_short.iloc[-1, frame_short.columns.get_loc("ma5")] = short_quote + 0.20
+    frame_short.iloc[-1, frame_short.columns.get_loc("ma15")] = short_quote + 0.30
     ma_state[0] = (short_quote, short_quote + 0.2, short_quote + 0.3)
     next_intent[0] = TradeIntent(
         intent_type=IntentType.OPEN_SHORT,
@@ -224,7 +256,7 @@ def test_step4_pipeline_blocks_normal_close_within_30s_and_allows_after(tmp_path
         reason="非盤整死亡交叉+實體紅K",
         suggested_sl_price=short_quote * 1.02,
     )
-    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, short_quote))
+    asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame_short, short_quote))
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position.side == Side.SHORT
 
@@ -328,13 +360,14 @@ def test_true_pivot_midline_turn_closes_long_and_flips_short():
             "is_closed": True,
         })
     df = pd.DataFrame(rows)
+    import time
     pos = PositionSnapshot(
         symbol="龙虾/USDT",
         side=Side.LONG,
         status=PositionStatus.OPEN,
         entry_price=100.5,
         qty=100.0,
-        open_timestamp_ms=1700000000000 + 2 * 60000,
+        open_timestamp_ms=int(time.time() * 1000) - 10 * 60000,
         bars_held=10,
     )
     close_intent = strategy.evaluate(StrategyInput(

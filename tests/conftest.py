@@ -21,6 +21,7 @@ _PROTECTED = (
     PRODUCTION_TESTNET_STATE_FILE + ".staged",
 )
 PRODUCTION_TELEMETRY_FILE = os.path.join(REPO_ROOT, "logs", "profit_exit_telemetry.jsonl")
+PRODUCTION_WAIT_ENTRY_STATE_FILE = os.path.join(REPO_ROOT, "data", "wait_entry_state.json")
 _SENTINEL_PATHS = _PROTECTED + (PRODUCTION_TELEMETRY_FILE,)
 TELEMETRY_LOGGER_NAME = "ProfitExitTelemetry"
 _sentinel_before = {}
@@ -91,6 +92,32 @@ def _default_ai_regime_for_entry_unit_tests(monkeypatch):
     monkeypatch.setattr(
         pipeline, "market_regime_provider", lambda _symbol: "TRENDING",
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_wait_entry_state(monkeypatch, tmp_path):
+    """Redirect default WaitEntryAuthority() to per-test tmp_path so data/wait_entry_state.json is never mutated."""
+    try:
+        from core.services.wait_entry_authority import WaitEntryAuthority
+    except Exception:
+        yield
+        return
+
+    original_init = WaitEntryAuthority.__init__
+    prod_real = os.path.realpath(PRODUCTION_WAIT_ENTRY_STATE_FILE)
+
+    def guarded_init(self, state_path=None):
+        if state_path is None:
+            state_path = tmp_path / "wait_entry_state.json"
+        elif os.path.realpath(os.fspath(state_path)) == prod_real:
+            raise RuntimeError(
+                "[TEST_ISOLATION] WaitEntryAuthority resolved the production state "
+                "path; pass state_path=<tmp_path> in tests"
+            )
+        return original_init(self, state_path=state_path)
+
+    monkeypatch.setattr(WaitEntryAuthority, "__init__", guarded_init)
+    yield
 
 
 @pytest.fixture

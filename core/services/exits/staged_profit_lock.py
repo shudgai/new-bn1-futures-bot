@@ -1,12 +1,8 @@
-"""Compatibility layer for legacy net-ROE helpers and the active gross lock.
+"""Staged-lock helpers for the Step 4 net-ROI policy and legacy gross adapter.
 
-The production adapter ``evaluate_staged_profit_lock`` delegates to
-``peak_trailing_exit``. Its active ladder is normalized to the account balance
-(v8.2 Final, rule V3): peak gross ROI +8% arms a +4% floor, then each
-additional +5% peak ROI raises the floor by +5% (13%→+9, 18%→+14); a +3
-percentage-point peak-to-current giveback also exits.
-The older net-ROE functions below remain for compatibility and are not the
-active staged-lock authority. They must not be described as live 10%/20% tiers.
+Step 4 uses ``evaluate_net_roi_staged_profit_lock`` with per-position initial
+margin and net PnL. The separate legacy ``evaluate_staged_profit_lock`` adapter
+continues to delegate to the gross account-balance policy.
 """
 from dataclasses import dataclass, asdict
 import math
@@ -24,6 +20,9 @@ TIER2_RETAIN_RATIO = 0.85
 EXIT_REASON_TIER1 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER1"
 EXIT_REASON_TIER2 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER2"
 EXIT_REASON_SCHEME1 = "EXIT_BY_SCHEME1_PROFIT_LOCK_MA3_MA15"
+NET_ROI_LOCK_START_PCT = 5.0
+NET_ROI_BASE_FLOOR_PCT = 2.0
+NET_ROI_TRAIL_GIVEBACK_PCT = 3.0
 
 
 def check_exit_conditions(
@@ -160,7 +159,13 @@ def calculate_staged_net_pnl_and_roe(
     if not (math.isfinite(leverage) and leverage > 0):
         leverage = 5.0
 
-    margin = float(position.get("margin") or 0.0)
+    extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
+    margin = float(
+        position.get("initial_margin")
+        or extra.get("initial_margin")
+        or position.get("margin")
+        or 0.0
+    )
     if not (math.isfinite(margin) and margin > 0):
         margin = (entry_p * qty) / max(leverage, 1.0)
 
@@ -171,12 +176,19 @@ def calculate_staged_net_pnl_and_roe(
         gross_pnl = (entry_p - curr_p) * qty
 
     # 2. 手續費與滑價扣除
-    fee_rate = float(position.get("fee_rate", TAKER_FEE_RATE))
-    slippage_pct = float(position.get("slippage_pct", SLIPPAGE_PCT))
-    entry_fee = entry_p * qty * fee_rate
+    fee_rate = float(position.get("fee_rate", extra.get("fee_rate", TAKER_FEE_RATE)))
+    slippage_pct = float(position.get("slippage_pct", extra.get("slippage_pct", SLIPPAGE_PCT)))
+    saved_entry_fee = position.get("entry_fee", extra.get("entry_fee"))
+    entry_fee = (
+        float(saved_entry_fee)
+        if saved_entry_fee is not None
+        else entry_p * qty * fee_rate
+    )
     exit_fee = curr_p * qty * fee_rate
     slippage_cost = curr_p * qty * slippage_pct
-    accumulated_funding = float(position.get("accumulated_funding_fee", 0.0))
+    accumulated_funding = float(
+        position.get("accumulated_funding_fee", extra.get("accumulated_funding_fee", 0.0))
+    )
 
     total_costs = entry_fee + exit_fee + slippage_cost + accumulated_funding
 
@@ -185,6 +197,117 @@ def calculate_staged_net_pnl_and_roe(
     net_roe_pct = (net_pnl / margin) * 100.0 if margin > 0 else 0.0
 
     return net_pnl, net_roe_pct, gross_pnl, total_costs
+
+
+def update_net_roi_profit_lock_state(
+    position: Dict[str, Any],
+    current_price: float,
+    side: Optional[str] = None,
+) -> Optional[Dict[str, float]]:
+    """Update a monotonic, initial-margin-normalized net-ROI lock watermark."""
+    if not isinstance(position, dict):
+        return None
+
+    pos_side = str(side or position.get("side") or "").upper()
+    if pos_side not in ("LONG", "SHORT"):
+        return None
+
+    try:
+        entry = float(position.get("entry_price") or 0.0)
+        qty = abs(float(position.get("qty", position.get("quantity", 0.0)) or 0.0))
+        leverage = float(position.get("leverage") or 5.0)
+        if not all(math.isfinite(value) and value > 0 for value in (entry, qty, leverage)):
+            return None
+
+        initial_margin = entry * qty / leverage
+        position["initial_margin"] = initial_margin
+        extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
+        extra["initial_margin"] = initial_margin
+        if "extra" in position:
+            position["extra"] = extra
+
+        net_pnl, current_roi, _, total_costs = calculate_staged_net_pnl_and_roe(
+            position, current_price, pos_side,
+        )
+        state = position.get("net_roi_profit_lock_state") or extra.get("net_roi_profit_lock_state")
+        if not isinstance(state, dict):
+            state = {}
+        peak_roi = max(
+            float(position.get("peak_net_roi") or 0.0),
+            float(extra.get("peak_net_roi") or 0.0),
+            float(state.get("peak_net_roi") or 0.0),
+            current_roi,
+        )
+        for boundary in (NET_ROI_LOCK_START_PCT, 10.0):
+            if math.isclose(peak_roi, boundary, rel_tol=0.0, abs_tol=1e-9):
+                peak_roi = boundary
+                break
+        previous_floor = max(
+            float(position.get("locked_roi_floor") or 0.0),
+            float(extra.get("locked_roi_floor") or 0.0),
+            float(state.get("locked_roi_floor") or 0.0),
+        )
+        candidate_floor = 0.0
+        if peak_roi >= NET_ROI_LOCK_START_PCT:
+            candidate_floor = (
+                NET_ROI_BASE_FLOOR_PCT
+                if peak_roi < 10.0
+                else peak_roi - NET_ROI_TRAIL_GIVEBACK_PCT
+            )
+        locked_floor = max(previous_floor, candidate_floor)
+        state.update(
+            peak_net_roi=peak_roi,
+            locked_roi_floor=locked_floor,
+            current_net_roi=current_roi,
+            current_net_pnl=net_pnl,
+            total_costs=total_costs,
+            initial_margin=initial_margin,
+        )
+        position.update(
+            peak_net_roi=peak_roi,
+            locked_roi_floor=locked_floor,
+            current_net_roi=current_roi,
+            current_net_pnl=net_pnl,
+            net_roi_profit_lock_state=state,
+        )
+        extra.update(
+            peak_net_roi=peak_roi,
+            locked_roi_floor=locked_floor,
+            current_net_roi=current_roi,
+            current_net_pnl=net_pnl,
+            initial_margin=initial_margin,
+            net_roi_profit_lock_state=dict(state),
+        )
+        return {
+            "peak_net_roi": peak_roi,
+            "locked_roi_floor": locked_floor,
+            "current_net_roi": current_roi,
+            "current_net_pnl": net_pnl,
+            "total_costs": total_costs,
+            "initial_margin": initial_margin,
+        }
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return None
+
+
+def evaluate_net_roi_staged_profit_lock(
+    position: Dict[str, Any],
+    current_price: float,
+    side: Optional[str] = None,
+) -> Tuple[bool, Optional[str], Dict[str, float]]:
+    """Evaluate the Step 4 net-ROI lock after updating its persistent watermark."""
+    state = update_net_roi_profit_lock_state(position, current_price, side)
+    if state is None:
+        return False, None, {}
+    hit = (
+        state["locked_roi_floor"] > 0.0
+        and state["current_net_roi"] <= state["locked_roi_floor"] + 1e-7
+    )
+    return (
+        hit,
+        "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK" if hit else None,
+        state,
+    )
 
 
 def calculate_stage2_revised_floor_roe(peak_roe: float) -> Tuple[int, Optional[float]]:

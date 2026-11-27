@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pandas as pd
 
 from core.gates.htf_trend_lock import (
+    classify_htf_discipline_state,
     htf_cycle_ended_evidence,
     htf_cycle_start_evidence,
     htf_direction,
@@ -21,7 +22,11 @@ from core.models.trading_types import (
 from core.paper_account import PaperAccount
 from core.services import mtf_kc_state_machine as mtf
 from core.services.execution_manager import ExecutionManager
-from core.services.paper_dual_trend_policy import paper_entry_problem, paper_exit_reason
+from core.services.paper_dual_trend_policy import (
+    paper_entry_problem,
+    paper_exit_reason,
+    update_wave_direction,
+)
 from core.services.symbol_runner import _run_step4_dry_run_pipeline
 
 
@@ -151,14 +156,16 @@ def test_htf_cycle_exits_only_after_all_five_lines_reverse():
     assert htf_cycle_ended_evidence(df, "LONG") is None
     assert paper_exit_reason({"side": "LONG", "entry_price": 100.0}, df, 101.0) is None
 
-    # A flat macro is not a five-line reversal and must not exit.
+    # State B: HTF turns FLAT (oscillation/invalidated) -> close position and wait in cash.
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("FLAT"),
         "15m": _htf_snapshot("FLAT"),
     }
     assert htf_direction(df) == "FLAT"
-    assert htf_cycle_ended_evidence(df, "LONG") is None
-    assert paper_exit_reason({"side": "LONG", "entry_price": 100.0}, df, 101.0) is None
+    flat_ev = htf_cycle_ended_evidence(df, "LONG")
+    assert flat_ev is not None
+    assert flat_ev["htf_state"] == "STATE_B_FLAT_EXIT"
+    assert paper_exit_reason({"side": "LONG", "entry_price": 100.0}, df, 101.0) == "EXIT_BY_HTF_CYCLE_END"
 
     # A single closed 15m candle where all five lines turn down exits LONG.
     df.attrs["htf_trend_summary"] = {
@@ -248,11 +255,19 @@ def test_step4_closes_on_five_line_reversal_and_waits_for_new_cycle(monkeypatch,
     }
 
     import time
+    entry_ts_ms = (time.time() - 120.0) * 1000.0
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
     sm.wave_trend_direction = "UPTREND"
     sm.wave_trade_count = 2
-    sm.on_entry(side=Side.LONG, entry_price=100.0, qty=10.0, leverage=5, margin=200.0, stop_loss_price=98.0)
-    sm.current_position.open_timestamp_ms = (time.time() - 120.0) * 1000.0
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=10.0,
+        leverage=5,
+        margin=200.0,
+        stop_loss_price=98.0,
+        timestamp_ms=entry_ts_ms,
+    )
 
     account = object.__new__(PaperAccount)
     account.balance = 1000.0
@@ -377,3 +392,147 @@ def test_mtf_pipeline_closes_managed_position_on_five_line_reversal(monkeypatch)
     assert result["status"] == "EXIT_EXECUTED"
     assert result["reason"] == "MTF_KC_STATE_MACHINE_DOWNTREND_REVERSAL_EXIT"
     assert len(closed_calls) == 1
+
+
+def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_path):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", False)
+
+    df = _make_1m_df()
+    entry_bar_ms = int(df.iloc[-1]["timestamp"])
+    df.at[df.index[-1], "open"] = 99.5
+    df.at[df.index[-1], "close"] = 99.5
+    df.at[df.index[-1], "low"] = 99.4
+    df.at[df.index[-1], "high"] = 99.6
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("TURN_DOWN"),
+        "15m": _htf_snapshot("TURN_DOWN"),
+    }
+
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=1.0,
+        leverage=5.0,
+        margin=20.0,
+        stop_loss_price=99.8,
+        timestamp_ms=entry_bar_ms + 10_000,
+        extra={"entry_candle_open_time_ms": entry_bar_ms, "position_id": "same-bar-position"},
+    )
+    account = object.__new__(PaperAccount)
+    account.balance = 100.0
+    account.positions = {}
+    account._step4_entry_in_progress = set()
+    account._step4_close_in_progress = set()
+    account._paper_cross_entry_locks = {}
+    engine = SimpleNamespace(
+        account=account,
+        persist_state=False,
+        funding_rates={},
+        open_interest_changes={},
+        execution_exchange=None,
+        _step4_state_machines={"龙虾/USDT": sm},
+        _paper_tracker=PaperAccountTracker(
+            log_file_path=str(tmp_path / "paper_trades.jsonl"),
+            auto_resume=False,
+        ),
+    )
+
+    # Quote is below the initial stop and HTF has reversed, but the live candle
+    # is still the entry candle and its own move is not a black-swan event.
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 99.5))
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+    assert sm.current_position.extra["position_id"] == "same-bar-position"
+
+    df.at[df.index[-1], "timestamp"] = entry_bar_ms + 60_000
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BULLISH"),
+        "15m": _htf_snapshot("BULLISH"),
+    }
+    monkeypatch.setattr(
+        "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
+        lambda self, strategy_input=None, **kw: TradeIntent(
+            intent_type=IntentType.CLOSE_ALL,
+            symbol="龙虾/USDT",
+            side=Side.LONG,
+            price=99.5,
+            reason="STOP_LOSS_INITIAL_PRICE",
+        ),
+    )
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙蝦/USDT", df, 99.5))
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+
+
+def test_wave_trade_count_resets_only_when_htf_direction_changes():
+    df = _make_1m_df()
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BULLISH"),
+        "15m": _htf_snapshot("BULLISH"),
+    }
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm.wave_trade_count = 2
+    sm.wave_trend_direction = "UPTREND"
+
+    # 1m values can fluctuate while the completed HTF direction remains up.
+    df.loc[df.index[-2], ["ma5", "ma15", "kc_middle"]] = [100.0, 100.2, 99.9]
+    assert update_wave_direction(sm, "UPTREND") is False
+    assert sm.wave_trade_count == 2
+
+    assert update_wave_direction(sm, "DOWNTREND") is True
+    assert sm.wave_trade_count == 0
+    assert sm.wave_trend_direction == "DOWNTREND"
+
+
+def test_four_state_htf_discipline_classifier_and_state_a_hold():
+    df = _make_1m_df()
+
+    # State A: holding LONG while HTF is UPTREND -> strictly hold, ignore LTF pullback/staged lock
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BULLISH_CONTINUED"),
+        "15m": _htf_snapshot("BULLISH_CONTINUED"),
+    }
+    state_a = classify_htf_discipline_state(df, position_side="LONG")
+    assert state_a["state"] == "STATE_A"
+    assert state_a["action"] == "續抱"
+    assert paper_exit_reason({"side": "LONG", "entry_price": 100.0, "leverage": 5}, df, 104.0) is None
+    should_exit, reason, meta = ExitGate.evaluate(
+        pos={"side": "LONG", "entry_price": 100.0, "symbol": "龙虾/USDT"},
+        market_data={"raw_df": df, "current_price": 104.0, "symbol": "龙虾/USDT"},
+    )
+    assert should_exit is False
+    assert meta.get("htf_state") == "STATE_A_HOLD"
+
+    # State B: holding LONG while HTF is FLAT -> close to cash
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("FLAT"),
+        "15m": _htf_snapshot("FLAT"),
+    }
+    state_b = classify_htf_discipline_state(df, position_side="LONG")
+    assert state_b["state"] == "STATE_B"
+    assert state_b["action"] == "先平倉轉為空手觀望"
+
+    # State C: holding LONG while HTF reverses to DOWNTREND -> close and reverse
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BEARISH"),
+        "15m": _htf_snapshot("BEARISH"),
+    }
+    state_c = classify_htf_discipline_state(df, position_side="LONG")
+    assert state_c["state"] == "STATE_C"
+    assert state_c["action"] == "平倉反手"
+
+    # State D: flat + fresh cycle -> new entry; flat + deep continued trend -> stay flat
+    state_d_open = classify_htf_discipline_state(df, position_side=None)
+    assert state_d_open["state"] == "STATE_D"
+    assert state_d_open["action"] == "新開倉"
+    assert state_d_open["target_side"] == "SHORT"
+
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BULLISH_CONTINUED"),
+        "15m": _htf_snapshot("BULLISH_CONTINUED"),
+    }
+    state_d_wait = classify_htf_discipline_state(df, position_side=None)
+    assert state_d_wait["state"] == "STATE_D"
+    assert state_d_wait["action"] == "空手觀望"

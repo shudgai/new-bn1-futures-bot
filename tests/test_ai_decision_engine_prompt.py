@@ -128,12 +128,27 @@ def test_ai_advisor_system_prompt_payload():
 
         assert res["action"] == "HOLD"
         system_msg = captured_payload["messages"][0]["content"]
-        assert "加密貨幣永續合約 1 分鐘線交易決策引擎規範" in system_msg
-        assert "中軌實體防守規則" in system_msg
-        assert "浮盈回吐保本線" in system_msg
+        assert "加密貨幣永續合約 1 分鐘線多空雙向決策引擎規範" in system_msg
+        assert "五線共振" in system_msg
+        assert "FIVE_LINES_BEARISH_EXIT" in system_msg
+        assert "FIVE_LINES_BULLISH_EXIT" in system_msg
         assert "BREAKEVEN_PROTECT" in system_msg
         assert "FORCE_TIME_EXIT" in system_msg
-        assert "HARD_STOP_LOSS" in system_msg
+        assert "PEAK_TURN_EXIT_LONG" in system_msg
+        assert "CONSOLIDATION_NO_TRADE" in system_msg
+        import json
+        user_payload = json.loads(captured_payload["messages"][1]["content"])
+        for key in (
+            "kc_upper_slope",
+            "kc_mid_slope",
+            "kc_lower_slope",
+            "ma5_slope",
+            "ma15_slope",
+            "five_lines_alignment",
+            "candle_body_vs_midband",
+            "closed_candle",
+        ):
+            assert key in user_payload
 
     asyncio.run(_run())
 

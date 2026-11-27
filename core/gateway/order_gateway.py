@@ -23,7 +23,7 @@ def _reconciled_stop_close_reason(position, realized_pnl: float) -> str:
     """Distinguish a profitable trailing/lock stop from an adverse hard stop."""
     try:
         entry = float(position.entry_price)
-        stop = float(position.stop_loss_price)
+        stop = float(position.stop_loss_price or 0.0)
         side = position.side
         is_profit_stop = (
             realized_pnl > 0 and entry > 0 and stop > 0
@@ -179,6 +179,7 @@ class OrderGateway:
         symbol: str,
         state_machine: PositionStateMachine,
         current_quote: float = 0.0,
+        current_candle_open_time_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Reconcile local state machine with exchange position and stop-loss fills."""
         # 1. 乾跑模式下的止損命中模擬對帳
@@ -187,15 +188,43 @@ class OrderGateway:
                 pos = state_machine.current_position
                 sl_hit = False
                 exit_price = pos.stop_loss_price
+                from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+                from core.services.paper_dual_trend_policy import (
+                    _minute_open_timestamp_ms,
+                    position_entry_candle_open_time_ms,
+                )
 
-                if pos.side == Side.LONG and pos.stop_loss_price > 0 and current_quote > 0:
-                    if current_quote <= pos.stop_loss_price:
-                        sl_hit = True
-                        exit_price = min(pos.stop_loss_price, current_quote)
-                elif pos.side == Side.SHORT and pos.stop_loss_price > 0 and current_quote > 0:
-                    if current_quote >= pos.stop_loss_price:
-                        sl_hit = True
-                        exit_price = max(pos.stop_loss_price, current_quote)
+                entry_bar_ms = position_entry_candle_open_time_ms(pos)
+                current_bar_ms = _minute_open_timestamp_ms(
+                    current_candle_open_time_ms or int(time.time() * 1000),
+                )
+                same_entry_bar = (
+                    entry_bar_ms is None
+                    or current_bar_ms is None
+                    or entry_bar_ms == current_bar_ms
+                )
+                if (
+                    POSITION_HARD_STOPS_ENABLED
+                    and not same_entry_bar
+                    and pos.side == Side.LONG
+                    and pos.stop_loss_price is not None
+                    and float(pos.stop_loss_price) > 0
+                    and current_quote > 0
+                    and current_quote <= float(pos.stop_loss_price)
+                ):
+                    sl_hit = True
+                    exit_price = min(float(pos.stop_loss_price), current_quote)
+                elif (
+                    POSITION_HARD_STOPS_ENABLED
+                    and not same_entry_bar
+                    and pos.side == Side.SHORT
+                    and pos.stop_loss_price is not None
+                    and float(pos.stop_loss_price) > 0
+                    and current_quote > 0
+                    and current_quote >= float(pos.stop_loss_price)
+                ):
+                    sl_hit = True
+                    exit_price = max(float(pos.stop_loss_price), current_quote)
 
                 if sl_hit:
                     pnl = (
@@ -225,6 +254,7 @@ class OrderGateway:
                         "side": pos.side.value,
                         "open_timestamp_ms": getattr(pos, "open_timestamp_ms", None),
                         "entry_reason": (pos.extra or {}).get("entry_reason", ""),
+                        "position_id": (pos.extra or {}).get("position_id"),
                     }
             return {"reconciled": False, "event": "DRY_RUN_IN_SYNC"}
 
@@ -240,7 +270,11 @@ class OrderGateway:
             if state_machine.status == PositionStatus.OPEN and state_machine.current_position and not is_exchange_open:
                 pos = state_machine.current_position
                 sl_id = self.get_active_stop_loss(symbol)
-                exit_price = pos.stop_loss_price if pos.stop_loss_price > 0 else (current_quote or pos.entry_price)
+                exit_price = (
+                    float(pos.stop_loss_price)
+                    if (pos.stop_loss_price is not None and float(pos.stop_loss_price) > 0)
+                    else (current_quote or pos.entry_price)
+                )
 
                 if sl_id and hasattr(self.exchange, "fetch_order"):
                     try:
@@ -279,6 +313,7 @@ class OrderGateway:
                     "side": pos.side.value,
                     "open_timestamp_ms": getattr(pos, "open_timestamp_ms", None),
                     "entry_reason": (pos.extra or {}).get("entry_reason", ""),
+                    "position_id": (pos.extra or {}).get("position_id"),
                 }
 
             # 狀況 B: 雙方持倉均存在，更新最新標記價格與浮盈
@@ -382,15 +417,17 @@ class OrderGateway:
                     params={"reason": intent.reason},
                 )
 
-                # 開倉成交後立即補掛交易所原生 STOP_MARKET 止損單（未指定時預設反向 2.2% 終極保險）
-                if order_res.success:
+                # 開倉成交後：僅在 POSITION_HARD_STOPS_ENABLED 啟用時才補掛交易所原生 STOP_MARKET 止損單
+                from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+                sl_price = 0.0
+                if order_res.success and POSITION_HARD_STOPS_ENABLED:
                     sl_price = float(intent.suggested_sl_price or 0.0)
                     if sl_price <= 0:
                         ref_px = float(getattr(order_res, "price", 0.0) or intent.price or 0.0)
                         if ref_px > 0:
                             is_long_entry = (intent.side == Side.LONG) if intent.side else (order_side == "BUY")
                             sl_price = ref_px * (0.978 if is_long_entry else 1.022)
-                if order_res.success and sl_price > 0:
+                if order_res.success and POSITION_HARD_STOPS_ENABLED and sl_price > 0:
                     await self.cancel_active_stop_loss(intent.symbol)
                     sl_res = await self.place_stop_loss(
                         symbol=intent.symbol,

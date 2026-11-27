@@ -7,6 +7,7 @@ import logging
 import hashlib
 import json
 import os
+import uuid
 import pandas as pd
 from typing import Any, Optional, Dict
 from core.services.strategies.strict_state_machine import StrictStateMachineStrategy, PositionState
@@ -20,6 +21,224 @@ logger = logging.getLogger("uvicorn.error")
 
 # 全域單一策略實例
 strict_strategy = StrictStateMachineStrategy()
+
+
+def _reconcile_step4_ledger_state(
+    state_machine: Any, tracker: Any, symbol: str, persist: bool,
+) -> bool:
+    """Reconcile a durable Step 4 tracker event with its state-machine snapshot."""
+    from core.models.trading_types import PositionSnapshot, PositionStatus
+
+    position = state_machine.current_position
+    position_id = str((position.extra or {}).get("position_id") or "") if position else ""
+    if position_id:
+        closed_record = tracker.get_closed_position_record(position_id)
+        if closed_record is not None:
+            state_machine.on_close_completed(
+                realized_pnl=closed_record.realized_pnl,
+                timestamp_ms=closed_record.timestamp,
+                reason=closed_record.reason,
+                exit_price=closed_record.exit_price,
+            )
+            if persist:
+                state_machine.save()
+            return True
+
+    open_records = tracker.get_open_position_records(symbol)
+    if position is not None:
+        matching_records = [
+            record for record in open_records if record.position_id == position_id
+        ]
+        if open_records and not matching_records:
+            raise RuntimeError(
+                f"Cannot adopt Step 4 position for {symbol}: ledger contains another open position"
+            )
+        if matching_records:
+            record = matching_records[0]
+            record_snapshot = record.extra.get("position_snapshot")
+            record_side = (
+                str(record_snapshot.get("side") or "").upper()
+                if isinstance(record_snapshot, dict) else record.side
+            )
+            record_entry = (
+                float(record_snapshot.get("entry_price") or 0.0)
+                if isinstance(record_snapshot, dict) else record.entry_price
+            )
+            if (
+                record_side != position.side.value
+                or not math.isclose(record_entry, position.entry_price, rel_tol=1e-5, abs_tol=1e-8)
+            ):
+                raise RuntimeError(
+                    f"Cannot adopt Step 4 position for {symbol}: open ledger does not match state"
+                )
+        if open_records and not matching_records:
+            raise RuntimeError(
+                f"Step 4 ledger/state mismatch for {symbol}: "
+                f"state position_id={position_id!r}, ledger has a different open position"
+            )
+        if matching_records:
+            latest_record = matching_records[0]
+            is_partial_close = (
+                latest_record.record_type == "CLOSE"
+                and str(latest_record.extra.get("action", "")).upper() == "CLOSE_PARTIAL"
+            )
+            snapshot_data = (
+                latest_record.extra.get("position_snapshot")
+                if is_partial_close else None
+            )
+            if isinstance(snapshot_data, dict):
+                restored = PositionSnapshot.from_dict(snapshot_data)
+                if (
+                    restored.symbol != symbol
+                    or not restored.is_active
+                    or restored.side != position.side
+                    or restored.entry_price != position.entry_price
+                ):
+                    raise RuntimeError(
+                        f"Step 4 ledger/state mismatch for {symbol}: "
+                        "position snapshot conflicts with the open ledger record"
+                    )
+                state_machine.current_position = restored
+                state_machine.status = PositionStatus.OPEN
+                if persist:
+                    state_machine.save()
+        return False
+    if not open_records:
+        return False
+    if len(open_records) != 1:
+        raise RuntimeError(
+            f"Step 4 ledger has {len(open_records)} open positions for {symbol}; refusing new entries"
+        )
+
+    record = open_records[0]
+    snapshot_data = record.extra.get("position_snapshot")
+    if not isinstance(snapshot_data, dict):
+        raise RuntimeError(
+            f"Step 4 OPEN ledger record {record.trade_uid!r} has no position snapshot"
+        )
+    restored = PositionSnapshot.from_dict(snapshot_data)
+    if restored.symbol != symbol or not restored.is_active:
+        raise RuntimeError(
+            f"Step 4 OPEN ledger record {record.trade_uid!r} has invalid position data"
+        )
+    state_machine.current_position = restored
+    state_machine.status = PositionStatus.OPEN
+    state_machine.entry_ts = restored.open_timestamp_ms / 1000.0
+    state_machine.last_entry_candle_ts = float(
+        (restored.extra or {}).get("entry_candle_open_time_ms") or 0.0
+    )
+    if persist:
+        state_machine.save()
+    return False
+
+
+def _ensure_step4_position_identity(
+    state_machine: Any, tracker: Any, symbol: str, persist: bool,
+) -> None:
+    """Adopt a legacy/manual active position into the idempotent Step 4 ledger."""
+    from core.models.trading_types import PositionStatus
+    from core.services.paper_dual_trend_policy import position_entry_candle_open_time_ms
+
+    position = state_machine.current_position
+    if position is None:
+        return
+    if state_machine.status != PositionStatus.OPEN:
+        raise RuntimeError(
+            f"Cannot reconcile Step 4 position identity for {symbol}: "
+            f"state is {state_machine.status}"
+        )
+
+    extra = position.extra if isinstance(position.extra, dict) else {}
+    position.extra = extra
+    position_id = str(extra.get("position_id") or "")
+    open_records = tracker.get_open_position_records(symbol)
+    if not position_id and len(open_records) > 1:
+        raise RuntimeError(
+            f"Cannot adopt Step 4 position for {symbol}: multiple open ledger records"
+        )
+    if not position_id and open_records:
+        record = open_records[0]
+        record_snapshot = record.extra.get("position_snapshot")
+        record_qty = (
+            float(record_snapshot.get("qty", 0.0))
+            if isinstance(record_snapshot, dict) else record.qty
+        )
+        if (
+            record.side != position.side.value
+            or not math.isclose(record.entry_price, position.entry_price, rel_tol=1e-5, abs_tol=1e-8)
+            or not math.isclose(record_qty, position.qty, rel_tol=1e-5, abs_tol=1e-8)
+        ):
+            raise RuntimeError(
+                f"Cannot adopt Step 4 position for {symbol}: open ledger does not match state"
+            )
+        position_id = str(record.position_id or "")
+
+    if not position_id:
+        position_id = hashlib.sha256(
+            f"{symbol}|{position.side.value}|{position.open_timestamp_ms}|"
+            f"{position.entry_price:.12g}|{position.qty:.12g}".encode()
+        ).hexdigest()
+
+    if tracker.get_closed_position_record(position_id) is not None:
+        return
+    matching_records = [
+        record for record in open_records if record.position_id == position_id
+    ]
+    entry_bar_ms = position_entry_candle_open_time_ms(position)
+    if entry_bar_ms is None:
+        opened = float(position.open_timestamp_ms or time.time() * 1000)
+        opened_ms = int(opened * 1000.0 if opened < 1e11 else opened)
+        entry_bar_ms = opened_ms // 60_000 * 60_000
+    metadata_changed = False
+    if extra.get("position_id") != position_id:
+        extra["position_id"] = position_id
+        metadata_changed = True
+    if extra.get("entry_candle_open_time_ms") != entry_bar_ms:
+        extra["entry_candle_open_time_ms"] = entry_bar_ms
+        metadata_changed = True
+    if not extra.get("initial_margin"):
+        extra["initial_margin"] = position.entry_price * position.qty / max(position.leverage, 1.0)
+        metadata_changed = True
+    if not matching_records:
+        snapshot = position.to_dict()
+        tracker.on_open(
+            symbol=symbol,
+            side=position.side.value,
+            entry_price=position.entry_price,
+            qty=position.qty,
+            open_fee=0.0,
+            reason="ADOPTED_EXISTING_POSITION",
+            extra={"position_snapshot": snapshot, "adopted": True},
+            position_id=position_id,
+            trade_uid=f"{position_id}:ADOPTED_OPEN",
+        )
+        metadata_changed = True
+    if persist and metadata_changed:
+        state_machine.save()
+
+
+def _update_step4_net_lock(
+    state_machine: Any, position: Any, frame: Any, quote: float, persist: bool,
+) -> Optional[str]:
+    from core.services.paper_dual_trend_policy import paper_staged_profit_lock
+
+    snapshot = position.to_dict()
+    reason = paper_staged_profit_lock(snapshot, frame, current_price=quote)
+    snapshot_extra = snapshot.get("extra")
+    if not isinstance(snapshot_extra, dict):
+        return reason
+    state_keys = (
+        "initial_margin", "entry_fee", "peak_net_roi", "locked_roi_floor",
+        "current_net_roi", "current_net_pnl", "net_roi_profit_lock_state",
+    )
+    updated = False
+    for key in state_keys:
+        if key in snapshot_extra and position.extra.get(key) != snapshot_extra[key]:
+            position.extra[key] = snapshot_extra[key]
+            updated = True
+    if updated and persist:
+        state_machine.save()
+    return reason
 
 
 def _kc2bar_candidates(frame, symbol, quote):
@@ -652,6 +871,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     if paper_tracker is None:
         from core.models.paper_account_tracker import PaperAccountTracker
         paper_tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+    if is_paper_account:
+        _ensure_step4_position_identity(sm, paper_tracker, symbol, persist_enabled)
+    if is_paper_account and _reconcile_step4_ledger_state(
+        sm, paper_tracker, symbol, persist_enabled,
+    ):
+        return
+
+    from core.services.paper_dual_trend_policy import (
+        current_1m_candle_open_time_ms,
+        is_entry_candle_locked,
+        update_wave_direction,
+    )
+    now_ms = int(time.time() * 1000)
+    current_bar_open_ms = current_1m_candle_open_time_ms(frame, now_ms)
 
     from core.services.trade_execution_guard import get_symbol_exec_guard
     exec_guard = get_symbol_exec_guard(engine, symbol)
@@ -662,25 +895,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     if sm.last_closed_side is not None and sm.last_closed_timestamp_ms > 0 and exec_guard.last_close_ts <= 0:
         exec_guard.record_close(sm.last_closed_side.value, sm.last_closed_timestamp_ms / 1000.0)
 
-    # Paper wave accounting follows the approved core-three-line direction;
-    # other account modes retain the existing higher-timeframe direction.
+    # Wave counts follow a completed higher-timeframe direction, not noisy 1m turns.
     from core.gates.htf_trend_lock import htf_direction
     htf_dir = htf_direction(frame)
     wave_direction = htf_dir
-    if is_paper_account:
-        from core.services.paper_dual_trend_policy import paper_core_three_line_direction
-
-        wave_direction = paper_core_three_line_direction(frame)
     curr_macro_trend = (
         wave_direction if wave_direction in ("UPTREND", "DOWNTREND")
         else getattr(sm, "wave_trend_direction", None)
     )
-    if (
-        wave_direction in ("UPTREND", "DOWNTREND")
-        and getattr(sm, "wave_trend_direction", None) != wave_direction
-    ):
-        sm.wave_trend_direction = wave_direction
-        sm.wave_trade_count = 0
+    wave_direction_changed = update_wave_direction(sm, wave_direction)
+    if wave_direction_changed:
         sm.cooldown_remaining_bars = 0
         sm.last_exit_reason = ""
         sm.last_close_ts = 0.0
@@ -689,13 +913,18 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         logger.info(
             "🌊 [WAVE_RESET] %s %s 方向變更為 %s，波段計數歸零重置",
             symbol,
-            "核心三線" if is_paper_account else "大週期五線",
+            "大週期",
             wave_direction,
         )
 
     # 1b. 狀態對帳 (Reconciliation): 同步外部平倉或交易所 STOP_MARKET 觸發
     try:
-        rec_res = await gateway.reconcile_position(symbol=symbol, state_machine=sm, current_quote=quote)
+        rec_res = await gateway.reconcile_position(
+            symbol=symbol,
+            state_machine=sm,
+            current_quote=quote,
+            current_candle_open_time_ms=current_bar_open_ms,
+        )
         if rec_res and rec_res.get("reconciled"):
             exec_guard.record_close(rec_res.get("side", ""))
             open_ms = rec_res.get("open_timestamp_ms") or (sm.current_position.open_timestamp_ms if sm.current_position else 0.0)
@@ -710,9 +939,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 reason=rec_res.get("reason") or rec_res.get("event", "RECONCILED"),
                 extra={
                     "source": "RECONCILIATION",
+                    "action": "CLOSE_ALL",
                     "open_timestamp_ms": open_ms,
                     "entry_reason": entry_r,
                 },
+                close_fee=(
+                    float(rec_res.get("qty", 0.0) or 0.0)
+                    * float(rec_res.get("exit_price", 0.0) or 0.0)
+                    * TAKER_FEE_RATE
+                ),
+                position_id=rec_res.get("position_id"),
+                trade_uid=(
+                    f"{rec_res['position_id']}:CLOSE"
+                    if rec_res.get("position_id") else None
+                ),
             )
             if persist_enabled:
                 sm.save()
@@ -819,7 +1059,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 p_side_raw = str(p_data.get("side") or ("LONG" if p_qty > 0 else "SHORT")).upper()
                 p_side = Side.LONG if p_side_raw == "LONG" else Side.SHORT
                 p_entry = float(p_data.get("entry_price") or p_data.get("avgPrice") or 0.0)
-                p_open_ts = int(float(p_data.get("open_timestamp_ms") or p_data.get("timestamp") or (now_ts * 1000) or 0))
+                p_open_raw = float(
+                    p_data.get("open_timestamp_ms")
+                    or p_data.get("open_timestamp")
+                    or p_data.get("timestamp")
+                    or (now_ts * 1000)
+                )
+                if not math.isfinite(p_open_raw) or p_open_raw <= 0:
+                    p_open_raw = now_ts * 1000
+                p_open_ts = int(p_open_raw * 1000.0 if p_open_raw < 1e11 else p_open_raw)
+                entry_bar_ms = p_open_ts // 60_000 * 60_000
+                position_id = str(p_data.get("position_id") or hashlib.sha256(
+                    f"{target_sym}|{p_side.value}|{p_open_ts}|{p_entry:.12g}|{abs(p_qty):.12g}".encode()
+                ).hexdigest())
                 sm.current_position = PositionSnapshot(
                     symbol=symbol,
                     side=p_side,
@@ -828,8 +1080,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     qty=abs(p_qty),
                     leverage=entry_leverage,
                     open_timestamp_ms=p_open_ts,
+                    extra={
+                        "position_id": position_id,
+                        "entry_candle_open_time_ms": entry_bar_ms,
+                        "entry_reason": "MANUAL_OR_EXTERNAL_POSITION_SYNC",
+                        "initial_margin": p_entry * abs(p_qty) / max(entry_leverage, 1.0),
+                    },
                 )
                 sm.status = PositionStatus.OPEN
+                _ensure_step4_position_identity(sm, paper_tracker, symbol, persist_enabled)
                 logger.info(
                     "🔄 [STEP4_POSITION_SYNCED_FROM_ACCOUNT] symbol=%s side=%s entry_price=%.6f qty=%.4f",
                     symbol, p_side.value, p_entry, abs(p_qty),
@@ -893,12 +1152,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
 
         pos_now = sm.current_position
+        same_entry_bar = is_entry_candle_locked(pos_now, frame, now_ms)
         bs_res = check_black_swan_protection(
             position_side=pos_now.side.value,
             entry_price=float(pos_now.entry_price or 0.0),
             current_price=float(quote),
             df=frame,
             leverage=int(getattr(pos_now, "leverage", entry_leverage) or entry_leverage),
+            single_candle_only=same_entry_bar,
         )
         if bs_res.get("triggered"):
             bs_reason = f"BLACK_SWAN_CIRCUIT_BREAKER {bs_res.get('reason', '')}"
@@ -937,9 +1198,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "open_timestamp_ms": pos_now.open_timestamp_ms,
                     },
                     close_fee=pos_now.qty * float(quote) * TAKER_FEE_RATE,
+                    position_id=(pos_now.extra or {}).get("position_id"),
+                    trade_uid=(
+                        f"{pos_now.extra['position_id']}:CLOSE"
+                        if (pos_now.extra or {}).get("position_id") else None
+                    ),
                 )
                 sm.on_close_completed(realized_pnl=bs_pnl, reason=bs_reason)
                 exec_guard.record_close(pos_now.side.value)
+                sm._last_exit_was_waterfall = True
+                sm._waterfall_bar_ms = current_bar_open_ms
                 activate_black_swan_cooldown(
                     sm, getattr(engine, "account", None), symbol,
                     cooldown_sec=int(bs_res.get("cooldown_sec", 300)),
@@ -949,6 +1217,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             else:
                 sm.status = PositionStatus.OPEN
                 pos_now.status = PositionStatus.OPEN
+            return
+
+        if same_entry_bar:
+            _update_step4_net_lock(sm, pos_now, frame, float(quote), persist_enabled)
+            logger.info(
+                "STEP4_SAME_BAR_EXIT_LOCK symbol=%s side=%s entry_bar_ms=%s current_bar_ms=%s",
+                symbol,
+                pos_now.side.value,
+                (pos_now.extra or {}).get("entry_candle_open_time_ms"),
+                current_bar_open_ms,
+            )
             return
 
     # 4. 產生決策意圖 TradeIntent
@@ -1014,31 +1293,36 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 symbol, intent.side.value if intent.side else "",
             )
             return
+        from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
         frozen_atr = float(inp.atr)
-        # 依 AGENTS.md 規格：硬止損為 -3.0 ATR 或 -2.0% 價格距離，嚴禁 1.5 ATR 緊止損導致正常回踩被誤洗
-        hard_stop_dist = max(3.0 * frozen_atr, quote * 0.015)
-        hard_stop_dist = min(hard_stop_dist, quote * 0.02)
-        if intent.suggested_sl_price > 0 and math.isfinite(intent.suggested_sl_price):
-            intent.suggested_sl_price = (
-                min(intent.suggested_sl_price, quote - hard_stop_dist)
-                if intent.side == Side.LONG
-                else max(intent.suggested_sl_price, quote + hard_stop_dist)
-            )
+        if POSITION_HARD_STOPS_ENABLED:
+            # 依 AGENTS.md 規格：硬止損為 -3.0 ATR 或 -2.0% 價格距離，嚴禁 1.5 ATR 緊止損導致正常回踩被誤洗
+            hard_stop_dist = max(3.0 * frozen_atr, quote * 0.015)
+            hard_stop_dist = min(hard_stop_dist, quote * 0.02)
+            if intent.suggested_sl_price is not None and intent.suggested_sl_price > 0 and math.isfinite(intent.suggested_sl_price):
+                intent.suggested_sl_price = (
+                    min(intent.suggested_sl_price, quote - hard_stop_dist)
+                    if intent.side == Side.LONG
+                    else max(intent.suggested_sl_price, quote + hard_stop_dist)
+                )
+            else:
+                intent.suggested_sl_price = (
+                    quote - hard_stop_dist
+                    if intent.side == Side.LONG else quote + hard_stop_dist
+                )
+            if not math.isfinite(intent.suggested_sl_price) or intent.suggested_sl_price <= 0:
+                logger.info(
+                    "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=INITIAL_ATR_STOP_INVALID",
+                    symbol, intent.side.value if intent.side else "",
+                )
+                return
         else:
-            intent.suggested_sl_price = (
-                quote - hard_stop_dist
-                if intent.side == Side.LONG else quote + hard_stop_dist
-            )
-        if not math.isfinite(intent.suggested_sl_price) or intent.suggested_sl_price <= 0:
-            logger.info(
-                "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=INITIAL_ATR_STOP_INVALID",
-                symbol, intent.side.value if intent.side else "",
-            )
-            return
+            hard_stop_dist = 0.0
+            intent.suggested_sl_price = 0.0
         intent.extra.update({
             "entry_atr": frozen_atr,
             "signal_atr": frozen_atr,
-            "initial_sl": intent.suggested_sl_price,
+            "initial_sl": intent.suggested_sl_price if POSITION_HARD_STOPS_ENABLED else None,
             "initial_risk": hard_stop_dist,
         })
     elif not is_paper_account and position_before is not None:
@@ -1052,30 +1336,23 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 reason="EXIT_BY_HTF_CYCLE_END",
             )
     elif is_paper_account and position_before is not None:
-        from core.services.paper_dual_trend_policy import (
-            paper_exit_reason, paper_staged_profit_lock,
+        from core.gates.htf_trend_lock import has_htf_trend_data, is_htf_aligned_with_position
+        from core.services.paper_dual_trend_policy import paper_exit_reason
+
+        htf_state_a = (
+            has_htf_trend_data(frame)
+            and is_htf_aligned_with_position(frame, position_before.side.value)
+        )
+        staged_lock_reason = (
+            None
+            if htf_state_a
+            else _update_step4_net_lock(
+                sm, position_before, frame, float(quote), persist_enabled,
+            )
         )
 
-        lock_position = position_before.to_dict()
-        staged_lock_reason = paper_staged_profit_lock(lock_position, frame)
-        lock_extra = lock_position.get("extra")
-        if isinstance(lock_extra, dict):
-            lock_state_keys = (
-                "account_balance", "equity_at_entry", "peak_gross_pnl",
-                "current_gross_pnl", "locked_gross_pnl", "profit_lock_step",
-                "peak_trailing_state", "gross_profit_lock_state",
-                "profit_lock_display_label",
-            )
-            updated = False
-            for key in lock_state_keys:
-                if key in lock_extra and position_before.extra.get(key) != lock_extra[key]:
-                    position_before.extra[key] = lock_extra[key]
-                    updated = True
-            if updated and persist_enabled:
-                sm.save()
-
         authorized_exit = staged_lock_reason or paper_exit_reason(
-            position_before.to_dict(), frame, quote,
+            position_before.to_dict(), frame, quote, include_profit_lock=False,
         )
         if authorized_exit:
             intent = TradeIntent(
@@ -1085,19 +1362,38 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 price=quote,
                 reason=authorized_exit,
             )
+        elif intent.is_open:
+            # State A: holding position -> ignore secondary/same-direction open signals (no pyramid).
+            intent = TradeIntent(
+                IntentType.NONE,
+                symbol=symbol,
+                reason="STATE_A_HOLD_NO_PYRAMID",
+            )
         elif intent.is_close:
             reason_upper = str(intent.reason or "").upper()
-            emergency = any(token in reason_upper for token in (
-                "HARD_STOP", "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY",
-            )) or any(token in str(intent.reason or "") for token in (
-                "破線轉虧無條件離場", "趨勢反轉＋重心", "TRUE_PIVOT_MIDLINE_REVERSAL",
-            ))
-            if not emergency:
+            from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+            is_position_stop = any(token in reason_upper for token in ("HARD_STOP", "STOP_LOSS"))
+            if is_position_stop and not POSITION_HARD_STOPS_ENABLED:
                 logger.info(
-                    "🛡️ [STEP4_PAPER_EXIT_BLOCKED] symbol=%s side=%s reason=%s",
+                    "STEP4_POSITION_STOP_DISABLED symbol=%s side=%s reason=%s",
                     symbol, position_before.side.value, intent.reason,
                 )
                 intent = TradeIntent(IntentType.NONE, symbol=symbol)
+            elif not any(token in reason_upper for token in (
+                "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY",
+            )):
+                is_1m_strategy_exit = any(token in str(intent.reason or "") for token in (
+                    "破線轉虧無條件離場", "趨勢反轉＋重心", "TRUE_PIVOT_MIDLINE_REVERSAL",
+                ))
+                from core.gates.htf_trend_lock import is_htf_aligned_with_position
+                htf_aligned = is_htf_aligned_with_position(frame, position_before.side.value)
+                if not is_1m_strategy_exit or htf_aligned:
+                    logger.info(
+                        "🛡️ [%s] symbol=%s side=%s reason=%s",
+                        "STEP4_PAPER_EXIT_BLOCKED_HTF_ALIGNED" if (is_1m_strategy_exit and htf_aligned) else "STEP4_PAPER_EXIT_BLOCKED",
+                        symbol, position_before.side.value, intent.reason,
+                    )
+                    intent = TradeIntent(IntentType.NONE, symbol=symbol)
     if same_bar_pivot_flip and intent.is_open:
         last_side = getattr(sm, "last_closed_side", None)
         if intent.side == last_side:
@@ -1237,6 +1533,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     # 5. 透過網關乾跑執行並同步狀態機
     if intent.intent_type != IntentType.NONE:
         if intent.is_open:
+            if current_bar_open_ms is None:
+                logger.error(
+                    "STEP4_ENTRY_BLOCKED_NO_CANDLE_ID symbol=%s side=%s",
+                    symbol, intent.side.value if intent.side else "",
+                )
+                return
             from core.symbol_aliases import to_canonical_display_symbol
             from core.paper_account import PaperAccount
             from core.services.exits.black_swan_protection import is_black_swan_cooldown_active
@@ -1272,6 +1574,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.side.value if intent.side else "", trend_problem,
                     )
                     return
+                from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
+                if has_htf_trend_data(frame):
+                    htf_ok, htf_reason, _ = validate_htf_entry_trend(frame, intent.side.value)
+                    if not htf_ok:
+                        logger.info(
+                            "🛡️ [STEP4_HTF_STATE_D_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
+                            symbol, intent.side.value if intent.side else "", htf_reason,
+                        )
+                        return
 
             # 4a. 4道鐵律審查（波段上限鎖、見好就收二次接回真回踩、平倉冷卻鎖、單根K線唯一開倉鎖、已收盤K線確認）
             closed_row = frame.iloc[-2] if len(frame) >= 2 else curr_row
@@ -1375,12 +1686,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 if sm.current_position and sm.current_position.is_active
                 else 0.0
             )
+            was_waterfall = bool(
+                getattr(sm, "_last_exit_was_waterfall", False)
+                and current_bar_open_ms != getattr(sm, "_waterfall_bar_ms", None)
+            )
             if is_new_core_cycle_after_exit:
                 exec_guard.last_close_ts = 0.0
             guard_ok, guard_reason = exec_guard.can_open(
                 intent.side.value if intent.side else "",
                 current_pos_amt,
+                allow_opposite_waterfall_reversal=was_waterfall,
             )
+            if guard_ok and was_waterfall:
+                sm._last_exit_was_waterfall = False
             if not guard_ok:
                 logger.info(
                     "🛡️ [STEP4_EXEC_GUARD_OPEN_BLOCKED] symbol=%s side=%s reason=%s",
@@ -1449,51 +1767,84 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 if result.success:
                     exec_guard.record_open()
                     sl_order_id = result.raw_response.get("stop_loss_order_id")
+                    position_id = uuid.uuid4().hex
+                    entry_price = float(result.price or intent.price)
+                    entry_timestamp_ms = int(result.timestamp_ms or now_ms)
+                    initial_margin = (
+                        float(result.qty) * entry_price / max(entry_leverage, 1.0)
+                    )
+                    entry_fee = float(result.qty) * entry_price * TAKER_FEE_RATE
+                    from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+                    sl_price_for_pos = (
+                        float(intent.suggested_sl_price)
+                        if (POSITION_HARD_STOPS_ENABLED and intent.suggested_sl_price and float(intent.suggested_sl_price) > 0)
+                        else None
+                    )
                     extra = {
                         "stop_loss_order_id": sl_order_id,
                         "entry_reason": intent.reason,
                         "entry_atr": float(inp.atr),
                         "signal_atr": float(inp.atr),
-                        "initial_sl": float(intent.suggested_sl_price),
-                        "initial_risk": 1.5 * float(inp.atr),
+                        "initial_sl": sl_price_for_pos,
+                        "initial_risk": abs(entry_price - float(sl_price_for_pos)) if sl_price_for_pos else 0.0,
                         "account_balance": float(paper_tracker.current_balance),
-                    } if sl_order_id else {
-                        "entry_reason": intent.reason,
-                        "entry_atr": float(inp.atr),
-                        "signal_atr": float(inp.atr),
-                        "initial_sl": float(intent.suggested_sl_price),
-                        "initial_risk": 1.5 * float(inp.atr),
-                        "account_balance": float(paper_tracker.current_balance),
+                        "position_id": position_id,
+                        "entry_candle_open_time_ms": current_bar_open_ms,
+                        "entry_candle_open_ts": current_bar_open_ms // 1000 if current_bar_open_ms else None,
+                        "initial_margin": initial_margin,
+                        "entry_fee": entry_fee,
+                        "peak_net_roi": 0.0,
+                        "locked_roi_floor": 0.0,
                     }
+                    snapshot_data = {
+                        "symbol": symbol,
+                        "side": intent.side.value,
+                        "status": PositionStatus.OPEN.value,
+                        "entry_price": entry_price,
+                        "qty": float(result.qty),
+                        "leverage": entry_leverage,
+                        "margin": round(initial_margin, 8),
+                        "mark_price": entry_price,
+                        "unrealized_pnl": 0.0,
+                        "open_timestamp_ms": entry_timestamp_ms,
+                        "stop_loss_price": sl_price_for_pos,
+                        "take_profit_price": float(intent.suggested_tp_price),
+                        "extra": extra,
+                    }
+                    paper_tracker.on_open(
+                        symbol=symbol,
+                        side=intent.side.value,
+                        entry_price=entry_price,
+                        qty=result.qty,
+                        open_fee=entry_fee,
+                        reason=f"OPEN_{intent.side.value}",
+                        extra={
+                            "entry_reason": intent.reason,
+                            "position_snapshot": snapshot_data,
+                        },
+                        position_id=position_id,
+                        trade_uid=f"{position_id}:OPEN",
+                    )
                     sm.on_entry(
                         side=intent.side,
-                        entry_price=intent.price,
+                        entry_price=entry_price,
                         qty=result.qty,
                         leverage=entry_leverage,
-                        margin=round(result.qty * intent.price / max(entry_leverage, 1.0), 2),
-                        stop_loss_price=intent.suggested_sl_price,
+                        margin=round(initial_margin, 8),
+                        stop_loss_price=sl_price_for_pos,
                         take_profit_price=intent.suggested_tp_price,
+                        timestamp_ms=entry_timestamp_ms,
                         extra=extra,
                     )
                     sm.wave_trade_count = getattr(sm, "wave_trade_count", 0) + 1
                     if persist_enabled:
                         sm.save()
-                    # 統一帳務：開倉成交即時扣除開倉手續費（與手動共用同一 tracker）。
-                    paper_tracker.on_open(
-                        symbol=symbol,
-                        side=intent.side.value,
-                        entry_price=intent.price,
-                        qty=result.qty,
-                        open_fee=result.qty * intent.price * TAKER_FEE_RATE,
-                        reason=f"OPEN_{intent.side.value}",
-                        extra={"entry_reason": intent.reason},
-                    )
                     if isinstance(getattr(engine, "account", None), PaperAccount):
                         engine.account._step4_entry_in_progress.discard(canonical_symbol)
                     logger.info(
                         "⚡ [STEP4_DRY_RUN_OPEN] symbol=%s side=%s price=%.6f sl=%.6f tp=%.6f notional=%.2f bal=%.2f reason=%s status=%s sl_order_id=%s",
-                        symbol, intent.side.value if intent.side else "", intent.price,
-                        intent.suggested_sl_price, intent.suggested_tp_price, dynamic_notional, paper_tracker.current_balance,
+                        symbol, intent.side.value if intent.side else "", entry_price,
+                        float(sl_price_for_pos or 0.0), intent.suggested_tp_price, dynamic_notional, paper_tracker.current_balance,
                         intent.reason, sm.status.value, sl_order_id or "NONE",
                     )
 
@@ -1626,6 +1977,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         close_qty = sm.current_position.qty * intent.close_ratio
                         partial_pnl = diff * close_qty
                         entry_extra = sm.current_position.extra or {}
+                        position_id = entry_extra.get("position_id")
+                        remaining_qty = sm.current_position.qty * (1.0 - intent.close_ratio)
+                        remaining_extra = dict(entry_extra)
+                        remaining_extra["outer_tp_hit"] = True
+                        adjusted_stop_id = result.raw_response.get("adjusted_stop_loss_order_id")
+                        if adjusted_stop_id:
+                            remaining_extra["stop_loss_order_id"] = adjusted_stop_id
+                        remaining_snapshot = sm.current_position.to_dict()
+                        remaining_snapshot.update(
+                            qty=remaining_qty,
+                            status=PositionStatus.OPEN.value,
+                            extra=remaining_extra,
+                        )
+                        if intent.suggested_sl_price > 0:
+                            remaining_snapshot["stop_loss_price"] = intent.suggested_sl_price
                         paper_tracker.on_realized_pnl(
                             symbol=symbol,
                             side=sm.current_position.side.value,
@@ -1639,13 +2005,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "close_ratio": intent.close_ratio,
                                 "open_timestamp_ms": sm.current_position.open_timestamp_ms,
                                 "entry_reason": entry_extra.get("entry_reason", ""),
+                                "position_snapshot": remaining_snapshot,
                             },
                             close_fee=close_qty * intent.price * TAKER_FEE_RATE,
+                            position_id=position_id,
+                            trade_uid=(
+                                f"{position_id}:PARTIAL:{result.order_id or result.timestamp_ms}"
+                                if position_id else None
+                            ),
                         )
-                        sm.current_position.qty *= (1.0 - intent.close_ratio)
-                        sm.current_position.extra["outer_tp_hit"] = True
-                        if result.raw_response.get("adjusted_stop_loss_order_id"):
-                            sm.current_position.extra["stop_loss_order_id"] = result.raw_response["adjusted_stop_loss_order_id"]
+                        sm.current_position.qty = remaining_qty
+                        sm.current_position.extra = remaining_extra
+                        if intent.suggested_sl_price > 0:
+                            sm.current_position.stop_loss_price = intent.suggested_sl_price
                     if persist_enabled:
                         sm.save()
                     from core.paper_account import PaperAccount
@@ -1685,6 +2057,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         )
                         realized_pnl = diff * sm.current_position.qty
                         entry_extra = sm.current_position.extra or {}
+                        position_id = entry_extra.get("position_id")
                         paper_tracker.on_realized_pnl(
                             symbol=symbol,
                             side=sm.current_position.side.value,
@@ -1702,6 +2075,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "kc_midline_exit_evidence": paper_midline_evidence,
                             },
                             close_fee=sm.current_position.qty * intent.price * TAKER_FEE_RATE,
+                            position_id=position_id,
+                            trade_uid=f"{position_id}:CLOSE" if position_id else None,
                         )
                     closed_side = sm.current_position.side.value if sm.current_position else ""
                     sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason, exit_price=intent.price)

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -51,7 +52,7 @@ class PositionSnapshot:
     lowest_roe: float = 0.0
     open_timestamp_ms: int = 0
     bars_held: int = 0
-    stop_loss_price: float = 0.0
+    stop_loss_price: Optional[float] = 0.0
     take_profit_price: float = 0.0
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -111,7 +112,10 @@ class PositionSnapshot:
             lowest_roe=float(data.get("lowest_roe", 0.0)),
             open_timestamp_ms=int(data.get("open_timestamp_ms", 0)),
             bars_held=int(data.get("bars_held", 0)),
-            stop_loss_price=float(data.get("stop_loss_price", 0.0)),
+            stop_loss_price=(
+                None if "stop_loss_price" in data and data.get("stop_loss_price") is None
+                else float(data.get("stop_loss_price") or 0.0)
+            ),
             take_profit_price=float(data.get("take_profit_price", 0.0)),
             extra=dict(data.get("extra") or {}),
         )
@@ -215,7 +219,7 @@ class PositionStateMachine:
         qty: float,
         leverage: float = 5.0,
         margin: float = 0.0,
-        stop_loss_price: float = 0.0,
+        stop_loss_price: Optional[float] = 0.0,
         take_profit_price: float = 0.0,
         timestamp_ms: Optional[int] = None,
         extra: Optional[Dict[str, Any]] = None,
@@ -224,10 +228,26 @@ class PositionStateMachine:
         now_ms = timestamp_ms or int(time.time() * 1000)
         calc_margin = margin if margin > 0 else (qty * entry_price / max(leverage, 1.0))
         extra_dict = dict(extra or {})
-        candle_open_ts = float(extra_dict.get("candle_open_time") or extra_dict.get("candle_timestamp") or 0.0)
+        candle_open_raw = (
+            extra_dict.get("entry_candle_open_time_ms")
+            or extra_dict.get("candle_open_time")
+            or extra_dict.get("candle_timestamp")
+            or now_ms
+        )
+        try:
+            candle_open_value = float(candle_open_raw)
+        except (TypeError, ValueError, OverflowError):
+            candle_open_value = float(now_ms)
+        if not math.isfinite(candle_open_value) or candle_open_value <= 0:
+            candle_open_value = float(now_ms)
+        candle_open_ms = int(
+            candle_open_value * 1000.0
+            if candle_open_value < 1e11 else candle_open_value
+        )
+        candle_open_ms = candle_open_ms // 60_000 * 60_000
+        extra_dict["entry_candle_open_time_ms"] = candle_open_ms
         self.entry_ts = float(now_ms) / 1000.0
-        if candle_open_ts > 0:
-            self.last_entry_candle_ts = candle_open_ts
+        self.last_entry_candle_ts = float(candle_open_ms)
         snapshot = PositionSnapshot(
             symbol=self.symbol,
             side=side,
@@ -241,7 +261,7 @@ class PositionStateMachine:
             open_timestamp_ms=now_ms,
             stop_loss_price=stop_loss_price,
             take_profit_price=take_profit_price,
-            extra=dict(extra or {}),
+            extra=extra_dict,
         )
         self.current_position = snapshot
         self.status = PositionStatus.OPEN
@@ -414,15 +434,29 @@ class PositionStateMachine:
 
     def save_to_file(self, filepath: str) -> None:
         """Persist current state machine snapshot to a JSON file."""
+        target = os.path.abspath(filepath)
+        dirname = os.path.dirname(target)
+        if dirname:
+            os.makedirs(dirname, exist_ok=True)
+        file_descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+            dir=dirname or ".",
+        )
         try:
-            dirname = os.path.dirname(filepath)
-            if dirname:
-                os.makedirs(dirname, exist_ok=True)
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
-            self._state_filepath = filepath
-        except Exception as e:
-            logger.error(f"[PositionStateMachine] Failed to save state to {filepath}: {e}")
+            with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
+                json.dump(self.to_dict(), handle, indent=2, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, target)
+            self._state_filepath = target
+        except OSError:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+            logger.exception("[PositionStateMachine] Failed to save state to %s", target)
+            raise
 
     def save(self, filepath: Optional[str] = None) -> None:
         """Convenience method to save state using cached or default path."""

@@ -118,8 +118,12 @@ def test_trade_settlement_and_drawdown_tracking():
         assert lines[2]["realized_pnl"] == 36.0
 
 
-def test_reconciliation_settlement_integration():
+def test_reconciliation_settlement_integration(monkeypatch):
     import asyncio
+    import time
+
+    from core.services.exits import hard_stop_service
+    monkeypatch.setattr(hard_stop_service, "POSITION_HARD_STOPS_ENABLED", True)
 
     async def _run():
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -127,6 +131,7 @@ def test_reconciliation_settlement_integration():
             tracker = PaperAccountTracker(initial_balance=150.0, log_file_path=log_file)
             sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=2)
             gateway = OrderGateway()
+            entry_bar_ms = int(time.time() * 1000) // 60_000 * 60_000
 
             # 開倉
             sm.on_entry(
@@ -136,11 +141,17 @@ def test_reconciliation_settlement_integration():
                 leverage=5.0,
                 stop_loss_price=0.0145,
                 take_profit_price=0.0160,
+                extra={"entry_candle_open_time_ms": entry_bar_ms},
             )
             gateway._active_stop_losses["龙虾/USDT"] = "sl_mock_123"
 
             # 報價跌破止損價 0.0145 -> 觸發模擬對帳止損 (以即時行情 0.0144 模擬滑價成交)
-            rec_res = await gateway.reconcile_position(symbol="龙虾/USDT", state_machine=sm, current_quote=0.0144)
+            rec_res = await gateway.reconcile_position(
+                symbol="龙虾/USDT",
+                state_machine=sm,
+                current_quote=0.0144,
+                current_candle_open_time_ms=entry_bar_ms + 60_000,
+            )
             assert rec_res["reconciled"] is True
             assert rec_res["event"] == "STOP_LOSS_TRIGGERED"
             assert rec_res["entry_price"] == 0.0150
@@ -165,3 +176,143 @@ def test_reconciliation_settlement_integration():
             assert tracker.total_trades == 1
 
     asyncio.run(_run())
+
+
+def test_tracker_position_uid_is_idempotent_and_restores_open_close_index():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        log_file = os.path.join(tmpdir, "paper_trades.jsonl")
+        tracker = PaperAccountTracker(initial_balance=150.0, log_file_path=log_file)
+        opened = tracker.on_open(
+            symbol="龙虾/USDT",
+            side="LONG",
+            entry_price=100.0,
+            qty=1.0,
+            open_fee=0.1,
+            reason="OPEN_LONG",
+            extra={"position_snapshot": {"symbol": "龙虾/USDT"}},
+            position_id="position-1",
+            trade_uid="position-1:OPEN",
+        )
+        repeated_open = tracker.on_open(
+            symbol="龙虾/USDT",
+            side="LONG",
+            entry_price=100.0,
+            qty=1.0,
+            open_fee=0.1,
+            reason="OPEN_LONG",
+            position_id="position-1",
+            trade_uid="position-1:OPEN",
+        )
+        assert repeated_open is opened
+        assert tracker.current_balance == pytest.approx(149.9)
+        assert len(tracker.get_open_position_records("龙虾/USDT")) == 1
+
+        closed = tracker.on_realized_pnl(
+            symbol="龙虾/USDT",
+            side="LONG",
+            entry_price=100.0,
+            exit_price=101.0,
+            qty=1.0,
+            realized_pnl=1.0,
+            close_fee=0.1,
+            reason="CLOSE_LONG",
+            extra={"action": "CLOSE_ALL"},
+            position_id="position-1",
+            trade_uid="position-1:CLOSE",
+        )
+        repeated_close = tracker.on_realized_pnl(
+            symbol="龙虾/USDT",
+            side="LONG",
+            entry_price=100.0,
+            exit_price=101.0,
+            qty=1.0,
+            realized_pnl=1.0,
+            close_fee=0.1,
+            reason="CLOSE_LONG",
+            extra={"action": "CLOSE_ALL"},
+            position_id="position-1",
+            trade_uid="position-1:CLOSE",
+        )
+        assert repeated_close is closed
+        assert tracker.current_balance == pytest.approx(150.8)
+        assert tracker.get_open_position_records("龙虾/USDT") == []
+
+        restored = PaperAccountTracker(
+            initial_balance=150.0,
+            log_file_path=log_file,
+            auto_resume=True,
+        )
+        assert restored.get_open_position_records("龙虾/USDT") == []
+        assert restored.get_closed_position_record("position-1") is not None
+        assert restored.current_balance == pytest.approx(150.8)
+
+
+def test_partial_close_ledger_recovers_remaining_position_after_restart(tmp_path):
+    from core.services.symbol_runner import _reconcile_step4_ledger_state
+
+    log_file = str(tmp_path / "paper_trades.jsonl")
+    tracker = PaperAccountTracker(
+        initial_balance=150.0,
+        log_file_path=log_file,
+    )
+    initial_snapshot = {
+        "symbol": "龙虾/USDT",
+        "side": "LONG",
+        "status": "OPEN",
+        "entry_price": 100.0,
+        "qty": 10.0,
+        "leverage": 5.0,
+        "margin": 200.0,
+        "open_timestamp_ms": 1_700_000_000_000,
+        "extra": {"position_id": "partial-position"},
+    }
+    tracker.on_open(
+        symbol="龙虾/USDT",
+        side="LONG",
+        entry_price=100.0,
+        qty=10.0,
+        open_fee=0.0,
+        reason="OPEN_LONG",
+        extra={"position_snapshot": initial_snapshot},
+        position_id="partial-position",
+        trade_uid="partial-position:OPEN",
+    )
+    remaining_snapshot = dict(initial_snapshot, qty=5.0)
+    tracker.on_realized_pnl(
+        symbol="龙虾/USDT",
+        side="LONG",
+        entry_price=100.0,
+        exit_price=101.0,
+        qty=5.0,
+        realized_pnl=5.0,
+        reason="PARTIAL_TP",
+        extra={
+            "action": "CLOSE_PARTIAL",
+            "position_snapshot": remaining_snapshot,
+        },
+        position_id="partial-position",
+        trade_uid="partial-position:PARTIAL:fill-1",
+    )
+
+    open_state = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    open_state.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=10.0,
+        extra={"position_id": "partial-position"},
+    )
+    assert _reconcile_step4_ledger_state(
+        open_state, tracker, "龙虾/USDT", persist=False,
+    ) is False
+    assert open_state.current_position.qty == pytest.approx(5.0)
+
+    restarted_state = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    reloaded_tracker = PaperAccountTracker(
+        initial_balance=150.0,
+        log_file_path=log_file,
+        auto_resume=True,
+    )
+    assert _reconcile_step4_ledger_state(
+        restarted_state, reloaded_tracker, "龙虾/USDT", persist=False,
+    ) is False
+    assert restarted_state.current_position.qty == pytest.approx(5.0)

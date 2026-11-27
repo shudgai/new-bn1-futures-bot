@@ -359,6 +359,11 @@ class LocalAIAdvisor:
         is_bear = not is_bull
 
         candle_ts: Optional[int] = None
+        kc_upper_slope = "FLAT"
+        kc_lower_slope = "FLAT"
+        five_lines_alignment = "MIXED"
+        candle_body_vs_midband = "WICK_TOUCH_ONLY"
+        closed_candle: Optional[Dict[str, float]] = None
         if frame_1m is not None or last_closed_at is not None:
             metrics = compute_market_metrics_for_qwen(frame_1m, last_closed_at)
             if volume_ratio == 1.0 and metrics["volume_ratio"] != 1.0:
@@ -368,6 +373,11 @@ class LocalAIAdvisor:
             if cooldown_active is None:
                 cooldown_active = metrics["cooldown_active"]
             candle_ts = metrics.get("candle_ts")
+            kc_upper_slope = metrics.get("kc_upper_slope", "FLAT")
+            kc_lower_slope = metrics.get("kc_lower_slope", "FLAT")
+            five_lines_alignment = metrics.get("five_lines_alignment", "MIXED")
+            candle_body_vs_midband = metrics.get("candle_body_vs_midband", "WICK_TOUCH_ONLY")
+            closed_candle = metrics.get("closed_candle")
             if ma5_slope is None:
                 ma5_slope = metrics.get("ma5_slope", "FLAT")
             if kc_mid_slope is None:
@@ -468,8 +478,13 @@ class LocalAIAdvisor:
                             "current_ma15": current_ma15,
                             "ma3_slope": ma3_slope,
                             "ma5_slope": ma5_slope,
+                            "kc_upper_slope": kc_upper_slope,
                             "kc_mid_slope": kc_mid_slope,
+                            "kc_lower_slope": kc_lower_slope,
                             "ma15_slope": ma15_slope,
+                            "five_lines_alignment": five_lines_alignment,
+                            "candle_body_vs_midband": candle_body_vs_midband,
+                            "closed_candle": closed_candle,
                             "re_entry_count_in_wave": int(re_entry_count_in_wave if re_entry_count_in_wave is not None else current_re_entry_count),
                             "volume_ratio": round(float(volume_ratio), 2),
                             "bars_since_last_close": bars_since_last_close,

@@ -285,16 +285,23 @@ def htf_cycle_ended_evidence(
     if primary_label is None:
         return None
     primary = pairs[primary_label]
-    direction = _five_line_direction(primary)
+    overall_direction = htf_direction(frame, frame_5m, frame_15m)
     opposite_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
-    if direction != opposite_direction:
+    if overall_direction == opposite_direction:
+        reason = "HTF_FIVE_LINE_REVERSAL"
+        htf_state = "STATE_C_REVERSAL"
+    elif overall_direction == "FLAT":
+        reason = "HTF_TREND_INVALIDATED_FLAT"
+        htf_state = "STATE_B_FLAT_EXIT"
+    else:
         return None
     line_slopes = {
         line: float(primary[current]) - float(primary[previous])
         for line, (previous, current) in _HTF_LINES.items()
     }
     return {
-        "reason": "HTF_FIVE_LINE_REVERSAL",
+        "reason": reason,
+        "htf_state": htf_state,
         "primary_tf": primary_label,
         "side": side,
         "kc_middle": primary["mid"],
@@ -337,3 +344,75 @@ def htf_reversal_evidence(
             },
         }
     return evidence
+
+
+def is_htf_aligned_with_position(
+    frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
+) -> bool:
+    """Return True only when primary HTF (15m/5m) trend strictly aligns with the held position."""
+    side_upper = str(side or "").upper()
+    if side_upper not in {"LONG", "SHORT"}:
+        return False
+    direction = htf_direction(frame, frame_5m, frame_15m)
+    if side_upper == "LONG" and direction == "UPTREND":
+        return True
+    if side_upper == "SHORT" and direction == "DOWNTREND":
+        return True
+    return False
+
+
+def classify_htf_discipline_state(
+    frame: Any,
+    position_side: Optional[str] = None,
+    frame_5m: Any = None,
+    frame_15m: Any = None,
+) -> Dict[str, Any]:
+    """Classify the current market/position into the strict 4-state HTF discipline."""
+    side_upper = str(position_side or "").upper()
+    direction = htf_direction(frame, frame_5m, frame_15m)
+    if side_upper in {"LONG", "SHORT"}:
+        expected = "UPTREND" if side_upper == "LONG" else "DOWNTREND"
+        opposite = "DOWNTREND" if side_upper == "LONG" else "UPTREND"
+        if direction == expected:
+            return {
+                "state": "STATE_A",
+                "action": "續抱",
+                "htf_direction": direction,
+                "target_side": side_upper,
+            }
+        if direction == opposite:
+            return {
+                "state": "STATE_C",
+                "action": "平倉反手",
+                "htf_direction": direction,
+                "target_side": "SHORT" if side_upper == "LONG" else "LONG",
+            }
+        if direction == "FLAT":
+            return {
+                "state": "STATE_B",
+                "action": "先平倉轉為空手觀望",
+                "htf_direction": direction,
+                "target_side": None,
+            }
+        return {
+            "state": "STATE_A",
+            "action": "續抱",
+            "htf_direction": direction,
+            "target_side": side_upper,
+        }
+
+    if direction in {"UPTREND", "DOWNTREND"}:
+        candidate_side = "LONG" if direction == "UPTREND" else "SHORT"
+        if htf_cycle_start_evidence(frame, candidate_side, frame_5m=frame_5m, frame_15m=frame_15m) is not None:
+            return {
+                "state": "STATE_D",
+                "action": "新開倉",
+                "htf_direction": direction,
+                "target_side": candidate_side,
+            }
+    return {
+        "state": "STATE_D",
+        "action": "空手觀望",
+        "htf_direction": direction,
+        "target_side": None,
+    }
