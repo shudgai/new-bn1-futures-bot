@@ -1157,3 +1157,64 @@ class UnifiedExecutionCoordinator:
             reason="FLIP_COMPLETED",
         )
 
+
+def validate_market_data_quality(
+    frame: Any,
+    quote: Any,
+    *,
+    now_ms: Optional[int] = None,
+    min_closed_bars: int = 15,
+    max_quote_lag_ms: int = 180_000,
+    max_jump_ratio: float = 0.15,
+) -> Tuple[bool, str]:
+    """Fail-Closed market data quality gate for OPEN, FLIP, and RE-ENTRY (Section 11)."""
+    import pandas as pd
+
+    try:
+        q = float(quote)
+    except (TypeError, ValueError, OverflowError):
+        return False, "DATA_QUALITY_QUOTE_INVALID"
+    if not math.isfinite(q) or q <= 0.0:
+        return False, "DATA_QUALITY_QUOTE_INVALID"
+
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return False, "DATA_QUALITY_FRAME_EMPTY"
+
+    if "is_closed" in frame.columns:
+        closed = frame[frame["is_closed"] == True]  # noqa: E712
+    else:
+        closed = frame.iloc[:-1] if len(frame) > 1 else frame
+    if len(closed) < min_closed_bars:
+        return False, "DATA_QUALITY_INSUFFICIENT_CLOSED_BARS"
+
+    required_cols = ("timestamp", "open", "high", "low", "close", "atr", "ma5", "ma15", "kc_middle", "kc_upper", "kc_lower")
+    if not set(required_cols).issubset(closed.columns):
+        return False, "DATA_QUALITY_MISSING_COLUMNS"
+
+    recent = closed.tail(min_closed_bars)
+    for col in required_cols:
+        vals = pd.to_numeric(recent[col], errors="coerce").to_numpy(dtype=float)
+        if not all(math.isfinite(float(v)) for v in vals):
+            return False, f"DATA_QUALITY_NAN_OR_INF:{col}"
+        if col != "timestamp" and any(float(v) <= 0.0 for v in vals):
+            return False, f"DATA_QUALITY_NON_POSITIVE:{col}"
+
+    ts_vals = pd.to_numeric(recent["timestamp"], errors="coerce").to_numpy(dtype=float)
+    for i in range(1, len(ts_vals)):
+        if ts_vals[i] <= ts_vals[i - 1]:
+            return False, "DATA_QUALITY_TIMESTAMP_DUPLICATE_OR_OUT_OF_ORDER"
+
+    last_close = float(recent.iloc[-1]["close"])
+    if last_close > 0 and abs(q - last_close) / last_close > max_jump_ratio:
+        return False, "DATA_QUALITY_ABNORMAL_PRICE_JUMP"
+
+    if now_ms is not None and now_ms > 0:
+        last_ts = int(ts_vals[-1])
+        if last_ts < 1e11:
+            last_ts *= 1000
+        if (now_ms - last_ts) > max_quote_lag_ms:
+            return False, "DATA_QUALITY_STALE_QUOTE_OR_CANDLE"
+
+    return True, "DATA_QUALITY_OK"
+
+

@@ -267,3 +267,39 @@ def test_wave_id_persists_across_flat_and_reentry_state_roundtrip(tmp_path):
     assert restored.wave_id == wave_1
     assert restored.re_entry_count_in_wave == 2
     assert restored.position_uid == "uid-abc"
+
+
+def test_market_data_quality_gate_rejects_nan_duplicate_ts_and_price_jump():
+    from core.services.unified_execution_saga import validate_market_data_quality
+
+    base_ts = 1_700_000_000_000
+    rows = [
+        {
+            "timestamp": base_ts + i * 60_000,
+            "open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0,
+            "atr": 0.5, "ma5": 100.0, "ma15": 100.0,
+            "kc_middle": 100.0, "kc_upper": 101.0, "kc_lower": 99.0,
+            "is_closed": True,
+        }
+        for i in range(16)
+    ]
+    df = pd.DataFrame(rows)
+    ok, reason = validate_market_data_quality(df, 100.1)
+    assert ok is True and reason == "DATA_QUALITY_OK"
+
+    # Abnormal price jump (>15%)
+    ok_jump, r_jump = validate_market_data_quality(df, 130.0)
+    assert ok_jump is False and r_jump == "DATA_QUALITY_ABNORMAL_PRICE_JUMP"
+
+    # Duplicate timestamp
+    df_dup = df.copy()
+    df_dup.at[df_dup.index[-1], "timestamp"] = df_dup.at[df_dup.index[-2], "timestamp"]
+    ok_dup, r_dup = validate_market_data_quality(df_dup, 100.0)
+    assert ok_dup is False and r_dup == "DATA_QUALITY_TIMESTAMP_DUPLICATE_OR_OUT_OF_ORDER"
+
+    # NaN indicator
+    df_nan = df.copy()
+    df_nan.at[df_nan.index[-1], "atr"] = float("nan")
+    ok_nan, r_nan = validate_market_data_quality(df_nan, 100.0)
+    assert ok_nan is False and r_nan == "DATA_QUALITY_NAN_OR_INF:atr"
+
