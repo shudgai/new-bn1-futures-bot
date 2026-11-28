@@ -1500,6 +1500,27 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             )
             if legacy_exit == "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP":
                 authorized_exit = legacy_exit
+        if not authorized_exit:
+            # 接軌雙向趨勢決策引擎：5m 結構破壞 + 3m 連 2 根 MA5 + KC 中軌提前逃命 / 1.2% 硬停損 / 6 根 5m 時間止損
+            try:
+                from core.services.dual_trend_engine import evaluate_dual_trend_decision
+
+                attrs = getattr(frame, "attrs", {}) or {}
+                held_5m = max(0, int((now_ms - int(position_before.open_timestamp_ms or now_ms)) // 300_000))
+                dt_res = evaluate_dual_trend_decision(
+                    position_side=position_before.side.value,
+                    entry_price=float(position_before.entry_price),
+                    current_price=float(quote),
+                    held_5m_bars=held_5m,
+                    df_15m=attrs.get("df_15m"),
+                    df_5m=attrs.get("df_5m"),
+                    df_1m=frame,
+                )
+                dt_dec = dt_res.get("decision") or {}
+                if dt_dec.get("action") in ("CLOSE_LONG", "CLOSE_SHORT"):
+                    authorized_exit = f"DUAL_TREND_{str(dt_dec.get('exit_reason') or 'EXIT').upper()}"
+            except Exception as dt_err:
+                logger.debug("DUAL_TREND_EXIT_EVAL_ERR symbol=%s err=%s", symbol, dt_err)
 
         if authorized_exit:
             intent = TradeIntent(
