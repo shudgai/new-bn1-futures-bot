@@ -1387,7 +1387,50 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         },
                     )
                     paper_core_three_line_entry = True
-                elif intent.is_open:
+                else:
+                    # 雙向趨勢引擎 Stage B/C：平空轉多／平多轉空黃金窗口或回踩接回
+                    try:
+                        from core.services.dual_trend_engine import evaluate_dual_trend_decision
+
+                        attrs = getattr(frame, "attrs", {}) or {}
+                        last_closed_rsn = str(getattr(sm, "last_closed_reason", "") or "")
+                        is_rev_exit = ("TREND_REVERSAL" in last_closed_rsn.upper()) or ("STRUCTURE_REVERSAL" in last_closed_rsn.upper())
+                        last_close_sec = float(getattr(sm, "last_close_ts", 0.0) or 0.0)
+                        bars_3m = int((now_ts - last_close_sec) // 180) if last_close_sec > 0 else 999
+                        dt_entry = evaluate_dual_trend_decision(
+                            position_side="FLAT",
+                            current_price=float(quote),
+                            df_15m=attrs.get("df_15m"),
+                            df_5m=attrs.get("df_5m"),
+                            df_1m=frame,
+                            last_exit_reason=("trend_reversal" if is_rev_exit else str(getattr(sm, "last_exit_reason", "none") or "none").lower()),
+                            bars_since_exit_3m=bars_3m,
+                            consecutive_losses=int(getattr(sm, "consecutive_losses", 0) or 0),
+                            re_entry_count_in_wave=int(getattr(sm, "re_entry_count_in_wave", 0) or 0),
+                        )
+                        dt_dec = dt_entry.get("decision") or {}
+                        dt_act = dt_dec.get("action")
+                        if dt_act in ("OPEN_LONG", "OPEN_SHORT"):
+                            dt_side = Side.LONG if dt_act == "OPEN_LONG" else Side.SHORT
+                            dt_ratio = float(dt_dec.get("position_size_ratio") or 1.0)
+                            intent = TradeIntent(
+                                intent_type=(IntentType.OPEN_LONG if dt_side == Side.LONG else IntentType.OPEN_SHORT),
+                                symbol=symbol,
+                                side=dt_side,
+                                price=quote,
+                                amount_usdt=dynamic_notional * dt_ratio,
+                                indicators=dict(getattr(intent, "indicators", {}) or {}),
+                                reason=f"DUAL_TREND_{dt_act}",
+                                extra={
+                                    "entry_type": "DUAL_TREND_REVERSAL_ENTRY",
+                                    "entry_authority": "DUAL_TREND_ENGINE",
+                                    "position_size_ratio": dt_ratio,
+                                },
+                            )
+                            paper_core_three_line_entry = True
+                    except Exception as dt_e:
+                        logger.debug("DUAL_TREND_ENTRY_EVAL_ERR symbol=%s err=%s", symbol, dt_e)
+                if not paper_core_three_line_entry and intent.is_open:
                     intent = TradeIntent(
                         IntentType.NONE,
                         symbol=symbol,
