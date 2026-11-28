@@ -7654,9 +7654,11 @@ class ExecutionManager:
 
             if hasattr(account, "close_position"):
                 closed_side = None
+                pre_pos = {}
                 positions_dict = getattr(account, "positions", {})
                 if isinstance(positions_dict, dict) and symbol in positions_dict:
-                    closed_side = positions_dict[symbol].get("side")
+                    pre_pos = dict(positions_dict[symbol] or {})
+                    closed_side = pre_pos.get("side")
 
                 if raw_df is not None:
                     if not hasattr(account, "_channel_exit_frames"):
@@ -7704,6 +7706,68 @@ class ExecutionManager:
                         "平空" if close_label == "CLOSE_SHORT" else "平多",
                         close_label, symbol, price, reason,
                     )
+                    if (
+                        isinstance(account, PaperAccount)
+                        and not manual_exit
+                        and not (meta or {}).get("skip_tracker_log")
+                        and pre_pos
+                    ):
+                        try:
+                            from core.config import IS_TESTING, TAKER_FEE_RATE
+                            from core.models.paper_account_tracker import PaperAccountTracker
+
+                            tracker = getattr(account, "_paper_tracker", None)
+                            if tracker is None and not IS_TESTING:
+                                tracker = PaperAccountTracker(auto_resume=True)
+                                account._paper_tracker = tracker
+                            entry_p = float(pre_pos.get("entry_price") or 0.0)
+                            qty_val = float(pre_pos.get("qty") or 0.0)
+                            if tracker is not None and entry_p > 0 and qty_val > 0:
+                                side_str = str(closed_side).upper()
+                                exit_p = float(price)
+                                close_fee = qty_val * exit_p * TAKER_FEE_RATE
+                                raw_pnl = (
+                                    (exit_p - entry_p) * qty_val
+                                    if side_str == "LONG"
+                                    else (entry_p - exit_p) * qty_val
+                                )
+                                acct_trades = getattr(account, "trades", None)
+                                if isinstance(acct_trades, list) and acct_trades:
+                                    latest_tr = acct_trades[0] if acct_trades[0].get("symbol") == symbol and str(acct_trades[0].get("action", "")).startswith("CLOSE_") else None
+                                    if latest_tr is None and acct_trades[-1].get("symbol") == symbol and str(acct_trades[-1].get("action", "")).startswith("CLOSE_"):
+                                        latest_tr = acct_trades[-1]
+                                    if latest_tr is not None:
+                                        exit_p = float(latest_tr.get("price") or exit_p)
+                                        close_fee = float(latest_tr.get("fee") or close_fee)
+                                        raw_pnl = float(latest_tr.get("pnl") or 0.0) + close_fee
+                                pos_uid = pre_pos.get("position_uid") or pre_pos.get("position_id")
+                                tp_reason = (
+                                    str(reason or "NONE")
+                                    if (raw_pnl > 0 or any(tok in reason_upper for tok in ("PROFIT", "BREAKEVEN", "HTF", "TAKE_PROFIT", "WATERFALL")))
+                                    else "NONE"
+                                )
+                                tracker.on_realized_pnl(
+                                    symbol=symbol,
+                                    side=side_str,
+                                    entry_price=entry_p,
+                                    exit_price=exit_p,
+                                    qty=qty_val,
+                                    realized_pnl=raw_pnl,
+                                    reason=str(reason or ""),
+                                    extra={
+                                        "action": "CLOSE_ALL",
+                                        "open_timestamp_ms": pre_pos.get("open_timestamp_ms") or pre_pos.get("open_timestamp"),
+                                        "entry_reason": pre_pos.get("reason") or pre_pos.get("entry_reason") or "",
+                                        "take_profit_reason": tp_reason,
+                                        "source": "EXECUTION_MANAGER",
+                                    },
+                                    close_fee=close_fee,
+                                    position_id=pos_uid,
+                                    position_uid=pos_uid,
+                                    trade_uid=f"{pos_uid}:CLOSE" if pos_uid else None,
+                                )
+                        except Exception as tracker_exc:
+                            logger.warning(f"⚠️ [EXECUTION] 寫入 paper_tracker 失敗 {symbol}: {tracker_exc}")
                     acc_key = cls._get_account_key(account, symbol)
                     record = {
                         "side": closed_side,

@@ -18,22 +18,21 @@ from typing import Optional, Tuple, Dict, Any
 
 @dataclass(frozen=True)
 class NetRoeLockConfig:
-    """可配置之淨 ROE 階梯鎖利參數"""
-    tier1_start: float = 0.0
+    """可配置之淨 ROE 動態鎖利參數"""
+    tier1_start: float = 5.0
     tier1_floor: float = 0.0
-    tier2_start: float = 0.0
-    tier2_giveback: float = 0.0
-    tier3_start: float = 0.0
-    tier3_giveback: float = 0.0
+    tier2_start: float = 10.0
+    tier2_giveback: float = 3.0
 
 
 DEFAULT_LOCK_CONFIG = NetRoeLockConfig()
 
-# 向後相容之全域別名（指向預設配置之第一階段啟動門檻）
+PROFIT_LOCK_START_NET_ROE = DEFAULT_LOCK_CONFIG.tier1_start
+PROFIT_LOCK_INITIAL_FLOOR_NET_ROE = DEFAULT_LOCK_CONFIG.tier1_floor
+PROFIT_LOCK_TRAILING_START_PEAK_NET_ROE = DEFAULT_LOCK_CONFIG.tier2_start
+PROFIT_LOCK_TRAILING_DRAWDOWN_PCT_POINTS = DEFAULT_LOCK_CONFIG.tier2_giveback
 NET_ROE_LOCK_START_PCT = DEFAULT_LOCK_CONFIG.tier1_start
 NET_ROE_LOCK_GIVEBACK_PCT = DEFAULT_LOCK_CONFIG.tier2_giveback
-BREAKEVEN_NET_ROE_TRIGGER_PCT = 6.0
-BREAKEVEN_FAVORABLE_ATR_MULTIPLE = 0.5
 
 
 def should_arm_breakeven_lock(peak_net_roe_pct, favorable_move_atr):
@@ -96,22 +95,23 @@ def calculate_net_roe_pct(
         if not math.isfinite(qty) or qty <= 0:
             return None
         leverage = float(position.get('leverage') or 5.0)
-        margin = float(position.get('margin') or 0.0)
-        if not math.isfinite(leverage) or leverage <= 0 or not math.isfinite(margin):
+        if not math.isfinite(leverage) or leverage <= 0:
             return None
-        if margin <= 0:
-            margin = (entry * qty) / max(leverage, 1.0)
+        initial_margin = (entry * qty) / leverage
+        if not math.isfinite(initial_margin) or initial_margin <= 0:
+            return None
 
         from core.config import SLIPPAGE_PCT, TAKER_FEE_RATE
         from core.services.exits.peak_trailing_exit import estimated_display_net_pnl
 
         sign = 1 if pos_side == 'LONG' else -1
+        funding_fee = float(position.get('funding_fee') or position.get('realized_funding_fee') or 0.0)
+        if not math.isfinite(funding_fee):
+            funding_fee = 0.0
         net_pnl = estimated_display_net_pnl(
             entry, curr_price, qty, sign, TAKER_FEE_RATE, SLIPPAGE_PCT,
-        )
-        if margin <= 0:
-            return None
-        net_roe = (net_pnl / margin) * 100.0
+        ) - funding_fee
+        net_roe = (net_pnl / initial_margin) * 100.0
         return net_roe if math.isfinite(net_roe) else None
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None
@@ -124,16 +124,12 @@ def evaluate_net_roe_profit_lock(
     config: Optional[NetRoeLockConfig] = None,
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
     """
-    單筆持倉之淨 ROE 鎖利唯一裁決官：
-    - 多單 LONG 與空單 SHORT 統一規則。
-    - 首次達 tier1_start (預設 +8%) 啟動鎖利。
-    - 持續追蹤最高淨 ROE 並創新高時更新。
-    - 當 目前淨 ROE <= 階梯鎖利底線 時觸發平倉。
-    - 剛達啟動門檻時不因啟動動作立即平倉。
-    - 回傳 (should_exit, reason, meta)。
+    單筆持倉之新 Net ROE 動態鎖利：
+    - Stage 1: Net ROE 首次達 5% 啟動鎖利，保護底線設為 0%。
+    - Stage 2: Peak Net ROE 達 10%+ 切換動態回撤鎖利，保護線 = Peak Net ROE - 3 個百分點。
+    - Peak Net ROE 單調遞增，不隨回落或重啟歸零；新 position_uid 獨立計算。
     """
-    # Compatibility adapter: all exits now share the gross-USDT 1U ladder.
-    return False, None, {"profit_lock_rule": "RETIRED_NET_ROE_LOCK"}
+    import time
 
     cfg = config or DEFAULT_LOCK_CONFIG
     pos_side = str(side or position.get("side", "")).upper()
@@ -144,19 +140,71 @@ def evaluate_net_roe_profit_lock(
     if current_roe is None or not math.isfinite(current_roe):
         return False, None, {}
 
-    # 持倉綁定之狀態字典
-    state = position.get("three_tier_net_roe_lock_state")
-    if not isinstance(state, dict):
-        state = {}
-        position["three_tier_net_roe_lock_state"] = state
+    pos_uid = str(position.get("position_uid") or position.get("position_id") or "")
+    state = position.get("net_roe_profit_lock_state")
+    if not isinstance(state, dict) or (pos_uid and state.get("position_uid") and state.get("position_uid") != pos_uid):
+        state = {
+            "position_uid": pos_uid,
+            "profit_lock_active": False,
+            "peak_net_roe": current_roe,
+            "profit_lock_floor": None,
+            "profit_lock_stage": 0,
+            "profit_lock_version": "NET_ROE_V2",
+        }
+        position["net_roe_profit_lock_state"] = state
 
-    # 讀取既有最高 ROE
-    saved_peak = float(
-        state.get("peak_net_roe_pct")
-        or position.get("highest_net_roe")
-        or position.get("peak_net_roe_pct")
-        or -9999.0
-    )
+    prev_peak = state.get("peak_net_roe")
+    if prev_peak is None or not math.isfinite(float(prev_peak)):
+        peak_roe = current_roe
+    else:
+        peak_roe = max(float(prev_peak), current_roe)
+
+    active = bool(state.get("profit_lock_active", False))
+    stage = int(state.get("profit_lock_stage", 0) or 0)
+    prev_floor = state.get("profit_lock_floor")
+
+    if peak_roe >= cfg.tier2_start:
+        active = True
+        stage = 2
+        floor = max(cfg.tier1_floor, peak_roe - cfg.tier2_giveback)
+    elif peak_roe >= cfg.tier1_start:
+        active = True
+        stage = max(stage, 1)
+        floor = cfg.tier1_floor
+    else:
+        floor = prev_floor
+
+    if active and prev_floor is not None and floor is not None:
+        floor = max(float(prev_floor), float(floor))
+
+    now_ts = time.time()
+    state.update({
+        "position_uid": pos_uid,
+        "profit_lock_active": active,
+        "peak_net_roe": peak_roe,
+        "profit_lock_floor": floor,
+        "profit_lock_stage": stage,
+        "last_profit_lock_update": now_ts,
+        "profit_lock_version": "NET_ROE_V2",
+    })
+    position["profit_lock_active"] = active
+    position["peak_net_roe"] = peak_roe
+    position["profit_lock_floor"] = floor
+    position["profit_lock_stage"] = stage
+    position["last_profit_lock_update"] = now_ts
+
+    meta = {
+        "position_uid": pos_uid,
+        "profit_lock_active": active,
+        "peak_net_roe": peak_roe,
+        "current_net_roe": current_roe,
+        "profit_lock_floor": floor,
+        "profit_lock_stage": stage,
+        "profit_lock_version": "NET_ROE_V2",
+    }
+    if active and floor is not None and has_reached_net_roe_floor(current_roe, floor):
+        return True, "EXIT_BY_NET_ROE_PROFIT_LOCK", meta
+    return False, None, meta
 
     # 結合歷史最高價/最低價（若有）推算峰值
     entry_p = float(position.get("entry_price") or 0.0)

@@ -789,7 +789,8 @@ class BreakoutContinuationEntryGate:
                         return result
 
                 # ── 即時當根模式 B：五線共振回踩/反彈有守次級發動延續開倉 (FIVE_LINE_CONTINUATION) ──
-                if live_ma5 is not None and live_ma15 is not None:
+                from core.config import ENABLE_FIVE_LINE_FILTER
+                if ENABLE_FIVE_LINE_FILTER and live_ma5 is not None and live_ma15 is not None:
                     five_lines_up = (
                         live_middle > basis
                         and live_ma15 >= current_ma15
@@ -927,45 +928,47 @@ class BreakoutContinuationEntryGate:
             )
 
         # ── 收線確認模式 B：五線共振回踩/反彈延續開倉 (FIVE_LINE_CONTINUATION) ──
-        kc_mid_slope = basis - float(basis_values[0])
-        ma15_slope = current_ma15 - previous_ma15
-        five_lines_up_closed = (
-            kc_mid_slope > 0
-            and ma15_slope >= 0
-            and closed_ma5 > current_ma15
-            and current["close"] > basis
-        )
-        five_lines_down_closed = (
-            kc_mid_slope < 0
-            and ma15_slope <= 0
-            and closed_ma5 < current_ma15
-            and current["close"] < basis
-        )
-
-        if (
-            five_lines_up_closed
-            and is_safe_long_zone_closed
-            and previous["close"] < previous["open"]
-            and current["close"] > current["open"]
-            and current["close"] > closed_ma5
-        ):
-            return signal(
-                "OPEN_LONG", FIVE_LINE_CONTINUATION, current["close"],
-                "五線向上，回踩有守陽線延續開多",
-                channel_expanding=channel_expanding_closed,
+        from core.config import ENABLE_FIVE_LINE_FILTER
+        if ENABLE_FIVE_LINE_FILTER:
+            kc_mid_slope = basis - float(basis_values[0])
+            ma15_slope = current_ma15 - previous_ma15
+            five_lines_up_closed = (
+                kc_mid_slope > 0
+                and ma15_slope >= 0
+                and closed_ma5 > current_ma15
+                and current["close"] > basis
+            )
+            five_lines_down_closed = (
+                kc_mid_slope < 0
+                and ma15_slope <= 0
+                and closed_ma5 < current_ma15
+                and current["close"] < basis
             )
 
-        if (
-            five_lines_down_closed
-            and previous["close"] > previous["open"]
-            and current["close"] < current["open"]
-            and current["close"] < closed_ma5
-        ):
-            return signal(
-                "OPEN_SHORT", FIVE_LINE_CONTINUATION, current["close"],
-                "五線向下，反彈遇阻陰線延續開空",
-                channel_expanding=channel_expanding_closed,
-            )
+            if (
+                five_lines_up_closed
+                and is_safe_long_zone_closed
+                and previous["close"] < previous["open"]
+                and current["close"] > current["open"]
+                and current["close"] > closed_ma5
+            ):
+                return signal(
+                    "OPEN_LONG", FIVE_LINE_CONTINUATION, current["close"],
+                    "五線向上，回踩有守陽線延續開多",
+                    channel_expanding=channel_expanding_closed,
+                )
+
+            if (
+                five_lines_down_closed
+                and previous["close"] > previous["open"]
+                and current["close"] < current["open"]
+                and current["close"] < closed_ma5
+            ):
+                return signal(
+                    "OPEN_SHORT", FIVE_LINE_CONTINUATION, current["close"],
+                    "五線向下，反彈遇阻陰線延續開空",
+                    channel_expanding=channel_expanding_closed,
+                )
 
         return None
 

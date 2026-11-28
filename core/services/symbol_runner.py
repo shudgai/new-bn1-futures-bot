@@ -21,6 +21,11 @@ logger = logging.getLogger("uvicorn.error")
 
 # 全域單一策略實例
 strict_strategy = StrictStateMachineStrategy()
+try:
+    from core.services.exits.htf_only_exit import log_position_exit_policy_startup
+    log_position_exit_policy_startup()
+except Exception:
+    pass
 
 
 def _reconcile_step4_ledger_state(
@@ -871,6 +876,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     if paper_tracker is None:
         from core.models.paper_account_tracker import PaperAccountTracker
         paper_tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+    if getattr(engine, "account", None) is not None:
+        engine.account._paper_tracker = paper_tracker
 
     from core.services.unified_execution_saga import (
         SQLiteExecutionStore,
@@ -1422,30 +1429,47 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 price=quote,
                 reason="EXIT_BY_HTF_CYCLE_END",
             )
+        elif intent.is_open:
+            intent = TradeIntent(
+                IntentType.NONE,
+                symbol=symbol,
+                reason="STATE_A_HOLD_NO_PYRAMID",
+            )
+        elif intent.is_close:
+            reason_upper = str(intent.reason or "").upper()
+            if not any(token in reason_upper for token in (
+                "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY", "HARD_STOP", "STOP_LOSS",
+            )):
+                logger.info(
+                    "🛡️ [ORDINARY_EXIT_1M_DISABLED] symbol=%s side=%s blocked_1m_reason=%s",
+                    symbol, position_before.side.value, intent.reason,
+                )
+                intent = TradeIntent(IntentType.NONE, symbol=symbol)
     elif is_paper_account and position_before is not None:
-        from core.gates.htf_trend_lock import (
-            has_htf_trend_data,
-            htf_cycle_ended_evidence,
-            is_htf_aligned_with_position,
-        )
+        from core.services.exits.htf_only_exit import evaluate_htf_only_ordinary_exit
         from core.services.paper_dual_trend_policy import paper_exit_reason
 
-        # 無論 HTF 是否對齊，持倉期間必須隨時更新並檢查 Net ROI 動態鎖利（第 8、9 節）
+        # 無論 HTF 是否對齊，持倉期間必須隨時更新並檢查 Net ROI 動態鎖利（Phase 3.1）
         staged_lock_reason = _update_step4_net_lock(
             sm, position_before, frame, float(quote), persist_enabled,
         )
 
-        policy_exit = None if staged_lock_reason else paper_exit_reason(
-            position_before.to_dict(), frame, quote, include_profit_lock=False,
+        htf_exit_ok, htf_exit_reason, _ = (
+            (False, "", {})
+            if staged_lock_reason
+            else evaluate_htf_only_ordinary_exit(
+                position_before.to_dict(), frame, now_ms=now_ms,
+            )
         )
-        # 持倉期間不因 HTF 短暫轉 FLAT (STATE_B_FLAT_EXIT) 提前平倉；
-        # 僅在確認 HTF 五線反轉 (STATE_C_REVERSAL) 或真峰谷 / 鎖利 / 硬止損時出場。
-        if policy_exit == "EXIT_BY_HTF_CYCLE_END" and has_htf_trend_data(frame):
-            cycle_ev = htf_cycle_ended_evidence(frame, position_before.side.value)
-            if isinstance(cycle_ev, dict) and cycle_ev.get("htf_state") == "STATE_B_FLAT_EXIT":
-                policy_exit = None
+        authorized_exit = staged_lock_reason or (htf_exit_reason if htf_exit_ok else None)
+        if not authorized_exit:
+            # 仍保留 paper_exit_reason 的硬止損 / 結構性大週期反轉檢查（不經 1M）
+            legacy_exit = paper_exit_reason(
+                position_before.to_dict(), frame, quote, include_profit_lock=False,
+            )
+            if legacy_exit == "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP":
+                authorized_exit = legacy_exit
 
-        authorized_exit = staged_lock_reason or policy_exit
         if authorized_exit:
             intent = TradeIntent(
                 intent_type=IntentType.CLOSE_ALL,
@@ -1474,33 +1498,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             elif not any(token in reason_upper for token in (
                 "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY",
             )):
-                reason_str = str(intent.reason or "")
-                # 結構性反轉訊號：真峰谷（TRUE_PIVOT_MIDLINE_REVERSAL）或大週期結束（HTF_CYCLE_END）
-                # 不管 HTF 是否仍對齊，都應立即放行平倉，不阻擋！
-                # 1m 小週期反彈雜訊（如「破線轉虧無條件離場」「趨勢反轉＋重心」）仍受 HTF 對齊續抱保護。
-                is_structural_reversal = (
-                    "TRUE_PIVOT_MIDLINE_REVERSAL" in reason_str
-                    or any(token in reason_upper for token in (
-                        "HTF_CYCLE_END", "CYCLE_END_EXIT", "EXIT_BY_HTF_CYCLE_END",
-                    ))
+                # Phase 1 & 5: 完全禁止 1M 小週期訊號直接或間接觸發一般平倉
+                logger.info(
+                    "🛡️ [ORDINARY_EXIT_1M_DISABLED] symbol=%s side=%s blocked_1m_reason=%s htf_status=%s",
+                    symbol, position_before.side.value, intent.reason, htf_exit_reason,
                 )
-                is_1m_strategy_exit = any(token in reason_str for token in (
-                    "破線轉虧無條件離場", "趨勢反轉＋重心", "TRUE_PIVOT_MIDLINE_REVERSAL",
-                ))
-                from core.gates.htf_trend_lock import is_htf_aligned_with_position
-                htf_aligned = is_htf_aligned_with_position(frame, position_before.side.value)
-                if is_structural_reversal:
-                    logger.info(
-                        "✅ [STEP4_PAPER_EXIT_STRUCTURAL_REVERSAL_ALLOWED] symbol=%s side=%s reason=%s htf_aligned=%s",
-                        symbol, position_before.side.value, intent.reason, htf_aligned,
-                    )
-                elif not is_1m_strategy_exit or htf_aligned:
-                    logger.info(
-                        "🛡️ [%s] symbol=%s side=%s reason=%s",
-                        "STEP4_PAPER_EXIT_BLOCKED_HTF_ALIGNED" if (is_1m_strategy_exit and htf_aligned) else "STEP4_PAPER_EXIT_BLOCKED",
-                        symbol, position_before.side.value, intent.reason,
-                    )
-                    intent = TradeIntent(IntentType.NONE, symbol=symbol)
+                intent = TradeIntent(IntentType.NONE, symbol=symbol)
     if same_bar_pivot_flip and intent.is_open:
         last_side = getattr(sm, "last_closed_side", None)
         if intent.side == last_side:
@@ -1765,16 +1768,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 or current_bar_open_ms > last_closed_bar_open_ms
             )
 
-            # PROFIT_LOCK 後順勢 Re-Entry 檢查（第 10 節：MAX_REENTRY_PER_WAVE = 2，同根禁止接回）
+            # PROFIT_LOCK 與同波段順勢 Re-Entry 檢查（MAX_REENTRY_PER_WAVE = 2，同根禁止接回）
             is_last_profit_lock = bool(hasattr(sm, "_is_last_closed_profit_lock") and sm._is_last_closed_profit_lock())
             is_profit_lock_reentry = (
                 is_last_profit_lock
                 and last_closed_side == intent.side.value
             )
-            if is_profit_lock_reentry:
+            is_same_wave_reentry = (
+                last_closed_side in ("LONG", "SHORT")
+                and last_closed_side == intent.side.value
+                and not is_pivot_flip_intent
+            )
+            if is_profit_lock_reentry or is_same_wave_reentry:
                 if not passed_at_least_one_bar:
                     logger.info(
-                        "🛡️ [REENTRY_SAME_BAR_BLOCKED] symbol=%s side=%s PROFIT_LOCK 後同根 K 線禁止接回",
+                        "🛡️ [REENTRY_SAME_BAR_BLOCKED] symbol=%s side=%s 平倉後同根 K 線禁止接回",
                         symbol, intent.side.value,
                     )
                     return
@@ -1785,7 +1793,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.side.value, reentry_cnt,
                     )
                     return
-                if not str(intent.reason or "").startswith("REENTRY_"):
+                if is_profit_lock_reentry and not str(intent.reason or "").startswith("REENTRY_"):
                     intent.reason = f"REENTRY_{intent.side.value}:{intent.reason}"
 
             # 鐵律 1: 波段次數上限鎖 (一般開倉最多 2 次；PROFIT_LOCK Re-Entry 改由 re_entry_count_in_wave <= 2 管制；FLIP 反手不阻擋)
@@ -1793,10 +1801,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 logger.info("🛡️ [LOCK] symbol=%s 本波段已滿2單 (count=%d)，等待大週期轉向", symbol, sm.wave_trade_count)
                 return
 
-            # 鐵律 2: 上一筆止損平倉直接鎖死本波段同向開倉
+            # 鐵律 2: 上一筆止損平倉後進入有限冷卻與 HTF 確認解鎖機制（Phase 4）
             if getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
-                if (intent.side == Side.LONG and curr_macro_trend == "UPTREND") or (intent.side == Side.SHORT and curr_macro_trend == "DOWNTREND"):
-                    logger.info("🛡️ [LOCK] symbol=%s 上一筆止損平倉，本波段鎖死同方向開倉禁止接飛刀", symbol)
+                from core.services.exits.htf_only_exit import evaluate_sl_lock_unlock
+                sl_unlocked, sl_unlock_reason = evaluate_sl_lock_unlock(
+                    sm, frame, now_ms=now_ms, persist=persist_enabled,
+                )
+                if not sl_unlocked:
+                    logger.info(
+                        "🛡️ [LAST_EXIT_SL_LOCK] symbol=%s reason=%s — 鎖定中禁止開倉",
+                        symbol, sl_unlock_reason,
+                    )
                     return
 
             is_reversal_exit_reason = (
@@ -1854,7 +1869,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     return
 
             canonical_symbol = to_canonical_display_symbol(symbol)
-            # 冷卻期明確日誌（與 STATE_COOLDOWN_ACTIVE 格式對齊）
+            # 冷卻期嚴格攔截：禁止無條件繞過冷卻連續開倉
             if sm.cooldown_remaining_bars > 0 and not (
                 same_bar_pivot_flip
                 and intent.side != getattr(sm, "last_closed_side", None)
@@ -1864,14 +1879,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     sm.cooldown_remaining_bars, symbol,
                     intent.side.value if intent.side else "",
                 )
+                return
             if same_bar_pivot_flip and intent.side != getattr(sm, "last_closed_side", None):
                 sm.cooldown_remaining_bars = 0
                 sm.status = PositionStatus.NONE
                 allowed, block_reason = True, "AUTHORIZED_TRUE_PIVOT_OPPOSITE_FLIP"
-            elif is_new_core_cycle_after_exit:
-                sm.cooldown_remaining_bars = 0
-                sm.status = PositionStatus.NONE
-                allowed, block_reason = True, "AUTHORIZED_NEW_CORE_THREE_LINE_CYCLE"
             else:
                 allowed, block_reason = sm.can_open(intent.side)
             if not allowed:
@@ -1890,8 +1902,6 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 getattr(sm, "_last_exit_was_waterfall", False)
                 and current_bar_open_ms != getattr(sm, "_waterfall_bar_ms", None)
             )
-            if is_new_core_cycle_after_exit:
-                exec_guard.last_close_ts = 0.0
             guard_ok, guard_reason = exec_guard.can_open(
                 intent.side.value if intent.side else "",
                 current_pos_amt,
@@ -1982,7 +1992,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     )
                     next_reentry_count = (
                         int(getattr(sm, "re_entry_count_in_wave", 0) or 0) + 1
-                        if is_profit_lock_reentry
+                        if (is_profit_lock_reentry or is_same_wave_reentry)
                         else (0 if is_pivot_flip_intent else int(getattr(sm, "re_entry_count_in_wave", 0) or 0))
                     )
                     wave_id_val = str(getattr(sm, "wave_id", "") or "")
@@ -2304,6 +2314,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         init_margin = float(entry_extra.get("initial_margin") or sm.current_position.margin or 0.0)
                         entry_fee_val = float(entry_extra.get("entry_fee") or 0.0)
                         net_roi_pct = ((realized_pnl - entry_fee_val - close_fee) / init_margin * 100.0) if init_margin > 0 else 0.0
+                        take_profit_reason = (
+                            str(intent.reason or "NONE")
+                            if (realized_pnl > 0 or any(tok in str(intent.reason or "").upper() for tok in ("PROFIT", "BREAKEVEN", "HTF", "TAKE_PROFIT")))
+                            else "NONE"
+                        )
                         paper_tracker.on_realized_pnl(
                             symbol=symbol,
                             side=sm.current_position.side.value,
@@ -2316,6 +2331,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "action": "CLOSE_ALL",
                                 "open_timestamp_ms": sm.current_position.open_timestamp_ms,
                                 "entry_reason": entry_extra.get("entry_reason", ""),
+                                "take_profit_reason": take_profit_reason,
                                 "kc_midline_guard_applied": paper_midline_guard_applied,
                                 "kc_midline_guard_skip_reason": paper_midline_skip_reason,
                                 "kc_midline_exit_evidence": paper_midline_evidence,
@@ -2328,8 +2344,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             wave_id=str(getattr(sm, "wave_id", "") or "") or None,
                             re_entry_count_in_wave=int(getattr(sm, "re_entry_count_in_wave", 0) or 0),
                         )
+                    else:
+                        take_profit_reason = (
+                            str(intent.reason or "NONE")
+                            if (realized_pnl > 0 or any(tok in str(intent.reason or "").upper() for tok in ("PROFIT", "BREAKEVEN", "HTF", "TAKE_PROFIT")))
+                            else "NONE"
+                        )
                     closed_side = sm.current_position.side.value if sm.current_position else ""
                     sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason, exit_price=intent.price)
+                    sm.take_profit_reason = take_profit_reason
                     sm.last_exit_candle_ts = int(current_bar_open_ms or 0)
                     sm.position_uid = ""
                     exec_guard.record_close(closed_side)

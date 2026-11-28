@@ -721,17 +721,34 @@ async def startup_event():
         FEE_BUFFER_ROI_PCT, BREATH_SPACE_ROI_PCT,
         STEP_SIZE_ROI_PCT, START_THRESHOLD_ROI_PCT,
     )
-    from core.services.exits.strict_true_pivot import PROFIT_PIVOT_EXIT_POLICY
+    from core.services.exits.htf_only_exit import POSITION_EXIT_POLICY_CONFIG
     from core.services.strategies.unified_entry_strategy import trend_continuation_reentry_ready
+    cfg = POSITION_EXIT_POLICY_CONFIG
     logger.warning(
-        "POSITION_EXIT_POLICY policy=%s scope=EXISTING_AND_NEW "
-        "price_atr_stops=%s ordinary_kc_reversal=1M_P3_PLUS_5M_AND_15M_KC_MID_MA5_MA15_REVERSAL "
-        "htf_lock=FAIL_CLOSED_ON_MISSING_DATA disaster_exits=MEME_VERIFIED_WATERFALL_ONLY "
-        "ordinary_pivot_net=STRICTLY_POSITIVE_AFTER_COSTS "
-        "entry_candle_ordinary_exits=DISABLED entry_candle_disaster_exits=VERIFIED_ONLY "
-        "meme_holding=MA5_050_ATR_BUFFER min_completed_held_bars=5",
-        PROFIT_PIVOT_EXIT_POLICY,
+        "POSITION_EXIT_POLICY=%s scope=EXISTING_AND_NEW "
+        "price_atr_stops=%s ordinary_kc_reversal=%s "
+        "exit_decision_timeframe=%s exit_confirmation=%s "
+        "ordinary_exit_1m_enabled=%s meme_holding_timeframe=%s "
+        "min_completed_held_bars_timeframe=%s htf_lock=%s "
+        "disaster_exits=%s net_roe_profit_lock=%s "
+        "profit_lock_start_net_roe=%s profit_lock_initial_floor_net_roe=%s "
+        "profit_lock_trailing_start_peak_net_roe=%s "
+        "profit_lock_trailing_drawdown_percentage_points=%s",
+        cfg["policy"],
         "DISABLED" if price_atr_stop_disabled({}) else "ENABLED",
+        cfg["ordinary_kc_reversal"],
+        cfg["exit_decision_timeframe"],
+        cfg["exit_confirmation"],
+        str(cfg["ordinary_exit_1m_enabled"]).lower(),
+        cfg["meme_holding_timeframe"],
+        cfg["min_completed_held_bars_timeframe"],
+        cfg["htf_lock"],
+        cfg["disaster_exits"],
+        cfg["net_roe_profit_lock"],
+        cfg["profit_lock_start_net_roe"],
+        cfg["profit_lock_initial_floor_net_roe"],
+        cfg["profit_lock_trailing_start_peak_net_roe"],
+        cfg["profit_lock_trailing_drawdown_percentage_points"],
     )
     logger.warning(
         "ENTRY_REVERSAL_POLICY authority=KC_OUTER_TURN_THEN_MA5_MA15_CROSS "

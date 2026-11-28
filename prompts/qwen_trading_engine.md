@@ -12,7 +12,9 @@
 1. **動態全倉可用保證金**：開倉時必須即時讀取合約帳戶的 `availableBalance`（可用餘額），保留 **5% 緩衝**作為手續費與滑點預留（`可用保證金 = availableBalance * 0.95`），再乘以 **5 倍槓桿**計算下單名義價值，並依幣安 `LOT_SIZE` 的 `stepSize` 無條件捨去取整。嚴禁使用寫死的固定 USDT 金額。
 2. **開倉當根 K 線鎖定（含手動開倉同步）**：以交易所已確認的進場 K 線開盤時間為準；在目前 1 分鐘 K 線開盤時間等於 `entry_kline_open_time` 時，所有一般策略平倉與反手訊號一律輸出 `HOLD`。只允許經驗證的大瀑布災難出口及獨立帳戶級安全控制穿透；不得把單筆價格硬止損當成此例外。
 3. **單一持倉與防秒翻原則**：同一時間僅允許持有一個方向的倉位；平倉後必須重新符合第四節的完整確認條件才可開立反向倉位。
-4. **已收線資料**：指標斜率、K 線形態與收盤位置一律使用上一根已收盤完整 K 線（`df.iloc[-2]`），不得以未收線 K 線判定進場或一般出場。
+4. **週期分工與已收線資料（強制規則）**：
+   * **開倉前**：可參考小週期（1m 已收盤完整 K 線 `df.iloc[-2]`）尋找進場時機與點位，但必須服從大週期（5m / 15m）方向、結構與風控閘門。
+   * **開倉後（全面以大週期為主）**：一旦成交開倉，持倉期間**不再看小週期（1m）**，續抱、保本／停利與一般出場一律以 **5m / 15m 已收盤大週期**為主；1m 的回調、插針、短線轉折或反向訊號不得單獨觸發恐慌平倉或頻繁反手（僅保留獨立帳戶級安全熔斷／極端大瀑布災難防護）。
 
 ---
 
@@ -98,8 +100,9 @@
   "action": "OPEN_LONG | OPEN_SHORT | CLOSE_LONG | CLOSE_SHORT | HOLD",
   "reason_code": "CORE_THREE_LINES_OPEN_LONG | CORE_THREE_LINES_OPEN_SHORT | PEAK_TURN_EXIT_LONG | VALLEY_TURN_EXIT_SHORT | FIVE_LINES_BEARISH_EXIT | FIVE_LINES_BULLISH_EXIT | MIDBAND_AND_MA15_BREAKDOWN | MIDBAND_AND_MA15_BREAKUP | WICK_IGNORE_HOLD | SAME_CANDLE_LOCK_HOLD | BREAKEVEN_PROTECT | STALE_PROFIT_EXIT | FORCE_TIME_EXIT | CONSOLIDATION_NO_TRADE",
   "re_entry_count_in_wave": 0,
+  "take_profit_reason": "NONE",
   "confidence": 0.85,
-  "summary": "簡短一句話說明核心三線／五線斜率、K線紅綠及實體位置與決策依據"
+  "summary": "1.大週期主導依據：... | 2.小週期狀態（開倉後已不作為主導）：... | 3.是否允許開倉／平倉／觀望：... | 4.核心原因：..."
 }
 ```
 

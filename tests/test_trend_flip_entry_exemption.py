@@ -440,6 +440,7 @@ def test_step4_paper_allows_true_pivot_exit_even_when_htf_still_aligned(monkeypa
     )
 
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, 100.0))
-    assert sm.status == PositionStatus.NONE
-    assert sm.current_position is None
+    # Phase 1 HTF-ONLY: 1m TRUE_PIVOT_MIDLINE_REVERSAL must NOT trigger ordinary exit while HTF remains UPTREND
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
 
