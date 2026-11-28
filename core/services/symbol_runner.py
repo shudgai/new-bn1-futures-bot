@@ -1356,13 +1356,44 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     },
                 )
                 paper_core_three_line_entry = True
-            elif intent.is_open:
-                intent = TradeIntent(
-                    IntentType.NONE,
-                    symbol=symbol,
-                    reason=str(paper_core_signal.get("reason") or "BLOCKED_CORE_THREE_LINE_NO_SIGNAL"),
-                    indicators=dict(getattr(intent, "indicators", {}) or {}),
-                )
+            else:
+                from core.gates.htf_trend_lock import has_htf_trend_data, htf_direction, validate_htf_entry_trend
+
+                htf_only_side = None
+                if has_htf_trend_data(frame):
+                    htf_dir_now = htf_direction(frame)
+                    if htf_dir_now in ("UPTREND", "DOWNTREND"):
+                        cand_htf_side = "LONG" if htf_dir_now == "UPTREND" else "SHORT"
+                        htf_ok_now, htf_reason_now, _ = validate_htf_entry_trend(
+                            frame, cand_htf_side, symbol=symbol,
+                        )
+                        if htf_ok_now:
+                            htf_only_side = (cand_htf_side, htf_reason_now)
+                if htf_only_side is not None:
+                    cand_side, htf_reason_now = htf_only_side
+                    cand_side_enum = Side(cand_side)
+                    indicators = dict(getattr(intent, "indicators", {}) or {})
+                    intent = TradeIntent(
+                        intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
+                        symbol=symbol,
+                        side=cand_side_enum,
+                        price=quote,
+                        amount_usdt=dynamic_notional,
+                        indicators=indicators,
+                        reason=f"HTF_ONLY_{cand_side}:{htf_reason_now}",
+                        extra={
+                            "entry_type": "HTF_ONLY_ENTRY",
+                            "entry_authority": "HTF_ONLY",
+                        },
+                    )
+                    paper_core_three_line_entry = True
+                elif intent.is_open:
+                    intent = TradeIntent(
+                        IntentType.NONE,
+                        symbol=symbol,
+                        reason=str(paper_core_signal.get("reason") or "BLOCKED_CORE_THREE_LINE_NO_SIGNAL"),
+                        indicators=dict(getattr(intent, "indicators", {}) or {}),
+                    )
     if is_paper_account and intent.is_open and not is_pivot_flip_signal:
         from core.services.paper_dual_trend_policy import paper_entry_problem
 
