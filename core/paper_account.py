@@ -261,6 +261,9 @@ class PaperAccount:
         self.shadow_parameter_stats: dict = {}
         self.shadow_parameter_last: dict = {}
         self.accounting_version: int = ACCOUNTING_VERSION
+        self.manual_review: bool = False
+        self.reconciliation_required: bool = False
+        self.manual_review_reason: str = ""
 
         self.load_state()
 
@@ -353,6 +356,9 @@ class PaperAccount:
         self.d0_quarantine_state.update(data.get("d0_quarantine_state", {}))
         self.shadow_parameter_stats = data.get("shadow_parameter_stats", {})
         self.shadow_parameter_last = data.get("shadow_parameter_last", {})
+        self.manual_review = bool(data.get("manual_review", False))
+        self.reconciliation_required = bool(data.get("reconciliation_required", False))
+        self.manual_review_reason = str(data.get("manual_review_reason", "") or "")
         stored_accounting_version = int(data.get("accounting_version", 1))
         self.accounting_version = ACCOUNTING_VERSION
         if stored_accounting_version < ACCOUNTING_VERSION:
@@ -445,6 +451,9 @@ class PaperAccount:
             "shadow_parameter_stats": self.shadow_parameter_stats,
             "shadow_parameter_last": self.shadow_parameter_last,
             "accounting_version": self.accounting_version,
+            "manual_review": bool(getattr(self, "manual_review", False)),
+            "reconciliation_required": bool(getattr(self, "reconciliation_required", False)),
+            "manual_review_reason": str(getattr(self, "manual_review_reason", "") or ""),
         }
         tmp_file = f"{STATE_FILE}.tmp"
         try:

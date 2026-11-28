@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -50,6 +51,14 @@ class PaperTradeRecord:
     extra: Dict[str, Any] = field(default_factory=dict)
     position_id: Optional[str] = None
     trade_uid: Optional[str] = None
+    event_id: Optional[str] = None
+    position_uid: Optional[str] = None
+    transaction_id: Optional[str] = None
+    flip_transaction_id: Optional[str] = None
+    net_roi: Optional[float] = None
+    wave_id: Optional[str] = None
+    re_entry_count_in_wave: Optional[int] = None
+    execution_status: str = "CONFIRMED"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -130,6 +139,14 @@ class PaperAccountTracker:
                         extra=dict(data.get("extra") or {}),
                         position_id=data.get("position_id"),
                         trade_uid=data.get("trade_uid"),
+                        event_id=data.get("event_id"),
+                        position_uid=data.get("position_uid") or data.get("position_id"),
+                        transaction_id=data.get("transaction_id"),
+                        flip_transaction_id=data.get("flip_transaction_id"),
+                        net_roi=data.get("net_roi"),
+                        wave_id=data.get("wave_id"),
+                        re_entry_count_in_wave=data.get("re_entry_count_in_wave"),
+                        execution_status=str(data.get("execution_status") or "CONFIRMED"),
                     )
                     if record.trade_uid:
                         self._records_by_trade_uid[record.trade_uid] = record
@@ -217,6 +234,14 @@ class PaperAccountTracker:
         close_fee: float = 0.0,
         position_id: Optional[str] = None,
         trade_uid: Optional[str] = None,
+        event_id: Optional[str] = None,
+        position_uid: Optional[str] = None,
+        transaction_id: Optional[str] = None,
+        flip_transaction_id: Optional[str] = None,
+        net_roi: Optional[float] = None,
+        wave_id: Optional[str] = None,
+        re_entry_count_in_wave: Optional[int] = None,
+        execution_status: str = "CONFIRMED",
     ) -> PaperTradeRecord:
         """
         Settle trade PnL, update balance, peak, drawdown, and append record to JSONL.
@@ -259,6 +284,14 @@ class PaperAccountTracker:
             extra=extra or {},
             position_id=position_id,
             trade_uid=trade_uid,
+            event_id=event_id or uuid.uuid4().hex,
+            position_uid=position_uid or position_id,
+            transaction_id=transaction_id,
+            flip_transaction_id=flip_transaction_id,
+            net_roi=net_roi,
+            wave_id=wave_id,
+            re_entry_count_in_wave=re_entry_count_in_wave,
+            execution_status=execution_status,
         )
         self._append_to_jsonl(record)
 
@@ -302,6 +335,13 @@ class PaperAccountTracker:
         extra: Optional[Dict[str, Any]] = None,
         position_id: Optional[str] = None,
         trade_uid: Optional[str] = None,
+        event_id: Optional[str] = None,
+        position_uid: Optional[str] = None,
+        transaction_id: Optional[str] = None,
+        flip_transaction_id: Optional[str] = None,
+        wave_id: Optional[str] = None,
+        re_entry_count_in_wave: Optional[int] = None,
+        execution_status: str = "CONFIRMED",
     ) -> PaperTradeRecord:
         """開倉成交結算：即時扣除開倉手續費（手動=自動共用）。
 
@@ -343,6 +383,14 @@ class PaperAccountTracker:
             extra=extra or {},
             position_id=position_id,
             trade_uid=trade_uid,
+            event_id=event_id or uuid.uuid4().hex,
+            position_uid=position_uid or position_id,
+            transaction_id=transaction_id,
+            flip_transaction_id=flip_transaction_id,
+            net_roi=0.0,
+            wave_id=wave_id,
+            re_entry_count_in_wave=re_entry_count_in_wave,
+            execution_status=execution_status,
         )
         self._append_to_jsonl(record)
 

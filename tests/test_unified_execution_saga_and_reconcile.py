@@ -1,0 +1,269 @@
+import asyncio
+import time
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from core.models.paper_account_tracker import PaperAccountTracker
+from core.models.trading_types import (
+    IntentType,
+    PositionStateMachine,
+    PositionStatus,
+    Side,
+    TradeIntent,
+)
+from core.paper_account import PaperAccount
+from core.services.exits.staged_profit_lock import evaluate_net_roi_staged_profit_lock
+from core.services.paper_dual_trend_policy import update_wave_direction
+from core.services.symbol_runner import _run_step4_dry_run_pipeline
+from core.services.unified_execution_saga import (
+    SQLiteCASConflictError,
+    SQLiteExecutionStore,
+    UnifiedExecutionCoordinator,
+    reconcile_three_way_startup,
+)
+
+
+def _empty_paper_account() -> PaperAccount:
+    acct = object.__new__(PaperAccount)
+    acct.balance = 1000.0
+    acct.available_balance = 1000.0
+    acct.realized_pnl = 0.0
+    acct.positions = {}
+    acct.position_meta = {}
+    acct.closing_lock = set()
+    acct.last_closed_at = {}
+    acct.last_closed_side = {}
+    acct._step4_entry_in_progress = set()
+    acct._step4_close_in_progress = set()
+    acct._paper_cross_entry_locks = {}
+    acct.manual_review = False
+    acct.reconciliation_required = False
+    acct.manual_review_reason = ""
+    return acct
+
+
+def test_sqlite_cas_conflict_and_idempotent_transaction(tmp_path):
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    s0 = store.get_cas_state("龙虾/USDT")
+    assert s0["revision"] == 0
+
+    s1 = store.update_cas_state("龙虾/USDT", expected_revision=0, status="OPEN", position_uid="uid-1")
+    assert s1["revision"] == 1
+    assert s1["position_uid"] == "uid-1"
+
+    with pytest.raises(SQLiteCASConflictError):
+        store.update_cas_state("龙虾/USDT", expected_revision=0, status="NONE")
+
+    tx1 = store.create_transaction(
+        transaction_id="tx-fixed-1",
+        flip_transaction_id="tx-fixed-1",
+        symbol="龙虾/USDT",
+        position_uid="uid-1",
+        action="FLIP_TO_SHORT",
+        stage="FLIP_PREPARED",
+    )
+    tx1_dup = store.create_transaction(
+        transaction_id="tx-fixed-1",
+        flip_transaction_id="tx-fixed-1",
+        symbol="龙虾/USDT",
+        position_uid="uid-1",
+        action="FLIP_TO_SHORT",
+        stage="FLIP_PREPARED",
+    )
+    assert tx1["transaction_id"] == tx1_dup["transaction_id"]
+    assert tx1["revision"] == 1
+
+
+def test_three_way_reconciliation_halts_on_mismatch_without_mutating_ledger(tmp_path):
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    tracker = PaperAccountTracker(log_file_path=str(tmp_path / "paper_trades.jsonl"), auto_resume=False)
+    tracker.on_open(
+        symbol="龙虾/USDT",
+        side="LONG",
+        entry_price=100.0,
+        qty=10.0,
+        open_fee=0.4,
+        reason="OPEN_LONG",
+        position_id="uid-orphan-1",
+        position_uid="uid-orphan-1",
+        trade_uid="uid-orphan-1:OPEN",
+    )
+    account = _empty_paper_account()  # PaperAccount shows NO position while Tracker has OPEN
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+
+    rep1 = reconcile_three_way_startup("龙虾/USDT", account, sm, tracker, store=store, persist=False)
+    assert rep1.reconciled is False
+    assert rep1.reconciliation_required is True
+    assert rep1.manual_review is True
+    assert account.manual_review is True
+    assert sm.manual_review is True
+    # Must NOT auto-delete tracker OPEN record
+    assert len(tracker.get_open_position_records("龙虾/USDT")) == 1
+
+    # Idempotent re-run produces same halt state
+    rep2 = reconcile_three_way_startup("龙虾/USDT", account, sm, tracker, store=store, persist=False)
+    assert rep2.manual_review is True
+    assert len(tracker.get_open_position_records("龙虾/USDT")) == 1
+
+
+def test_atomic_flip_saga_full_partial_unknown_and_open_failed(tmp_path):
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    coordinator = UnifiedExecutionCoordinator(store=store)
+
+    def _setup(qty=100.0):
+        account = _empty_paper_account()
+        tracker = PaperAccountTracker(log_file_path=str(tmp_path / f"trades_{time.time_ns()}.jsonl"), auto_resume=False)
+        sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+        uid = "uid-long-orig"
+        sm.on_entry(
+            side=Side.LONG,
+            entry_price=10.0,
+            qty=qty,
+            leverage=5.0,
+            margin=200.0,
+            timestamp_ms=1_700_000_000_000,
+            extra={"position_id": uid, "position_uid": uid},
+        )
+        account.positions["龙虾/USDT"] = {
+            "symbol": "龙虾/USDT", "side": "LONG", "qty": qty,
+            "entry_price": 10.0, "leverage": 5.0, "margin": 200.0,
+            "position_id": uid, "position_uid": uid,
+        }
+        tracker.on_open(
+            symbol="龙虾/USDT", side="LONG", entry_price=10.0, qty=qty,
+            open_fee=0.4, reason="OPEN_LONG", position_id=uid, position_uid=uid,
+            trade_uid=f"{uid}:OPEN",
+        )
+        close_intent = TradeIntent(IntentType.CLOSE_ALL, symbol="龙虾/USDT", side=Side.LONG, price=10.2, reason="TRUE_PIVOT_MIDLINE_REVERSAL")
+        open_intent = TradeIntent(IntentType.OPEN_SHORT, symbol="龙虾/USDT", side=Side.SHORT, price=10.2, amount_usdt=1000.0, reason="FLIP_TO_SHORT")
+        return account, tracker, sm, close_intent, open_intent
+
+    # 1. Full atomic flip
+    account, tracker, sm, ci, oi = _setup(100.0)
+    class _FullGateway:
+        async def execute_intent(self, intent, position=None, current_price=None):
+            if intent.is_close:
+                return SimpleNamespace(success=True, status="FILLED", qty=100.0, price=10.2, timestamp_ms=1_700_000_060_000, order_id="c1")
+            return SimpleNamespace(success=True, status="FILLED", qty=98.0, price=10.2, timestamp_ms=1_700_000_060_100, order_id="o1")
+
+    res = asyncio.run(coordinator.execute_atomic_flip(
+        gateway=_FullGateway(), account=account, state_machine=sm, tracker=tracker,
+        symbol="龙虾/USDT", close_intent=ci, open_intent=oi,
+        current_price=10.2, taker_fee_rate=0.0005, leverage=5.0,
+        candle_open_ms=1_700_000_060_000, persist=False,
+    ))
+    assert res.success is True
+    assert res.stage == "FLIP_COMPLETED"
+    assert res.old_position_uid == "uid-long-orig"
+    assert res.new_position_uid and res.new_position_uid != res.old_position_uid
+    assert sm.current_position.side == Side.SHORT
+    assert sm.re_entry_count_in_wave == 0
+    assert account.positions["龙虾/USDT"]["position_uid"] == res.new_position_uid
+
+    # 2. Partial close (60 of 100) -> MUST NOT open SHORT
+    account2, tracker2, sm2, ci2, oi2 = _setup(100.0)
+    class _PartialGateway:
+        calls = 0
+        async def execute_intent(self, intent, position=None, current_price=None):
+            self.calls += 1
+            return SimpleNamespace(success=True, status="PARTIALLY_FILLED", qty=60.0, price=10.2, timestamp_ms=1_700_000_060_000, order_id="p1")
+
+    pgw = _PartialGateway()
+    res_p = asyncio.run(coordinator.execute_atomic_flip(
+        gateway=pgw, account=account2, state_machine=sm2, tracker=tracker2,
+        symbol="龙虾/USDT", close_intent=ci2, open_intent=oi2,
+        current_price=10.2, taker_fee_rate=0.0005, leverage=5.0,
+        candle_open_ms=1_700_000_060_000, persist=False,
+    ))
+    assert res_p.success is False
+    assert res_p.confirmed_old_position_qty == pytest.approx(40.0)
+    assert pgw.calls == 1  # Never called OPEN
+    assert sm2.current_position.side == Side.LONG
+    assert sm2.current_position.qty == pytest.approx(40.0)
+
+    # 3. CLOSE UNKNOWN -> MANUAL_REVIEW, no opposite open
+    account3, tracker3, sm3, ci3, oi3 = _setup(100.0)
+    class _UnknownGateway:
+        async def execute_intent(self, intent, position=None, current_price=None):
+            return SimpleNamespace(success=False, status="UNKNOWN", qty=0.0, price=0.0, order_id="u1")
+
+    res_u = asyncio.run(coordinator.execute_atomic_flip(
+        gateway=_UnknownGateway(), account=account3, state_machine=sm3, tracker=tracker3,
+        symbol="龙虾/USDT", close_intent=ci3, open_intent=oi3,
+        current_price=10.2, taker_fee_rate=0.0005, leverage=5.0,
+        candle_open_ms=1_700_000_060_000, persist=False,
+    ))
+    assert res_u.success is False
+    assert res_u.manual_review is True
+    assert account3.manual_review is True
+
+    # 4. CLOSE succeeds, OPEN fails -> stays FLAT (CLOSE_ONLY_FLAT)
+    account4, tracker4, sm4, ci4, oi4 = _setup(100.0)
+    class _CloseOkOpenFailGateway:
+        async def execute_intent(self, intent, position=None, current_price=None):
+            if intent.is_close:
+                return SimpleNamespace(success=True, status="FILLED", qty=100.0, price=10.2, timestamp_ms=1_700_000_060_000, order_id="c4")
+            return SimpleNamespace(success=False, status="REJECTED", qty=0.0, price=0.0, message="INSUFFICIENT_MARGIN")
+
+    res_f = asyncio.run(coordinator.execute_atomic_flip(
+        gateway=_CloseOkOpenFailGateway(), account=account4, state_machine=sm4, tracker=tracker4,
+        symbol="龙虾/USDT", close_intent=ci4, open_intent=oi4,
+        current_price=10.2, taker_fee_rate=0.0005, leverage=5.0,
+        candle_open_ms=1_700_000_060_000, persist=False,
+    ))
+    assert res_f.success is False
+    assert res_f.stage == "CLOSE_ONLY_FLAT"
+    assert sm4.current_position is None
+    assert sm4.status == PositionStatus.NONE
+    assert "龙虾/USDT" not in account4.positions
+
+
+def test_net_roi_profit_lock_tiers_and_monotonic_floor():
+    pos = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 10.0,
+        "leverage": 5.0,
+        "entry_fee": 0.0,
+        "extra": {},
+    }
+    # Peak +6% -> floor +2%
+    hit1, _, st1 = evaluate_net_roi_staged_profit_lock(pos, 101.4, side="LONG")
+    assert hit1 is False
+    assert st1["locked_roi_floor"] == pytest.approx(2.0)
+
+    # Peak +13% -> floor +10%
+    hit2, _, st2 = evaluate_net_roi_staged_profit_lock(pos, 102.8, side="LONG")
+    assert hit2 is False
+    assert st2["peak_net_roi"] >= 12.0
+    assert st2["locked_roi_floor"] >= 9.0
+
+    # Retrace below locked floor -> triggers PROFIT_LOCK
+    hit3, reason3, _ = evaluate_net_roi_staged_profit_lock(pos, 101.8, side="LONG")
+    assert hit3 is True
+    assert reason3 == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"
+
+
+def test_wave_id_persists_across_flat_and_reentry_state_roundtrip(tmp_path):
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    assert update_wave_direction(sm, "UPTREND") is True
+    wave_1 = sm.wave_id
+    assert wave_1.startswith("UPTREND_")
+    sm.re_entry_count_in_wave = 2
+    sm.position_uid = "uid-abc"
+
+    # Brief FLAT must NOT reset wave_id or re_entry_count_in_wave
+    assert update_wave_direction(sm, "FLAT") is True
+    assert sm.wave_id == wave_1
+    assert sm.re_entry_count_in_wave == 2
+
+    # Save & restore from JSON preserves all new fields
+    path = str(tmp_path / "sm.json")
+    sm.save_to_file(path)
+    restored = PositionStateMachine.load_from_file(path, symbol="龙虾/USDT")
+    assert restored is not None
+    assert restored.wave_id == wave_1
+    assert restored.re_entry_count_in_wave == 2
+    assert restored.position_uid == "uid-abc"

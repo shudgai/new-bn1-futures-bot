@@ -179,6 +179,16 @@ class PositionStateMachine:
         self.wave_trend_direction: Optional[str] = None  # "UPTREND" or "DOWNTREND"
         self.last_exit_price: float = 0.0
         self.last_exit_reason: str = ""
+        # 統一架構追蹤欄位（向後相容既有 state_machine JSON）
+        self.position_uid: str = ""
+        self.wave_id: str = ""
+        self.wave_direction: str = ""
+        self.wave_started_at: int = 0
+        self.re_entry_count_in_wave: int = 0
+        self.last_exit_candle_ts: int = 0
+        self.flip_transaction_id: str = ""
+        self.manual_review: bool = False
+        self.reconciliation_required: bool = False
 
     @property
     def is_active(self) -> bool:
@@ -265,6 +275,11 @@ class PositionStateMachine:
         )
         self.current_position = snapshot
         self.status = PositionStatus.OPEN
+        self.position_uid = str(
+            extra_dict.get("position_uid") or extra_dict.get("position_id") or self.position_uid or ""
+        )
+        if extra_dict.get("flip_transaction_id"):
+            self.flip_transaction_id = str(extra_dict["flip_transaction_id"])
         return snapshot
 
     def on_close_initiated(self) -> None:
@@ -378,6 +393,15 @@ class PositionStateMachine:
         self.wave_trend_direction = None
         self.last_exit_price = 0.0
         self.last_exit_reason = ""
+        self.position_uid = ""
+        self.wave_id = ""
+        self.wave_direction = ""
+        self.wave_started_at = 0
+        self.re_entry_count_in_wave = 0
+        self.last_exit_candle_ts = 0
+        self.flip_transaction_id = ""
+        self.manual_review = False
+        self.reconciliation_required = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -401,6 +425,15 @@ class PositionStateMachine:
             "wave_trend_direction": getattr(self, "wave_trend_direction", None),
             "last_exit_price": float(getattr(self, "last_exit_price", 0.0) or 0.0),
             "last_exit_reason": str(getattr(self, "last_exit_reason", "")),
+            "position_uid": str(getattr(self, "position_uid", "") or ""),
+            "wave_id": str(getattr(self, "wave_id", "") or ""),
+            "wave_direction": str(getattr(self, "wave_direction", "") or ""),
+            "wave_started_at": int(getattr(self, "wave_started_at", 0) or 0),
+            "re_entry_count_in_wave": int(getattr(self, "re_entry_count_in_wave", 0) or 0),
+            "last_exit_candle_ts": int(getattr(self, "last_exit_candle_ts", 0) or 0),
+            "flip_transaction_id": str(getattr(self, "flip_transaction_id", "") or ""),
+            "manual_review": bool(getattr(self, "manual_review", False)),
+            "reconciliation_required": bool(getattr(self, "reconciliation_required", False)),
         }
 
     @classmethod
@@ -430,6 +463,18 @@ class PositionStateMachine:
         sm.wave_trend_direction = data.get("wave_trend_direction", None)
         sm.last_exit_price = float(data.get("last_exit_price", 0.0) or 0.0)
         sm.last_exit_reason = str(data.get("last_exit_reason", ""))
+        pos_extra = (sm.current_position.extra or {}) if sm.current_position else {}
+        sm.position_uid = str(
+            data.get("position_uid") or pos_extra.get("position_uid") or pos_extra.get("position_id") or ""
+        )
+        sm.wave_id = str(data.get("wave_id", "") or "")
+        sm.wave_direction = str(data.get("wave_direction", "") or "")
+        sm.wave_started_at = int(data.get("wave_started_at", 0) or 0)
+        sm.re_entry_count_in_wave = int(data.get("re_entry_count_in_wave", 0) or 0)
+        sm.last_exit_candle_ts = int(data.get("last_exit_candle_ts", 0) or 0)
+        sm.flip_transaction_id = str(data.get("flip_transaction_id", "") or "")
+        sm.manual_review = bool(data.get("manual_review", False))
+        sm.reconciliation_required = bool(data.get("reconciliation_required", False))
         return sm
 
     def save_to_file(self, filepath: str) -> None:

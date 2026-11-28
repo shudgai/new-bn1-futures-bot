@@ -871,6 +871,44 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     if paper_tracker is None:
         from core.models.paper_account_tracker import PaperAccountTracker
         paper_tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+
+    from core.services.unified_execution_saga import (
+        SQLiteExecutionStore,
+        reconcile_three_way_startup,
+    )
+    exec_store = getattr(engine, "_sqlite_exec_store", None)
+    if exec_store is None and persist_enabled:
+        exec_store = engine._sqlite_exec_store = SQLiteExecutionStore()
+
+    if is_paper_account:
+        # 若已有人工審查 / 對帳鎖定標記，無條件阻斷自動交易
+        if (
+            getattr(engine.account, "manual_review", False)
+            or getattr(engine.account, "reconciliation_required", False)
+            or getattr(sm, "manual_review", False)
+            or getattr(sm, "reconciliation_required", False)
+        ):
+            logger.critical(
+                "🛑 [STEP4_MANUAL_REVIEW_HALT] symbol=%s 處於 MANUAL_REVIEW / RECONCILIATION_REQUIRED 狀態，禁止自動交易",
+                symbol,
+            )
+            return
+        if persist_enabled or exec_store is not None:
+            rec_report = reconcile_three_way_startup(
+                symbol,
+                getattr(engine, "account", None),
+                sm,
+                paper_tracker,
+                store=exec_store,
+                persist=persist_enabled,
+            )
+            if not rec_report.reconciled:
+                logger.critical(
+                    "🛑 [STEP4_STARTUP_RECONCILE_HALT] symbol=%s reasons=%s",
+                    symbol, rec_report.reasons,
+                )
+                return
+
     if is_paper_account:
         _ensure_step4_position_identity(sm, paper_tracker, symbol, persist_enabled)
     if is_paper_account and _reconcile_step4_ledger_state(
@@ -1241,7 +1279,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     intent = strategy.evaluate(strategy_input=inp)
     paper_core_three_line_entry = False
     paper_core_signal = None
-    if is_paper_account and position_before is None:
+    is_pivot_flip_signal = bool(
+        intent.is_open and str(intent.reason or "").startswith("TRUE_PIVOT_FLIP_")
+    )
+    if is_paper_account and position_before is None and not is_pivot_flip_signal:
         from core.services.paper_dual_trend_policy import paper_core_three_line_signal
 
         paper_core_signal = paper_core_three_line_signal(frame)
@@ -1270,17 +1311,63 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 },
             )
             paper_core_three_line_entry = True
-        elif intent.is_open:
-            intent = TradeIntent(
-                IntentType.NONE,
-                symbol=symbol,
-                reason=str(paper_core_signal.get("reason") or "BLOCKED_CORE_THREE_LINE_NO_SIGNAL"),
-                indicators=dict(getattr(intent, "indicators", {}) or {}),
+        else:
+            # 若三線因慢線滯後尚未對齊，檢查雙向轉折破位豁免 (TREND_FLIP_EXEMPT)
+            from core.services.strategies.unified_entry_strategy import (
+                evaluate_trend_flip_breakout_exemption,
             )
-    if is_paper_account and intent.is_open:
+            flip_selected_side = None
+            for cand_side in ("LONG", "SHORT"):
+                exempt_ok, exempt_reason, _ = evaluate_trend_flip_breakout_exemption(
+                    frame,
+                    cand_side,
+                    price=quote,
+                    account=getattr(engine, "account", None),
+                    symbol=symbol,
+                    htf_trend=curr_macro_trend,
+                    last_closed_side=getattr(sm, "last_closed_side", None),
+                    last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
+                )
+                if exempt_ok:
+                    flip_selected_side = (cand_side, exempt_reason)
+                    break
+            if flip_selected_side is not None:
+                cand_side, exempt_reason = flip_selected_side
+                cand_side_enum = Side(cand_side)
+                indicators = dict(getattr(intent, "indicators", {}) or {})
+                intent = TradeIntent(
+                    intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
+                    symbol=symbol,
+                    side=cand_side_enum,
+                    price=quote,
+                    amount_usdt=dynamic_notional,
+                    indicators=indicators,
+                    reason=f"TREND_FLIP_EXEMPT_{cand_side}:{exempt_reason}",
+                    extra={
+                        "entry_type": "TREND_FLIP_EXEMPT_ENTRY",
+                        "entry_authority": "TREND_FLIP_EXEMPT",
+                    },
+                )
+                paper_core_three_line_entry = True
+            elif intent.is_open:
+                intent = TradeIntent(
+                    IntentType.NONE,
+                    symbol=symbol,
+                    reason=str(paper_core_signal.get("reason") or "BLOCKED_CORE_THREE_LINE_NO_SIGNAL"),
+                    indicators=dict(getattr(intent, "indicators", {}) or {}),
+                )
+    if is_paper_account and intent.is_open and not is_pivot_flip_signal:
         from core.services.paper_dual_trend_policy import paper_entry_problem
 
-        trend_problem = paper_entry_problem(frame, intent.side)
+        trend_problem = paper_entry_problem(
+            frame,
+            intent.side,
+            quote=quote,
+            account=getattr(engine, "account", None),
+            htf_trend=curr_macro_trend,
+            last_closed_side=getattr(sm, "last_closed_side", None),
+            last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
+        )
         if trend_problem:
             logger.info(
                 "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
@@ -1336,24 +1423,29 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 reason="EXIT_BY_HTF_CYCLE_END",
             )
     elif is_paper_account and position_before is not None:
-        from core.gates.htf_trend_lock import has_htf_trend_data, is_htf_aligned_with_position
+        from core.gates.htf_trend_lock import (
+            has_htf_trend_data,
+            htf_cycle_ended_evidence,
+            is_htf_aligned_with_position,
+        )
         from core.services.paper_dual_trend_policy import paper_exit_reason
 
-        htf_state_a = (
-            has_htf_trend_data(frame)
-            and is_htf_aligned_with_position(frame, position_before.side.value)
-        )
-        staged_lock_reason = (
-            None
-            if htf_state_a
-            else _update_step4_net_lock(
-                sm, position_before, frame, float(quote), persist_enabled,
-            )
+        # 無論 HTF 是否對齊，持倉期間必須隨時更新並檢查 Net ROI 動態鎖利（第 8、9 節）
+        staged_lock_reason = _update_step4_net_lock(
+            sm, position_before, frame, float(quote), persist_enabled,
         )
 
-        authorized_exit = staged_lock_reason or paper_exit_reason(
+        policy_exit = None if staged_lock_reason else paper_exit_reason(
             position_before.to_dict(), frame, quote, include_profit_lock=False,
         )
+        # 持倉期間不因 HTF 短暫轉 FLAT (STATE_B_FLAT_EXIT) 提前平倉；
+        # 僅在確認 HTF 五線反轉 (STATE_C_REVERSAL) 或真峰谷 / 鎖利 / 硬止損時出場。
+        if policy_exit == "EXIT_BY_HTF_CYCLE_END" and has_htf_trend_data(frame):
+            cycle_ev = htf_cycle_ended_evidence(frame, position_before.side.value)
+            if isinstance(cycle_ev, dict) and cycle_ev.get("htf_state") == "STATE_B_FLAT_EXIT":
+                policy_exit = None
+
+        authorized_exit = staged_lock_reason or policy_exit
         if authorized_exit:
             intent = TradeIntent(
                 intent_type=IntentType.CLOSE_ALL,
@@ -1617,7 +1709,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             # Step4 strategy exceptions (including breakout entries) must not
             # authorize a paper entry while the shared closed-candle classifier
             # still identifies consolidation.
-            if isinstance(getattr(engine, "account", None), PaperAccount):
+            if isinstance(getattr(engine, "account", None), PaperAccount) and not is_pivot_flip_intent:
                 from core.services.paper_entry_guard import paper_entry_precondition
                 from core.services.paper_dual_trend_policy import paper_entry_problem
 
@@ -1655,7 +1747,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         )
                         return
 
-            # 4a. 4道鐵律審查（波段上限鎖、見好就收二次接回真回踩、平倉冷卻鎖、單根K線唯一開倉鎖、已收盤K線確認）
+            # 4a. 4道鐵律審查（波段上限鎖、PROFIT_LOCK 順勢 Re-Entry 上限 2 次、平倉冷卻鎖、單根K線唯一開倉鎖）
             closed_row = frame.iloc[-2] if len(frame) >= 2 else curr_row
             unclosed_live_row = frame.iloc[-1]
             c_open = float(closed_row.get("open", 0.0))
@@ -1664,8 +1756,40 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             c_kc_mid = float(closed_row.get("kc_middle", 0.0))
             c_ma15 = float(closed_row.get("ma15", 0.0))
 
-            # 鐵律 1: 波段次數上限鎖 (同一波大趨勢內最多 2 次)
-            if getattr(sm, "wave_trade_count", 0) >= 2:
+            last_closed_side = getattr(sm, "last_closed_side", None)
+            last_closed_side = getattr(last_closed_side, "value", last_closed_side)
+            last_closed_reason_str = str(getattr(sm, "last_closed_reason", "") or "")
+            last_closed_bar_open_ms = (int(last_closed_ts // 60_000) * 60_000) if last_closed_ts > 0 else 0
+            passed_at_least_one_bar = (
+                last_closed_bar_open_ms <= 0
+                or current_bar_open_ms > last_closed_bar_open_ms
+            )
+
+            # PROFIT_LOCK 後順勢 Re-Entry 檢查（第 10 節：MAX_REENTRY_PER_WAVE = 2，同根禁止接回）
+            is_last_profit_lock = bool(hasattr(sm, "_is_last_closed_profit_lock") and sm._is_last_closed_profit_lock())
+            is_profit_lock_reentry = (
+                is_last_profit_lock
+                and last_closed_side == intent.side.value
+            )
+            if is_profit_lock_reentry:
+                if not passed_at_least_one_bar:
+                    logger.info(
+                        "🛡️ [REENTRY_SAME_BAR_BLOCKED] symbol=%s side=%s PROFIT_LOCK 後同根 K 線禁止接回",
+                        symbol, intent.side.value,
+                    )
+                    return
+                reentry_cnt = int(getattr(sm, "re_entry_count_in_wave", 0) or 0)
+                if reentry_cnt >= 2:
+                    logger.info(
+                        "🛡️ [BLOCKED_MAX_REENTRY_PER_WAVE] symbol=%s side=%s count=%d/2 — 已達波段順勢接回上限",
+                        symbol, intent.side.value, reentry_cnt,
+                    )
+                    return
+                if not str(intent.reason or "").startswith("REENTRY_"):
+                    intent.reason = f"REENTRY_{intent.side.value}:{intent.reason}"
+
+            # 鐵律 1: 波段次數上限鎖 (一般開倉最多 2 次；PROFIT_LOCK Re-Entry 改由 re_entry_count_in_wave <= 2 管制；FLIP 反手不阻擋)
+            if getattr(sm, "wave_trade_count", 0) >= 2 and not (is_profit_lock_reentry or is_pivot_flip_intent):
                 logger.info("🛡️ [LOCK] symbol=%s 本波段已滿2單 (count=%d)，等待大週期轉向", symbol, sm.wave_trade_count)
                 return
 
@@ -1675,22 +1799,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     logger.info("🛡️ [LOCK] symbol=%s 上一筆止損平倉，本波段鎖死同方向開倉禁止接飛刀", symbol)
                     return
 
-            last_closed_side = getattr(sm, "last_closed_side", None)
-            last_closed_side = getattr(last_closed_side, "value", last_closed_side)
-            last_closed_reason_str = str(getattr(sm, "last_closed_reason", "") or "")
             is_reversal_exit_reason = (
                 last_closed_reason_str == "EXIT_BY_HTF_CYCLE_END"
                 or "TRUE_PIVOT_MIDLINE_REVERSAL" in last_closed_reason_str
             )
-            last_closed_bar_open_ms = (int(last_closed_ts // 60_000) * 60_000) if last_closed_ts > 0 else 0
-            passed_at_least_one_bar = (
-                last_closed_bar_open_ms <= 0
-                or current_bar_open_ms > last_closed_bar_open_ms
-            )
             is_new_core_cycle_after_exit = (
                 paper_core_three_line_entry
-                and is_reversal_exit_reason
-                and last_closed_side != intent.side.value
+                and (
+                    (is_reversal_exit_reason and last_closed_side != intent.side.value)
+                    or is_profit_lock_reentry
+                )
                 and passed_at_least_one_bar
             )
 
@@ -1862,6 +1980,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         if (POSITION_HARD_STOPS_ENABLED and intent.suggested_sl_price and float(intent.suggested_sl_price) > 0)
                         else None
                     )
+                    next_reentry_count = (
+                        int(getattr(sm, "re_entry_count_in_wave", 0) or 0) + 1
+                        if is_profit_lock_reentry
+                        else (0 if is_pivot_flip_intent else int(getattr(sm, "re_entry_count_in_wave", 0) or 0))
+                    )
+                    wave_id_val = str(getattr(sm, "wave_id", "") or "")
                     extra = {
                         "stop_loss_order_id": sl_order_id,
                         "entry_reason": intent.reason,
@@ -1871,12 +1995,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "initial_risk": abs(entry_price - float(sl_price_for_pos)) if sl_price_for_pos else 0.0,
                         "account_balance": float(paper_tracker.current_balance),
                         "position_id": position_id,
+                        "position_uid": position_id,
                         "entry_candle_open_time_ms": current_bar_open_ms,
                         "entry_candle_open_ts": current_bar_open_ms // 1000 if current_bar_open_ms else None,
                         "initial_margin": initial_margin,
                         "entry_fee": entry_fee,
                         "peak_net_roi": 0.0,
                         "locked_roi_floor": 0.0,
+                        "wave_id": wave_id_val,
+                        "re_entry_count_in_wave": next_reentry_count,
                     }
                     snapshot_data = {
                         "symbol": symbol,
@@ -1905,8 +2032,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             "position_snapshot": snapshot_data,
                         },
                         position_id=position_id,
+                        position_uid=position_id,
                         trade_uid=f"{position_id}:OPEN",
+                        transaction_id=getattr(result, "order_id", None) or position_id,
+                        wave_id=wave_id_val or None,
+                        re_entry_count_in_wave=next_reentry_count,
                     )
+                    sm.re_entry_count_in_wave = next_reentry_count
+                    sm.position_uid = position_id
                     sm.on_entry(
                         side=intent.side,
                         entry_price=entry_price,
@@ -1921,6 +2054,33 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     sm.wave_trade_count = getattr(sm, "wave_trade_count", 0) + 1
                     if persist_enabled:
                         sm.save()
+                        from core.services.unified_execution_saga import _sync_paper_account_open
+                        _sync_paper_account_open(
+                            getattr(engine, "account", None),
+                            symbol,
+                            side=intent.side.value,
+                            entry_price=entry_price,
+                            qty=result.qty,
+                            leverage=entry_leverage,
+                            margin=initial_margin,
+                            position_uid=position_id,
+                            tracker_balance=paper_tracker.current_balance,
+                            persist=True,
+                        )
+                    if exec_store is not None:
+                        try:
+                            cas = exec_store.get_cas_state(symbol)
+                            exec_store.update_cas_state(
+                                symbol,
+                                expected_revision=int(cas["revision"]),
+                                position_uid=position_id,
+                                side=intent.side.value,
+                                status="OPEN",
+                                wave_id=wave_id_val,
+                                re_entry_count_in_wave=next_reentry_count,
+                            )
+                        except Exception:
+                            pass
                     if isinstance(getattr(engine, "account", None), PaperAccount):
                         engine.account._step4_entry_in_progress.discard(canonical_symbol)
                     logger.info(
@@ -2139,7 +2299,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         )
                         realized_pnl = diff * sm.current_position.qty
                         entry_extra = sm.current_position.extra or {}
-                        position_id = entry_extra.get("position_id")
+                        position_id = entry_extra.get("position_uid") or entry_extra.get("position_id")
+                        close_fee = sm.current_position.qty * intent.price * TAKER_FEE_RATE
+                        init_margin = float(entry_extra.get("initial_margin") or sm.current_position.margin or 0.0)
+                        entry_fee_val = float(entry_extra.get("entry_fee") or 0.0)
+                        net_roi_pct = ((realized_pnl - entry_fee_val - close_fee) / init_margin * 100.0) if init_margin > 0 else 0.0
                         paper_tracker.on_realized_pnl(
                             symbol=symbol,
                             side=sm.current_position.side.value,
@@ -2156,15 +2320,35 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "kc_midline_guard_skip_reason": paper_midline_skip_reason,
                                 "kc_midline_exit_evidence": paper_midline_evidence,
                             },
-                            close_fee=sm.current_position.qty * intent.price * TAKER_FEE_RATE,
+                            close_fee=close_fee,
                             position_id=position_id,
+                            position_uid=position_id,
                             trade_uid=f"{position_id}:CLOSE" if position_id else None,
+                            net_roi=round(net_roi_pct, 4),
+                            wave_id=str(getattr(sm, "wave_id", "") or "") or None,
+                            re_entry_count_in_wave=int(getattr(sm, "re_entry_count_in_wave", 0) or 0),
                         )
                     closed_side = sm.current_position.side.value if sm.current_position else ""
                     sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason, exit_price=intent.price)
+                    sm.last_exit_candle_ts = int(current_bar_open_ms or 0)
+                    sm.position_uid = ""
                     exec_guard.record_close(closed_side)
                     if persist_enabled:
                         sm.save()
+                    if exec_store is not None:
+                        try:
+                            cas = exec_store.get_cas_state(symbol)
+                            exec_store.update_cas_state(
+                                symbol,
+                                expected_revision=int(cas["revision"]),
+                                position_uid="",
+                                side="",
+                                status="NONE",
+                                last_exit_reason=str(intent.reason or ""),
+                                last_exit_candle_ts=int(current_bar_open_ms or 0),
+                            )
+                        except Exception:
+                            pass
 
                     # 徹底同步並清除 engine.account 上的部位，防止下一個 tick 被當作幽靈部位再次復活
                     if hasattr(engine, "account") and engine.account is not None:

@@ -142,6 +142,17 @@ def update_wave_direction(state_machine: Any, direction: str) -> bool:
         return False
     state_machine.wave_trend_direction = direction
     state_machine.wave_trade_count = 0
+    # 僅在真正確立方向轉換 (UPTREND <-> DOWNTREND 或首次建立明確方向) 時切換 wave_id 與重置 re_entry_count_in_wave；
+    # 短暫 FLAT 不重置波段 Re-Entry 計數（第 10.4 節）。
+    prev_wave_dir = str(getattr(state_machine, "wave_direction", "") or "")
+    if direction in ("UPTREND", "DOWNTREND") and prev_wave_dir != direction:
+        import time as _time
+        import uuid as _uuid
+        now_ms = int(_time.time() * 1000)
+        state_machine.wave_direction = direction
+        state_machine.wave_started_at = now_ms
+        state_machine.wave_id = f"{direction}_{now_ms}_{_uuid.uuid4().hex[:8]}"
+        state_machine.re_entry_count_in_wave = 0
     return True
 
 
