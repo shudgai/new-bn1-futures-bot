@@ -41,8 +41,8 @@ def compute_adx(df: pd.DataFrame, period: int = 14) -> Optional[float]:
         return None
 
 
-def resample_1m_to_3m(df_1m: pd.DataFrame) -> pd.DataFrame:
-    """Resample 1m OHLCV DataFrame into 3m bars with EMA13, MA5, MA15, KC(20, 2.0)."""
+def resample_1m_to_tf(df_1m: pd.DataFrame, interval_ms: int) -> pd.DataFrame:
+    """Resample 1m OHLCV DataFrame into arbitrary timeframe bars with EMA13, MA5, MA15, KC(20, 2.0)."""
     if df_1m is None or df_1m.empty:
         return pd.DataFrame()
     work = df_1m.copy()
@@ -50,10 +50,9 @@ def resample_1m_to_3m(df_1m: pd.DataFrame) -> pd.DataFrame:
     if ts_col not in work.columns:
         return pd.DataFrame()
     ts_vals = work[ts_col].astype(float)
-    # Normalize to ms
     if ts_vals.iloc[-1] < 1e11:
         ts_vals = ts_vals * 1000.0
-    work["_bucket_3m"] = (ts_vals // 180_000).astype(int) * 180_000
+    work["_bucket"] = (ts_vals // interval_ms).astype(int) * interval_ms
     agg = {
         "open": "first",
         "high": "max",
@@ -62,9 +61,14 @@ def resample_1m_to_3m(df_1m: pd.DataFrame) -> pd.DataFrame:
     }
     if "volume" in work.columns:
         agg["volume"] = "sum"
-    df_3m = work.groupby("_bucket_3m", sort=True).agg(agg).reset_index()
-    df_3m.rename(columns={"_bucket_3m": "timestamp"}, inplace=True)
-    return enrich_indicators(df_3m)
+    df_tf = work.groupby("_bucket", sort=True).agg(agg).reset_index()
+    df_tf.rename(columns={"_bucket": "timestamp"}, inplace=True)
+    return enrich_indicators(df_tf)
+
+
+def resample_1m_to_3m(df_1m: pd.DataFrame) -> pd.DataFrame:
+    """Resample 1m OHLCV DataFrame into 3m bars with EMA13, MA5, MA15, KC(20, 2.0)."""
+    return resample_1m_to_tf(df_1m, 180_000)
 
 
 def enrich_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -166,8 +170,14 @@ def evaluate_dual_trend_decision(
         df_3m = resample_1m_to_3m(df_1m) if df_1m is not None else pd.DataFrame()
     else:
         df_3m = enrich_indicators(df_3m)
-    df_5m = enrich_indicators(df_5m) if df_5m is not None else pd.DataFrame()
-    df_15m = enrich_indicators(df_15m) if df_15m is not None else pd.DataFrame()
+    if df_5m is None or df_5m.empty:
+        df_5m = resample_1m_to_tf(df_1m, 300_000) if df_1m is not None else pd.DataFrame()
+    else:
+        df_5m = enrich_indicators(df_5m)
+    if df_15m is None or df_15m.empty:
+        df_15m = resample_1m_to_tf(df_1m, 900_000) if df_1m is not None else pd.DataFrame()
+    else:
+        df_15m = enrich_indicators(df_15m)
 
     # Extreme spike check on latest 1m/3m (> 4x ATR and unclosed)
     for ltf in (df_1m, df_3m):
