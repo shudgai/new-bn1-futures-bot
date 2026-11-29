@@ -1680,9 +1680,28 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             except Exception as _hce_err:
                 logger.debug("HTF_CYCLE_EXIT_ERR symbol=%s err=%s", symbol, _hce_err)
 
+        # ── [HTF_TWO_STAGE_EXIT] 5M / 15M 兩階段趨勢衰竭與反轉平倉（先於嚴格 htf_only_exit，不要求 15M 完全反向排列）──
+        htf_two_stage_ok = False
+        htf_two_stage_reason = ""
+        if not staged_lock_reason and not htf_cycle_exit_ok:
+            try:
+                from core.services.exits.htf_two_stage_exit import evaluate_htf_two_stage_exit
+                attrs_ts = getattr(frame, "attrs", {}) or {}
+                _ts_ok, _ts_reason, _ts_det = evaluate_htf_two_stage_exit(
+                    position_before.to_dict(),
+                    frame,
+                    frame_5m=attrs_ts.get("df_5m"),
+                    frame_15m=attrs_ts.get("df_15m"),
+                )
+                if _ts_ok:
+                    htf_two_stage_ok = True
+                    htf_two_stage_reason = _ts_reason
+            except Exception as _ts_err:
+                logger.debug("HTF_TWO_STAGE_EXIT_ERR symbol=%s err=%s", symbol, _ts_err)
+
         htf_exit_ok, htf_exit_reason, _ = (
             (False, "", {})
-            if (staged_lock_reason or htf_cycle_exit_ok)
+            if (staged_lock_reason or htf_cycle_exit_ok or htf_two_stage_ok)
             else evaluate_htf_only_ordinary_exit(
                 position_before.to_dict(), frame, now_ms=now_ms,
             )
@@ -1690,6 +1709,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         authorized_exit = (
             staged_lock_reason
             or (htf_cycle_exit_reason if htf_cycle_exit_ok else None)
+            or (htf_two_stage_reason if htf_two_stage_ok else None)
             or (htf_exit_reason if htf_exit_ok else None)
         )
 
@@ -1980,6 +2000,22 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     symbol, intent.side.value if intent.side else "",
                 )
                 return
+            # ── [SAFETY_LOCK_CHECK] MANUAL_REVIEW / RECONCILIATION_REQUIRED 嚴禁開倉 ──
+            _acct_obj = getattr(engine, "account", None)
+            _cas_snapshot = exec_store.get_cas_state(symbol) if exec_store is not None else {}
+            if (
+                bool(getattr(sm, "manual_review", False))
+                or bool(getattr(sm, "reconciliation_required", False))
+                or bool(getattr(_acct_obj, "manual_review", False))
+                or bool(getattr(_acct_obj, "reconciliation_required", False))
+                or bool(_cas_snapshot.get("manual_review"))
+                or bool(_cas_snapshot.get("reconciliation_required"))
+            ):
+                logger.warning(
+                    "🛑 [STEP4_SAFETY_LOCK_BLOCKED] symbol=%s side=%s — MANUAL_REVIEW/RECONCILIATION_REQUIRED 啟用中，禁止新開倉",
+                    symbol, intent.side.value if intent.side else "",
+                )
+                return
             from core.symbol_aliases import to_canonical_display_symbol
             from core.paper_account import PaperAccount
             from core.services.exits.black_swan_protection import is_black_swan_cooldown_active
@@ -2023,6 +2059,28 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.side.value if intent.side else "", trend_problem,
                     )
                     return
+                # ── [POST_EXIT_5M_REENTRY_GUARD] 平倉後必須形成新的完整 5M K 棒並重驗 5M/15M 結構，舊訊號失效 ──
+                try:
+                    from core.services.post_exit_reentry_guard import evaluate_post_exit_5m_reentry_gate
+                    _attrs_pe = getattr(frame, "attrs", {}) or {}
+                    _sig_bar_ms = (getattr(intent, "extra", None) or {}).get("closed_bar_timestamp")
+                    _pe_ok, _pe_reason, _pe_det = evaluate_post_exit_5m_reentry_gate(
+                        state_machine=sm,
+                        target_side=intent.side.value if intent.side else "",
+                        frame_1m=frame,
+                        frame_5m=_attrs_pe.get("df_5m"),
+                        frame_15m=_attrs_pe.get("df_15m"),
+                        current_1m_bar_ms=current_bar_open_ms,
+                        signal_bar_ms=_sig_bar_ms,
+                    )
+                    if not _pe_ok:
+                        logger.info(
+                            "🛡️ [POST_EXIT_5M_REENTRY_BLOCKED] symbol=%s side=%s reason=%s det=%s",
+                            symbol, intent.side.value if intent.side else "", _pe_reason, _pe_det,
+                        )
+                        return
+                except Exception as _pe_err:
+                    logger.debug("POST_EXIT_5M_REENTRY_ERR symbol=%s err=%s", symbol, _pe_err)
                 from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
                 if has_htf_trend_data(frame):
                     # ── [HTF_CYCLE_START 優先窗口] 大週期剛啟動的前3根K線優先放行（若乖離不過大）──
@@ -2479,8 +2537,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     or "TRUE_PIVOT_MIDLINE_REVERSAL" in str(intent.reason or "")
                     or "趨勢反轉＋重心" in str(intent.reason or "")
                 )
-                # 徹底移除「大週期不變就死扛不平倉」：見好就收(TAKE_PROFIT)、急跌硬止損(STOP_LOSS)與大週期結束(HTF_CYCLE_END)均直接放行
-                paper_policy_exempt = is_tp_or_sl or is_staged_lock or is_emergency or is_reversal_stop or "HTF_CYCLE_END" in reason_upper or "MANUAL" in reason_upper
+                # 徹底移除「大週期不變就死扛不平倉」與 1M 中軌對 5M/15M 平倉的反向阻擋：
+                # 見好就收(TAKE_PROFIT)、急跌硬止損(STOP_LOSS)、大週期結束(HTF_CYCLE_END)及兩階段反轉(HTF_TWO_STAGE)均直接放行
+                paper_policy_exempt = is_tp_or_sl or is_staged_lock or is_emergency or is_reversal_stop or "HTF_CYCLE_END" in reason_upper or "HTF_TWO_STAGE" in reason_upper or "HTF_" in reason_upper or "MANUAL" in reason_upper
 
                 if not paper_policy_exempt:
                     pos_side = sm.current_position.side.value if sm.current_position else ""
@@ -2681,6 +2740,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     sm.on_close_completed(realized_pnl=realized_pnl, reason=intent.reason, exit_price=intent.price)
                     sm.take_profit_reason = take_profit_reason
                     sm.last_exit_candle_ts = int(current_bar_open_ms or 0)
+                    if current_bar_open_ms:
+                        sm.last_exit_5m_bar_ms = (int(current_bar_open_ms) // 300_000) * 300_000
+                    try:
+                        from core.gates.htf_trend_lock import htf_direction
+                        _attrs_cl = getattr(frame, "attrs", {}) or {}
+                        sm.last_exit_5m_trend = str(htf_direction(frame, frame_5m=_attrs_cl.get("df_5m"), frame_15m=None) or "")
+                        sm.last_exit_15m_trend = str(htf_direction(frame, frame_5m=None, frame_15m=_attrs_cl.get("df_15m")) or "")
+                    except Exception:
+                        pass
                     sm.position_uid = ""
                     exec_guard.record_close(closed_side)
                     if persist_enabled:

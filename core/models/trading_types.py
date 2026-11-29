@@ -186,6 +186,10 @@ class PositionStateMachine:
         self.wave_started_at: int = 0
         self.re_entry_count_in_wave: int = 0
         self.last_exit_candle_ts: int = 0
+        self.last_exit_5m_bar_ms: int = 0
+        self.last_exit_position_uid: str = ""
+        self.last_exit_5m_trend: str = ""
+        self.last_exit_15m_trend: str = ""
         self.flip_transaction_id: str = ""
         self.manual_review: bool = False
         self.reconciliation_required: bool = False
@@ -321,9 +325,17 @@ class PositionStateMachine:
         now_sec = float(now_ms) / 1000.0
         if self.current_position:
             self.last_closed_side = self.current_position.side
+            _pos_extra = self.current_position.extra or {}
+            self.last_exit_position_uid = str(
+                getattr(self, "position_uid", "")
+                or _pos_extra.get("position_uid")
+                or _pos_extra.get("position_id")
+                or ""
+            )
 
         self.last_closed_timestamp_ms = now_ms
         self.last_close_ts = now_sec
+        self.last_exit_5m_bar_ms = (int(now_ms) // 300_000) * 300_000
         self.last_closed_reason = str(reason or "")
         self.last_exit_reason = "STOP_LOSS" if realized_pnl < 0 or any(k in str(reason).upper() for k in ("STOP_LOSS", "HARD_STOP", "SL")) else "TAKE_PROFIT"
         if exit_price > 0:
@@ -399,6 +411,10 @@ class PositionStateMachine:
         self.wave_started_at = 0
         self.re_entry_count_in_wave = 0
         self.last_exit_candle_ts = 0
+        self.last_exit_5m_bar_ms = 0
+        self.last_exit_position_uid = ""
+        self.last_exit_5m_trend = ""
+        self.last_exit_15m_trend = ""
         self.flip_transaction_id = ""
         self.manual_review = False
         self.reconciliation_required = False
@@ -431,6 +447,10 @@ class PositionStateMachine:
             "wave_started_at": int(getattr(self, "wave_started_at", 0) or 0),
             "re_entry_count_in_wave": int(getattr(self, "re_entry_count_in_wave", 0) or 0),
             "last_exit_candle_ts": int(getattr(self, "last_exit_candle_ts", 0) or 0),
+            "last_exit_5m_bar_ms": int(getattr(self, "last_exit_5m_bar_ms", 0) or 0),
+            "last_exit_position_uid": str(getattr(self, "last_exit_position_uid", "") or ""),
+            "last_exit_5m_trend": str(getattr(self, "last_exit_5m_trend", "") or ""),
+            "last_exit_15m_trend": str(getattr(self, "last_exit_15m_trend", "") or ""),
             "flip_transaction_id": str(getattr(self, "flip_transaction_id", "") or ""),
             "manual_review": bool(getattr(self, "manual_review", False)),
             "reconciliation_required": bool(getattr(self, "reconciliation_required", False)),
@@ -472,6 +492,10 @@ class PositionStateMachine:
         sm.wave_started_at = int(data.get("wave_started_at", 0) or 0)
         sm.re_entry_count_in_wave = int(data.get("re_entry_count_in_wave", 0) or 0)
         sm.last_exit_candle_ts = int(data.get("last_exit_candle_ts", 0) or 0)
+        sm.last_exit_5m_bar_ms = int(data.get("last_exit_5m_bar_ms", 0) or 0)
+        sm.last_exit_position_uid = str(data.get("last_exit_position_uid", "") or "")
+        sm.last_exit_5m_trend = str(data.get("last_exit_5m_trend", "") or "")
+        sm.last_exit_15m_trend = str(data.get("last_exit_15m_trend", "") or "")
         sm.flip_transaction_id = str(data.get("flip_transaction_id", "") or "")
         sm.manual_review = bool(data.get("manual_review", False))
         sm.reconciliation_required = bool(data.get("reconciliation_required", False))

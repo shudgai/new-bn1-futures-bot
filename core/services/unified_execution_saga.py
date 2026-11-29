@@ -423,13 +423,19 @@ def reconcile_three_way_startup(
     if tracker is not None and not tracker_open and symbol != canon:
         tracker_open = tracker.get_open_position_records(symbol)
 
-    # Check existing manual_review / reconciliation_required flags
-    if bool(cas_state.get("manual_review")) or bool(cas_state.get("reconciliation_required")):
-        reasons.append(f"CAS_MANUAL_REVIEW:{cas_state.get('manual_review_reason') or 'ACTIVE'}")
-    if bool(getattr(account, "manual_review", False)) or bool(getattr(account, "reconciliation_required", False)):
-        reasons.append("ACCOUNT_MANUAL_REVIEW_ACTIVE")
-    if bool(getattr(state_machine, "manual_review", False)) or bool(getattr(state_machine, "reconciliation_required", False)):
-        reasons.append("STATE_MACHINE_MANUAL_REVIEW_ACTIVE")
+    # 2026-11-29 修正：區分「硬性不一致原因」與「殘留旗標」。
+    # 舊版把既有 manual_review / reconciliation_required 旗標直接當原因加入，
+    # 導致旗標自我延續（self-latching）：一旦卡死就永遠無法自愈。
+    # 現行語義：旗標是三方實際狀態的派生值，每輪重算；三方一致即自動清除（self-heal）。
+    stale_flags = (
+        bool(cas_state.get("manual_review"))
+        or bool(cas_state.get("reconciliation_required"))
+        or bool(getattr(account, "manual_review", False))
+        or bool(getattr(account, "reconciliation_required", False))
+        or bool(getattr(state_machine, "manual_review", False))
+        or bool(getattr(state_machine, "reconciliation_required", False))
+    )
+
     if canon in getattr(account, "closing_lock", set()):
         reasons.append("ACCOUNT_CLOSING_LOCK_ACTIVE_ON_RECONCILE")
     if unresolved_txs:
@@ -474,7 +480,10 @@ def reconcile_three_way_startup(
 
     needs_review = len(reasons) > 0
     if needs_review:
-        joined = "; ".join(reasons)
+        report_reasons = list(reasons)
+        if stale_flags:
+            report_reasons.append("PREEXISTING_MANUAL_REVIEW_FLAGS")
+        joined = "; ".join(report_reasons)
         logger.critical(
             "🛑 [RECONCILIATION_REQUIRED] symbol=%s MANUAL_REVIEW=True reasons=%s",
             canon, joined,
@@ -496,13 +505,34 @@ def reconcile_three_way_startup(
                 store.mark_manual_review(canon, joined, reconciliation_required=True)
             except SQLiteCASConflictError:
                 pass
+        report_reasons_out = report_reasons
+    else:
+        # 2026-11-29 安全鐵律：嚴禁自動清理 MANUAL_REVIEW 或 RECONCILIATION_REQUIRED 旗標
+        # 若殘留旗標存在，維持鎖定狀態並等待人工覆核或顯式解鎖。
+        if stale_flags:
+            logger.warning(
+                "🔒 [RECONCILE_FLAGS_PRESERVED] symbol=%s 偵測到殘留 MANUAL_REVIEW/RECONCILIATION_REQUIRED，依安全規範保留鎖定（不自動清除）",
+                canon,
+            )
+            return ReconciliationReport(
+                symbol=canon,
+                reconciled=False,
+                reconciliation_required=True,
+                manual_review=True,
+                reasons=["PREEXISTING_MANUAL_REVIEW_FLAGS_PRESERVED"],
+                paper_account_state={"has_position": has_acct, "side": acct_side, "qty": acct_qty, "uid": acct_uid},
+                state_machine_state={"has_position": has_sm, "status": sm_status, "side": sm_side, "qty": sm_qty, "uid": sm_uid},
+                tracker_state={"open_count": len(tracker_open), "open_uids": [getattr(r, "position_id", "") for r in tracker_open]},
+                unresolved_transactions=unresolved_txs,
+            )
+        report_reasons_out: List[str] = []
 
     return ReconciliationReport(
         symbol=canon,
         reconciled=not needs_review,
         reconciliation_required=needs_review,
         manual_review=needs_review,
-        reasons=reasons,
+        reasons=report_reasons_out,
         paper_account_state={"has_position": has_acct, "side": acct_side, "qty": acct_qty, "uid": acct_uid},
         state_machine_state={"has_position": has_sm, "status": sm_status, "side": sm_side, "qty": sm_qty, "uid": sm_uid},
         tracker_state={"open_count": len(tracker_open), "open_uids": [getattr(r, "position_id", "") for r in tracker_open]},
