@@ -888,18 +888,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         exec_store = engine._sqlite_exec_store = SQLiteExecutionStore()
 
     if is_paper_account:
-        # 若已有人工審查 / 對帳鎖定標記，無條件阻斷自動交易
-        if (
-            getattr(engine.account, "manual_review", False)
-            or getattr(engine.account, "reconciliation_required", False)
-            or getattr(sm, "manual_review", False)
-            or getattr(sm, "reconciliation_required", False)
-        ):
-            logger.critical(
-                "🛑 [STEP4_MANUAL_REVIEW_HALT] symbol=%s 處於 MANUAL_REVIEW / RECONCILIATION_REQUIRED 狀態，禁止自動交易",
-                symbol,
-            )
-            return
+        # 2026-11-29 修正：先執行三方對帳再判定 halt。
+        # 舊版先看旗標就 return，對帳永遠不會跑 ➔ 殘留旗標自我延續、永久死鎖。
+        # 現行語義：對帳是單一事實來源；三方一致時對帳會自動清除殘留旗標（self-heal），
+        # 只有存在真正的硬性不一致（unresolved saga / presence mismatch / stuck CLOSING 等）才 halt。
+        rec_report = None
         if persist_enabled or exec_store is not None:
             rec_report = reconcile_three_way_startup(
                 symbol,
@@ -915,6 +908,22 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     symbol, rec_report.reasons,
                 )
                 return
+        # 非持久化路徑（persist 關閉且無 exec_store）：對帳不會被執行，
+        # 保留舊的旗標 halt 作為唯一防線，避免未對帳狀態下盲目放行。
+        if (
+            rec_report is None
+            and (
+                getattr(engine.account, "manual_review", False)
+                or getattr(engine.account, "reconciliation_required", False)
+                or getattr(sm, "manual_review", False)
+                or getattr(sm, "reconciliation_required", False)
+            )
+        ):
+            logger.critical(
+                "🛑 [STEP4_MANUAL_REVIEW_HALT] symbol=%s 處於 MANUAL_REVIEW / RECONCILIATION_REQUIRED 狀態（非持久化路徑），禁止自動交易",
+                symbol,
+            )
+            return
 
     if is_paper_account:
         _ensure_step4_position_identity(sm, paper_tracker, symbol, persist_enabled)
@@ -1276,6 +1285,105 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             return
 
     # 4. 產生決策意圖 TradeIntent
+    # ── [TICK_HARD_STOP] P0/P1/P2 毫秒級即時止損（優先於一切 K 線週期判斷）──
+    _tick_pos = sm.current_position
+    if _tick_pos is not None and _tick_pos.is_active and quote > 0:
+        try:
+            from core.services.exits.tick_hard_stop import evaluate_tick_hard_stop
+            _tick_exit, _tick_reason, _tick_det = evaluate_tick_hard_stop(
+                _tick_pos.to_dict(),
+                float(quote),
+                leverage=int(getattr(_tick_pos, "leverage", entry_leverage) or entry_leverage),
+            )
+            if _tick_exit:
+                logger.warning(
+                    "🛑 [TICK_HARD_STOP_TRIGGERED] symbol=%s side=%s reason=%s quote=%.6f det=%s",
+                    symbol, _tick_pos.side.value, _tick_reason, quote, _tick_det,
+                )
+                _tick_intent = TradeIntent(
+                    intent_type=IntentType.CLOSE_ALL,
+                    symbol=symbol,
+                    side=_tick_pos.side,
+                    price=float(quote),
+                    reason=_tick_reason,
+                )
+                sm.on_close_initiated()
+                _tick_exec = await gateway.execute_intent(
+                    _tick_intent, position=_tick_pos, current_price=float(quote)
+                )
+                if _tick_exec.success:
+                    _tick_diff = (
+                        (float(quote) - _tick_pos.entry_price)
+                        if _tick_pos.side.value == "LONG"
+                        else (_tick_pos.entry_price - float(quote))
+                    )
+                    _tick_pnl = _tick_diff * _tick_pos.qty
+                    paper_tracker.on_realized_pnl(
+                        symbol=symbol,
+                        side=_tick_pos.side.value,
+                        entry_price=_tick_pos.entry_price,
+                        exit_price=float(quote),
+                        qty=_tick_pos.qty,
+                        realized_pnl=_tick_pnl,
+                        reason=_tick_reason,
+                        extra={
+                            "action": "CLOSE_ALL",
+                            "tick_hard_stop": True,
+                            "tick_det": _tick_det,
+                            "open_timestamp_ms": _tick_pos.open_timestamp_ms,
+                        },
+                        close_fee=_tick_pos.qty * float(quote) * TAKER_FEE_RATE,
+                        position_id=(_tick_pos.extra or {}).get("position_id"),
+                        trade_uid=(
+                            f"{_tick_pos.extra['position_id']}:CLOSE"
+                            if (_tick_pos.extra or {}).get("position_id") else None
+                        ),
+                    )
+                    sm.on_close_completed(realized_pnl=_tick_pnl, reason=_tick_reason)
+                    exec_guard.record_close(_tick_pos.side.value)
+                    # 止損後啟動 180 秒冷卻（3 分鐘，避免劇烈震盪連續開倉）
+                    _tick_cooldown_bars = max(3, int(180 / 60))
+                    sm.cooldown_remaining_bars = _tick_cooldown_bars
+                    if persist_enabled:
+                        sm.save()
+                    logger.info(
+                        "✅ [TICK_HARD_STOP_CLOSED] symbol=%s side=%s pnl=%.6f cooldown_bars=%d",
+                        symbol, _tick_pos.side.value, _tick_pnl, _tick_cooldown_bars,
+                    )
+                else:
+                    sm.status = PositionStatus.OPEN
+                    _tick_pos.status = PositionStatus.OPEN
+                    logger.error(
+                        "❌ [TICK_HARD_STOP_EXEC_FAIL] symbol=%s reason=%s", symbol, _tick_reason
+                    )
+                return  # 本 tick 處理完畢，不繼續後續 K 線邏輯
+        except Exception as _tick_err:
+            logger.debug("TICK_HARD_STOP_ERR symbol=%s err=%s", symbol, _tick_err)
+        # ── [PEAK_NET_ROE 追蹤] 每次 quote 更新時，更新持倉的 peak_net_roe ──
+        try:
+            if isinstance(_tick_pos.extra, dict):
+                _ep = float(_tick_pos.entry_price or 0)
+                _lev = int(getattr(_tick_pos, "leverage", entry_leverage) or entry_leverage)
+                _fee_rate = 0.0005  # 雙邊手續費
+                _gross_pct = (
+                    (float(quote) - _ep) / _ep * _lev
+                    if _tick_pos.side.value == "LONG"
+                    else (_ep - float(quote)) / _ep * _lev
+                )
+                _net_pct = _gross_pct - _fee_rate * 2 * _lev
+                _net_pct_rounded = round(_net_pct * 100, 4)
+                _old_peak = float(_tick_pos.extra.get("peak_net_roe", 0.0) or 0.0)
+                if _net_pct_rounded > _old_peak:
+                    _tick_pos.extra["peak_net_roe"] = _net_pct_rounded
+                    logger.debug(
+                        "📈 [PEAK_NET_ROE_UPDATE] symbol=%s side=%s peak=%.2f%%",
+                        symbol, _tick_pos.side.value, _net_pct_rounded,
+                    )
+                    if persist_enabled:
+                        sm.save()
+        except Exception as _pnl_err:
+            logger.debug("PEAK_NET_ROE_UPDATE_ERR symbol=%s err=%s", symbol, _pnl_err)
+
     position_before = sm.current_position
     extrema_before = None
     if position_before is not None:
@@ -1528,14 +1636,42 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             sm, position_before, frame, float(quote), persist_enabled,
         )
 
+        # ── [HTF_CYCLE_EXIT] 大週期結束檢查（比 htf_only_exit 更早、更敏感）──
+        # 只要 htf_cycle_ended_evidence() 返回非 None（FLAT 或反轉），即放行平倉
+        htf_cycle_exit_ok = False
+        htf_cycle_exit_reason = ""
+        if not staged_lock_reason:
+            try:
+                from core.services.exits.htf_cycle_exit_gate import evaluate_htf_cycle_ended_exit
+                attrs_htf = getattr(frame, "attrs", {}) or {}
+                _hce_ok, _hce_reason, _hce_det = evaluate_htf_cycle_ended_exit(
+                    position_before.to_dict(),
+                    frame,
+                    frame_5m=attrs_htf.get("df_5m"),
+                    frame_15m=attrs_htf.get("df_15m"),
+                )
+                if _hce_ok:
+                    htf_cycle_exit_ok = True
+                    htf_cycle_exit_reason = _hce_reason
+                    # 若是大週期反轉，標記供後續反手評估（需重新驗證開倉條件，不直接反手）
+                    if _hce_det.get("allow_reversal_check"):
+                        if hasattr(sm, "_htf_reversal_candidate"):
+                            sm._htf_reversal_candidate = _hce_det.get("opposite_side_candidate")
+            except Exception as _hce_err:
+                logger.debug("HTF_CYCLE_EXIT_ERR symbol=%s err=%s", symbol, _hce_err)
+
         htf_exit_ok, htf_exit_reason, _ = (
             (False, "", {})
-            if staged_lock_reason
+            if (staged_lock_reason or htf_cycle_exit_ok)
             else evaluate_htf_only_ordinary_exit(
                 position_before.to_dict(), frame, now_ms=now_ms,
             )
         )
-        authorized_exit = staged_lock_reason or (htf_exit_reason if htf_exit_ok else None)
+        authorized_exit = (
+            staged_lock_reason
+            or (htf_cycle_exit_reason if htf_cycle_exit_ok else None)
+            or (htf_exit_reason if htf_exit_ok else None)
+        )
         if not authorized_exit:
             # 仍保留 paper_exit_reason 的硬止損 / 結構性大週期反轉檢查（不經 1M）
             legacy_exit = paper_exit_reason(
@@ -1835,15 +1971,45 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     return
                 from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
                 if has_htf_trend_data(frame):
-                    htf_ok, htf_reason, _ = validate_htf_entry_trend(
-                        frame, intent.side.value, symbol=symbol,
-                    )
-                    if not htf_ok:
-                        logger.info(
-                            "🛡️ [STEP4_HTF_STATE_D_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
-                            symbol, intent.side.value if intent.side else "", htf_reason,
+                    # ── [HTF_CYCLE_START 優先窗口] 大週期剛啟動的前3根K線優先放行（若乖離不過大）──
+                    _cycle_start_bypass = False
+                    try:
+                        from core.gates.htf_trend_lock import htf_cycle_start_evidence
+                        attrs_htf_e = getattr(frame, "attrs", {}) or {}
+                        _cs_ev = htf_cycle_start_evidence(
+                            frame, intent.side.value,
+                            frame_5m=attrs_htf_e.get("df_5m"),
+                            frame_15m=attrs_htf_e.get("df_15m"),
                         )
-                        return
+                        if _cs_ev:
+                            # 乖離過濾：距 KC 中軌超過 1.5 ATR 禁止追單
+                            _cs_kc_mid = float((frame.iloc[-1] if len(frame) >= 1 else {}).get("kc_middle", 0) or 0)
+                            _cs_atr = float((frame.iloc[-1] if len(frame) >= 1 else {}).get("atr", 0) or 0)
+                            _cs_bias = abs(float(quote) - _cs_kc_mid) / max(_cs_atr, 1e-9) if _cs_atr > 0 else 999
+                            if _cs_bias <= 1.5:
+                                _cycle_start_bypass = True
+                                logger.info(
+                                    "🟢 [HTF_CYCLE_START_PRIORITY] symbol=%s side=%s bias_atr=%.2f ev=%s — 大週期剛啟動，優先放行開倉",
+                                    symbol, intent.side.value, _cs_bias, _cs_ev,
+                                )
+                            else:
+                                logger.info(
+                                    "🔶 [HTF_CYCLE_START_BIAS_BLOCK] symbol=%s side=%s bias_atr=%.2f > 1.5 — 乖離過大，禁止追單",
+                                    symbol, intent.side.value, _cs_bias,
+                                )
+                    except Exception as _cs_err:
+                        logger.debug("HTF_CYCLE_START_ERR symbol=%s err=%s", symbol, _cs_err)
+
+                    if not _cycle_start_bypass:
+                        htf_ok, htf_reason, _ = validate_htf_entry_trend(
+                            frame, intent.side.value, symbol=symbol,
+                        )
+                        if not htf_ok:
+                            logger.info(
+                                "🛡️ [STEP4_HTF_STATE_D_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
+                                symbol, intent.side.value if intent.side else "", htf_reason,
+                            )
+                            return
 
             # 4a. 4道鐵律審查（波段上限鎖、PROFIT_LOCK 順勢 Re-Entry 上限 2 次、平倉冷卻鎖、單根K線唯一開倉鎖）
             closed_row = frame.iloc[-2] if len(frame) >= 2 else curr_row
@@ -2109,6 +2275,18 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "locked_roi_floor": 0.0,
                         "wave_id": wave_id_val,
                         "re_entry_count_in_wave": next_reentry_count,
+                        # ── [TICK_HARD_STOP] 開倉時計算結構防守位 ──
+                        "stop_structure_price": __import__(
+                            "core.services.exits.tick_hard_stop", fromlist=["compute_stop_structure_price"]
+                        ).compute_stop_structure_price(
+                            side=intent.side.value,
+                            current_price=entry_price,
+                            df_1m=frame,
+                            kc_middle=float(inp.kc_middle if hasattr(inp, "kc_middle") else (
+                                frame.attrs.get("kc_middle") if hasattr(frame, "attrs") else 0.0
+                            ) or 0.0),
+                        ),
+                        "peak_net_roe": 0.0,  # 累計最高 ROE（毫秒級追蹤，用於保本啟動）
                     }
                     snapshot_data = {
                         "symbol": symbol,
