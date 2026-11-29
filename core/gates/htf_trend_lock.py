@@ -203,6 +203,20 @@ def validate_htf_entry_trend(
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"}:
         return False, "BLOCKED_HTF_INVALID_SIDE", {}
+
+    # ── 大週期三態 CHOP 一票否決 ──────────────────────────────────────────────
+    # 若大週期處於震盪 / 糾結（CHOP）狀態，不論 side 為何，直接拒絕開倉。
+    try:
+        from core.gates.htf_regime_gate import classify_htf_three_state
+        _regime_state, _regime_reason, _ = classify_htf_three_state(
+            frame_15m, frame_5m, frame,
+        )
+        if _regime_state == "CHOP":
+            return False, f"BLOCKED_HTF_REGIME_CHOP: {_regime_reason}", {}
+    except Exception:
+        pass  # Fail-open：Gate 資料不足時繼續下方原有邏輯
+    # ─────────────────────────────────────────────────────────────────────────
+
     pairs = _resolve_pairs(frame, frame_5m, frame_15m)
     if any(value is None for value in pairs.values()):
         return False, "BLOCKED_HTF_TREND_DATA_UNAVAILABLE", {

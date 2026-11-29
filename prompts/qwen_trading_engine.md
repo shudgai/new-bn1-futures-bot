@@ -25,6 +25,37 @@
 3. **極端乖離追高殺低**：常態下最新收盤價距離 MA15 超過 `1.80x ATR`（或轉折豁免下超過 `2.50x ATR` 極端插針上限），或單根 1 分鐘 K 線振幅超過 `2.0%`（防插針接刀）。
 4. **同波段接回上限**：同一波趨勢中，順勢平倉後的「趨勢延續再進場」最多只允許 **2 次**（`re_entry_count_in_wave <= 2`），超過次數必須等待核心三線明確反轉後才能重新計算波段。
 
+### 三-A、 大週期三態分類（HTF Regime Gate）——最高優先一票否決（2026-11-29 新增授權）
+
+Python 後端會在開倉前透過 `htf_regime_gate.py` 自動分類大週期狀態（`BULLISH` / `BEARISH` / `CHOP` / `UNKNOWN`）。**Qwen 決策必須與此三態分類完全一致**：
+
+| 大週期狀態 | 定義 | 開倉規則 |
+|-----------|------|---------|
+| **BULLISH（多頭趨勢）** | 15m EMA15（紅線）與 EMA40（黑線）向上發散，兩者差距 ≥ 0.03%，且收盤 > EMA15 | 允許開多；**嚴禁開空**（BLOCKED_SHORT_ON_BULLISH） |
+| **BEARISH（空頭趨勢）** | 15m EMA15（紅線）與 EMA40（黑線）向下發散，兩者差距 ≥ 0.03%，且收盤 < EMA15 | 允許開空；**嚴禁開多**（BLOCKED_LONG_ON_BEARISH） |
+| **CHOP（震盪/糾結）** | EMA15 與 EMA40 走平、差距 < 0.03%，或反覆交叉 | **嚴禁開任何新倉**，強制輸出 `HOLD`，reason_code：`HTF_REGIME_CHOP_NO_TRADE` |
+| **UNKNOWN（資料不足）** | 資料缺失或計算異常 | Fail-open，繼續下方判斷但需標記 `htf_regime: UNKNOWN` |
+
+**多空鏡像核對表（開倉前必須逐項驗證）**：
+
+```
+做多（LONG）開倉前 Gate 核查順序：
+  ① HTF Regime = BULLISH（EMA15/EMA40 向上發散 ≥ 0.03%，收盤 > EMA15）
+  ② KC 中軌斜率向上（curr > prev）
+  ③ 收盤嚴格 > KC 中軌
+  ④ MA5 在 KC 中軌之上
+  ⑤ 距 KC 上軌剩餘空間 ≥ 0.24%（3倍雙邊手續費）
+  ⑥ 乖離不超過 1.2%
+
+做空（SHORT）開倉前 Gate 核查順序（完全鏡像對稱）：
+  ① HTF Regime = BEARISH（EMA15/EMA40 向下發散 ≥ 0.03%，收盤 < EMA15）
+  ② KC 中軌斜率向下（curr < prev）
+  ③ 收盤嚴格 < KC 中軌
+  ④ MA5 在 KC 中軌之下
+  ⑤ 距 KC 下軌剩餘空間 ≥ 0.24%（3倍雙邊手續費）
+  ⑥ 乖離不超過 1.2%
+```
+
 ---
 
 ## 四、 多空雙向「核心三線確定轉向就開倉」與「雙向轉折破位豁免」規則（僅空手時生效）
@@ -55,7 +86,7 @@
 * 開倉當根除經驗證的大瀑布災難出口及獨立帳戶級安全控制外，`BREAKEVEN_PROTECT`、時間退出、五線反轉與峰谷反轉等所有策略出口一律不得平倉。
 * **不設單筆價格硬止損**：`-1.2%` 不是單筆持倉止損條件。帳戶級硬止損／熔斷由獨立帳戶風險控制執行，不得由 Qwen 把它解讀成一般策略出口。
 * 在開倉當根鎖定解除後，依下列條件評估獲利保護與時間退出：
-1. **浮盈回吐保本線（`BREAKEVEN_PROTECT`）**：持倉期間最大未實現漲跌幅曾經達到 **+0.8%（5x 槓桿約 +4%）** 以上後，若價格回落至進場成本價外加手續費保護位（多單回落至 `進場價 * 1.0015`；空單反彈至 `進場價 * 0.9985`），立即保本平倉。
+1. **浮盈回吐保本線（`BREAKEVEN_PROTECT`）**：持倉期間最大未實現漲跌幅曾經達到 **+2.0%（5x 槓桿約 +10% ROE，2026-11-29 授權升級）** 以上後，若淨 ROE 回落至 +0.2% 以下，立即保本平倉（多單：`net_roe >= 2.0% 後回落至 <=0.2%`；空單：同理鏡像對稱）。
 2. **微利超時逃生（`STALE_PROFIT_EXIT`）**：持倉時間超過 **2 小時**，且當前價格已有微幅獲利（覆蓋雙邊手續費，即順向波動達 `>= 0.25%`），立即見好就收平倉。
 3. **強制時間止損（`FORCE_TIME_EXIT`）**：持倉時間達到 **4 小時**，無論當前盈虧狀態為何，強制市價平倉釋放資金。
 
@@ -92,17 +123,18 @@
 ```json
 {
   "symbol": "龙虾USDT",
+  "htf_regime": "BULLISH | BEARISH | CHOP | UNKNOWN",
   "market_state": "TRENDING_UP | TRENDING_DOWN | CONSOLIDATION",
   "core_three_lines_alignment": "ALL_UP | ALL_DOWN | MIXED",
   "five_lines_alignment": "ALL_UP | ALL_DOWN | MIXED",
   "candle_color": "GREEN | RED",
   "candle_body_vs_midband": "ABOVE | BELOW | WICK_TOUCH_ONLY",
   "action": "OPEN_LONG | OPEN_SHORT | CLOSE_LONG | CLOSE_SHORT | HOLD",
-  "reason_code": "CORE_THREE_LINES_OPEN_LONG | CORE_THREE_LINES_OPEN_SHORT | PEAK_TURN_EXIT_LONG | VALLEY_TURN_EXIT_SHORT | FIVE_LINES_BEARISH_EXIT | FIVE_LINES_BULLISH_EXIT | MIDBAND_AND_MA15_BREAKDOWN | MIDBAND_AND_MA15_BREAKUP | WICK_IGNORE_HOLD | SAME_CANDLE_LOCK_HOLD | BREAKEVEN_PROTECT | STALE_PROFIT_EXIT | FORCE_TIME_EXIT | CONSOLIDATION_NO_TRADE",
+  "reason_code": "CORE_THREE_LINES_OPEN_LONG | CORE_THREE_LINES_OPEN_SHORT | PEAK_TURN_EXIT_LONG | VALLEY_TURN_EXIT_SHORT | FIVE_LINES_BEARISH_EXIT | FIVE_LINES_BULLISH_EXIT | MIDBAND_AND_MA15_BREAKDOWN | MIDBAND_AND_MA15_BREAKUP | WICK_IGNORE_HOLD | SAME_CANDLE_LOCK_HOLD | BREAKEVEN_PROTECT | STALE_PROFIT_EXIT | FORCE_TIME_EXIT | CONSOLIDATION_NO_TRADE | HTF_REGIME_CHOP_NO_TRADE | BLOCKED_LONG_ON_BEARISH | BLOCKED_SHORT_ON_BULLISH",
   "re_entry_count_in_wave": 0,
   "take_profit_reason": "NONE",
   "confidence": 0.85,
-  "summary": "1.大週期主導依據：... | 2.小週期狀態（開倉後已不作為主導）：... | 3.是否允許開倉／平倉／觀望：... | 4.核心原因：..."
+  "summary": "1.大週期主導依據（HTF Regime + EMA15/EMA40 狀態）：... | 2.小週期狀態（開倉後已不作為主導）：... | 3.是否允許開倉／平倉／觀望：... | 4.核心原因：..."
 }
 ```
 

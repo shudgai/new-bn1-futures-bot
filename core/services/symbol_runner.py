@@ -1546,6 +1546,26 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         indicators=dict(getattr(intent, "indicators", {}) or {}),
                     )
     if is_paper_account and intent.is_open and not is_pivot_flip_signal:
+        # ── [HTF_REGIME_GATE] 大週期三態分類一票否決（CHOP/逆勢/天花板追多/地板追空）──
+        try:
+            from core.gates.htf_regime_gate import evaluate_htf_regime_entry_gate
+            attrs_htf_rg = getattr(frame, "attrs", {}) or {}
+            _rg_ok, _rg_reason, _rg_det = evaluate_htf_regime_entry_gate(
+                side=intent.side.value if intent.side else "",
+                df_15m=attrs_htf_rg.get("df_15m"),
+                df_5m=attrs_htf_rg.get("df_5m"),
+                df_1m=frame,
+                current_price=float(quote),
+            )
+            if not _rg_ok:
+                logger.info(
+                    "🚫 [HTF_REGIME_GATE_VETO] symbol=%s side=%s reason=%s",
+                    symbol, intent.side.value if intent.side else "", _rg_reason,
+                )
+                return
+        except Exception as _rg_err:
+            logger.debug("HTF_REGIME_GATE_ERR symbol=%s err=%s", symbol, _rg_err)
+
         from core.services.paper_dual_trend_policy import paper_entry_problem
 
         trend_problem = paper_entry_problem(
@@ -1672,6 +1692,24 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             or (htf_cycle_exit_reason if htf_cycle_exit_ok else None)
             or (htf_exit_reason if htf_exit_ok else None)
         )
+
+        # ── [HTF_REGIME_HOLDING_LOCK] 大週期三態鎖定：屏蔽小週期平倉雜訊 ──
+        # 若大週期仍與持倉方向一致（BULLISH 持多 / BEARISH 持空），
+        # 則任何由 dual_trend_engine 觸發的 LTF 平倉均被屏蔽，只保留 P0/P1/P2 Tick 止損
+        _htf_regime_holding_active = False
+        _htf_regime_holding_reason = ""
+        if not authorized_exit:
+            try:
+                from core.gates.htf_regime_gate import is_htf_holding_lock_active
+                attrs_htf_r = getattr(frame, "attrs", {}) or {}
+                _htf_regime_holding_active, _htf_regime_holding_reason = is_htf_holding_lock_active(
+                    position_side=position_before.side.value,
+                    df_15m=attrs_htf_r.get("df_15m"),
+                    df_5m=attrs_htf_r.get("df_5m"),
+                    df_1m=frame,
+                )
+            except Exception as _regime_err:
+                logger.debug("HTF_REGIME_HOLDING_LOCK_ERR symbol=%s err=%s", symbol, _regime_err)
         if not authorized_exit:
             # 仍保留 paper_exit_reason 的硬止損 / 結構性大週期反轉檢查（不經 1M）
             legacy_exit = paper_exit_reason(
@@ -1681,25 +1719,41 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 authorized_exit = legacy_exit
         if not authorized_exit:
             # 接軌雙向趨勢決策引擎：5m 結構破壞 + 3m 連 2 根 MA5 + KC 中軌提前逃命 / 1.2% 硬停損 / 6 根 5m 時間止損
-            try:
-                from core.services.dual_trend_engine import evaluate_dual_trend_decision
-
-                attrs = getattr(frame, "attrs", {}) or {}
-                held_5m = max(0, int((now_ms - int(position_before.open_timestamp_ms or now_ms)) // 300_000))
-                dt_res = evaluate_dual_trend_decision(
-                    position_side=position_before.side.value,
-                    entry_price=float(position_before.entry_price),
-                    current_price=float(quote),
-                    held_5m_bars=held_5m,
-                    df_15m=attrs.get("df_15m"),
-                    df_5m=attrs.get("df_5m"),
-                    df_1m=frame,
+            # ── [HTF_REGIME_HOLDING_LOCK] 若大週期仍維持持倉方向趨勢，屏蔽 LTF 平倉訊號 ──
+            if _htf_regime_holding_active:
+                logger.info(
+                    "🔒 [HTF_REGIME_HOLDING_LOCK] symbol=%s side=%s — %s",
+                    symbol, position_before.side.value, _htf_regime_holding_reason,
                 )
-                dt_dec = dt_res.get("decision") or {}
-                if dt_dec.get("action") in ("CLOSE_LONG", "CLOSE_SHORT"):
-                    authorized_exit = f"DUAL_TREND_{str(dt_dec.get('exit_reason') or 'EXIT').upper()}"
-            except Exception as dt_err:
-                logger.debug("DUAL_TREND_EXIT_EVAL_ERR symbol=%s err=%s", symbol, dt_err)
+                # 大週期鎖定中，跳過 dual_trend_engine LTF 出場評估
+            else:
+                try:
+                    from core.services.dual_trend_engine import evaluate_dual_trend_decision
+
+                    attrs = getattr(frame, "attrs", {}) or {}
+                    held_5m = max(0, int((now_ms - int(position_before.open_timestamp_ms or now_ms)) // 300_000))
+                    dt_res = evaluate_dual_trend_decision(
+                        position_side=position_before.side.value,
+                        entry_price=float(position_before.entry_price),
+                        current_price=float(quote),
+                        held_5m_bars=held_5m,
+                        df_15m=attrs.get("df_15m"),
+                        df_5m=attrs.get("df_5m"),
+                        df_1m=frame,
+                    )
+                    dt_dec = dt_res.get("decision") or {}
+                    if dt_dec.get("action") in ("CLOSE_LONG", "CLOSE_SHORT"):
+                        _dt_exit_reason = f"DUAL_TREND_{str(dt_dec.get('exit_reason') or 'EXIT').upper()}"
+                        # 再次確認：若此時 HTF 持倉鎖定啟動，仍屏蔽
+                        if not _htf_regime_holding_active:
+                            authorized_exit = _dt_exit_reason
+                        else:
+                            logger.info(
+                                "🔒 [HTF_REGIME_DUAL_TREND_BLOCKED] symbol=%s side=%s blocked_reason=%s — 大週期趨勢鎖定屏蔽",
+                                symbol, position_before.side.value, _dt_exit_reason,
+                            )
+                except Exception as dt_err:
+                    logger.debug("DUAL_TREND_EXIT_EVAL_ERR symbol=%s err=%s", symbol, dt_err)
 
         if authorized_exit:
             intent = TradeIntent(
@@ -2682,6 +2736,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.price, realized_pnl, paper_tracker.current_balance, paper_tracker.peak_balance,
                         paper_tracker.max_drawdown_pct * 100, intent.reason, sm.status.value, sm.cooldown_remaining_bars,
                     )
+                    # ── [TREND_REVERSAL_COOLDOWN_EXEMPT] 大週期反轉豁免冷卻 ──
+                    # 若平倉原因為大週期趨勢真正反轉（HTF_CYCLE_END / DUAL_TREND_REVERSAL），
+                    # 豁免冷卻並重置 re_entry_count_in_wave，讓反手窗口立刻生效
+                    _close_reason_upper = str(intent.reason or "").upper()
+                    _is_trend_reversal_exit = any(tok in _close_reason_upper for tok in (
+                        "STATE_C_REVERSAL", "DUAL_TREND_REVERSAL", "TREND_REVERSAL",
+                        "HTF_CYCLE_END_REVERSAL", "REVERSAL_TO_LONG", "REVERSAL_TO_SHORT",
+                    ))
+                    if _is_trend_reversal_exit:
+                        sm.cooldown_remaining_bars = 0
+                        sm.re_entry_count_in_wave = 0
+                        logger.info(
+                            "🔄 [TREND_REVERSAL_COOLDOWN_EXEMPT] symbol=%s — 大週期趨勢反轉，豁免冷卻並重置波段計數",
+                            symbol,
+                        )
                     if close_in_progress is not None:
                         close_in_progress.discard(close_symbol_key)
 

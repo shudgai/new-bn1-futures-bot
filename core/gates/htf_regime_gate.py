@@ -1,0 +1,315 @@
+"""大週期三態分類 Gate — HTF Regime Gate
+
+依據 15m 大週期的「黑線（EMA40）」與「紅線（EMA15 / MA15）」相對關係，
+明確切分三種市場狀態，徹底解決震盪期大亂開問題。
+
+三態定義：
+  BULLISH  — 多頭趨勢：EMA15 高於 EMA40 且向上發散，收盤站穩 EMA15 上方
+  BEARISH  — 空頭趨勢：EMA15 低於 EMA40 且向下發散，收盤位於 EMA15 下方
+  CHOP     — 震盪 / 糾結：EMA15 與 EMA40 走平、距離過近或反覆交叉
+
+Gate 一票否決規則（VETO）：
+  CHOP 狀態時，Python Gate 嚴禁開任何新倉（禁開多、禁開空）。
+  BULLISH 狀態時，嚴禁開空。
+  BEARISH 狀態時，嚴禁開多。
+"""
+from __future__ import annotations
+
+import logging
+import math
+from typing import Any, Dict, Optional, Tuple
+
+logger = logging.getLogger("uvicorn.error")
+
+# ── 可調參數 ────────────────────────────────────────────────────────────────
+# EMA15 與 EMA40 最小發散幅度（相對 EMA40 的比例），低於此值視為走平 / 糾結
+MIN_DIVERGE_RATIO: float = 0.0003      # EMA15 vs EMA40 差距至少 0.03% 才算發散
+
+# KC 通道位置：距下軌的比例 < 此值 → 禁止開空（地板追空）
+# 距上軌的比例 < 此值 → 禁止開多（天花板追多）
+MIN_ROOM_TO_RAIL_FEE_MULTIPLIER: float = 3.0   # 至少大於雙邊手續費 3 倍
+TAKER_FEE_RATE: float = 0.0004                   # 單邊 0.04%
+DOUBLE_FEE_PCT: float = TAKER_FEE_RATE * 2        # 雙邊 0.08%
+MIN_ROOM_PCT: float = DOUBLE_FEE_PCT * MIN_ROOM_TO_RAIL_FEE_MULTIPLIER  # ≈ 0.24%
+# ────────────────────────────────────────────────────────────────────────────
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def classify_htf_three_state(
+    df_15m: Any = None,
+    df_5m: Any = None,
+    df_1m: Any = None,
+) -> Tuple[str, str, Dict[str, Any]]:
+    """依據 15m 大週期判斷市場三態。
+
+    Args:
+        df_15m: 15m DataFrame（優先使用，含 close, ma15/EMA15, ema40/ma40, kc_middle 欄位）
+        df_5m:  5m DataFrame（次要，當 15m 資料不足時降級使用）
+        df_1m:  1m DataFrame 中的 attrs.df_15m / attrs.df_5m 也可以
+
+    Returns:
+        (state, reason, details)
+        state: "BULLISH" | "BEARISH" | "CHOP" | "UNKNOWN"
+        reason: 人類可讀的日誌原因
+        details: 指標快照 dict
+    """
+    # ── 嘗試取得 15m 資料 ──
+    frame = _resolve_htf_frame(df_15m, df_5m, df_1m)
+    if frame is None or len(frame) < 2:
+        return "UNKNOWN", "HTF_DATA_UNAVAILABLE", {}
+
+    curr = frame.iloc[-1]
+    prev = frame.iloc[-2]
+
+    close     = _safe_float(curr.get("close"))
+    ema15_now = _safe_float(curr.get("ma15") or curr.get("ema15") or curr.get("kc_middle"))
+    ema15_pre = _safe_float(prev.get("ma15") or prev.get("ema15") or prev.get("kc_middle"))
+    ema40_now = _safe_float(curr.get("ema40") or curr.get("ma40"))
+    ema40_pre = _safe_float(prev.get("ema40") or prev.get("ma40"))
+    kc_mid    = _safe_float(curr.get("kc_middle"))
+    kc_upper  = _safe_float(curr.get("kc_upper"))
+    kc_lower  = _safe_float(curr.get("kc_lower"))
+    atr       = _safe_float(curr.get("atr"))
+
+    details = {
+        "close": close,
+        "ema15": ema15_now,
+        "ema15_prev": ema15_pre,
+        "ema40": ema40_now,
+        "ema40_prev": ema40_pre,
+        "kc_middle": kc_mid,
+        "kc_upper": kc_upper,
+        "kc_lower": kc_lower,
+        "atr": atr,
+    }
+
+    # ── EMA40（黑線）不可用 → 降級用 KC 中軌判斷 ──
+    if ema40_now <= 0:
+        # 無 EMA40：只依 KC 中軌斜率 + 收盤判斷
+        kc_mid_pre = _safe_float(prev.get("kc_middle"))
+        kc_slope = kc_mid - kc_mid_pre if kc_mid_pre > 0 else 0.0
+        if kc_slope > 0 and close > kc_mid and ema15_now > kc_mid:
+            return "BULLISH", "EMA40_MISSING_KC_SLOPE_UP:BULLISH", details
+        if kc_slope < 0 and close < kc_mid and ema15_now < kc_mid:
+            return "BEARISH", "EMA40_MISSING_KC_SLOPE_DOWN:BEARISH", details
+        return "CHOP", "EMA40_MISSING_KC_FLAT:CHOP", details
+
+    # ── 計算 EMA15 vs EMA40 發散程度 ──
+    spread = ema15_now - ema40_now
+    spread_ratio = abs(spread) / max(ema40_now, 1e-9)
+    is_diverged = spread_ratio >= MIN_DIVERGE_RATIO
+
+    ema15_slope = ema15_now - ema15_pre  # 紅線斜率
+    ema40_slope = ema40_now - ema40_pre  # 黑線斜率
+
+    details.update({
+        "spread": spread,
+        "spread_ratio": round(spread_ratio, 6),
+        "is_diverged": is_diverged,
+        "ema15_slope": ema15_slope,
+        "ema40_slope": ema40_slope,
+    })
+
+    # ── CHOP 判斷（走平 / 糾結）──
+    if not is_diverged:
+        reason = (
+            f"[禁開: 大週期均線糾結] EMA15={ema15_now:.6f} ≈ EMA40={ema40_now:.6f} "
+            f"spread_ratio={spread_ratio:.4%} < {MIN_DIVERGE_RATIO:.4%}"
+        )
+        logger.info("🚫 %s", reason)
+        return "CHOP", reason, details
+
+    # ── BULLISH 判斷 ──
+    # 多頭：EMA15 > EMA40（紅線在黑線上方發散），且 EMA15 斜率向上，且收盤站穩 EMA15
+    if spread > 0 and ema15_slope >= 0:
+        if close >= ema15_now:
+            reason = (
+                f"[大週期多頭] EMA15({ema15_now:.6f}) > EMA40({ema40_now:.6f}) "
+                f"斜率向上={ema15_slope:.6f} close={close:.6f} ≥ EMA15"
+            )
+            return "BULLISH", reason, details
+        else:
+            # 收盤跌破 EMA15 → 趨勢仍在但收盤偏弱，仍保持多頭但需謹慎
+            reason = (
+                f"[大週期多頭弱勢] EMA15 > EMA40 但 close({close:.6f}) < EMA15({ema15_now:.6f})"
+            )
+            return "BULLISH", reason, details
+
+    # ── BEARISH 判斷 ──
+    # 空頭：EMA15 < EMA40（紅線在黑線下方發散），且 EMA15 斜率向下，且收盤位於 EMA15 下方
+    if spread < 0 and ema15_slope <= 0:
+        if close <= ema15_now:
+            reason = (
+                f"[大週期空頭] EMA15({ema15_now:.6f}) < EMA40({ema40_now:.6f}) "
+                f"斜率向下={ema15_slope:.6f} close={close:.6f} ≤ EMA15"
+            )
+            return "BEARISH", reason, details
+        else:
+            reason = (
+                f"[大週期空頭弱勢] EMA15 < EMA40 但 close({close:.6f}) > EMA15({ema15_now:.6f})"
+            )
+            return "BEARISH", reason, details
+
+    # ── 發散但方向不一致（EMA15 vs EMA40 交叉中）→ CHOP ──
+    reason = (
+        f"[禁開: 大週期均線交叉中] EMA15={ema15_now:.6f} EMA40={ema40_now:.6f} "
+        f"spread={spread:.6f} slope={ema15_slope:.6f}"
+    )
+    logger.info("🚫 %s", reason)
+    return "CHOP", reason, details
+
+
+def evaluate_htf_regime_entry_gate(
+    side: str,
+    df_15m: Any = None,
+    df_5m: Any = None,
+    df_1m: Any = None,
+    current_price: float = 0.0,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """開倉前的大週期三態 Gate 審查。
+
+    Args:
+        side: "LONG" | "SHORT"
+        df_15m, df_5m, df_1m: K 線資料
+        current_price: 當前即時報價（用於位置過濾）
+
+    Returns:
+        (allowed, reason, details)
+        allowed=False 表示一票否決，禁止開倉。
+    """
+    side = str(side or "").upper()
+    if side not in ("LONG", "SHORT"):
+        return False, "HTF_REGIME_GATE_INVALID_SIDE", {}
+
+    state, state_reason, details = classify_htf_three_state(df_15m, df_5m, df_1m)
+    details["htf_state"] = state
+    details["htf_state_reason"] = state_reason
+
+    # ── CHOP → 禁止所有開倉 ──
+    if state == "CHOP":
+        reason = f"[禁開: 大週期震盪/糾結] {state_reason}"
+        logger.info("🚫 HTF_REGIME_GATE VETO side=%s reason=%s", side, reason)
+        return False, reason, details
+
+    if state == "UNKNOWN":
+        # UNKNOWN（資料不足）：Fail-open 放行給後續原有 Gate 審查
+        return True, "[大週期資料不足] Fail-open 放行後續審查", details
+
+    # ── 順勢鐵律：BULLISH 禁開空，BEARISH 禁開多 ──
+    if state == "BULLISH" and side == "SHORT":
+        reason = f"[禁開: 大週期多頭趨勢，禁止開空] {state_reason}"
+        logger.info("🚫 HTF_REGIME_GATE VETO side=SHORT on BULLISH state")
+        return False, reason, details
+
+    if state == "BEARISH" and side == "LONG":
+        reason = f"[禁開: 大週期空頭趨勢，禁止開多] {state_reason}"
+        logger.info("🚫 HTF_REGIME_GATE VETO side=LONG on BEARISH state")
+        return False, reason, details
+
+    # ── 位置過濾：禁止在天花板追多 / 地板追空 ──
+    if current_price > 0:
+        kc_upper = details.get("kc_upper", 0.0)
+        kc_lower = details.get("kc_lower", 0.0)
+        kc_mid   = details.get("kc_middle", 0.0)
+
+        if kc_upper > 0 and kc_lower > 0:
+            channel_width = kc_upper - kc_lower
+            if channel_width > 0:
+                if side == "LONG":
+                    room_to_upper = (kc_upper - current_price) / channel_width
+                    room_pct = (kc_upper - current_price) / max(current_price, 1e-9)
+                    if room_pct < MIN_ROOM_PCT:
+                        reason = (
+                            f"[禁開: 天花板追多] 距 KC 上軌 {room_pct:.3%} < 最低要求 {MIN_ROOM_PCT:.3%}"
+                        )
+                        logger.info("🚫 HTF_REGIME_GATE CEILING_BLOCK side=LONG room=%.4f%%", room_pct * 100)
+                        return False, reason, details
+
+                if side == "SHORT":
+                    room_pct = (current_price - kc_lower) / max(current_price, 1e-9)
+                    if room_pct < MIN_ROOM_PCT:
+                        reason = (
+                            f"[禁開: 地板追空] 距 KC 下軌 {room_pct:.3%} < 最低要求 {MIN_ROOM_PCT:.3%}"
+                        )
+                        logger.info("🚫 HTF_REGIME_GATE FLOOR_BLOCK side=SHORT room=%.4f%%", room_pct * 100)
+                        return False, reason, details
+
+    # ── 通過所有檢查 ──
+    reason = f"[大週期 Gate 通過] state={state} side={side}"
+    logger.debug("✅ HTF_REGIME_GATE PASS side=%s state=%s", side, state)
+    return True, reason, details
+
+
+def is_htf_holding_lock_active(
+    position_side: str,
+    df_15m: Any = None,
+    df_5m: Any = None,
+    df_1m: Any = None,
+) -> Tuple[bool, str]:
+    """持倉期間：判斷大週期趨勢是否仍與持倉方向一致，決定是否屏蔽小週期平倉訊號。
+
+    Returns:
+        (should_block_ltf_exit, reason)
+        True  → 大週期仍支持，強制屏蔽小週期平倉訊號
+        False → 大週期已轉向或走平，允許觸發平倉
+    """
+    side = str(position_side or "").upper()
+    state, reason, _ = classify_htf_three_state(df_15m, df_5m, df_1m)
+
+    if state == "UNKNOWN":
+        return False, "HTF_HOLDING_LOCK_UNKNOWN_DATA"
+
+    if side == "LONG" and state == "BULLISH":
+        return True, f"[阻擋平多: 大週期仍多頭，忽略小週期死叉] {reason}"
+
+    if side == "SHORT" and state == "BEARISH":
+        return True, f"[阻擋平空: 大週期仍空頭，忽略小週期金叉] {reason}"
+
+    return False, f"[大週期趨勢已改變] state={state} side={side} 允許平倉"
+
+
+def _resolve_htf_frame(df_15m: Any, df_5m: Any, df_1m: Any) -> Optional[Any]:
+    """優先取 15m DataFrame，次取 5m，最後從 1m attrs 嘗試。"""
+    # 直接傳入的 15m
+    if df_15m is not None:
+        try:
+            if not df_15m.empty and len(df_15m) >= 2:
+                return df_15m
+        except AttributeError:
+            pass
+
+    # 嘗試從 1m attrs 取
+    if df_1m is not None:
+        attrs = getattr(df_1m, "attrs", {}) or {}
+        if isinstance(attrs, dict):
+            df15 = attrs.get("df_15m")
+            if df15 is not None:
+                try:
+                    if not df15.empty and len(df15) >= 2:
+                        return df15
+                except AttributeError:
+                    pass
+            df5 = attrs.get("df_5m")
+            if df5 is not None:
+                try:
+                    if not df5.empty and len(df5) >= 2:
+                        return df5
+                except AttributeError:
+                    pass
+
+    # 直接傳入的 5m
+    if df_5m is not None:
+        try:
+            if not df_5m.empty and len(df_5m) >= 2:
+                return df_5m
+        except AttributeError:
+            pass
+
+    return None

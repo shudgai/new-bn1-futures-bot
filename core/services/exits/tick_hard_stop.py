@@ -19,7 +19,7 @@ logger = logging.getLogger("uvicorn.error")
 # ── 可調參數 ────────────────────────────────────────────────────────────────
 HARD_STOP_NET_ROE_PCT: float = -2.5          # P0 硬止損 ROE 閾值（%，負值）
 STRUCTURE_BREAK_BUFFER: float = 0.001        # P1 結構破位緩衝（0.1%）
-BREAKEVEN_PEAK_THRESHOLD_PCT: float = 2.5   # P2 保本啟動的最高浮盈（%）
+BREAKEVEN_PEAK_THRESHOLD_PCT: float = 2.0   # P2 保本啟動的最高浮盈（%）（2026-11-29 授權降為 2.0%）
 BREAKEVEN_FLOOR_NET_ROE_PCT: float = 0.2    # P2 保本鎖定的最低淨 ROE（%）
 TAKER_FEE_RATE: float = 0.0004              # 單邊手續費率（0.04%）
 DOUBLE_FEE_RATE: float = TAKER_FEE_RATE * 2  # 雙邊手續費率

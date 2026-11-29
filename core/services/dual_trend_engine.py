@@ -216,6 +216,25 @@ def evaluate_dual_trend_decision(
     if b3 is not None:
         trigger_3m = f"3m close={float(b3['close']):.6f} MA5={float(b3['ma5']):.6f} KC_mid={float(b3['kc_middle']):.6f}"
 
+    # ── 大週期三態 CHOP 一票否決（開倉前）────────────────────────────────────────
+    # 只在嘗試開倉（side 為 None / 未指定持倉方向）時才觸發；持倉中不阻斷。
+    if side is None:
+        try:
+            from core.gates.htf_regime_gate import classify_htf_three_state
+            _htf_state, _htf_reason, _ = classify_htf_three_state(df_15m, df_5m, df_1m)
+            if _htf_state == "CHOP":
+                return _hold(
+                    "CONSOLIDATION",
+                    bias_15m,
+                    struct_5m,
+                    trigger_3m,
+                    f"[禁開: HTF_REGIME_GATE CHOP] {_htf_reason}",
+                    re_entry_count_in_wave,
+                )
+        except Exception:
+            pass  # Fail-open：若 Gate 資料不足，繼續下方原有判斷
+    # ─────────────────────────────────────────────────────────────────────────────
+
     # ── Section 2: In-position rules ──
     if side in ("LONG", "SHORT"):
         sign = 1.0 if side == "LONG" else -1.0

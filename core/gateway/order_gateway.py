@@ -264,7 +264,23 @@ class OrderGateway:
 
         try:
             exchange_pos = await self.fetch_position(symbol)
-            is_exchange_open = bool(exchange_pos and float(exchange_pos.get("contracts") or exchange_pos.get("amount") or 0.0) > 0)
+            _raw_contracts = float(exchange_pos.get("contracts") or exchange_pos.get("amount") or 0.0) if exchange_pos else 0.0
+            # ── 殘留零頭容錯（2026-11-29）：名義價值 < 5 USDT 視為完全平倉 ────
+            _mark_price = float(
+                (exchange_pos or {}).get("markPrice")
+                or (exchange_pos or {}).get("info", {}).get("markPrice")
+                or current_quote
+                or 0.0
+            )
+            _residual_notional = _raw_contracts * _mark_price
+            if _raw_contracts > 0 and _residual_notional < 5.0:
+                logger.info(
+                    "⚠️ [ORDER_GATEWAY_DUST_VETO] 殘留零頭 qty=%.6f notional=%.4f USDT < 5 USDT，視為完全平倉。symbol=%s",
+                    _raw_contracts, _residual_notional, symbol,
+                )
+                _raw_contracts = 0.0  # 強制視為空倉
+            # ────────────────────────────────────────────────────────────────────
+            is_exchange_open = _raw_contracts > 0
 
             # 狀況 A: 本地狀態機認為有倉位，但交易所已無倉位 (STOP_MARKET 觸發或外部平倉)
             if state_machine.status == PositionStatus.OPEN and state_machine.current_position and not is_exchange_open:
