@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from typing import Optional
+from typing import Any, Dict, Optional
 
 
 def numpy_safe(obj):
@@ -142,11 +142,13 @@ def _account_balance_snapshot() -> dict:
 def _settle_manual_close_into_tracker(
     *, symbol: str, side: str, entry_price: float, qty: float,
     close_price: float, close_reason: str,
+    open_timestamp_ms: float = 0.0,
 ) -> None:
     """手動平倉結算：與自動交易共用同一 PaperAccountTracker 帳務。
 
     以與 legacy PaperAccount 一致的滑點與手續費公式計算淨損益，
     精確累加至 total_realized_pnl 與 current_balance，確保看板即時同步。
+    open_timestamp_ms 傳入開倉時間（毫秒），供 K 線圖 marker 正確定位。
     """
     if not qty or not entry_price or not close_price:
         return
@@ -164,6 +166,9 @@ def _settle_manual_close_into_tracker(
             else (entry_price - exec_close_price) * qty
         )
         close_fee = qty * exec_close_price * TAKER_FEE_RATE
+        extra: Dict[str, Any] = {"source": "MANUAL"}
+        if open_timestamp_ms and open_timestamp_ms > 0:
+            extra["open_timestamp_ms"] = open_timestamp_ms
         tracker.on_realized_pnl(
             symbol=symbol,
             side=side,
@@ -172,7 +177,7 @@ def _settle_manual_close_into_tracker(
             qty=qty,
             realized_pnl=raw_pnl,
             reason=close_reason,
-            extra={"source": "MANUAL"},
+            extra=extra,
             close_fee=close_fee,
         )
     except Exception as exc:
@@ -1304,12 +1309,16 @@ async def manual_close(req: ManualCloseRequest):
     pre_side = str(position.get("side", "")).upper()
     pre_entry = float(position.get("entry_price", 0.0))
     pre_qty = float(position.get("qty", 0.0))
+    # 擷取開倉時間（秒 → 毫秒），供 K 線 marker 正確定位
+    _raw_open_ts = float(position.get("open_timestamp") or position.get("open_timestamp_ms") or 0.0)
+    pre_open_ts_ms = _raw_open_ts * 1000.0 if 0 < _raw_open_ts < 1e12 else _raw_open_ts
 
     success = await account.close_position(symbol, price, "手動平倉", is_manual=True)
     if success:
         _settle_manual_close_into_tracker(
             symbol=symbol, side=pre_side, entry_price=pre_entry, qty=pre_qty,
             close_price=price, close_reason="手動平倉",
+            open_timestamp_ms=pre_open_ts_ms,
         )
         engine.release_manual_close_state(symbol)
         account.log(
@@ -1457,11 +1466,21 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                         if unclosed_markers:
                             unclosed_markers.pop(0)
                         else:
-                            open_ts = float(
+                            raw_open_ts = float(
                                 data.get("open_timestamp_ms")
                                 or extra.get("open_timestamp_ms")
                                 or 0.0
                             )
+                            # 修正：open_timestamp_ms 有時由 audit_trail 以「秒」寫入
+                            # 若數值 < 1e12 (year ~2001)，視為秒，補轉毫秒
+                            if 0 < raw_open_ts < 1e12:
+                                open_ts = raw_open_ts * 1000.0
+                            else:
+                                open_ts = raw_open_ts
+                            # 若 extra 沒有 open_timestamp_ms，退而使用 CLOSE 本身的 timestamp
+                            # 作為 fallback，讓 OPEN 標記與 CLOSE 同棒顯示（總比消失好）
+                            if open_ts <= 0:
+                                open_ts = ts
                             if open_ts > 0 and entry_p > 0:
                                 marker_events.append({
                                     "action": f"OPEN_{side}",
