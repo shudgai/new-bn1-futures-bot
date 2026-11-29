@@ -202,14 +202,14 @@ def compute_stop_structure_price(
     except Exception:
         swing_price = 0.0
 
-    # 選用：波段低/高點 vs KC 中軌，取更保守（離成本更近）的值
+    # 選用：波段低/高點 vs KC 中軌，只採嚴格位於開倉價保護側的候選值，避免開倉即誤觸發
     if side == "LONG":
-        candidates = [p for p in [swing_price, kc_middle] if p and p > 0]
+        candidates = [p for p in [swing_price, kc_middle] if p and 0 < p < current_price]
         if candidates:
             return max(candidates)  # 多單：取較高的防守位（更嚴格）
         return current_price * (1.0 - 0.015)  # fallback: -1.5%
     else:
-        candidates = [p for p in [swing_price, kc_middle] if p and p > 0]
+        candidates = [p for p in [swing_price, kc_middle] if p and p > current_price]
         if candidates:
             return min(candidates)  # 空單：取較低的防守位（更嚴格）
         return current_price * (1.0 + 0.015)  # fallback: +1.5%

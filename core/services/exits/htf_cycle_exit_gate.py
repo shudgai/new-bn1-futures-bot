@@ -103,3 +103,93 @@ def evaluate_htf_cycle_ended_exit(
 
     # 其他未知狀態，安全返回不平倉
     return False, f"HTF_CYCLE_EXIT_UNKNOWN_STATE:{htf_state}", {}
+
+
+def evaluate_htf_wrong_direction_stop(
+    position: Dict[str, Any],
+    frame: Any,
+    current_quote: float,
+    *,
+    leverage: float = 5.0,
+    frame_5m: Any = None,
+    frame_15m: Any = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """大週期開倉後發現開錯方向：虧損狀態下大週期轉 CHOP/反向 或 5M 結構破位即及時停損。
+
+    僅在持倉處於淨虧損（net_roe < 0）時評估，絕不誤砍獲利單。
+    """
+    side = str((position or {}).get("side") or "").upper()
+    entry_price = float((position or {}).get("entry_price") or 0.0)
+    if side not in ("LONG", "SHORT") or entry_price <= 0 or current_quote <= 0:
+        return False, "HTF_WRONG_DIR_INVALID_INPUT", {}
+
+    lev = float((position or {}).get("leverage") or leverage or 5.0)
+    from core.services.exits.tick_hard_stop import _compute_net_roe
+
+    net_roe = _compute_net_roe(side, entry_price, float(current_quote), lev)
+    if net_roe >= 0.0:
+        return False, "HTF_WRONG_DIR_IN_PROFIT", {"net_roe": net_roe}
+
+    attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+    if not isinstance(attrs, dict):
+        attrs = {}
+    resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
+    resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
+
+    # 1. 大週期三態已轉為反向或 CHOP 且虧損
+    try:
+        from core.gates.htf_regime_gate import classify_htf_three_state
+
+        regime_state, regime_reason, _ = classify_htf_three_state(
+            resolved_15m, resolved_5m, frame,
+        )
+        is_opposite = (
+            (side == "LONG" and regime_state == "BEARISH")
+            or (side == "SHORT" and regime_state == "BULLISH")
+        )
+        if is_opposite or (regime_state == "CHOP" and net_roe <= -0.3):
+            logger.warning(
+                "🛑 [HTF_WRONG_DIRECTION_SL] symbol=%s side=%s regime=%s net_roe=%.2f%% → 方向錯誤及時停損",
+                (position or {}).get("symbol", "?"), side, regime_state, net_roe,
+            )
+            return True, "EXIT_BY_HTF_WRONG_DIRECTION_SL", {
+                "trigger": f"HTF_REGIME_{regime_state}",
+                "regime_reason": regime_reason,
+                "net_roe": net_roe,
+            }
+    except Exception:
+        pass
+
+    # 2. 5M 結構已明確破位反向且虧損達 -0.5% ROE
+    if net_roe <= -0.5:
+        try:
+            from core.gates.htf_trend_lock import _resolve_pairs
+
+            pairs = _resolve_pairs(frame, resolved_5m, resolved_15m)
+            p5 = pairs.get("5m")
+            if isinstance(p5, dict):
+                if side == "LONG":
+                    p5_broken = (
+                        float(p5["close"]) < float(p5["mid"])
+                        and float(p5["ma5"]) < float(p5["prev_ma5"])
+                    )
+                else:
+                    p5_broken = (
+                        float(p5["close"]) > float(p5["mid"])
+                        and float(p5["ma5"]) > float(p5["prev_ma5"])
+                    )
+                if p5_broken:
+                    logger.warning(
+                        "🛑 [HTF_WRONG_DIRECTION_SL] symbol=%s side=%s 5M結構破位 net_roe=%.2f%% → 及時停損",
+                        (position or {}).get("symbol", "?"), side, net_roe,
+                    )
+                    return True, "EXIT_BY_HTF_WRONG_DIRECTION_SL", {
+                        "trigger": "5M_STRUCTURE_BROKEN_IN_LOSS",
+                        "net_roe": net_roe,
+                        "5m_close": p5["close"],
+                        "5m_mid": p5["mid"],
+                    }
+        except Exception:
+            pass
+
+    return False, "HTF_WRONG_DIR_HOLD", {"net_roe": net_roe}

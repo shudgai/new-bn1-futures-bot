@@ -1273,6 +1273,78 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 pos_now.status = PositionStatus.OPEN
             return
 
+        # ── [TICK_HARD_STOP] P0/P1/P2 毫秒級即時止損（優先於 same_entry_bar 與一切 K 線週期判斷）──
+        try:
+            from core.services.exits.tick_hard_stop import evaluate_tick_hard_stop
+            _tick_exit, _tick_reason, _tick_det = evaluate_tick_hard_stop(
+                pos_now.to_dict(),
+                float(quote),
+                leverage=int(getattr(pos_now, "leverage", entry_leverage) or entry_leverage),
+            )
+            if _tick_exit:
+                logger.warning(
+                    "🛑 [TICK_HARD_STOP_TRIGGERED] symbol=%s side=%s reason=%s quote=%.6f det=%s",
+                    symbol, pos_now.side.value, _tick_reason, quote, _tick_det,
+                )
+                _tick_intent = TradeIntent(
+                    intent_type=IntentType.CLOSE_ALL,
+                    symbol=symbol,
+                    side=pos_now.side,
+                    price=float(quote),
+                    reason=_tick_reason,
+                )
+                sm.on_close_initiated()
+                _tick_exec = await gateway.execute_intent(
+                    _tick_intent, position=pos_now, current_price=float(quote)
+                )
+                if _tick_exec.success:
+                    _tick_diff = (
+                        (float(quote) - pos_now.entry_price)
+                        if pos_now.side.value == "LONG"
+                        else (pos_now.entry_price - float(quote))
+                    )
+                    _tick_pnl = _tick_diff * pos_now.qty
+                    paper_tracker.on_realized_pnl(
+                        symbol=symbol,
+                        side=pos_now.side.value,
+                        entry_price=pos_now.entry_price,
+                        exit_price=float(quote),
+                        qty=pos_now.qty,
+                        realized_pnl=_tick_pnl,
+                        reason=_tick_reason,
+                        extra={
+                            "action": "CLOSE_ALL",
+                            "tick_hard_stop": True,
+                            "tick_det": _tick_det,
+                            "open_timestamp_ms": pos_now.open_timestamp_ms,
+                        },
+                        close_fee=pos_now.qty * float(quote) * TAKER_FEE_RATE,
+                        position_id=(pos_now.extra or {}).get("position_id"),
+                        trade_uid=(
+                            f"{pos_now.extra['position_id']}:CLOSE"
+                            if (pos_now.extra or {}).get("position_id") else None
+                        ),
+                    )
+                    sm.on_close_completed(realized_pnl=_tick_pnl, reason=_tick_reason)
+                    exec_guard.record_close(pos_now.side.value)
+                    _tick_cooldown_bars = max(3, int(180 / 60))
+                    sm.cooldown_remaining_bars = _tick_cooldown_bars
+                    if persist_enabled:
+                        sm.save()
+                    logger.info(
+                        "✅ [TICK_HARD_STOP_CLOSED] symbol=%s side=%s pnl=%.6f cooldown_bars=%d",
+                        symbol, pos_now.side.value, _tick_pnl, _tick_cooldown_bars,
+                    )
+                else:
+                    sm.status = PositionStatus.OPEN
+                    pos_now.status = PositionStatus.OPEN
+                    logger.error(
+                        "❌ [TICK_HARD_STOP_EXEC_FAIL] symbol=%s reason=%s", symbol, _tick_reason
+                    )
+                return
+        except Exception as _tick_err:
+            logger.debug("TICK_HARD_STOP_ERR symbol=%s err=%s", symbol, _tick_err)
+
         if same_entry_bar:
             _update_step4_net_lock(sm, pos_now, frame, float(quote), persist_enabled)
             logger.info(
@@ -1285,80 +1357,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             return
 
     # 4. 產生決策意圖 TradeIntent
-    # ── [TICK_HARD_STOP] P0/P1/P2 毫秒級即時止損（優先於一切 K 線週期判斷）──
     _tick_pos = sm.current_position
     if _tick_pos is not None and _tick_pos.is_active and quote > 0:
-        try:
-            from core.services.exits.tick_hard_stop import evaluate_tick_hard_stop
-            _tick_exit, _tick_reason, _tick_det = evaluate_tick_hard_stop(
-                _tick_pos.to_dict(),
-                float(quote),
-                leverage=int(getattr(_tick_pos, "leverage", entry_leverage) or entry_leverage),
-            )
-            if _tick_exit:
-                logger.warning(
-                    "🛑 [TICK_HARD_STOP_TRIGGERED] symbol=%s side=%s reason=%s quote=%.6f det=%s",
-                    symbol, _tick_pos.side.value, _tick_reason, quote, _tick_det,
-                )
-                _tick_intent = TradeIntent(
-                    intent_type=IntentType.CLOSE_ALL,
-                    symbol=symbol,
-                    side=_tick_pos.side,
-                    price=float(quote),
-                    reason=_tick_reason,
-                )
-                sm.on_close_initiated()
-                _tick_exec = await gateway.execute_intent(
-                    _tick_intent, position=_tick_pos, current_price=float(quote)
-                )
-                if _tick_exec.success:
-                    _tick_diff = (
-                        (float(quote) - _tick_pos.entry_price)
-                        if _tick_pos.side.value == "LONG"
-                        else (_tick_pos.entry_price - float(quote))
-                    )
-                    _tick_pnl = _tick_diff * _tick_pos.qty
-                    paper_tracker.on_realized_pnl(
-                        symbol=symbol,
-                        side=_tick_pos.side.value,
-                        entry_price=_tick_pos.entry_price,
-                        exit_price=float(quote),
-                        qty=_tick_pos.qty,
-                        realized_pnl=_tick_pnl,
-                        reason=_tick_reason,
-                        extra={
-                            "action": "CLOSE_ALL",
-                            "tick_hard_stop": True,
-                            "tick_det": _tick_det,
-                            "open_timestamp_ms": _tick_pos.open_timestamp_ms,
-                        },
-                        close_fee=_tick_pos.qty * float(quote) * TAKER_FEE_RATE,
-                        position_id=(_tick_pos.extra or {}).get("position_id"),
-                        trade_uid=(
-                            f"{_tick_pos.extra['position_id']}:CLOSE"
-                            if (_tick_pos.extra or {}).get("position_id") else None
-                        ),
-                    )
-                    sm.on_close_completed(realized_pnl=_tick_pnl, reason=_tick_reason)
-                    exec_guard.record_close(_tick_pos.side.value)
-                    # 止損後啟動 180 秒冷卻（3 分鐘，避免劇烈震盪連續開倉）
-                    _tick_cooldown_bars = max(3, int(180 / 60))
-                    sm.cooldown_remaining_bars = _tick_cooldown_bars
-                    if persist_enabled:
-                        sm.save()
-                    logger.info(
-                        "✅ [TICK_HARD_STOP_CLOSED] symbol=%s side=%s pnl=%.6f cooldown_bars=%d",
-                        symbol, _tick_pos.side.value, _tick_pnl, _tick_cooldown_bars,
-                    )
-                else:
-                    sm.status = PositionStatus.OPEN
-                    _tick_pos.status = PositionStatus.OPEN
-                    logger.error(
-                        "❌ [TICK_HARD_STOP_EXEC_FAIL] symbol=%s reason=%s", symbol, _tick_reason
-                    )
-                return  # 本 tick 處理完畢，不繼續後續 K 線邏輯
-        except Exception as _tick_err:
-            logger.debug("TICK_HARD_STOP_ERR symbol=%s err=%s", symbol, _tick_err)
         # ── [PEAK_NET_ROE 追蹤] 每次 quote 更新時，更新持倉的 peak_net_roe ──
         try:
             if isinstance(_tick_pos.extra, dict):
@@ -1618,6 +1618,24 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             or (htf_two_stage_reason if htf_two_stage_ok else None)
             or (htf_exit_reason if htf_exit_ok else None)
         )
+
+        # ── [HTF_WRONG_DIRECTION_SL] 大週期開錯方向及時停損（虧損下轉 CHOP/反向 或 5M 破位）──
+        if not authorized_exit:
+            try:
+                from core.services.exits.htf_cycle_exit_gate import evaluate_htf_wrong_direction_stop
+                attrs_wd = getattr(frame, "attrs", {}) or {}
+                _wd_ok, _wd_reason, _ = evaluate_htf_wrong_direction_stop(
+                    position_before.to_dict(),
+                    frame,
+                    float(quote),
+                    leverage=int(getattr(position_before, "leverage", entry_leverage) or entry_leverage),
+                    frame_5m=attrs_wd.get("df_5m"),
+                    frame_15m=attrs_wd.get("df_15m"),
+                )
+                if _wd_ok:
+                    authorized_exit = _wd_reason
+            except Exception as _wd_err:
+                logger.debug("HTF_WRONG_DIR_SL_ERR symbol=%s err=%s", symbol, _wd_err)
 
         # ── [HTF_REGIME_EXIT] 大週期三態明確反轉 → 平倉 ──
         if not authorized_exit:
@@ -2267,9 +2285,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             side=intent.side.value,
                             current_price=entry_price,
                             df_1m=frame,
-                            kc_middle=float(inp.kc_middle if hasattr(inp, "kc_middle") else (
-                                frame.attrs.get("kc_middle") if hasattr(frame, "attrs") else 0.0
-                            ) or 0.0),
+                            kc_middle=float(
+                                ((getattr(frame, "attrs", {}) or {}).get("htf_trend_summary") or {}).get("5m", {}).get("mid")
+                                if isinstance(((getattr(frame, "attrs", {}) or {}).get("htf_trend_summary") or {}).get("5m"), dict)
+                                else (getattr(inp, "ema20", 0.0) or 0.0)
+                            ),
                         ),
                         "peak_net_roe": 0.0,  # 累計最高 ROE（毫秒級追蹤，用於保本啟動）
                     }

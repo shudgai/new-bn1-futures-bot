@@ -244,3 +244,60 @@ def test_htf_cycle_end_closes_position_and_ltf_cannot_close(monkeypatch, tmp_pat
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 102.0))
     assert sm.status == PositionStatus.NONE
     assert sm.current_position is None
+
+
+def test_wrong_direction_same_bar_tick_hard_stop(monkeypatch, tmp_path):
+    """開倉後同根 K 線立即反向大跌達 -2.5% ROE 時，TICK_HARD_STOP 不得被 same_entry_bar 阻擋。"""
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    df_1m = _make_1m_df(chop_1m=True)
+    df_5m = _make_htf_df(300_000, "BULLISH")
+    df_15m = _make_htf_df(900_000, "BULLISH")
+    df_1m.attrs["df_5m"] = df_5m
+    df_1m.attrs["df_15m"] = df_15m
+    df_1m.attrs["htf_trend_summary"] = summarize_htf_frames(df_5m, df_15m)
+
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    current_bar_ms = int(df_1m.iloc[-1]["timestamp"])
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=10.0,
+        leverage=5,
+        margin=200.0,
+        stop_loss_price=97.0,
+        timestamp_ms=current_bar_ms + 1000,
+        extra={"entry_candle_open_time_ms": current_bar_ms},
+    )
+    engine = _make_engine(tmp_path, sm)
+
+    # 5x 槓桿下，價格跌 0.6% (100 -> 99.4) 即超過 -2.5% 淨 ROE
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 99.4))
+    assert sm.status == PositionStatus.NONE
+    assert sm.current_position is None
+
+
+def test_htf_wrong_direction_stop_on_5m_break_or_chop():
+    from core.services.exits.htf_cycle_exit_gate import evaluate_htf_wrong_direction_stop
+    from core.services.exits.tick_hard_stop import compute_stop_structure_price
+
+    # 1. compute_stop_structure_price 不得回傳高於開倉價的多單防守位
+    sl_long = compute_stop_structure_price("LONG", current_price=100.0, df_1m=None, kc_middle=102.0)
+    assert sl_long < 100.0
+
+    # 2. 獲利中不誤砍
+    df_1m = _make_1m_df(chop_1m=True)
+    df_5m_bear = _make_htf_df(300_000, "BEARISH")
+    df_15m_bull = _make_htf_df(900_000, "BULLISH")
+    pos = {"symbol": "龙虾/USDT", "side": "LONG", "entry_price": 100.0, "leverage": 5.0}
+    ok_win, _, _ = evaluate_htf_wrong_direction_stop(
+        pos, df_1m, current_quote=101.0, leverage=5.0, frame_5m=df_5m_bear, frame_15m=df_15m_bull,
+    )
+    assert ok_win is False
+
+    # 3. 虧損 -0.6% ROE 且 5m 破位反向 -> 立即停損
+    # 5x 槓桿下，100 -> 99.95 gross=-0.05%, 含雙邊手續費 0.08% -> net_roe = (-0.13%)*5 = -0.65% <= -0.5%
+    ok_loss, reason_loss, _ = evaluate_htf_wrong_direction_stop(
+        pos, df_1m, current_quote=99.95, leverage=5.0, frame_5m=df_5m_bear, frame_15m=df_15m_bull,
+    )
+    assert ok_loss is True
+    assert reason_loss == "EXIT_BY_HTF_WRONG_DIRECTION_SL"
