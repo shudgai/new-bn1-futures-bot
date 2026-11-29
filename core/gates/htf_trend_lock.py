@@ -467,3 +467,109 @@ def classify_htf_discipline_state(
         "htf_direction": direction,
         "target_side": None,
     }
+
+
+def evaluate_htf_only_entry(
+    frame: Any,
+    *,
+    frame_5m: Any = None,
+    frame_15m: Any = None,
+    quote: float = 0.0,
+    symbol: Any = None,
+) -> tuple[Optional[str], str, Dict[str, Any]]:
+    """純大週期 (5m/15m) 開倉評估：只有在偵測到大週期趨勢啟動或明確方向時才授權開倉。
+
+    完全不依賴 1m/3m 小週期開倉訊號，大週期資料不足或處於 CHOP/FLAT 無轉向時一律回傳 None。
+    """
+    attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+    if not isinstance(attrs, dict):
+        attrs = {}
+    resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
+    resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
+
+    if not has_htf_trend_data(frame, frame_5m=resolved_5m, frame_15m=resolved_15m):
+        return None, "BLOCKED_HTF_DATA_UNAVAILABLE", {}
+
+    pairs = _resolve_pairs(frame, resolved_5m, resolved_15m)
+    p5 = pairs.get("5m")
+    overall_dir = htf_direction(frame, frame_5m=resolved_5m, frame_15m=resolved_15m)
+
+    regime_state = "UNKNOWN"
+    regime_reason = ""
+    try:
+        from core.gates.htf_regime_gate import (
+            classify_htf_three_state,
+            evaluate_htf_regime_entry_gate,
+        )
+        regime_state, regime_reason, _ = classify_htf_three_state(
+            resolved_15m, resolved_5m, frame,
+        )
+        if regime_state in ("CHOP", "UNKNOWN"):
+            return None, f"BLOCKED_HTF_REGIME_{regime_state}:{regime_reason}", {
+                "htf_direction": overall_dir,
+                "regime_state": regime_state,
+            }
+    except ImportError:
+        evaluate_htf_regime_entry_gate = None
+
+    cand_side: Optional[str] = None
+    trigger_tag = ""
+    if overall_dir == "UPTREND":
+        cand_side = "LONG"
+        trigger_tag = "HTF_UPTREND"
+    elif overall_dir == "DOWNTREND":
+        cand_side = "SHORT"
+        trigger_tag = "HTF_DOWNTREND"
+    elif overall_dir == "FLAT":
+        if _is_htf_early_turn_aligned(pairs, "LONG"):
+            cand_side = "LONG"
+            trigger_tag = "HTF_CYCLE_START_EARLY_LONG"
+        elif _is_htf_early_turn_aligned(pairs, "SHORT"):
+            cand_side = "SHORT"
+            trigger_tag = "HTF_CYCLE_START_EARLY_SHORT"
+        elif (
+            regime_state == "BULLISH"
+            and isinstance(p5, dict)
+            and p5["mid"] >= p5["prev_mid"]
+            and p5["close"] > p5["mid"]
+        ):
+            cand_side = "LONG"
+            trigger_tag = "HTF_REGIME_BULLISH_5M_ALIGNED"
+        elif (
+            regime_state == "BEARISH"
+            and isinstance(p5, dict)
+            and p5["mid"] <= p5["prev_mid"]
+            and p5["close"] < p5["mid"]
+        ):
+            cand_side = "SHORT"
+            trigger_tag = "HTF_REGIME_BEARISH_5M_ALIGNED"
+
+    if cand_side is None:
+        return None, f"BLOCKED_HTF_NO_CYCLE_START(dir={overall_dir},regime={regime_state})", {
+            "htf_direction": overall_dir,
+            "regime_state": regime_state,
+        }
+
+    if evaluate_htf_regime_entry_gate is not None:
+        rg_ok, rg_reason, rg_det = evaluate_htf_regime_entry_gate(
+            side=cand_side,
+            df_15m=resolved_15m,
+            df_5m=resolved_5m,
+            df_1m=frame,
+            current_price=float(quote or 0.0),
+        )
+        if not rg_ok:
+            return None, rg_reason, rg_det
+
+    htf_ok, htf_reason, htf_det = validate_htf_entry_trend(
+        frame, cand_side, frame_5m=resolved_5m, frame_15m=resolved_15m, symbol=symbol,
+    )
+    if not htf_ok:
+        return None, htf_reason, htf_det
+
+    return cand_side, f"{trigger_tag}:{htf_reason}", {
+        "htf_direction": overall_dir,
+        "regime_state": regime_state,
+        "trigger_tag": trigger_tag,
+        **(htf_det if isinstance(htf_det, dict) else {}),
+    }

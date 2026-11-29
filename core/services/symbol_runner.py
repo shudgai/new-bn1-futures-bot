@@ -1391,160 +1391,65 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             float(position_before.extra.get("highest_price", 0.0) or 0.0),
             float(position_before.extra.get("lowest_price", 0.0) or 0.0),
         )
+    # 確保 5m / 15m 大週期 DataFrame 掛載於 frame.attrs，供所有 Gate 使用
+    _acct_ref = getattr(engine, "account", None)
+    _attrs_now = getattr(frame, "attrs", None)
+    if isinstance(_attrs_now, dict):
+        if _attrs_now.get("df_5m") is None and _acct_ref is not None:
+            _c5 = (getattr(_acct_ref, "_macro_trend_frame_5m", {}) or {}).get(symbol)
+            if _c5 is not None:
+                _attrs_now["df_5m"] = _c5
+        if _attrs_now.get("df_15m") is None and _acct_ref is not None:
+            _c15 = (getattr(_acct_ref, "_macro_trend_frame_15m", {}) or {}).get(symbol)
+            if _c15 is not None:
+                _attrs_now["df_15m"] = _c15
+
     intent = strategy.evaluate(strategy_input=inp)
     paper_core_three_line_entry = False
     paper_core_signal = None
-    is_pivot_flip_signal = bool(
-        intent.is_open and str(intent.reason or "").startswith("TRUE_PIVOT_FLIP_")
-    )
-    if is_paper_account and position_before is None and not is_pivot_flip_signal:
-        from core.services.paper_dual_trend_policy import paper_core_three_line_signal
+    is_pivot_flip_signal = False
+    is_htf_only_entry = False
 
-        paper_core_signal = paper_core_three_line_signal(frame)
-        core_side = paper_core_signal.get("target_side")
-        if core_side in ("LONG", "SHORT"):
-            core_side_enum = Side(core_side)
+    if position_before is None:
+        # ── [HTF-ONLY ENTRY] 全面停用 1m/3m 小週期開倉（含 1m strategy / 1m三線 / 1m破位 / 1m反轉 / 3m雙向引擎）──
+        # 僅在大週期 (5m/15m) 趨勢開始或明確確立時才允許開倉
+        from core.gates.htf_trend_lock import evaluate_htf_only_entry
+
+        _attrs_entry = getattr(frame, "attrs", {}) or {}
+        _htf_side, _htf_entry_reason, _htf_entry_det = evaluate_htf_only_entry(
+            frame,
+            frame_5m=_attrs_entry.get("df_5m"),
+            frame_15m=_attrs_entry.get("df_15m"),
+            quote=float(quote),
+            symbol=symbol,
+        )
+        if _htf_side in ("LONG", "SHORT"):
+            cand_side_enum = Side(_htf_side)
             indicators = dict(getattr(intent, "indicators", {}) or {})
-            indicators["paper_core_three_line"] = {
-                "direction": paper_core_signal.get("direction"),
-                "slopes": paper_core_signal.get("slopes"),
-                "closed_bar_timestamp": paper_core_signal.get("closed_bar", {}).get("timestamp"),
-            }
+            indicators["htf_only_entry"] = _htf_entry_det
             intent = TradeIntent(
-                intent_type=(IntentType.OPEN_LONG if core_side_enum == Side.LONG else IntentType.OPEN_SHORT),
+                intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
                 symbol=symbol,
-                side=core_side_enum,
+                side=cand_side_enum,
                 price=quote,
                 amount_usdt=dynamic_notional,
                 indicators=indicators,
-                reason=str(paper_core_signal.get("reason") or f"CORE_THREE_LINE_{core_side}_CONFIRMED"),
+                reason=f"HTF_ONLY_{_htf_side}:{_htf_entry_reason}",
                 extra={
-                    "entry_type": "CORE_THREE_LINE_ENTRY",
-                    "entry_authority": "CORE_THREE_LINE",
-                    "core_three_line_direction": paper_core_signal.get("direction"),
-                    "closed_bar_timestamp": paper_core_signal.get("closed_bar", {}).get("timestamp"),
+                    "entry_type": "HTF_ONLY_ENTRY",
+                    "entry_authority": "HTF_ONLY",
+                    "htf_only": True,
                 },
             )
             paper_core_three_line_entry = True
+            is_htf_only_entry = True
         else:
-            # 若三線因慢線滯後尚未對齊，檢查雙向轉折破位豁免 (TREND_FLIP_EXEMPT)
-            from core.services.strategies.unified_entry_strategy import (
-                evaluate_trend_flip_breakout_exemption,
+            intent = TradeIntent(
+                IntentType.NONE,
+                symbol=symbol,
+                reason=str(_htf_entry_reason or "BLOCKED_HTF_ONLY_NO_SIGNAL"),
+                indicators=dict(getattr(intent, "indicators", {}) or {}),
             )
-            flip_selected_side = None
-            for cand_side in ("LONG", "SHORT"):
-                exempt_ok, exempt_reason, _ = evaluate_trend_flip_breakout_exemption(
-                    frame,
-                    cand_side,
-                    price=quote,
-                    account=getattr(engine, "account", None),
-                    symbol=symbol,
-                    htf_trend=curr_macro_trend,
-                    last_closed_side=getattr(sm, "last_closed_side", None),
-                    last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
-                )
-                if exempt_ok:
-                    flip_selected_side = (cand_side, exempt_reason)
-                    break
-            if flip_selected_side is not None:
-                cand_side, exempt_reason = flip_selected_side
-                cand_side_enum = Side(cand_side)
-                indicators = dict(getattr(intent, "indicators", {}) or {})
-                intent = TradeIntent(
-                    intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
-                    symbol=symbol,
-                    side=cand_side_enum,
-                    price=quote,
-                    amount_usdt=dynamic_notional,
-                    indicators=indicators,
-                    reason=f"TREND_FLIP_EXEMPT_{cand_side}:{exempt_reason}",
-                    extra={
-                        "entry_type": "TREND_FLIP_EXEMPT_ENTRY",
-                        "entry_authority": "TREND_FLIP_EXEMPT",
-                    },
-                )
-                paper_core_three_line_entry = True
-            else:
-                from core.gates.htf_trend_lock import has_htf_trend_data, htf_direction, validate_htf_entry_trend
-
-                htf_only_side = None
-                if has_htf_trend_data(frame):
-                    htf_dir_now = htf_direction(frame)
-                    if htf_dir_now in ("UPTREND", "DOWNTREND"):
-                        cand_htf_side = "LONG" if htf_dir_now == "UPTREND" else "SHORT"
-                        htf_ok_now, htf_reason_now, _ = validate_htf_entry_trend(
-                            frame, cand_htf_side, symbol=symbol,
-                        )
-                        if htf_ok_now:
-                            htf_only_side = (cand_htf_side, htf_reason_now)
-                if htf_only_side is not None:
-                    cand_side, htf_reason_now = htf_only_side
-                    cand_side_enum = Side(cand_side)
-                    indicators = dict(getattr(intent, "indicators", {}) or {})
-                    intent = TradeIntent(
-                        intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
-                        symbol=symbol,
-                        side=cand_side_enum,
-                        price=quote,
-                        amount_usdt=dynamic_notional,
-                        indicators=indicators,
-                        reason=f"HTF_ONLY_{cand_side}:{htf_reason_now}",
-                        extra={
-                            "entry_type": "HTF_ONLY_ENTRY",
-                            "entry_authority": "HTF_ONLY",
-                        },
-                    )
-                    paper_core_three_line_entry = True
-                else:
-                    # 雙向趨勢引擎 Stage B/C：平空轉多／平多轉空黃金窗口或回踩接回
-                    try:
-                        from core.services.dual_trend_engine import evaluate_dual_trend_decision
-
-                        attrs = getattr(frame, "attrs", {}) or {}
-                        last_closed_rsn = str(getattr(sm, "last_closed_reason", "") or "")
-                        is_rev_exit = ("TREND_REVERSAL" in last_closed_rsn.upper()) or ("STRUCTURE_REVERSAL" in last_closed_rsn.upper())
-                        last_close_sec = float(getattr(sm, "last_close_ts", 0.0) or 0.0)
-                        bars_3m = int((now_ts - last_close_sec) // 180) if last_close_sec > 0 else 999
-                        dt_entry = evaluate_dual_trend_decision(
-                            position_side="FLAT",
-                            current_price=float(quote),
-                            df_15m=attrs.get("df_15m"),
-                            df_5m=attrs.get("df_5m"),
-                            df_1m=frame,
-                            last_exit_reason=("trend_reversal" if is_rev_exit else str(getattr(sm, "last_exit_reason", "none") or "none").lower()),
-                            bars_since_exit_3m=bars_3m,
-                            consecutive_losses=int(getattr(sm, "consecutive_losses", 0) or 0),
-                            re_entry_count_in_wave=int(getattr(sm, "re_entry_count_in_wave", 0) or 0),
-                        )
-                        dt_dec = dt_entry.get("decision") or {}
-                        dt_act = dt_dec.get("action")
-                        if dt_act in ("OPEN_LONG", "OPEN_SHORT"):
-                            dt_side = Side.LONG if dt_act == "OPEN_LONG" else Side.SHORT
-                            dt_ratio = float(dt_dec.get("position_size_ratio") or 1.0)
-                            intent = TradeIntent(
-                                intent_type=(IntentType.OPEN_LONG if dt_side == Side.LONG else IntentType.OPEN_SHORT),
-                                symbol=symbol,
-                                side=dt_side,
-                                price=quote,
-                                amount_usdt=dynamic_notional * dt_ratio,
-                                indicators=dict(getattr(intent, "indicators", {}) or {}),
-                                reason=f"DUAL_TREND_{dt_act}",
-                                extra={
-                                    "entry_type": "DUAL_TREND_REVERSAL_ENTRY",
-                                    "entry_authority": "DUAL_TREND_ENGINE",
-                                    "position_size_ratio": dt_ratio,
-                                },
-                            )
-                            paper_core_three_line_entry = True
-                    except Exception as dt_e:
-                        logger.debug("DUAL_TREND_ENTRY_EVAL_ERR symbol=%s err=%s", symbol, dt_e)
-                if not paper_core_three_line_entry and intent.is_open:
-                    intent = TradeIntent(
-                        IntentType.NONE,
-                        symbol=symbol,
-                        reason=str(paper_core_signal.get("reason") or "BLOCKED_CORE_THREE_LINE_NO_SIGNAL"),
-                        indicators=dict(getattr(intent, "indicators", {}) or {}),
-                    )
     if is_paper_account and intent.is_open and not is_pivot_flip_signal:
         # ── [HTF_REGIME_GATE] 大週期三態分類一票否決（CHOP/逆勢/天花板追多/地板追空）──
         try:
@@ -1566,23 +1471,24 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         except Exception as _rg_err:
             logger.debug("HTF_REGIME_GATE_ERR symbol=%s err=%s", symbol, _rg_err)
 
-        from core.services.paper_dual_trend_policy import paper_entry_problem
+        if not is_htf_only_entry:
+            from core.services.paper_dual_trend_policy import paper_entry_problem
 
-        trend_problem = paper_entry_problem(
-            frame,
-            intent.side,
-            quote=quote,
-            account=getattr(engine, "account", None),
-            htf_trend=curr_macro_trend,
-            last_closed_side=getattr(sm, "last_closed_side", None),
-            last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
-        )
-        if trend_problem:
-            logger.info(
-                "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
-                symbol, intent.side.value if intent.side else "", trend_problem,
+            trend_problem = paper_entry_problem(
+                frame,
+                intent.side,
+                quote=quote,
+                account=getattr(engine, "account", None),
+                htf_trend=curr_macro_trend,
+                last_closed_side=getattr(sm, "last_closed_side", None),
+                last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
             )
-            return
+            if trend_problem:
+                logger.info(
+                    "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
+                    symbol, intent.side.value if intent.side else "", trend_problem,
+                )
+                return
         if not math.isfinite(float(inp.atr)) or float(inp.atr) <= 0:
             logger.info(
                 "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=ENTRY_ATR_INVALID",
@@ -1713,67 +1619,32 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             or (htf_exit_reason if htf_exit_ok else None)
         )
 
-        # ── [HTF_REGIME_HOLDING_LOCK] 大週期三態鎖定：屏蔽小週期平倉雜訊 ──
-        # 若大週期仍與持倉方向一致（BULLISH 持多 / BEARISH 持空），
-        # 則任何由 dual_trend_engine 觸發的 LTF 平倉均被屏蔽，只保留 P0/P1/P2 Tick 止損
-        _htf_regime_holding_active = False
-        _htf_regime_holding_reason = ""
+        # ── [HTF_REGIME_EXIT] 大週期三態明確反轉 → 平倉 ──
         if not authorized_exit:
             try:
-                from core.gates.htf_regime_gate import is_htf_holding_lock_active
+                from core.gates.htf_regime_gate import classify_htf_three_state
                 attrs_htf_r = getattr(frame, "attrs", {}) or {}
-                _htf_regime_holding_active, _htf_regime_holding_reason = is_htf_holding_lock_active(
-                    position_side=position_before.side.value,
-                    df_15m=attrs_htf_r.get("df_15m"),
-                    df_5m=attrs_htf_r.get("df_5m"),
-                    df_1m=frame,
+                _rg_state_now, _, _ = classify_htf_three_state(
+                    attrs_htf_r.get("df_15m"),
+                    attrs_htf_r.get("df_5m"),
+                    frame,
                 )
-            except Exception as _regime_err:
-                logger.debug("HTF_REGIME_HOLDING_LOCK_ERR symbol=%s err=%s", symbol, _regime_err)
+                if (
+                    (position_before.side == Side.LONG and _rg_state_now == "BEARISH")
+                    or (position_before.side == Side.SHORT and _rg_state_now == "BULLISH")
+                ):
+                    authorized_exit = "EXIT_BY_HTF_REGIME_REVERSAL"
+            except Exception as _rg_exit_err:
+                logger.debug("HTF_REGIME_EXIT_ERR symbol=%s err=%s", symbol, _rg_exit_err)
+
         if not authorized_exit:
-            # 仍保留 paper_exit_reason 的硬止損 / 結構性大週期反轉檢查（不經 1M）
+            # 仍保留 paper_exit_reason 的硬止損檢查（不經 1M）
             legacy_exit = paper_exit_reason(
                 position_before.to_dict(), frame, quote, include_profit_lock=False,
             )
             if legacy_exit == "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP":
                 authorized_exit = legacy_exit
-        if not authorized_exit:
-            # 接軌雙向趨勢決策引擎：5m 結構破壞 + 3m 連 2 根 MA5 + KC 中軌提前逃命 / 1.2% 硬停損 / 6 根 5m 時間止損
-            # ── [HTF_REGIME_HOLDING_LOCK] 若大週期仍維持持倉方向趨勢，屏蔽 LTF 平倉訊號 ──
-            if _htf_regime_holding_active:
-                logger.info(
-                    "🔒 [HTF_REGIME_HOLDING_LOCK] symbol=%s side=%s — %s",
-                    symbol, position_before.side.value, _htf_regime_holding_reason,
-                )
-                # 大週期鎖定中，跳過 dual_trend_engine LTF 出場評估
-            else:
-                try:
-                    from core.services.dual_trend_engine import evaluate_dual_trend_decision
-
-                    attrs = getattr(frame, "attrs", {}) or {}
-                    held_5m = max(0, int((now_ms - int(position_before.open_timestamp_ms or now_ms)) // 300_000))
-                    dt_res = evaluate_dual_trend_decision(
-                        position_side=position_before.side.value,
-                        entry_price=float(position_before.entry_price),
-                        current_price=float(quote),
-                        held_5m_bars=held_5m,
-                        df_15m=attrs.get("df_15m"),
-                        df_5m=attrs.get("df_5m"),
-                        df_1m=frame,
-                    )
-                    dt_dec = dt_res.get("decision") or {}
-                    if dt_dec.get("action") in ("CLOSE_LONG", "CLOSE_SHORT"):
-                        _dt_exit_reason = f"DUAL_TREND_{str(dt_dec.get('exit_reason') or 'EXIT').upper()}"
-                        # 再次確認：若此時 HTF 持倉鎖定啟動，仍屏蔽
-                        if not _htf_regime_holding_active:
-                            authorized_exit = _dt_exit_reason
-                        else:
-                            logger.info(
-                                "🔒 [HTF_REGIME_DUAL_TREND_BLOCKED] symbol=%s side=%s blocked_reason=%s — 大週期趨勢鎖定屏蔽",
-                                symbol, position_before.side.value, _dt_exit_reason,
-                            )
-                except Exception as dt_err:
-                    logger.debug("DUAL_TREND_EXIT_EVAL_ERR symbol=%s err=%s", symbol, dt_err)
+        # 純大週期模式：停用 dual_trend_engine 的 1m/3m 小週期出場評估，僅由大週期結束與 Tick 硬止損/鎖利平倉
 
         if authorized_exit:
             intent = TradeIntent(
@@ -1836,6 +1707,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         if (
             isinstance(getattr(engine, "account", None), PaperAccount)
             and intent.side == Side.SHORT
+            and not is_htf_only_entry
         ):
             from core.services.paper_entry_guard import paper_short_entry_problem
 
@@ -2037,28 +1909,29 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 from core.services.paper_entry_guard import paper_entry_precondition
                 from core.services.paper_dual_trend_policy import paper_entry_problem
 
-                chop_allowed, chop_reason = paper_entry_precondition(frame)
-                if not chop_allowed:
-                    logger.info(
-                        "🛡️ [STEP4_PAPER_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
-                        symbol, intent.side.value if intent.side else "", chop_reason,
+                if not is_htf_only_entry:
+                    chop_allowed, chop_reason = paper_entry_precondition(frame)
+                    if not chop_allowed:
+                        logger.info(
+                            "🛡️ [STEP4_PAPER_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
+                            symbol, intent.side.value if intent.side else "", chop_reason,
+                        )
+                        return
+                    trend_problem = paper_entry_problem(
+                        frame,
+                        intent.side,
+                        quote=quote,
+                        account=getattr(engine, "account", None),
+                        htf_trend=curr_macro_trend,
+                        last_closed_side=getattr(sm, "last_closed_side", None),
+                        last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
                     )
-                    return
-                trend_problem = paper_entry_problem(
-                    frame,
-                    intent.side,
-                    quote=quote,
-                    account=getattr(engine, "account", None),
-                    htf_trend=curr_macro_trend,
-                    last_closed_side=getattr(sm, "last_closed_side", None),
-                    last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
-                )
-                if trend_problem:
-                    logger.info(
-                        "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
-                        symbol, intent.side.value if intent.side else "", trend_problem,
-                    )
-                    return
+                    if trend_problem:
+                        logger.info(
+                            "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
+                            symbol, intent.side.value if intent.side else "", trend_problem,
+                        )
+                        return
                 # ── [POST_EXIT_5M_REENTRY_GUARD] 平倉後必須形成新的完整 5M K 棒並重驗 5M/15M 結構，舊訊號失效 ──
                 try:
                     from core.services.post_exit_reentry_guard import evaluate_post_exit_5m_reentry_gate
@@ -2919,6 +2792,10 @@ async def _process_wild_swing_symbol(
     if isinstance(frame, pd.DataFrame):
         from core.gates.htf_trend_lock import summarize_htf_frames
         frame.attrs["htf_trend_summary"] = summarize_htf_frames(frame_5m, frame_15m)
+        if isinstance(frame_5m, pd.DataFrame) and not frame_5m.empty:
+            frame.attrs["df_5m"] = frame_5m
+        if isinstance(frame_15m, pd.DataFrame) and not frame_15m.empty:
+            frame.attrs["df_15m"] = frame_15m
     if isinstance(frame_5m, pd.DataFrame) and hasattr(engine, "account"):
         cache = getattr(engine.account, "_macro_trend_frame_5m", None)
         if not isinstance(cache, dict):
@@ -2964,15 +2841,8 @@ async def _process_wild_swing_symbol(
         frame_5m=frame_5m,
     )
 
-    wait_entry_submitted = await _run_wait_authorities(
-        engine,
-        symbol,
-        frame,
-        quote,
-        daily_halt,
-        exit_only,
-        position_was_open=position_before,
-    )
+    # 純大週期模式：停用 1m WAIT / KC2BAR 小週期開倉通道，只由 Step4 HTF-Only 管線開平倉
+    wait_entry_submitted = False
     if wait_entry_submitted:
         return [], []
 

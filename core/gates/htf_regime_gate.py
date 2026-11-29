@@ -199,8 +199,10 @@ def evaluate_htf_regime_entry_gate(
         return False, reason, details
 
     if state == "UNKNOWN":
-        # UNKNOWN（資料不足）：Fail-open 放行給後續原有 Gate 審查
-        return True, "[大週期資料不足] Fail-open 放行後續審查", details
+        # HTF-Only 模式：大週期資料不足時嚴格 Fail-Closed，禁止小週期偷開倉
+        reason = f"[禁開: 大週期資料不足] {state_reason}"
+        logger.info("🚫 HTF_REGIME_GATE VETO side=%s reason=%s", side, reason)
+        return False, reason, details
 
     # ── 順勢鐵律：BULLISH 禁開空，BEARISH 禁開多 ──
     if state == "BULLISH" and side == "SHORT":
