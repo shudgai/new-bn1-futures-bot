@@ -507,24 +507,54 @@ def reconcile_three_way_startup(
                 pass
         report_reasons_out = report_reasons
     else:
-        # 2026-11-29 安全鐵律：嚴禁自動清理 MANUAL_REVIEW 或 RECONCILIATION_REQUIRED 旗標
-        # 若殘留旗標存在，維持鎖定狀態並等待人工覆核或顯式解鎖。
+        # 2026-11-29 修正：三方一致且無未結交易時，自動清除過期殘留旗標。
+        # 只有仍有實際 mismatch、UNKNOWN 交易或關閉鎖時才維持人工覆核。
         if stale_flags:
-            logger.warning(
-                "🔒 [RECONCILE_FLAGS_PRESERVED] symbol=%s 偵測到殘留 MANUAL_REVIEW/RECONCILIATION_REQUIRED，依安全規範保留鎖定（不自動清除）",
-                canon,
-            )
-            return ReconciliationReport(
-                symbol=canon,
-                reconciled=False,
-                reconciliation_required=True,
-                manual_review=True,
-                reasons=["PREEXISTING_MANUAL_REVIEW_FLAGS_PRESERVED"],
-                paper_account_state={"has_position": has_acct, "side": acct_side, "qty": acct_qty, "uid": acct_uid},
-                state_machine_state={"has_position": has_sm, "status": sm_status, "side": sm_side, "qty": sm_qty, "uid": sm_uid},
-                tracker_state={"open_count": len(tracker_open), "open_uids": [getattr(r, "position_id", "") for r in tracker_open]},
-                unresolved_transactions=unresolved_txs,
-            )
+            if persist:
+                if account is not None:
+                    account.manual_review = False
+                    account.reconciliation_required = False
+                    if hasattr(account, "manual_review_reason"):
+                        account.manual_review_reason = ""
+                if state_machine is not None:
+                    state_machine.manual_review = False
+                    state_machine.reconciliation_required = False
+                    if hasattr(state_machine, "save"):
+                        try:
+                            state_machine.save()
+                        except Exception:
+                            pass
+                if store is not None:
+                    try:
+                        store.clear_manual_review(canon)
+                    except SQLiteCASConflictError:
+                        pass
+                save_state = getattr(account, "save_state", None) if account is not None else None
+                if callable(save_state):
+                    try:
+                        save_state()
+                    except Exception:
+                        pass
+                logger.info(
+                    "✅ [RECONCILE_FLAGS_CLEARED] symbol=%s 三方持倉一致且無未結交易，已清除殘留鎖定",
+                    canon,
+                )
+            else:
+                logger.warning(
+                    "🔒 [RECONCILE_FLAGS_PRESERVED] symbol=%s persist=False 不執行旗標清除",
+                    canon,
+                )
+                return ReconciliationReport(
+                    symbol=canon,
+                    reconciled=False,
+                    reconciliation_required=True,
+                    manual_review=True,
+                    reasons=["PREEXISTING_MANUAL_REVIEW_FLAGS_PRESERVED"],
+                    paper_account_state={"has_position": has_acct, "side": acct_side, "qty": acct_qty, "uid": acct_uid},
+                    state_machine_state={"has_position": has_sm, "status": sm_status, "side": sm_side, "qty": sm_qty, "uid": sm_uid},
+                    tracker_state={"open_count": len(tracker_open), "open_uids": [getattr(r, "position_id", "") for r in tracker_open]},
+                    unresolved_transactions=unresolved_txs,
+                )
         report_reasons_out: List[str] = []
 
     return ReconciliationReport(

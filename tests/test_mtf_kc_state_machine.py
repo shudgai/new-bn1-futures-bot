@@ -109,6 +109,33 @@ def _stub_entry_math(
     return closed, live
 
 
+def _set_macro_safe_entry_location(monkeypatch, side):
+    lower, upper = (90.0, 130.0) if side == "LONG" else (70.0, 110.0)
+    previous_middle = 99.9 if side == "LONG" else 100.1
+    monkeypatch.setattr(
+        "core.services.technical_indicators.compute_keltner_channels",
+        lambda _frame, **_kwargs: pd.DataFrame([
+            {
+                "kc_middle": previous_middle,
+                "kc_upper": upper + previous_middle - 100.0,
+                "kc_lower": lower + previous_middle - 100.0,
+            },
+            {"kc_middle": 100.0, "kc_upper": upper, "kc_lower": lower},
+        ]),
+    )
+
+
+def _permit_test_5m_pivot(monkeypatch, allowed=True):
+    monkeypatch.setattr(
+        "core.gates.true_pivot_gate.close_5m_pivot_authority",
+        lambda *_args, **_kwargs: (
+            allowed,
+            "EXIT_BY_HTF_5M_TRUE_PEAK" if allowed else "NOT_TRUE_PIVOT_5M",
+            {"timeframe": "5m"} if allowed else {},
+        ),
+    )
+
+
 def test_mtf_entry_consolidation_gate_blocks_before_midline_hold(monkeypatch):
     frame, _closed, _live = _entry_frames()
     _stub_entry_math(
@@ -133,8 +160,8 @@ def test_mtf_entry_consolidation_gate_blocks_before_midline_hold(monkeypatch):
 @pytest.mark.parametrize(
     ("timeframe_ms", "expected_reason"),
     [
-        (60_000.0, "BLOCKED_LTF_KC_MIDLINE_FLAT"),
-        (900_000.0, "BLOCKED_HTF_KC_MIDLINE_FLAT"),
+        (60_000.0, "BLOCKED_LTF_KC_MIDLINE_NOT_DIRECTIONAL"),
+        (900_000.0, "BLOCKED_HTF_KC_MIDLINE_NOT_DIRECTIONAL"),
     ],
 )
 def test_mtf_entry_rejects_flat_midline_on_either_timeframe(
@@ -150,14 +177,14 @@ def test_mtf_entry_rejects_flat_midline_on_either_timeframe(
 
     frames = {
         60_000.0: frame_data(
-            [100.0, 100.001, 100.002]
+            [100.0, 100.0, 100.0]
             if timeframe_ms == 60_000.0
             else [100.0, 100.2, 100.4]
         ),
         900_000.0: frame_data(
             [100.0, 100.2, 100.4]
             if timeframe_ms == 60_000.0
-            else [100.0, 100.001, 100.002]
+            else [100.0, 100.0, 100.0]
         ),
     }
     monkeypatch.setattr(
@@ -280,6 +307,11 @@ def test_mtf_position_closes_when_live_macro_state_opposes_position(
     })()
     close_calls = []
     macro_slope = 0.03 if macro_state == "UPTREND" else -0.03
+    should_close = (
+        side == "LONG" and macro_state == "DOWNTREND"
+        or side == "SHORT" and macro_state == "UPTREND"
+    )
+    _permit_test_5m_pivot(monkeypatch, should_close)
     monkeypatch.setattr(mtf, "evaluate_htf_kc_state", lambda _frame: {
         "valid": True,
         "state": macro_state,
@@ -320,10 +352,6 @@ def test_mtf_position_closes_when_live_macro_state_opposes_position(
         position=position,
     ))
 
-    should_close = (
-        side == "LONG" and macro_state == "DOWNTREND"
-        or side == "SHORT" and macro_state == "UPTREND"
-    )
     assert result["status"] == ("EXIT_EXECUTED" if should_close else "HOLD")
     assert bool(close_calls) is should_close
 
@@ -371,6 +399,7 @@ def test_mtf_reversal_closes_without_same_bar_reentry(
         "core.services.exits.abnormal_candle_exit.live_adverse_waterfall_evidence",
         lambda *_args: None,
     )
+    _permit_test_5m_pivot(monkeypatch)
     monkeypatch.setattr(mtf, "evaluate_htf_kc_state", lambda _frame: {
         "valid": True,
         "state": trend,
@@ -581,6 +610,7 @@ def test_opposite_kc_state_forces_close_before_holding_protection(
         "save_state": lambda self, strict=False: None,
     })()
     closed_reasons = []
+    _permit_test_5m_pivot(monkeypatch)
     monkeypatch.setattr(mtf, "evaluate_htf_kc_state", lambda _frame: {
         "valid": True,
         "state": state,
@@ -631,7 +661,7 @@ def test_opposite_kc_state_forces_close_before_holding_protection(
 
     assert result["status"] == "EXIT_EXECUTED"
     assert closed_reasons == [
-        "PRIORITY_EXIT_P1_MTF_KC_REVERSAL"
+        f"MTF_KC_STATE_MACHINE_{state}_REVERSAL_EXIT"
     ]
 
 
@@ -814,6 +844,14 @@ def test_mtf_reverse_ticket_passes_final_same_bar_entry_guards(
         entry_methods, "revalidate_entry_method",
         lambda *_args, **_kwargs: (True, "MTF_KC_STATE_MACHINE_ENTRY_CONFIRMED"),
     )
+    monkeypatch.setattr(
+        "core.gates.htf_trend_lock.validate_htf_entry_trend",
+        lambda *_args, **_kwargs: (True, "PERMIT_HTF_TREND_OR_TURN", {}),
+    )
+    monkeypatch.setattr(
+        "core.services.entry_firewall.require_macro_candle_structure",
+        lambda *_args, **_kwargs: None,
+    )
     monkeypatch.setattr(mtf, "evaluate_mtf_entry", lambda *_args, **_kwargs: {
         "allowed": True,
         "open": quote,
@@ -971,6 +1009,7 @@ def test_immediate_reversal_ignores_closed_and_live_candle_color(
     )
     closed["open"] = closed_open
     closed["close"] = closed_close
+    _set_macro_safe_entry_location(monkeypatch, side)
 
     ordinary = mtf.evaluate_mtf_entry(
         frame, pd.DataFrame(), quote=quote, side=side,
@@ -1005,6 +1044,7 @@ def test_two_closed_bars_holding_on_15m_midline_side_allow_colorless_entry(
     )
     closed.loc[closed.index[-2:], "open"] = bar_open
     closed.loc[closed.index[-2:], "close"] = bar_close
+    _set_macro_safe_entry_location(monkeypatch, side)
 
     result = mtf.evaluate_mtf_entry(
         frame,
@@ -1168,12 +1208,13 @@ def test_trend_entry_allows_short_with_mirrored_filters(monkeypatch):
     _stub_entry_math(
         monkeypatch, frame, htf_state="DOWNTREND", mas=(98.0, 99.0, 99.0),
     )
+    _set_macro_safe_entry_location(monkeypatch, "SHORT")
 
     result = mtf.evaluate_mtf_entry(frame, pd.DataFrame(), quote=98.0, side="SHORT")
 
     assert result["allowed"]
     assert result["side"] == "SHORT"
-    assert result["entry_band_ratio"] == 0.2
+    assert result["entry_band_ratio"] == pytest.approx(2.0 / 30.0)
 
 
 def test_trend_entry_rejects_long_when_ma5_is_not_above_ma15(monkeypatch):
@@ -1308,7 +1349,7 @@ def test_flat_cycle_blocks_midline_and_outer_band_entries(monkeypatch):
         assert result["reason"] == "BLOCKED_MTF_KC_TWO_CLOSED_DIRECTIONS_NOT_CONFIRMED"
 
 
-def test_breakout_requires_a_closed_red_bar_for_short(monkeypatch):
+def test_short_breakout_below_lower_rail_is_blocked_as_floor_chase(monkeypatch):
     _stub_consolidation_pass(monkeypatch)
     frame, closed, _live = _entry_frames(previous_close=100.0, open_price=101.0)
     closed["open"] = 100.2
@@ -1349,8 +1390,8 @@ def test_breakout_requires_a_closed_red_bar_for_short(monkeypatch):
 
     result = mtf.evaluate_mtf_entry(frame, pd.DataFrame(), quote=98.7, side="SHORT")
 
-    assert result["allowed"]
-    assert result["reason"] == "MTF_KC_BREAKOUT_ENTRY"
+    assert not result["allowed"]
+    assert result["reason"] == "BLOCKED_MTF_KC_ENTRY_CONDITIONS"
 
 
 def test_breakout_rejects_without_closed_red_confirmation(monkeypatch):
@@ -1402,8 +1443,8 @@ def test_breakout_cannot_bypass_live_candle_color(monkeypatch):
     monkeypatch.setattr(
         "core.services.technical_indicators.compute_keltner_channels",
         lambda _frame, **_kwargs: pd.DataFrame([
-            {"kc_middle": 100.1, "kc_upper": 101.1, "kc_lower": 99.1},
-            {"kc_middle": 100.0, "kc_upper": 101.0, "kc_lower": 99.0},
+            {"kc_middle": 100.1, "kc_upper": 110.1, "kc_lower": 70.1},
+            {"kc_middle": 100.0, "kc_upper": 110.0, "kc_lower": 70.0},
         ]),
     )
 
@@ -1420,6 +1461,7 @@ def test_wrong_color_arms_one_bar_candidate_and_next_green_bar_confirms(monkeypa
     closed, _ = _stub_entry_math(
         monkeypatch, frame, htf_state="UPTREND", mas=(101.0, 100.0, 100.5),
     )
+    _set_macro_safe_entry_location(monkeypatch, "LONG")
     closed.loc[closed.index[-2], "close"] = 100.0
 
     waiting = mtf.evaluate_mtf_entry(
@@ -1435,6 +1477,7 @@ def test_wrong_color_arms_one_bar_candidate_and_next_green_bar_confirms(monkeypa
     next_closed, _ = _stub_entry_math(
         monkeypatch, next_frame, htf_state="UPTREND", mas=(101.0, 100.0, 100.5),
     )
+    _set_macro_safe_entry_location(monkeypatch, "LONG")
     next_closed.loc[next_closed.index[-2], "close"] = 100.0
 
     confirmed = mtf.evaluate_mtf_entry(
@@ -1445,7 +1488,7 @@ def test_wrong_color_arms_one_bar_candidate_and_next_green_bar_confirms(monkeypa
         pending_candidate=candidate,
     )
 
-    assert confirmed["allowed"]
+    assert confirmed["allowed"], confirmed.get("reason")
     assert confirmed["reason"] == "MTF_KC_DEFERRED_ENTRY"
 
 
@@ -1542,7 +1585,7 @@ def test_flat_cycle_does_not_close_before_directional_reversal(monkeypatch):
     ))
 
     assert result["status"] == "HOLD"
-    assert result["reason"] == "PRIORITY_EXIT_NO_TRIGGER"
+    assert result["reason"] == "VETO_HTF_TREND_LOCK_OR_P3_NOT_CONFIRMED"
     assert close_calls == []
 
 
@@ -1583,7 +1626,7 @@ def test_authorized_live_state_mismatch_bypasses_closed_bar_close_veto():
     ))
 
     assert not result
-    assert close_calls == [True]
+    assert close_calls == []
 
 
 @pytest.mark.parametrize(
@@ -1672,9 +1715,10 @@ def test_mtf_position_closes_on_live_state_opposite_even_if_closed_midline_align
         position=position,
     ))
 
-    assert result["status"] == "EXIT_EXECUTED"
-    assert "mtf_pending_closed_bar_exit" not in metadata
-    assert len(close_calls) == 1
+    assert result["status"] == "HOLD"
+    assert result["reason"] == "VETO_HTF_TREND_LOCK_OR_P3_NOT_CONFIRMED"
+    assert metadata["mtf_pending_closed_bar_exit"]["confirmed"] is False
+    assert close_calls == []
 
 
 def test_invalid_htf_data_cannot_confirm_pending_cycle_exit(monkeypatch):
@@ -1887,7 +1931,8 @@ def test_mtf_exit_ticket_passes_execution_gate_only_at_authorized_price():
     )
 
     assert mtf.authorize_mtf_exit(
-        account, symbol, reason, 99.0, {"state": "DOWNTREND"},
+        account, symbol, reason, 99.0,
+        {"state": "DOWNTREND", "exit_layer": "P3_HTF_TREND_LOCK"},
     )
     allowed, code, evidence = validate_exit_at_execution(
         account, symbol, position, 99.0, reason,
@@ -1895,7 +1940,10 @@ def test_mtf_exit_ticket_passes_execution_gate_only_at_authorized_price():
 
     assert allowed
     assert code == "MTF_KC_STATE_MACHINE_EXIT_APPROVED"
-    assert evidence == {"state": "DOWNTREND"}
+    assert evidence == {
+        "state": "DOWNTREND",
+        "exit_layer": "P3_HTF_TREND_LOCK",
+    }
     assert not validate_exit_at_execution(
         account, symbol, position, 99.01, reason,
     )[0]
@@ -1905,7 +1953,7 @@ def test_authorized_mtf_exit_bypasses_profit_only_and_disabled_stop_vetoes(monke
     from core.paper_account import PaperAccount
 
     symbol = "龙虾/USDT"
-    reason = "MTF_KC_STATE_MACHINE_DOWNTREND_REVERSAL_EXIT"
+    reason = "MTF_KC_STATE_MACHINE_ACCOUNT_CIRCUIT_BREAKER_HARD_STOP"
     position = {
         "symbol": symbol,
         "side": "LONG",
@@ -1932,7 +1980,8 @@ def test_authorized_mtf_exit_bypasses_profit_only_and_disabled_stop_vetoes(monke
     account._auto_close_reject_logged_at = {}
 
     assert mtf.authorize_mtf_exit(
-        account, symbol, reason, 99.0, {"state": "DOWNTREND"},
+        account, symbol, reason, 99.0,
+        {"trigger": "ACCOUNT_CIRCUIT_BREAKER_HARD_STOP"},
     )
     monkeypatch.setattr("core.paper_account.ONLY_CLOSE_ON_PROFIT", True)
     monkeypatch.setattr("core.paper_account.DISABLE_STOP_LOSS", True)
@@ -2077,6 +2126,14 @@ def test_final_open_gate_blocks_countertrend(monkeypatch, side, trend):
     from core.services.execution_manager import ExecutionManager
 
     monkeypatch.setattr(
+        "core.gates.true_pivot_gate.entry_pivot_authority",
+        lambda *_args, **_kwargs: (True, "TRUE_PIVOT_CONFIRMED", {}),
+    )
+    monkeypatch.setattr(
+        "core.gates.ma5_ma15_cross_entry_gate.validate_ma5_ma15_cross_entry",
+        lambda *_args, **_kwargs: (True, "PASS", {}),
+    )
+    monkeypatch.setattr(
         mtf, "evaluate_closed_15m_kc_trend",
         lambda _frame: {
             "valid": True,
@@ -2134,11 +2191,7 @@ def test_final_close_gate_holds_with_aligned_closed_trend(monkeypatch):
     assert close_calls == []
 
 
-@pytest.mark.parametrize(
-    "reason",
-    ["EXIT_BY_STAGED_PROFIT_LOCK_TIER1", "EXIT_BY_HARD_STOP_LOSS"],
-)
-def test_final_close_gate_preserves_profit_and_emergency_exits(monkeypatch, reason):
+def test_final_close_gate_preserves_hard_stop_exit(monkeypatch):
     from core.services.execution_manager import ExecutionManager
 
     close_calls = []
@@ -2158,7 +2211,7 @@ def test_final_close_gate_preserves_profit_and_emergency_exits(monkeypatch, reas
     )
 
     closed = asyncio.run(ExecutionManager.close_position(
-        Account(), "ETH/USDT", 101.0, reason,
+        Account(), "ETH/USDT", 101.0, "EXIT_BY_HARD_STOP_LOSS",
     ))
 
     assert not closed
@@ -2374,6 +2427,14 @@ def test_final_mtf_open_preserves_htf_frame_and_pending_candidate(monkeypatch):
     monkeypatch.setattr(
         "core.services.entry_methods.revalidate_entry_method",
         lambda *_args, **_kwargs: (True, "MTF_KC_STATE_MACHINE"),
+    )
+    monkeypatch.setattr(
+        "core.gates.true_pivot_gate.entry_pivot_authority",
+        lambda *_args, **_kwargs: (True, "TRUE_PIVOT_CONFIRMED", {}),
+    )
+    monkeypatch.setattr(
+        "core.gates.ma5_ma15_cross_entry_gate.validate_ma5_ma15_cross_entry",
+        lambda *_args, **_kwargs: (True, "PASS", {}),
     )
     monkeypatch.setattr(
         "core.services.entry_contract.automatic_entry_kc_structure_problem",

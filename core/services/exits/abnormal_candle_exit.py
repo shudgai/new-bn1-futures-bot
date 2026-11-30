@@ -28,9 +28,12 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
         now = time.time() * 1000 if now_ms is None else float(now_ms)
         snapshot = float(frame.attrs["snapshot_ms"])
         interval = float(frame.attrs["timeframe_ms"])
-        if (interval != 60_000 or not math.isfinite(now)
-                or not 0 <= now - snapshot <= max_staleness_ms):
-            raise ValueError("stale or invalid snapshot")
+        if interval != 60_000 or not math.isfinite(now):
+            raise ValueError("invalid instant-exit timeframe or quote timestamp")
+        if not math.isfinite(snapshot) or not 0 <= now - snapshot <= max_staleness_ms:
+            raise ValueError(
+                f"stale or invalid snapshot now_ms={now} snapshot_ms={snapshot}"
+            )
         closed = closed_entry_candles(frame)
         if closed.empty:
             raise ValueError("preceding completed candle required")
@@ -46,7 +49,8 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
                 or bool(current["is_closed"])):
             raise ValueError("current live candle finality required")
         opened_at = (
-            position.get("open_timestamp")
+            position.get("open_timestamp_ms")
+            or position.get("open_timestamp")
             or position.get("entry_timestamp")
             or position.get("created_at")
             or position.get("entry_time")

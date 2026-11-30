@@ -1,6 +1,7 @@
 import asyncio
 import os
 import json
+import time
 from typing import Dict, Any, Optional
 from core.engine import engine
 from core.config import DEFAULT_SYMBOLS, get_leverage, TAKER_FEE_RATE
@@ -249,9 +250,15 @@ async def process_manual_order(
             engine._take_over_manual_position(canonical_symbol, engine.account.positions[canonical_symbol])
 
         # 統一帳務：手動開倉成交即時扣除開倉手續費（與自動共用同一 tracker）並同步 StateMachine。
+        # 2026-11-29 修正：模組路徑為 core.models.trading_types（舊 import 路徑不存在，
+        # 曾導致整個結算被靜默跳過 ➔ THREE_WAY_PRESENCE_MISMATCH 永久卡死）。
         try:
             import uuid
-            from core.models.position_state_machine import PositionStateMachine, PositionStatus, PositionSnapshot
+            from core.models.trading_types import (
+                PositionStateMachine,
+                PositionStatus,
+                Side,
+            )
 
             tracker = getattr(engine, "_paper_tracker", None)
             if tracker is None:
@@ -272,24 +279,28 @@ async def process_manual_order(
                 sm_map = getattr(engine, "_step4_state_machines", None)
                 sm = sm_map.get(canonical_symbol) if isinstance(sm_map, dict) else None
                 if sm is None:
-                    sm = PositionStateMachine.load_or_create(canonical_symbol, persist=True)
+                    state_file = os.path.join(
+                        "data",
+                        f"state_machine_{canonical_symbol.replace('/', '_').replace(':', '_')}.json",
+                    )
+                    sm = PositionStateMachine.load_from_file(state_file, symbol=canonical_symbol)
+                    if sm is None:
+                        sm = PositionStateMachine(symbol=canonical_symbol, cooldown_bars_config=0)
                     if isinstance(sm_map, dict):
                         sm_map[canonical_symbol] = sm
-                sm.status = PositionStatus.OPEN
+                # 使用正規 on_entry 建立 PositionSnapshot（自動帶入 entry_candle_open_time_ms）
+                sm.on_entry(
+                    Side.LONG if pos_side == "LONG" else Side.SHORT,
+                    pos_entry,
+                    pos_qty,
+                    leverage=pos_lev,
+                    margin=pos_margin,
+                    timestamp_ms=open_ts_ms,
+                    extra={"entry_reason": f"手動開倉_{side}", "position_id": pos_uid, "position_uid": pos_uid},
+                )
                 sm.position_uid = pos_uid
                 sm.manual_review = False
                 sm.reconciliation_required = False
-                sm.current_position = PositionSnapshot(
-                    symbol=canonical_symbol,
-                    side=pos_side,
-                    entry_price=pos_entry,
-                    qty=pos_qty,
-                    leverage=pos_lev,
-                    margin=pos_margin,
-                    open_timestamp_ms=open_ts_ms,
-                    position_uid=pos_uid,
-                    extra={"entry_reason": f"手動開倉_{side}", "position_id": pos_uid, "position_uid": pos_uid},
-                )
                 sm.save()
 
                 tracker.on_open(
@@ -303,6 +314,6 @@ async def process_manual_order(
                     extra={"source": "MANUAL", "position_uid": pos_uid},
                 )
         except Exception as e:
-            logger.warning(f"Manual open tracker/state_machine settlement failed: {e}")
+            logger.error(f"Manual open tracker/state_machine settlement failed: {e}", exc_info=True)
 
         return {"success": True, "message": f"手動開倉 {side} {canonical_symbol} 成功"}

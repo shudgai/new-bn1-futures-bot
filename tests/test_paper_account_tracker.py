@@ -316,3 +316,48 @@ def test_partial_close_ledger_recovers_remaining_position_after_restart(tmp_path
         restarted_state, reloaded_tracker, "龙虾/USDT", persist=False,
     ) is False
     assert restarted_state.current_position.qty == pytest.approx(5.0)
+
+
+def test_manual_open_ledger_accepts_tracker_price_rounding(tmp_path):
+    from core.services.symbol_runner import _reconcile_step4_ledger_state
+
+    tracker = PaperAccountTracker(
+        initial_balance=150.0,
+        log_file_path=str(tmp_path / "paper_trades.jsonl"),
+    )
+    tracker.on_open(
+        symbol="龙虾/USDT",
+        side="LONG",
+        entry_price=0.0140014,
+        qty=1000.0,
+        open_fee=0.0,
+        reason="MANUAL_OPEN",
+        position_id="manual-position",
+    )
+    assert tracker.get_open_position_records("龙虾/USDT")[0].entry_price == 0.014001
+
+    state = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    state.on_entry(
+        side=Side.LONG,
+        entry_price=0.0140014,
+        qty=1000.0,
+        extra={"position_id": "manual-position"},
+    )
+    assert _reconcile_step4_ledger_state(
+        state, tracker, "龙虾/USDT", persist=False,
+    ) is False
+
+    mismatched_state = PositionStateMachine(
+        symbol="龙虾/USDT",
+        cooldown_bars_config=0,
+    )
+    mismatched_state.on_entry(
+        side=Side.LONG,
+        entry_price=0.014002,
+        qty=1000.0,
+        extra={"position_id": "manual-position"},
+    )
+    with pytest.raises(RuntimeError, match="open ledger does not match state"):
+        _reconcile_step4_ledger_state(
+            mismatched_state, tracker, "龙虾/USDT", persist=False,
+        )

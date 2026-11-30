@@ -842,6 +842,7 @@ def require_macro_candle_structure(
     *,
     entry_pattern,
     structure_confirmation=None,
+    structure_confirmed=False,
     channel_expanding=False,
     strict=False,
 ):
@@ -871,6 +872,7 @@ def require_macro_candle_structure(
             symbol=None if strict else symbol,
             entry_pattern=entry_pattern,
             structure_confirmation=structure_confirmation,
+            structure_confirmed=structure_confirmed,
             channel_expanding=channel_expanding,
         )
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:

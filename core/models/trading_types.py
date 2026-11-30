@@ -26,6 +26,8 @@ class PositionStatus(str, Enum):
     CLOSING = "CLOSING"
     COOLDOWN = "COOLDOWN"
     CIRCUIT_BREAKER = "CIRCUIT_BREAKER"
+    WAIT_REVERSAL_TO_SHORT = "WAIT_REVERSAL_TO_SHORT"
+    WAIT_REVERSAL_TO_LONG = "WAIT_REVERSAL_TO_LONG"
 
 
 class IntentType(str, Enum):
@@ -193,6 +195,14 @@ class PositionStateMachine:
         self.flip_transaction_id: str = ""
         self.manual_review: bool = False
         self.reconciliation_required: bool = False
+        # 峰谷提前平倉 & 趨勢反手觀察窗狀態（持久化）
+        self.reversal_wait_side: Optional[str] = None
+        self.reversal_wait_started_5m_ms: int = 0
+        self.reversal_wait_5m_count: int = 0
+        self.hard_stop_lock_side: Optional[str] = None
+        self.hard_stop_lock_crossed_5m_mid: bool = False
+        self.take_profit_reason: str = ""
+        self.invalidation_reason: str = ""
 
     @property
     def is_active(self) -> bool:

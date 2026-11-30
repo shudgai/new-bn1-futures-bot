@@ -1,3 +1,4 @@
+
 import asyncio
 import os
 import csv
@@ -143,6 +144,7 @@ def _settle_manual_close_into_tracker(
     *, symbol: str, side: str, entry_price: float, qty: float,
     close_price: float, close_reason: str,
     open_timestamp_ms: float = 0.0,
+    position_id: Optional[str] = None,
 ) -> None:
     """手動平倉結算：與自動交易共用同一 PaperAccountTracker 帳務。
 
@@ -169,6 +171,8 @@ def _settle_manual_close_into_tracker(
         extra: Dict[str, Any] = {"source": "MANUAL"}
         if open_timestamp_ms and open_timestamp_ms > 0:
             extra["open_timestamp_ms"] = open_timestamp_ms
+        if position_id:
+            extra["action"] = "CLOSE_ALL"
         tracker.on_realized_pnl(
             symbol=symbol,
             side=side,
@@ -179,9 +183,162 @@ def _settle_manual_close_into_tracker(
             reason=close_reason,
             extra=extra,
             close_fee=close_fee,
+            position_id=position_id or None,
+            position_uid=position_id or None,
+            trade_uid=f"{position_id}:CLOSE" if position_id else None,
         )
     except Exception as exc:
         logger.warning(f"Manual close tracker settlement failed for {symbol}: {exc}")
+
+
+def _resolve_manual_close_sm_and_uid(symbol: str, pre_position_uid: str):
+    """Resolve the Step 4 state machine and position_id for a manual close.
+
+    Returns ``(sm_or_None, position_id_or_"")``. Prefers the account
+    position's own ``position_uid``/``position_id``, then the state machine,
+    then the tracker's single open ledger record (raw symbol, then canonical).
+    """
+    sm = None
+    try:
+        machines = _step4_state_machines()
+    except Exception:
+        machines = {}
+    if isinstance(machines, dict):
+        if symbol in machines:
+            sm = machines[symbol]
+        else:
+            for _key, machine in machines.items():
+                if getattr(machine, "symbol", None) == symbol:
+                    sm = machine
+                    break
+            if sm is None:
+                try:
+                    from core.symbol_aliases import to_canonical_display_symbol
+                    canon_target = to_canonical_display_symbol(symbol)
+                    for _key, machine in machines.items():
+                        try:
+                            if to_canonical_display_symbol(
+                                str(getattr(machine, "symbol", "") or _key)
+                            ) == canon_target:
+                                sm = machine
+                                break
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
+    position_id = str(pre_position_uid or "")
+    if not position_id and sm is not None:
+        position_id = str(getattr(sm, "position_uid", "") or "")
+    if not position_id and sm is not None:
+        cur = getattr(sm, "current_position", None)
+        extra = getattr(cur, "extra", None) or {}
+        position_id = str(
+            extra.get("position_id") or extra.get("position_uid")
+            or getattr(sm, "position_uid", "") or ""
+        )
+    if not position_id:
+        try:
+            tracker = _paper_account_tracker()
+            candidates = tracker.get_open_position_records(symbol)
+            if not candidates:
+                try:
+                    from core.symbol_aliases import to_canonical_display_symbol
+                    canon_target = to_canonical_display_symbol(symbol)
+                    candidates = [
+                        record for record in tracker.get_open_position_records()
+                        if to_canonical_display_symbol(
+                            str(getattr(record, "symbol", "") or "")
+                        ) == canon_target
+                    ]
+                except Exception:
+                    pass
+            if len(candidates) == 1:
+                position_id = str(getattr(candidates[0], "position_id", "") or "")
+        except Exception:
+            pass
+    return sm, position_id
+
+
+def _apply_manual_close_step4_cleanup(
+    *, symbol: str, sm: Any, side: str, entry_price: float, qty: float,
+    close_price: float,
+) -> None:
+    """Close the Step 4 state machine and clear manual-review flags on manual close.
+
+    The manual-close click is the explicit unlock the 2026-11-29 reconciliation
+    safety rule requires. Without this, the stale Step 4 ``current_position``
+    keeps the entry gate locked (BLOCKED_STEP4_POSITION_OR_CLOSE_IN_PROGRESS) and
+    the dashboard 當前損益 / K-line entry line keep ticking, while residual
+    manual-review flags keep the pipeline halted.
+    """
+    account = engine.account
+    try:
+        if sm is not None and getattr(sm, "current_position", None) is not None:
+            exec_close_price = 0.0
+            if close_price:
+                exec_close_price = (
+                    close_price * (1 - SLIPPAGE_PCT) if side == "LONG"
+                    else close_price * (1 + SLIPPAGE_PCT)
+                )
+            if exec_close_price > 0 and entry_price and qty:
+                raw_pnl = (
+                    (exec_close_price - entry_price) * qty if side == "LONG"
+                    else (entry_price - exec_close_price) * qty
+                )
+                net_pnl = raw_pnl - qty * exec_close_price * TAKER_FEE_RATE
+            else:
+                net_pnl = 0.0
+            sm.on_close_completed(
+                realized_pnl=net_pnl,
+                reason="手動平倉",
+                exit_price=exec_close_price,
+            )
+            sm.position_uid = ""
+    except Exception as exc:
+        logger.warning(f"Manual close Step 4 state-machine cleanup failed for {symbol}: {exc}")
+    # Clear account-level flags (explicit unlock required by the safety rule).
+    try:
+        account.manual_review = False
+        account.reconciliation_required = False
+        account.manual_review_reason = ""
+        if hasattr(account, "save_state"):
+            account.save_state()
+    except Exception as exc:
+        logger.warning(f"Manual close account flag cleanup failed for {symbol}: {exc}")
+    # Clear CAS + SM flags so the next reconcile derives all-absent (reconciled).
+    try:
+        exec_store = getattr(engine, "_sqlite_exec_store", None)
+        if exec_store is not None:
+            from core.symbol_aliases import to_canonical_display_symbol
+            canon = to_canonical_display_symbol(symbol)
+            try:
+                exec_store.clear_manual_review(canon)
+            except Exception:
+                pass
+            try:
+                cas = exec_store.get_cas_state(canon)
+                exec_store.update_cas_state(
+                    canon,
+                    expected_revision=int(cas["revision"]),
+                    position_uid="",
+                    side="",
+                    status="NONE",
+                    last_exit_reason="手動平倉",
+                )
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.warning(f"Manual close CAS cleanup failed for {symbol}: {exc}")
+    # Discard any in-progress entry/close markers so the next loop is unlocked.
+    for _attr in ("_step4_entry_in_progress", "_step4_close_in_progress", "_paper_entry_in_progress"):
+        for _values in (getattr(engine, _attr, None), getattr(engine.account, _attr, None)):
+            if isinstance(_values, set):
+                _values.discard(symbol)
+                try:
+                    from core.symbol_aliases import to_canonical_display_symbol
+                    _values.discard(to_canonical_display_symbol(symbol))
+                except Exception:
+                    pass
 
 
 def visible_symbols():
@@ -546,6 +703,16 @@ def all_historical_trades():
                                 "sl": None,
                                 "tp": None,
                             })
+                    close_fee = data.get("close_fee")
+                    if close_fee is None:
+                        close_fee = extra.get("close_fee")
+                    if close_fee is None:
+                        gross_pnl = (
+                            (exit_p - entry_p) * qty
+                            if side == "LONG"
+                            else (entry_p - exit_p) * qty
+                        )
+                        close_fee = max(0.0, gross_pnl - pnl)
                     records.append({
                         "id": ts,
                         "time": dt.strftime("%m/%d %H:%M:%S"),
@@ -555,7 +722,7 @@ def all_historical_trades():
                         "price": exit_p,
                         "qty": qty,
                         "amount": amt,
-                        "fee": 0.0,
+                        "fee": round(float(close_fee), 4),
                         "pnl": pnl,
                         "status": "CLOSED",
                         "leverage": 5.0,
@@ -1312,6 +1479,10 @@ async def manual_close(req: ManualCloseRequest):
     # 擷取開倉時間（秒 → 毫秒），供 K 線 marker 正確定位
     _raw_open_ts = float(position.get("open_timestamp") or position.get("open_timestamp_ms") or 0.0)
     pre_open_ts_ms = _raw_open_ts * 1000.0 if 0 < _raw_open_ts < 1e12 else _raw_open_ts
+    # 平倉前解析 Step 4 狀態機與 position_id：手動平倉必須同步結清 Step 4 帳務與
+    # 持倉，否則 SM 殘留 current_position 會鎖死開倉、K 線進場線與當前損益持續跳動。
+    pre_position_uid = str(position.get("position_uid") or position.get("position_id") or "")
+    _step4_sm, _close_position_id = _resolve_manual_close_sm_and_uid(symbol, pre_position_uid)
 
     success = await account.close_position(symbol, price, "手動平倉", is_manual=True)
     if success:
@@ -1319,6 +1490,11 @@ async def manual_close(req: ManualCloseRequest):
             symbol=symbol, side=pre_side, entry_price=pre_entry, qty=pre_qty,
             close_price=price, close_reason="手動平倉",
             open_timestamp_ms=pre_open_ts_ms,
+            position_id=_close_position_id,
+        )
+        _apply_manual_close_step4_cleanup(
+            symbol=symbol, sm=_step4_sm, side=pre_side,
+            entry_price=pre_entry, qty=pre_qty, close_price=price,
         )
         engine.release_manual_close_state(symbol)
         account.log(
@@ -1431,6 +1607,8 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
         trade_markers = {}
         # 1. 彙整所有成交事件（包括 paper_trades.jsonl 中的歷史開平倉）
         marker_events = []
+        closed_position_ids = set()
+        closed_open_timestamps = set()
         tracker = getattr(engine, "_paper_tracker", None)
         log_file = getattr(tracker, "log_file_path", "logs/paper_trades.jsonl") if tracker else "logs/paper_trades.jsonl"
         from core.models.paper_account_tracker import resolve_log_file_path
@@ -1454,8 +1632,6 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                     record for record in ledger_records
                     if str(record.get("symbol") or "") == symbol
                 ]
-                closed_position_ids = set()
-                closed_open_timestamps = set()
                 for data in ledger_records:
                     extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
                     reason = str(data.get("reason") or "")
@@ -1520,37 +1696,99 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             except Exception as e:
                 logger.debug(f"[API] parse paper_trades for markers error: {e}")
 
-        # 2. 補充當前持倉的即時開倉標記
-        step4_sms = getattr(engine, "_step4_state_machines", {})
+        # 2. 若帳本尚未產生 OPEN 事件，以目前有效持倉補上即時開倉標記。
         from core.symbol_aliases import to_canonical_display_symbol
-        account_has_symbol_position = any(
-            to_canonical_display_symbol(
-                pos.get("symbol") or account_symbol
-            ) == to_canonical_display_symbol(symbol)
-            for account_symbol, pos in getattr(engine.account, "positions", {}).items()
-        )
-        if (
-            not account_has_symbol_position
-            and isinstance(step4_sms, dict)
-            and symbol in step4_sms
-        ):
+        active_positions = []
+        account_positions = getattr(engine.account, "positions", {})
+        if isinstance(account_positions, dict):
+            for account_symbol, position in account_positions.items():
+                if (
+                    isinstance(position, dict)
+                    and to_canonical_display_symbol(
+                        position.get("symbol") or account_symbol
+                    ) == to_canonical_display_symbol(symbol)
+                ):
+                    active_positions.append(position)
+
+        step4_sms = getattr(engine, "_step4_state_machines", {})
+        if isinstance(step4_sms, dict) and symbol in step4_sms:
             cur_sm = step4_sms[symbol]
-            if getattr(cur_sm, "is_active", False) and getattr(cur_sm, "current_position", None):
-                pos = cur_sm.current_position
-                side_str = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
-                open_ts = float(getattr(pos, "open_timestamp_ms", 0.0) or 0.0)
-                if open_ts > 0 and pos.entry_price > 0:
-                    if not any(
-                        e.get("action") == f"OPEN_{side_str}"
-                        and abs(float(e.get("timestamp") or 0.0) - open_ts) < 2000.0
-                        for e in marker_events
-                    ):
-                        marker_events.append({
-                            "action": f"OPEN_{side_str}",
-                            "price": pos.entry_price,
-                            "timestamp": open_ts,
-                            "reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
-                        })
+            position = getattr(cur_sm, "current_position", None)
+            if getattr(cur_sm, "is_active", False) and position is not None:
+                to_dict = getattr(position, "to_dict", None)
+                active_positions.append(to_dict() if callable(to_dict) else position)
+
+        for position in active_positions:
+            if not isinstance(position, dict):
+                logger.warning(
+                    "CHART_ACTIVE_POSITION_MARKER_INVALID symbol=%s reason=INVALID_POSITION",
+                    symbol,
+                )
+                continue
+            extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
+            side_value = position.get("side")
+            side_str = str(getattr(side_value, "value", side_value) or "").upper()
+            try:
+                entry_price = float(position.get("entry_price") or 0.0)
+                raw_open_ts = float(
+                    position.get("open_timestamp_ms")
+                    or position.get("entry_timestamp_ms")
+                    or position.get("open_timestamp")
+                    or 0.0
+                )
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(
+                    "CHART_ACTIVE_POSITION_MARKER_INVALID symbol=%s reason=INVALID_PRICE_OR_TIME",
+                    symbol,
+                )
+                continue
+            if raw_open_ts < 1e11:
+                raw_open_ts *= 1000.0
+            position_id = str(
+                position.get("position_uid")
+                or position.get("position_id")
+                or extra.get("position_uid")
+                or extra.get("position_id")
+                or ""
+            )
+            is_known_closed = (
+                position_id in closed_position_ids
+                or any(
+                    abs(raw_open_ts - closed_ts) < 2000.0
+                    for closed_ts in closed_open_timestamps
+                )
+            )
+            if (
+                side_str not in ("LONG", "SHORT")
+                or not math.isfinite(entry_price)
+                or entry_price <= 0
+                or not math.isfinite(raw_open_ts)
+                or raw_open_ts <= 0
+            ):
+                logger.warning(
+                    "CHART_ACTIVE_POSITION_MARKER_INVALID symbol=%s reason=INVALID_POSITION_FIELDS",
+                    symbol,
+                )
+                continue
+            if is_known_closed:
+                continue
+            action = f"OPEN_{side_str}"
+            if any(
+                event.get("action") == action
+                and abs(float(event.get("timestamp") or 0.0) - raw_open_ts) < 2000.0
+                for event in marker_events
+            ):
+                continue
+            marker_events.append({
+                "action": action,
+                "price": entry_price,
+                "timestamp": raw_open_ts,
+                "reason": str(
+                    position.get("reason")
+                    or extra.get("entry_reason")
+                    or "順勢開倉"
+                ),
+            })
 
         # 3. 非紙交易模式相容傳統帳戶成交。紙交易 UI 的帳本來源是
         # PaperAccountTracker/Step4；再混入 legacy PaperAccount.trades 會把

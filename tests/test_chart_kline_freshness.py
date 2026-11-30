@@ -246,6 +246,15 @@ def test_closed_tracker_trade_drops_open_marker_but_keeps_live_open_marker(
     closed_open_ts = latest - 10 * 60_000
     closed_exit_ts = latest - 4 * 60_000
     live_open_ts = latest - 2 * 60_000
+    monkeypatch.setattr(api.engine.account, "positions", {
+        symbol: {
+            "symbol": symbol,
+            "side": "SHORT",
+            "entry_price": 100.0,
+            "open_timestamp": closed_open_ts / 1000.0,
+            "position_id": "closed-short",
+        },
+    })
     with open(tracker.log_file_path, "w", encoding="utf-8") as ledger:
         for record in (
             {
@@ -294,6 +303,46 @@ def test_closed_tracker_trade_drops_open_marker_but_keeps_live_open_marker(
     assert not any(marker["action"] == "OPEN_SHORT" for marker in closed_open_markers)
     assert any(marker["action"] == "CLOSE_SHORT" for marker in close_markers)
     assert any(marker["action"] == "OPEN_SHORT" for marker in live_open_markers)
+
+
+def test_chart_marks_active_account_position_without_open_ledger_event(
+    chart_api, monkeypatch, tmp_path,
+):
+    from core.models.paper_account_tracker import PaperAccountTracker
+
+    api = chart_api
+    frame = chart_frame()
+    latest = int(frame.iloc[-1]["timestamp"])
+    symbol = "龙虾/USDT"
+    open_timestamp_ms = latest - 2 * 60_000
+    tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "paper_trades.jsonl"),
+        auto_resume=False,
+    )
+    monkeypatch.setattr(api.engine, "_paper_tracker", tracker, raising=False)
+    monkeypatch.setattr(api.engine.account, "positions", {
+        symbol: {
+            "symbol": symbol,
+            "side": "SHORT",
+            "entry_price": 99.75,
+            "open_timestamp": open_timestamp_ms / 1000.0,
+            "position_id": "active-short",
+            "reason": "HTF_ENTRY",
+        },
+    })
+    monkeypatch.setattr(api.engine, "_step4_state_machines", {}, raising=False)
+    monkeypatch.setattr(api, "fetch_chart_klines", AsyncMock(return_value=frame))
+
+    result = asyncio.run(api.get_klines(Response(), symbol, "1m", 200, True))
+    markers_by_time = {
+        candle["time"]: candle["trade_markers"]
+        for candle in result["data"]
+    }
+    open_markers = markers_by_time[open_timestamp_ms // 1000]
+    assert len(open_markers) == 1
+    assert open_markers[0]["action"] == "OPEN_SHORT"
+    assert open_markers[0]["price"] == 99.75
+    assert open_markers[0]["timestamp"] == open_timestamp_ms
 
 
 def test_chart_renders_all_fill_labels_prices_and_redraws_after_history_refresh():

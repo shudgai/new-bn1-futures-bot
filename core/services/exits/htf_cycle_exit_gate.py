@@ -1,7 +1,9 @@
-"""HTF cycle exit gate — ordinary closes require a post-entry 5m true pivot.
+"""HTF cycle exit gate — ordinary closes require a post-entry pivot and weak 15m trend.
 
 規則：
-- 已收線的 5m 真峰／真谷是一般平倉依據，不要求 15m 趨勢先轉平或反向。
+- 已收線的 5m 真峰／真谷須搭配 15m MA15 斜率轉弱或收盤跌破／站上 MA15，
+  才能作為一般平倉依據。
+- 15m 趨勢仍與持倉同向且收盤守在 MA15 同側時，不因 5m 樞紐提前平倉。
 - HTF 進入 FLAT 或反向但尚未確認真峰谷時，只記錄等待，不放行平倉。
 - 與 tick_hard_stop 分離：本模組只看已收盤的 HTF K 線，不用即時報價。
 """
@@ -48,6 +50,7 @@ def evaluate_htf_cycle_ended_exit(
         side,
         position=position,
         frame_5m=frame_5m,
+        frame_15m=frame_15m,
     )
     if pivot_ok:
         logger.info(

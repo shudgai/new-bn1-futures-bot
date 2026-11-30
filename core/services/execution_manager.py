@@ -1003,8 +1003,8 @@ class ExecutionManager:
         account: Any,
         engine_or_account: Any,
         frame_1m: Any,
-        frame_5m: Any,
-        frame_15m: Any,
+        frame_5m: Any = None,
+        frame_15m: Any = None,
         quote: float,
         position: Optional[Dict[str, Any]],
     ) -> Optional[Dict[str, Any]]:
@@ -1068,6 +1068,7 @@ class ExecutionManager:
                 pos_side_early,
                 position=position,
                 frame_5m=frame_5m,
+                frame_15m=frame_15m,
             )
             if pivot_ok:
                 reversed_trend_early = "DOWNTREND" if pos_side_early == "LONG" else "UPTREND"
@@ -1114,6 +1115,7 @@ class ExecutionManager:
                 cls.close_position,
             )
             if priority_exit is not None:
+                priority_triggered = priority_exit.get("priority") is not None
                 if priority_exit.get("success"):
                     reversal = await cls._attempt_priority_exit_reversal(
                         symbol=symbol,
@@ -1128,7 +1130,11 @@ class ExecutionManager:
                     if reversal.get("status") == "REVERSED":
                         priority_exit["status"] = "EXIT_AND_REVERSE_EXECUTED"
                         priority_exit["reversed_side"] = reversal["side"]
-                return priority_exit
+                    return priority_exit
+                if priority_triggered or str(
+                    priority_exit.get("reason") or ""
+                ).startswith("EXIT_BLOCKED_HOLD:"):
+                    return priority_exit
         managed_position = bool(
             position and is_mtf_managed_position(position, metadata)
         )
@@ -1211,13 +1217,18 @@ class ExecutionManager:
                 frame_1m, side, frame_5m=frame_5m, frame_15m=frame_15m,
             )
             if p3_evidence is None:
+                hold_reason = (
+                    str(htf.get("reason") or "BLOCKED_HTF_KC_STATE_INVALID")
+                    if not htf.get("valid")
+                    else "VETO_HTF_TREND_LOCK_OR_P3_NOT_CONFIRMED"
+                )
                 logger.info(
                     "HTF_TREND_LOCK_HOLD symbol=%s side=%s 5m_and_15m_reversal_required=true",
                     symbol, side,
                 )
                 return {
                     "status": "HOLD", "symbol": symbol,
-                    "reason": "VETO_HTF_TREND_LOCK_OR_P3_NOT_CONFIRMED",
+                    "reason": hold_reason,
                     "success": False,
                 }
             exit_reason = (
@@ -7496,7 +7507,19 @@ class ExecutionManager:
 
                 if not is_urgent_safety_exit_reason(reason):
                     pivot_ok, pivot_code, _pivot_details = close_5m_pivot_authority(
-                        raw_df, position_side, position=pos_obj,
+                        raw_df,
+                        position_side,
+                        position=pos_obj,
+                        frame_5m=(
+                            getattr(account, "_macro_trend_frame_5m", {}).get(symbol)
+                            if isinstance(getattr(account, "_macro_trend_frame_5m", {}), dict)
+                            else None
+                        ),
+                        frame_15m=(
+                            getattr(account, "_macro_trend_frame_15m", {}).get(symbol)
+                            if isinstance(getattr(account, "_macro_trend_frame_15m", {}), dict)
+                            else None
+                        ),
                     )
                     if not pivot_ok:
                         logger.info(

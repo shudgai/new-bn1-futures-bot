@@ -10,6 +10,43 @@ from typing import Any, Mapping
 import numpy as np
 
 
+def _verified_mtf_exit_authority(
+    position: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None,
+    reason: str,
+    price: float,
+) -> tuple[bool, str] | None:
+    from core.services.mtf_kc_state_machine import (
+        MTF_KC_EXIT_REASON_PREFIX,
+        mtf_exit_is_authorized,
+    )
+
+    if not str(reason or "").upper().startswith(MTF_KC_EXIT_REASON_PREFIX):
+        return None
+    side = str(position.get("side") or "").upper()
+    if not mtf_exit_is_authorized(metadata, reason, price, side):
+        return False, "BLOCKED_MTF_EXIT_AUTHORITY"
+
+    from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
+
+    if is_urgent_safety_exit_reason(reason):
+        return True, "VERIFIED_MTF_SAFETY_EXIT"
+
+    ticket = metadata.get("mtf_kc_exit_authority") if isinstance(metadata, Mapping) else None
+    evidence = ticket.get("evidence") if isinstance(ticket, Mapping) else None
+    if (
+        isinstance(evidence, Mapping)
+        and (
+            evidence.get("exit_layer") == "P3_HTF_TREND_LOCK"
+            or str(evidence.get("exit_authority") or "").startswith(
+                "EXIT_BY_HTF_5M_TRUE_",
+            )
+        )
+    ):
+        return True, "VERIFIED_MTF_TRUE_SWING_EXIT"
+    return False, "BLOCKED_MTF_EXIT_EVIDENCE"
+
+
 def swing_exit_authorization(
     account: Any,
     symbol: str,
@@ -25,6 +62,12 @@ def swing_exit_authorization(
     normalized = str(reason or "").upper()
     metadata = metadata if isinstance(metadata, Mapping) else {}
     side = str(position.get("side") or "").upper()
+
+    mtf_authority = _verified_mtf_exit_authority(
+        position, metadata, reason, quote,
+    )
+    if mtf_authority is not None:
+        return mtf_authority
 
     if normalized == "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER":
         evidence = position.get("ws_spike_evidence") or metadata.get("spike_evidence")
@@ -586,17 +629,12 @@ class UltimateExitGatekeeper:
             ) is not None
         from core.services.mtf_kc_state_machine import (
             MTF_KC_EXIT_REASON_PREFIX,
-            mtf_exit_is_authorized,
         )
         if normalized_reason.startswith(MTF_KC_EXIT_REASON_PREFIX):
-            if is_wave_symbol:
-                return False
-            return mtf_exit_is_authorized(
-                metadata,
-                reason,
-                exit_price,
-                str(position.get("side") or "").upper(),
+            mtf_authority = _verified_mtf_exit_authority(
+                position, metadata, reason, exit_price,
             )
+            return bool(mtf_authority and mtf_authority[0])
 
         from core.services.exits.strict_true_pivot import (
             PROFIT_PIVOT_REASONS, profitable_true_pivot_exit,

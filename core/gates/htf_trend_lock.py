@@ -206,6 +206,7 @@ def validate_htf_entry_trend(
 
     # ── 大週期三態 CHOP 一票否決 ──────────────────────────────────────────────
     # 若大週期處於震盪 / 糾結（CHOP）狀態，不論 side 為何，直接拒絕開倉。
+    _regime_state = "UNKNOWN"
     try:
         from core.gates.htf_regime_gate import classify_htf_three_state
         _regime_state, _regime_reason, _ = classify_htf_three_state(
@@ -229,6 +230,7 @@ def validate_htf_entry_trend(
     cycle_start = htf_cycle_start_evidence(
         frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
     )
+    regime_directional_fallback = False
     opposing = []
     details = {}
     for label, data in pairs.items():
@@ -256,7 +258,22 @@ def validate_htf_entry_trend(
     if opposing and overall_dir == opposite_dir:
         return False, "BLOCKED_HTF_OPPOSING_TREND", details
     early_turn_ok = (overall_dir == "FLAT") and _is_htf_early_turn_aligned(pairs, side)
-    if overall_dir != expected_dir and not early_turn_ok:
+    if overall_dir == "FLAT":
+        p5 = pairs.get("5m")
+        regime_directional_fallback = (
+            _regime_state == ("BULLISH" if want_up else "BEARISH")
+            and isinstance(p5, dict)
+            and (
+                p5["mid"] >= p5["prev_mid"] and p5["close"] > p5["mid"]
+                if want_up
+                else p5["mid"] <= p5["prev_mid"] and p5["close"] < p5["mid"]
+            )
+        )
+    if (
+        overall_dir != expected_dir
+        and not early_turn_ok
+        and not regime_directional_fallback
+    ):
         return False, "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN", details
 
     try:
@@ -297,6 +314,7 @@ def validate_htf_entry_trend(
     if not macro_allowed:
         return False, "BLOCKED_MACRO_CANDLE_STRUCTURE:" + macro_reason, details
     details[primary_label]["cycle_start"] = cycle_start
+    details[primary_label]["regime_directional_fallback"] = regime_directional_fallback
     return True, "PERMIT_HTF_TREND_OR_TURN", details
 
 

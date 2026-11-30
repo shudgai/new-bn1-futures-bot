@@ -59,6 +59,7 @@ class PaperTradeRecord:
     wave_id: Optional[str] = None
     re_entry_count_in_wave: Optional[int] = None
     execution_status: str = "CONFIRMED"
+    close_fee: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -147,6 +148,7 @@ class PaperAccountTracker:
                         wave_id=data.get("wave_id"),
                         re_entry_count_in_wave=data.get("re_entry_count_in_wave"),
                         execution_status=str(data.get("execution_status") or "CONFIRMED"),
+                        close_fee=float(data.get("close_fee", 0.0) or 0.0),
                     )
                     if record.trade_uid:
                         self._records_by_trade_uid[record.trade_uid] = record
@@ -292,6 +294,7 @@ class PaperAccountTracker:
             wave_id=wave_id,
             re_entry_count_in_wave=re_entry_count_in_wave,
             execution_status=execution_status,
+            close_fee=float(close_fee),
         )
         self._append_to_jsonl(record)
 

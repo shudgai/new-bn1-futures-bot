@@ -303,3 +303,87 @@ def test_market_data_quality_gate_rejects_nan_duplicate_ts_and_price_jump():
     ok_nan, r_nan = validate_market_data_quality(df_nan, 100.0)
     assert ok_nan is False and r_nan == "DATA_QUALITY_NAN_OR_INF:atr"
 
+
+def test_stale_flags_self_heal_when_all_flat_and_consistent(tmp_path):
+    """2026-11-29 回歸：三方皆無持倉但殘留 manual_review 旗標時，
+    reconcile 必須自動清除旗標（self-heal），不得自我延續成永久死鎖。"""
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    tracker = PaperAccountTracker(log_file_path=str(tmp_path / "paper_trades.jsonl"), auto_resume=False)
+    account = _empty_paper_account()
+    account.save_state = lambda: None  # hermetic：不觸碰 data/paper_account.json
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm._state_filepath = str(tmp_path / "sm.json")  # hermetic：不觸碰 data/state_machine_*.json
+
+    # 模擬生產卡死現場：手動開倉結算失敗 ➔ 三處都殘留旗標、但三方實際皆空倉
+    account.manual_review = True
+    account.reconciliation_required = True
+    account.manual_review_reason = "THREE_WAY_PRESENCE_MISMATCH(account=True,state_machine=False,tracker=False)"
+    sm.manual_review = True
+    sm.reconciliation_required = True
+    store.mark_manual_review(
+        "龙虾/USDT",
+        "THREE_WAY_PRESENCE_MISMATCH(account=True,state_machine=False,tracker=False)",
+        reconciliation_required=True,
+    )
+
+    rep = reconcile_three_way_startup(
+        "龙虾/USDT", account, sm, tracker, store=store, persist=True
+    )
+    assert rep.reconciled is True
+    assert rep.reconciliation_required is False
+    assert rep.manual_review is False
+    assert rep.reasons == []
+
+    # 旗標必須在三個持久化來源都被清除
+    assert account.manual_review is False
+    assert account.reconciliation_required is False
+    assert sm.manual_review is False
+    assert sm.reconciliation_required is False
+    cas = store.get_cas_state("龙虾/USDT")
+    assert cas.get("manual_review") in (0, False, None)
+    assert cas.get("reconciliation_required") in (0, False, None)
+    assert not cas.get("manual_review_reason")
+
+    # 重跑保持冪等：仍然 reconciled，不再重新 latch
+    rep2 = reconcile_three_way_startup(
+        "龙虾/USDT", account, sm, tracker, store=store, persist=True
+    )
+    assert rep2.reconciled is True
+    assert rep2.reasons == []
+
+
+def test_stale_flags_do_not_mask_real_mismatch(tmp_path):
+    """2026-11-29 回歸：殘留旗標存在但三方不一致時，仍必須 halt（不誤放行）。"""
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    tracker = PaperAccountTracker(log_file_path=str(tmp_path / "paper_trades.jsonl"), auto_resume=False)
+    tracker.on_open(
+        symbol="龙虾/USDT",
+        side="LONG",
+        entry_price=100.0,
+        qty=10.0,
+        open_fee=0.4,
+        reason="OPEN_LONG",
+        position_id="uid-orphan-heal",
+        position_uid="uid-orphan-heal",
+        trade_uid="uid-orphan-heal:OPEN",
+    )
+    account = _empty_paper_account()
+    account.save_state = lambda: None  # hermetic：不觸碰 data/paper_account.json
+    account.manual_review = True
+    account.reconciliation_required = True
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm._state_filepath = str(tmp_path / "sm.json")  # hermetic：不觸碰 data/state_machine_*.json
+    sm.manual_review = True
+    sm.reconciliation_required = True
+    store.mark_manual_review("龙虾/USDT", "PREEXISTING", reconciliation_required=True)
+
+    rep = reconcile_three_way_startup(
+        "龙虾/USDT", account, sm, tracker, store=store, persist=True
+    )
+    assert rep.reconciled is False
+    assert any("THREE_WAY_PRESENCE_MISMATCH" in r for r in rep.reasons)
+    # 旗標持續 latch，且 tracker OPEN 記錄不被刪除
+    assert account.manual_review is True
+    assert sm.manual_review is True
+    assert len(tracker.get_open_position_records("龙虾/USDT")) == 1
+

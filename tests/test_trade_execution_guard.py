@@ -317,6 +317,76 @@ def test_all_historical_trades_does_not_emit_fake_close_for_open_record(tmp_path
     assert records_after_close[1]["id"] == open_ts
 
 
+def test_all_historical_trades_displays_paper_close_fee(tmp_path, monkeypatch):
+    import json
+    from services import api as api_module
+    from core.models.paper_account_tracker import PaperAccountTracker
+
+    log_path = tmp_path / "paper_trades.jsonl"
+    tracker = PaperAccountTracker(
+        initial_balance=100.0,
+        log_file_path=str(log_path),
+        auto_resume=False,
+    )
+    tracker.on_open(
+        symbol="NEW/USDT",
+        side="LONG",
+        entry_price=100.0,
+        qty=2.0,
+        open_fee=0.1,
+        reason="OPEN_LONG",
+        position_id="new-position",
+        trade_uid="new-position:OPEN",
+    )
+    close_record = tracker.on_realized_pnl(
+        symbol="NEW/USDT",
+        side="LONG",
+        entry_price=100.0,
+        exit_price=101.0,
+        qty=2.0,
+        realized_pnl=2.0,
+        close_fee=0.08,
+        reason="TEST_CLOSE",
+        position_id="new-position",
+        trade_uid="new-position:CLOSE",
+    )
+    assert close_record.close_fee == 0.08
+    restored_tracker = PaperAccountTracker(
+        initial_balance=100.0,
+        log_file_path=str(log_path),
+        auto_resume=True,
+    )
+    restored_close = restored_tracker.get_closed_position_record("new-position")
+    assert restored_close.close_fee == 0.08
+
+    # Older records did not serialize close_fee; recover it from gross vs net PnL.
+    with open(log_path, "a", encoding="utf-8") as ledger:
+        ledger.write(json.dumps({
+            "timestamp": close_record.timestamp + 1,
+            "symbol": "OLD/USDT",
+            "side": "SHORT",
+            "entry_price": 100.0,
+            "exit_price": 99.0,
+            "qty": 2.0,
+            "realized_pnl": 1.92,
+            "reason": "LEGACY_CLOSE",
+            "record_type": "CLOSE",
+            "extra": {},
+        }) + "\n")
+
+    monkeypatch.setattr(api_module, "_paper_account_tracker", lambda: tracker)
+    monkeypatch.setattr(api_module, "_step4_state_machines", lambda: {})
+    monkeypatch.setattr(api_module.engine.account, "trades", [])
+
+    records = api_module.all_historical_trades()
+    close_by_symbol = {
+        row["symbol"]: row for row in records if row["status"] == "CLOSED"
+    }
+    assert close_by_symbol["NEW/USDT"]["fee"] == 0.08
+    assert close_by_symbol["NEW/USDT"]["pnl"] == 1.92
+    assert close_by_symbol["OLD/USDT"]["fee"] == 0.08
+
+
 def test_true_pivot_midline_turn_closes_long_and_flips_short():
     from core.models.trading_types import PositionSnapshot
     from core.strategies.kc_ma_oi_meme_strategy import KCMaOIStrategy, StrategyInput

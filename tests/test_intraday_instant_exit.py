@@ -151,8 +151,13 @@ def test_trade_stream_maps_lobster_exchange_alias_to_position_symbol():
     asyncio.run(run())
 
 
-def test_instant_quote_exit_triggers_extreme_waterfall():
+def test_instant_quote_exit_triggers_extreme_waterfall(monkeypatch):
     import math
+    monkeypatch.setattr(
+        "core.services.exits.ws_spike_circuit_breaker.spike_circuit_evidence",
+        lambda *args: None,
+    )
+
     async def run():
         symbol = "龙虾/USDT"
         now = math.floor(time.time() / 60) * 60
@@ -186,6 +191,7 @@ def test_instant_quote_exit_triggers_extreme_waterfall():
         engine = object.__new__(TradingEngine)
         engine.account = account
         engine.is_running = True
+        engine.enable_instant_tick_waterfall = True
         engine._channel_exit_frames = {symbol: frame}
 
         # Price explodes upward to 104.0 (body = 4.0 >= 1.5 * atr(2.0)=3.0 and price > kc_middle(100.0))
@@ -193,7 +199,95 @@ def test_instant_quote_exit_triggers_extreme_waterfall():
         assert closed is True
         assert account.close_position.await_count == 1
         args, kwargs = account.close_position.call_args
-        assert kwargs.get("close_reason") == "EXIT_BY_EXTREME_WATERFALL" or args[2] == "EXIT_BY_EXTREME_WATERFALL"
+        assert kwargs.get("close_reason") == "EXIT_BY_EXTREME_WATERFALL" or args[3] == "EXIT_BY_EXTREME_WATERFALL"
+
+    asyncio.run(run())
+
+
+def test_step4_live_waterfall_closes_through_gateway_and_syncs_ledgers(tmp_path):
+    from core.models.paper_account_tracker import PaperAccountTracker
+    from core.models.trading_types import PositionStateMachine, PositionStatus, Side
+    from core.paper_account import PaperAccount
+
+    async def run():
+        symbol = "龙虾/USDT"
+        bar_ms = int(time.time() // 60) * 60_000
+        quote_ms = bar_ms + 15_000
+        frame = pd.DataFrame([
+            dict(timestamp=bar_ms - 60_000, open=100.0, high=101.0, low=99.0, close=100.0,
+                 atr=2.0, kc_middle=100.0, kc_upper=110.0, kc_lower=90.0, is_closed=True),
+            dict(timestamp=bar_ms, open=100.0, high=100.5, low=99.5, close=100.0,
+                 atr=2.0, kc_middle=100.0, kc_upper=110.0, kc_lower=90.0, is_closed=False),
+        ])
+        frame.attrs.update(timeframe_ms=60_000, snapshot_ms=quote_ms)
+
+        sm = PositionStateMachine(symbol=symbol, cooldown_bars_config=0)
+        sm.on_entry(
+            side=Side.LONG,
+            entry_price=100.0,
+            qty=1.0,
+            leverage=5.0,
+            timestamp_ms=bar_ms + 1_000,
+            extra={"position_id": "step4-waterfall-1"},
+        )
+        account = object.__new__(PaperAccount)
+        account.balance = 900.0
+        account.available_balance = 900.0
+        account.realized_pnl = 0.0
+        account.positions = {
+            symbol: {
+                "symbol": symbol,
+                "side": "LONG",
+                "qty": 1.0,
+                "entry_price": 100.0,
+                "margin": 20.0,
+                "position_id": "step4-waterfall-1",
+            },
+        }
+        account.position_meta = {
+            symbol: {"position_id": "step4-waterfall-1"},
+        }
+        account.last_closed_at = {}
+        account.last_closed_side = {}
+        account.save_state = Mock()
+
+        tracker = PaperAccountTracker(
+            log_file_path=str(tmp_path / "step4-waterfall.jsonl"),
+            initial_balance=1_000.0,
+            auto_resume=False,
+        )
+        gateway = SimpleNamespace(
+            execute_intent=AsyncMock(
+                return_value=SimpleNamespace(success=True, message="", price=96.9),
+            ),
+        )
+        engine = SimpleNamespace(
+            account=account,
+            persist_state=False,
+            _channel_exit_frames={symbol: frame},
+            _step4_state_machines={symbol: sm},
+            _step4_order_gateway=gateway,
+            _paper_tracker=tracker,
+        )
+
+        assert await engine_exit(engine, symbol, 98.0, quote_ms) is False
+        assert gateway.execute_intent.await_count == 0
+        assert sm.status == PositionStatus.OPEN
+
+        assert await engine_exit(engine, symbol, 96.9, quote_ms) is True
+        gateway.execute_intent.assert_awaited_once()
+        intent = gateway.execute_intent.await_args.args[0]
+        assert intent.reason == "EXIT_BY_EXTREME_WATERFALL"
+        assert sm.status != PositionStatus.OPEN
+        assert sm.current_position is None
+        assert account.positions == {}
+        assert account.position_meta == {}
+        assert tracker.get_open_position_records(symbol) == []
+        assert tracker.get_closed_position_record("step4-waterfall-1") is not None
+        account.save_state.assert_not_called()
+
+    async def engine_exit(engine, symbol, price, quote_ms):
+        return await TradingEngine._instant_quote_exit(engine, symbol, price, quote_ms)
 
     asyncio.run(run())
 

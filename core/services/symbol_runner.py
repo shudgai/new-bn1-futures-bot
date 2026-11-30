@@ -319,7 +319,12 @@ def _reconcile_step4_ledger_state(
             )
             if (
                 record_side != position.side.value
-                or not math.isclose(record_entry, position.entry_price, rel_tol=1e-5, abs_tol=1e-8)
+                or not math.isclose(
+                    record_entry,
+                    position.entry_price,
+                    rel_tol=1e-5,
+                    abs_tol=_STEP4_LEDGER_PRICE_ROUNDING_TOLERANCE,
+                )
             ):
                 raise RuntimeError(
                     f"Cannot adopt Step 4 position for {symbol}: open ledger does not match state"
@@ -418,8 +423,18 @@ def _ensure_step4_position_identity(
         )
         if (
             record.side != position.side.value
-            or not math.isclose(record.entry_price, position.entry_price, rel_tol=1e-5, abs_tol=1e-8)
-            or not math.isclose(record_qty, position.qty, rel_tol=1e-5, abs_tol=1e-8)
+            or not math.isclose(
+                record.entry_price,
+                position.entry_price,
+                rel_tol=1e-5,
+                abs_tol=_STEP4_LEDGER_PRICE_ROUNDING_TOLERANCE,
+            )
+            or not math.isclose(
+                record_qty,
+                position.qty,
+                rel_tol=1e-5,
+                abs_tol=_STEP4_LEDGER_QTY_ROUNDING_TOLERANCE,
+            )
         ):
             raise RuntimeError(
                 f"Cannot adopt Step 4 position for {symbol}: open ledger does not match state"
@@ -468,6 +483,195 @@ def _ensure_step4_position_identity(
         metadata_changed = True
     if persist and metadata_changed:
         state_machine.save()
+
+
+async def execute_step4_live_waterfall_exit(
+    engine: Any, symbol: str, quote: float, quote_ms: Optional[float] = None,
+) -> bool:
+    """Close a Step 4 position from authoritative live-tick waterfall evidence."""
+    from core.models.trading_types import (
+        IntentType, PositionStatus, Side, TradeIntent,
+    )
+    from core.services.exits.abnormal_candle_exit import live_adverse_waterfall_evidence
+    from core.services.trade_execution_guard import get_symbol_exec_guard
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    canonical = to_canonical_display_symbol(symbol)
+    state_machines = getattr(engine, "_step4_state_machines", None)
+    if not isinstance(state_machines, dict):
+        return False
+    matching = [
+        (key, state_machine)
+        for key, state_machine in state_machines.items()
+        if to_canonical_display_symbol(str(key)) == canonical
+    ]
+    if len(matching) != 1:
+        return False
+    state_key, state_machine = matching[0]
+    position = getattr(state_machine, "current_position", None)
+    if (
+        position is None
+        or state_machine.status != PositionStatus.OPEN
+        or not position.is_active
+    ):
+        return False
+
+    now_ms = float(quote_ms) if quote_ms is not None else time.time() * 1000.0
+    frames = getattr(engine, "_channel_exit_frames", {})
+    frame = frames.get(canonical) if isinstance(frames, dict) else None
+    if frame is None and isinstance(frames, dict):
+        frame = frames.get(symbol)
+    if frame is None and isinstance(frames, dict):
+        frame = frames.get(state_key)
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return False
+    live_frame = frame.copy()
+    interval_ms = 60_000
+    bar_ms = int(now_ms // interval_ms) * interval_ms
+    last = live_frame.iloc[-1]
+    try:
+        last_stamp = float(last.get("timestamp") or 0.0)
+        opening = float(last.get("open"))
+        high = max(float(last.get("high")), float(quote))
+        low = min(float(last.get("low")), float(quote))
+        middle = float(last.get("kc_middle"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if last_stamp != bar_ms:
+        return False
+    index = live_frame.index[-1]
+    live_frame.at[index, "high"] = high
+    live_frame.at[index, "low"] = low
+    live_frame.at[index, "close"] = float(quote)
+    live_frame.at[index, "is_closed"] = False
+    if not math.isfinite(opening):
+        return False
+
+    live_frame.attrs.update(getattr(frame, "attrs", {}) or {})
+    live_frame.attrs["timeframe_ms"] = interval_ms
+    live_frame.attrs["snapshot_ms"] = now_ms
+    if math.isfinite(middle):
+        live_frame.attrs["live_kc_middle"] = middle
+        live_frame.attrs["live_kc_middle_bar_timestamp"] = float(bar_ms)
+    snapshot = position.to_dict()
+    evidence = live_adverse_waterfall_evidence(
+        snapshot, live_frame, quote, now_ms=now_ms,
+    )
+    if evidence is None:
+        return False
+
+    account = getattr(engine, "account", None)
+    close_in_progress = getattr(engine, "_step4_close_in_progress", None)
+    if not isinstance(close_in_progress, set):
+        close_in_progress = engine._step4_close_in_progress = set()
+    if account is not None:
+        account._step4_close_in_progress = close_in_progress
+    close_key = canonical
+    if close_key in close_in_progress:
+        return False
+
+    tracker = getattr(engine, "_paper_tracker", None)
+    if tracker is None:
+        from core.models.paper_account_tracker import PaperAccountTracker
+        tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+    if account is not None:
+        account._paper_tracker = tracker
+    persist = bool(getattr(engine, "persist_state", True))
+    _ensure_step4_position_identity(state_machine, tracker, str(state_key), persist)
+    position_id = str(
+        (position.extra or {}).get("position_uid")
+        or (position.extra or {}).get("position_id")
+        or ""
+    )
+
+    gateway = getattr(engine, "_step4_order_gateway", None)
+    if gateway is None:
+        from core.gateway.order_gateway import OrderGateway
+        exchange = getattr(engine, "execution_exchange", None) or getattr(engine, "exchange", None)
+        gateway = engine._step4_order_gateway = OrderGateway(exchange=exchange)
+    side = position.side
+    intent = TradeIntent(
+        intent_type=IntentType.CLOSE_ALL,
+        symbol=str(state_key),
+        side=side,
+        price=float(quote),
+        close_ratio=1.0,
+        reason="EXIT_BY_EXTREME_WATERFALL",
+        indicators={"waterfall_evidence": evidence},
+    )
+
+    close_in_progress.add(close_key)
+    state_machine.on_close_initiated()
+    result = await gateway.execute_intent(
+        intent, position=position, current_price=float(quote),
+    )
+    if not result.success:
+        state_machine.status = PositionStatus.OPEN
+        position.status = PositionStatus.OPEN
+        close_in_progress.discard(close_key)
+        logger.error(
+            "STEP4_LIVE_WATERFALL_CLOSE_FAILED symbol=%s side=%s reason=%s",
+            state_key, side.value, result.message,
+        )
+        return False
+
+    realized_pnl = (
+        (float(quote) - position.entry_price) * position.qty
+        if side == Side.LONG
+        else (position.entry_price - float(quote)) * position.qty
+    )
+    close_fee = position.qty * float(quote) * TAKER_FEE_RATE
+    tracker.on_realized_pnl(
+        symbol=str(state_key),
+        side=side.value,
+        entry_price=position.entry_price,
+        exit_price=float(quote),
+        qty=position.qty,
+        realized_pnl=realized_pnl,
+        reason=intent.reason,
+        extra={
+            "action": "CLOSE_ALL",
+            "live_waterfall": True,
+            "waterfall_evidence": evidence,
+            "open_timestamp_ms": position.open_timestamp_ms,
+        },
+        close_fee=close_fee,
+        position_id=position_id,
+        position_uid=position_id,
+        trade_uid=f"{position_id}:CLOSE" if position_id else None,
+    )
+    state_machine.on_close_completed(
+        realized_pnl=realized_pnl,
+        timestamp_ms=int(now_ms),
+        reason=intent.reason,
+        exit_price=float(quote),
+    )
+    state_machine.position_uid = ""
+    state_machine.take_profit_reason = "NONE"
+    state_machine.last_exit_candle_ts = bar_ms
+    state_machine.last_exit_5m_bar_ms = bar_ms // 300_000 * 300_000
+    state_machine._last_exit_was_waterfall = True
+    state_machine._waterfall_bar_ms = bar_ms
+    get_symbol_exec_guard(engine, str(state_key)).record_close(side.value)
+    account_synced = _sync_step4_account_after_close(
+        engine, tracker, str(state_key), position_id, side.value, persist=persist,
+    )
+    from core.paper_account import PaperAccount
+    if isinstance(account, PaperAccount) and not account_synced:
+        logger.critical(
+            "STEP4_LIVE_WATERFALL_ACCOUNT_SYNC_FAILED symbol=%s position_id=%s",
+            state_key, position_id or "-",
+        )
+    if persist:
+        state_machine.save()
+    close_in_progress.discard(close_key)
+    logger.critical(
+        "STEP4_LIVE_WATERFALL_CLOSED symbol=%s side=%s price=%.8f body=%.8f "
+        "threshold=%.8f position_id=%s",
+        state_key, side.value, quote, evidence["body"],
+        evidence["threshold"], position_id or "-",
+    )
+    return True
 
 
 def _update_step4_net_lock(
@@ -1943,6 +2147,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             position_before.side.value,
             position=position_before,
             frame_5m=(getattr(frame, "attrs", {}) or {}).get("df_5m"),
+            frame_15m=(getattr(frame, "attrs", {}) or {}).get("df_15m"),
         )
         if not is_urgent_safety_exit_reason(authorized_exit):
             if pivot_ok:
@@ -3044,6 +3249,7 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
             str(held_side or "").upper(),
             position=position,
             frame_5m=frame_5m,
+            frame_15m=attrs.get("df_15m") if isinstance(attrs, dict) else None,
         )
         if not ok:
             logger.warning(
