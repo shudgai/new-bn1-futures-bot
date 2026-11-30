@@ -279,11 +279,19 @@ def confirmed_kc_midline_slope(frame: Optional[pd.DataFrame]) -> Optional[float]
     if not isinstance(frame, pd.DataFrame):
         return None
     closed = closed_entry_candles(frame)
-    if len(closed) < 2 or not {"timestamp", "kc_middle"}.issubset(closed.columns):
+    if len(closed) < 2 or not {"timestamp", "high", "low", "close"}.issubset(closed.columns):
         return None
     try:
-        values = closed.iloc[-2:][["timestamp", "kc_middle"]].to_numpy(dtype=float)
-    except (TypeError, ValueError, OverflowError):
+        from core.services.technical_indicators import compute_keltner_channels
+
+        middle = compute_keltner_channels(closed)["kc_middle"]
+        values = np.column_stack(
+            [
+                pd.to_numeric(closed["timestamp"], errors="coerce").iloc[-2:].to_numpy(dtype=float),
+                middle.iloc[-2:].to_numpy(dtype=float),
+            ]
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if not np.isfinite(values).all() or (values <= 0).any():
         return None
@@ -315,13 +323,16 @@ def kc_midline_exit_hold_evidence(
         return {"valid": False, "hold": True, "reason": "INVALID_SIDE"}
 
     closed = closed_entry_candles(frame)
-    if len(closed) < 2 or not {"close", "kc_middle"}.issubset(closed.columns):
+    if len(closed) < 2 or not {"timestamp", "high", "low", "close"}.issubset(closed.columns):
         return {"valid": False, "hold": True, "reason": "CLOSED_KC_DATA_UNAVAILABLE"}
 
     try:
+        from core.services.technical_indicators import compute_keltner_channels
+
+        middle_values = compute_keltner_channels(closed)["kc_middle"]
         latest = closed.iloc[-1]
         close = float(latest["close"])
-        middle = float(latest["kc_middle"])
+        middle = float(middle_values.iloc[-1])
         slope = confirmed_kc_midline_slope(frame)
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
         return {"valid": False, "hold": True, "reason": "CLOSED_KC_DATA_INVALID"}
@@ -346,7 +357,7 @@ def kc_midline_exit_hold_evidence(
                 "hold_basis": "KC_MIDLINE_DIRECTION_UNCHANGED",
             }
         try:
-            recent_midlines = closed.iloc[-3:]["kc_middle"].to_numpy(dtype=float)
+            recent_midlines = middle_values.iloc[-3:].to_numpy(dtype=float)
             recent_deltas = np.diff(recent_midlines)
             stamps = closed.iloc[-3:]["timestamp"].to_numpy(dtype=float)
             interval = float(frame.attrs.get("timeframe_ms", 60_000))

@@ -1670,11 +1670,19 @@ def evaluate_exit_logic(
     h1 = float(df["high"].iloc[-2])
     l1 = float(df["low"].iloc[-2])
 
-    kc_mid = float(df["kc_mid"].iloc[-1]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-1])
-    kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else (float(df["kc_middle"].iloc[-2]) if "kc_middle" in df.columns else kc_mid)
-    kc_mid_prev = float(df["kc_mid"].iloc[-2]) if "kc_mid" in df.columns else float(df["kc_middle"].iloc[-2])
-    kc_upper = float(df["kc_upper"].iloc[-1]) if "kc_upper" in df.columns else (kc_mid * 1.02)
-    kc_lower = float(df["kc_lower"].iloc[-1]) if "kc_lower" in df.columns else (kc_mid * 0.98)
+    if not {"high", "low", "close"}.issubset(df.columns):
+        return {"action": "HOLD", "reason": "KC OHLC 資料不足"}
+    from core.services.technical_indicators import compute_keltner_channels
+
+    kc = compute_keltner_channels(df)
+    if any(pd.isna(kc[column].iloc[-offset]) for column in (
+        "kc_middle", "kc_upper", "kc_lower"
+    ) for offset in (1, 2)):
+        return {"action": "HOLD", "reason": "KC 指標尚未就緒"}
+    kc_mid = float(kc["kc_middle"].iloc[-1])
+    kc_mid_prev = float(kc["kc_middle"].iloc[-2])
+    kc_upper = float(kc["kc_upper"].iloc[-1])
+    kc_lower = float(kc["kc_lower"].iloc[-1])
 
     ma5_val = float(df["ma5"].iloc[-1]) if "ma5" in df.columns else c0
     ma15_val = float(df["ma15"].iloc[-1]) if "ma15" in df.columns else kc_mid

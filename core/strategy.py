@@ -10,7 +10,7 @@ from core.config import (
     MIN_FRESHNESS_SCORE,
     RSI_LONG_THRESHOLD, RSI_SHORT_THRESHOLD, RSI_LONG_MAX, RSI_SHORT_MIN,
     MIN_SCORE_THRESHOLD, ENTRY_MIN_QUALITY_BONUS, PULLBACK_ZONE_PCT, MAX_ATR_PCT, MIN_ATR_PCT,
-    KELTNER_ATR_MULTIPLIER, get_pullback_target_depth, MIN_SL_DISTANCE_PCT,
+    get_pullback_target_depth, MIN_SL_DISTANCE_PCT,
     ADX_PERIOD, ADX_QUALITY_MIN, ADX_QUALITY_FULL, ADX_DECLINE_LOOKBACK_BARS,
     WEAK_ENERGY_ADX_THRESHOLD,
     ADX_DECLINE_MIN_DROP, ADX_DECLINE_MIN_DROP_RATIO,
@@ -711,10 +711,10 @@ class SuperTrendKeltnerStrategy:
         """Compatibility facade for the pure indicator calculation service."""
         return compute_technical_indicators(
             df,
-            atr_period=self.atr_period,
+            atr_period=14,
             atr_multiplier=self.atr_multiplier,
             adx_period=self.adx_period,
-            keltner_atr_multiplier=KELTNER_ATR_MULTIPLIER,
+            keltner_atr_multiplier=1.5,
         )
 
     def evaluate_structured_entry(

@@ -115,8 +115,8 @@ def evaluate_swing_pivot_entry(frame: Any) -> dict[str, Any] | None:
     pivot_mid = (pivot_open + pivot_close) / 2.0
     body = abs(close - opening)
     kc_middle = float(current.get("kc_middle", (float(current.get("kc_upper", close)) + float(current.get("kc_lower", close))) / 2.0))
-    kc_upper = float(current.get("kc_upper", close + 2.0 * atr))
-    kc_lower = float(current.get("kc_lower", close - 2.0 * atr))
+    kc_upper = float(current.get("kc_upper", close + 1.5 * atr))
+    kc_lower = float(current.get("kc_lower", close - 1.5 * atr))
     bandwidth = (kc_upper - kc_lower) / max(kc_middle, 1e-9)
 
     # 拒絕通道極度壓縮死水區間 (Bandwidth < 0.0035) 雜訊假峰谷

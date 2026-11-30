@@ -227,10 +227,11 @@ def extract_direction_metrics_from_frame(frame: Any) -> Optional[Dict[str, float
         c_df["ma15"] = close_num.rolling(15, min_periods=1).mean()
     elif pd.to_numeric(c_df["ma15"], errors="coerce").iloc[-2:].isna().any():
         c_df["ma15"] = pd.to_numeric(c_df["ma15"], errors="coerce").fillna(close_num.rolling(15, min_periods=1).mean())
-    if "kc_middle" not in c_df.columns:
-        c_df["kc_middle"] = close_num.ewm(span=20, adjust=False).mean()
-    elif pd.to_numeric(c_df["kc_middle"], errors="coerce").iloc[-2:].isna().any():
-        c_df["kc_middle"] = pd.to_numeric(c_df["kc_middle"], errors="coerce").fillna(close_num.ewm(span=20, adjust=False).mean())
+    from core.services.technical_indicators import compute_keltner_channels
+    if not {"high", "low"}.issubset(c_df.columns):
+        return None
+    kc = compute_keltner_channels(c_df)
+    c_df["kc_middle"] = kc["kc_middle"]
 
     curr_row = c_df.iloc[-1]
     prev_row = c_df.iloc[-2]

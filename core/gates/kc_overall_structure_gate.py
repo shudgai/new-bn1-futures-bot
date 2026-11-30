@@ -170,8 +170,8 @@ def evaluate_entry_signal(
 
     ltf_atr_val = _finite(live, "atr") or _finite(previous, "atr")
     ltf_mid_val = _finite(live, "kc_middle") or _finite(previous, "kc_middle")
-    ltf_up_val = _finite(live, "kc_upper") or (ltf_mid_val + 2.0 * ltf_atr_val if ltf_mid_val and ltf_atr_val else _finite(previous, "kc_upper"))
-    ltf_lo_val = _finite(live, "kc_lower") or (ltf_mid_val - 2.0 * ltf_atr_val if ltf_mid_val and ltf_atr_val else _finite(previous, "kc_lower"))
+    ltf_up_val = _finite(live, "kc_upper") or (ltf_mid_val + 1.5 * ltf_atr_val if ltf_mid_val and ltf_atr_val else _finite(previous, "kc_upper"))
+    ltf_lo_val = _finite(live, "kc_lower") or (ltf_mid_val - 1.5 * ltf_atr_val if ltf_mid_val and ltf_atr_val else _finite(previous, "kc_lower"))
     ma5_curr_val = _finite(live, "ma5") or _finite(previous, "ma5")
     ma15_val = _finite(live, "ma15") or _finite(previous, "ma15")
     htf_atr_val = _finite(htf_live, "atr") or _finite(htf_previous, "atr")

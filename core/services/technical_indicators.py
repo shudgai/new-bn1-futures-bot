@@ -3,13 +3,17 @@
 import numpy as np
 import pandas as pd
 
+KC_EMA_PERIOD = 20
+KC_ATR_PERIOD = 14
+KC_MULTIPLIER = 1.5
+
 
 def compute_keltner_channels(
     df: pd.DataFrame,
     *,
-    ema_period: int = 20,
-    atr_period: int = 14,
-    multiplier: float = 1.5,
+    ema_period: int = KC_EMA_PERIOD,
+    atr_period: int = KC_ATR_PERIOD,
+    multiplier: float = KC_MULTIPLIER,
 ) -> pd.DataFrame:
     """計算統一標準規格的 Keltner Channels (KC) 與 True Range/ATR。
 
@@ -21,6 +25,15 @@ def compute_keltner_channels(
     - KC 下軌：EMA20 - ATR14 * 1.5
     - 嚴禁使用 bfill() 向前回填未來 ATR，前視偏差防護：前 atr_period 根保持 NaN。
     """
+    if (
+        ema_period != KC_EMA_PERIOD
+        or atr_period != KC_ATR_PERIOD
+        or multiplier != KC_MULTIPLIER
+    ):
+        raise ValueError(
+            "Keltner parameters are fixed at EMA20 / SMA ATR14 / 1.5"
+        )
+
     high = df['high'] if 'high' in df.columns else df['h']
     low = df['low'] if 'low' in df.columns else df['l']
     if 'close_price_spike_filtered' in df.columns:
@@ -66,6 +79,11 @@ def compute_technical_indicators(
     This function owns calculations only. Signal selection and order execution
     remain in their respective strategy and execution layers.
     """
+    if atr_period != KC_ATR_PERIOD or keltner_atr_multiplier != KC_MULTIPLIER:
+        raise ValueError(
+            "Technical indicator KC parameters are fixed at SMA ATR14 / 1.5"
+        )
+
     df = df.copy()
     high = df['high']
     low = df['low']
@@ -79,12 +97,7 @@ def compute_technical_indicators(
     volume = df['volume']
 
     # ATR 與 KC 統一計算 (無前視偏差)
-    kc_res = compute_keltner_channels(
-        df,
-        ema_period=20,
-        atr_period=atr_period,
-        multiplier=keltner_atr_multiplier,
-    )
+    kc_res = compute_keltner_channels(df)
     tr = kc_res['tr']
     df['atr'] = kc_res['atr']
     df['kc_middle'] = kc_res['kc_middle']

@@ -144,8 +144,16 @@ class KCMaOIStrategy:
 
     def calculate_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         """Enrich OHLCV DataFrame with KC, MA, ATR, and slope indicators."""
+        if self.config.kc_ema_period != 20 or self.config.atr_period != 14:
+            raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
         df = df.copy()
         if len(df) < max(self.config.kc_ema_period, self.config.ma_slow_period) + 2:
+            from core.services.technical_indicators import compute_keltner_channels
+            kc = compute_keltner_channels(df)
+            df["atr"] = kc["atr"]
+            df["kc_middle"] = kc["kc_middle"]
+            df["kc_upper"] = kc["kc_upper"]
+            df["kc_lower"] = kc["kc_lower"]
             return df
 
         # 1. 均線計算 (MA3, MA5, MA15)
@@ -155,24 +163,18 @@ class KCMaOIStrategy:
         df["ma15"] = df["close"].rolling(window=self.config.ma_slow_period).mean()
         df["ma5_slope"] = df["ma5"].diff()
 
-        # 2. ATR 計算
-        high_low = df["high"] - df["low"]
-        high_close = (df["high"] - df["close"].shift(1)).abs()
-        low_close = (df["low"] - df["close"].shift(1)).abs()
-        for component in (high_low, high_close, low_close):
-            component.attrs.clear()
-        tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-        df["atr"] = tr.rolling(window=self.config.atr_period).mean()
+        from core.services.technical_indicators import compute_keltner_channels
 
-        # 3. 肯特納通道 KC (中軌 EMA20, 內軌 1.5 ATR, 外軌 2.5 ATR)
-        df["kc_middle"] = df["close"].ewm(span=self.config.kc_ema_period, adjust=False).mean()
+        kc = compute_keltner_channels(df)
+        df["atr"] = kc["atr"]
+        df["kc_middle"] = kc["kc_middle"]
         df["kc_middle_slope"] = df["kc_middle"].diff()
         df["kc_upper_inner"] = df["kc_middle"] + self.config.kc_inner_multiplier * df["atr"]
         df["kc_lower_inner"] = df["kc_middle"] - self.config.kc_inner_multiplier * df["atr"]
         df["kc_upper_outer"] = df["kc_middle"] + self.config.kc_outer_multiplier * df["atr"]
         df["kc_lower_outer"] = df["kc_middle"] - self.config.kc_outer_multiplier * df["atr"]
-        df["kc_upper"] = df["kc_upper_outer"]
-        df["kc_lower"] = df["kc_lower_outer"]
+        df["kc_upper"] = kc["kc_upper"]
+        df["kc_lower"] = kc["kc_lower"]
         df["kc_mid"] = df["kc_middle"]
 
         return df

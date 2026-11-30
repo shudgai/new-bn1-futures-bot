@@ -50,6 +50,8 @@ class OrderResult:
     message: str = ""
     timestamp_ms: int = field(default_factory=lambda: int(time.time() * 1000))
     raw_response: Dict[str, Any] = field(default_factory=dict)
+    requested_qty: float = 0.0
+    filled_qty: float = 0.0
 
 
 class OrderGateway:
@@ -173,6 +175,59 @@ class OrderGateway:
         except Exception as exc:
             logger.warning("GATEWAY_FETCH_ORDER_WARN symbol=%s order_id=%s error=%s", symbol, order_id, exc)
         return None
+
+    async def verify_position_flat(self, symbol: str) -> Optional[bool]:
+        """Return True only when a successful exchange query confirms no position."""
+        if not is_live_trading_allowed() or not self.exchange:
+            return None
+        if not hasattr(self.exchange, "fetch_positions"):
+            return None
+        try:
+            market_sym = to_binance_usdm_symbol(symbol)
+            positions = await self.exchange.fetch_positions([market_sym])
+            if not isinstance(positions, list):
+                return None
+            expected_symbols = {
+                str(symbol).upper(),
+                str(market_sym).upper(),
+                str(market_sym).split(":")[0].upper(),
+                str(market_sym).replace("/", "").replace(":USDT", "").upper(),
+            }
+            for position in positions:
+                if not isinstance(position, dict):
+                    return None
+                info = position.get("info")
+                info = info if isinstance(info, dict) else {}
+                position_symbol = str(
+                    position.get("symbol")
+                    or info.get("symbol")
+                    or ""
+                ).upper()
+                if position_symbol and position_symbol not in expected_symbols:
+                    continue
+                raw_quantities = [
+                    position.get("contracts"),
+                    position.get("amount"),
+                    info.get("positionAmt"),
+                ]
+                parsed_quantities = []
+                for raw_qty in raw_quantities:
+                    if raw_qty is None:
+                        continue
+                    qty = float(raw_qty)
+                    if not math.isfinite(qty):
+                        return None
+                    parsed_quantities.append(qty)
+                if not parsed_quantities:
+                    return None
+                if any(abs(qty) > 1e-12 for qty in parsed_quantities):
+                    return False
+            return True
+        except Exception as exc:
+            logger.warning(
+                "GATEWAY_VERIFY_FLAT_ERROR symbol=%s error=%s", symbol, exc,
+            )
+            return None
 
     async def reconcile_position(
         self,
@@ -509,7 +564,7 @@ class OrderGateway:
                 if intent.intent_type == IntentType.CLOSE_ALL:
                     # 全平持倉：首先撤銷/清理既有的 STOP_MARKET 止損單
                     await self.cancel_active_stop_loss(intent.symbol)
-                    return await self.place_order(
+                    result = await self.place_order(
                         symbol=intent.symbol,
                         side=close_side,
                         order_type="MARKET",
@@ -517,6 +572,30 @@ class OrderGateway:
                         price=intent.price,
                         params={"reduceOnly": True, "reason": intent.reason},
                     )
+                    if result.is_dry_run:
+                        return result
+                    fill_tolerance = max(1e-12, position.qty * 1e-8)
+                    if (
+                        not result.success
+                        or result.filled_qty < position.qty - fill_tolerance
+                    ):
+                        result.success = False
+                        if result.filled_qty > 0:
+                            result.status = "PARTIALLY_FILLED"
+                        elif result.status not in {"REJECTED", "FAILED", "ERROR"}:
+                            result.status = "UNKNOWN"
+                        result.message = result.message or "CLOSE_FILL_NOT_CONFIRMED"
+                        return result
+                    flat = await self.verify_position_flat(intent.symbol)
+                    if flat is not True:
+                        result.success = False
+                        result.status = "POSITION_REMAINS" if flat is False else "UNKNOWN"
+                        result.message = (
+                            "EXCHANGE_POSITION_REMAINS_AFTER_CLOSE"
+                            if flat is False
+                            else "EXCHANGE_FLAT_STATE_UNCONFIRMED"
+                        )
+                    return result
 
                 elif intent.intent_type == IntentType.CLOSE_PARTIAL:
                     close_qty = position.qty * min(1.0, max(0.01, intent.close_ratio))
@@ -587,6 +666,8 @@ class OrderGateway:
                 status="FILLED",
                 is_dry_run=True,
                 message="DRY_RUN_SIMULATED_FILL",
+                requested_qty=qty,
+                filled_qty=qty,
             )
 
         if not self.exchange or not hasattr(self.exchange, "create_order"):
@@ -628,6 +709,16 @@ class OrderGateway:
                 market_sym, ccxt_type, ccxt_side, formatted_qty, formatted_price, formatted_params,
             )
             info = resp.get("info") if isinstance(resp.get("info"), dict) else {}
+            raw_status = str(resp.get("status") or info.get("status") or "ACK").upper()
+            raw_filled = resp.get("filled")
+            if raw_filled is None:
+                raw_filled = info.get("executedQty")
+            try:
+                filled_qty = float(raw_filled) if raw_filled is not None else 0.0
+            except (TypeError, ValueError, OverflowError):
+                filled_qty = 0.0
+            if not math.isfinite(filled_qty) or filled_qty < 0:
+                filled_qty = 0.0
             avg_px = float(resp.get("average") or info.get("avgPrice") or resp.get("price") or 0.0)
             ref_px = float(formatted_price or price or 0.0)
             if avg_px <= 0:
@@ -651,6 +742,50 @@ class OrderGateway:
                     except Exception:
                         pass
                 avg_px = fallback_px if fallback_px > 0 else ref_px
+            if order_type == "MARKET":
+                fill_tolerance = max(1e-12, formatted_qty * 1e-8)
+                fully_filled = (
+                    raw_filled is not None
+                    and filled_qty >= formatted_qty - fill_tolerance
+                    and raw_status in {"CLOSED", "FILLED"}
+                )
+                if fully_filled:
+                    return OrderResult(
+                    success=True,
+                    order_id=str(resp.get("id") or ""),
+                    symbol=symbol,
+                    side=side,
+                    order_type=order_type,
+                    qty=filled_qty,
+                    price=avg_px,
+                    status="FILLED",
+                    is_dry_run=False,
+                    message="LIVE_MARKET_ORDER_FILLED",
+                    raw_response=resp,
+                    requested_qty=formatted_qty,
+                    filled_qty=filled_qty,
+                    )
+                if filled_qty > 0:
+                    normalized_status = "PARTIALLY_FILLED"
+                elif raw_status in {"REJECTED", "CANCELED", "CANCELLED", "EXPIRED"}:
+                    normalized_status = "FAILED"
+                else:
+                    normalized_status = "UNKNOWN"
+                return OrderResult(
+                    success=False,
+                    order_id=str(resp.get("id") or ""),
+                    symbol=symbol,
+                    side=side,
+                    order_type=order_type,
+                    qty=filled_qty,
+                    price=avg_px,
+                    status=normalized_status,
+                    is_dry_run=False,
+                    message=f"MARKET_FILL_UNCONFIRMED_{raw_status}",
+                    raw_response=resp,
+                    requested_qty=formatted_qty,
+                    filled_qty=filled_qty,
+                )
             return OrderResult(
                 success=True,
                 order_id=str(resp.get("id") or ""),
@@ -659,17 +794,20 @@ class OrderGateway:
                 order_type=order_type,
                 qty=float(resp.get("amount") or formatted_qty),
                 price=avg_px,
-                status=str(resp.get("status") or "ACK").upper(),
+                status=raw_status,
                 is_dry_run=False,
                 message="LIVE_ORDER_PLACED",
                 raw_response=resp,
+                requested_qty=formatted_qty,
+                filled_qty=filled_qty,
             )
         except Exception as exc:
             logger.error("❌ GATEWAY_ORDER_FAILED symbol=%s error=%s", symbol, exc)
             return OrderResult(
                 success=False, order_id="", symbol=symbol,
-                side=side, order_type=order_type, qty=qty, status="ERROR",
+                side=side, order_type=order_type, qty=0.0, status="UNKNOWN",
                 message=f"ORDER_EXCEPTION: {type(exc).__name__}: {exc}",
+                requested_qty=qty,
             )
 
     async def cancel_order(self, symbol: str, order_id: str) -> bool:

@@ -43,36 +43,10 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-try:
-    import pandas_ta as ta  # type: ignore
-except ImportError:
-    ta = None
-
-
-def _compute_atr(
-    high: pd.Series, low: pd.Series, close: pd.Series, length: int = 20
-) -> pd.Series:
-    """計算 ATR (Average True Range)。
-    若環境已安裝 `pandas_ta` 則優先呼叫 `ta.atr`，否則使用原生 pandas 計算以确保零外部套件依賴故障。
-    """
-    if ta is not None:
-        atr_series = ta.atr(high, low, close, length=length)
-        if atr_series is not None:
-            return atr_series
-
-    prev_close = close.shift(1)
-    tr1 = high - low
-    tr2 = (high - prev_close).abs()
-    tr3 = (low - prev_close).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    # 使用 Wilder's RMA (alpha = 1 / length) 與 pandas_ta 預設行為對齊，首段使用 rolling mean 避免全 NaN
-    return tr.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean().bfill()
-
-
 def calculate_squeeze_kc_breakout_strategy(
     df: pd.DataFrame,
     kc_length: int = 20,
-    kc_mult: float = 2.0,
+    kc_mult: float = 1.5,
     bb_length: int = 20,
     bb_std: float = 2.0,
     min_kc_slope: float = 0.0003,
@@ -103,6 +77,8 @@ def calculate_squeeze_kc_breakout_strategy(
        - 以「收盤價跌破 KC 中軌 (`close < kc_middle`)」作為基礎趨勢改變的防守平倉線 (`MIDLINE_BREAK_EXIT`)。
     """
     df = df.copy()
+    if kc_length != 20 or kc_mult != 1.5:
+        raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
     # 若呼叫端未特別覆寫 trailing_stop_pct (維持預設 0.015)，超買區動態止盈預設採用 0.8% (0.008)
     active_trailing_pct = (
         overbought_trailing_pct
@@ -111,10 +87,12 @@ def calculate_squeeze_kc_breakout_strategy(
     )
 
     # 1. 計算 KC (肯特納通道) 與 快慢均線 (MA3 / MA15)
-    df["kc_middle"] = df["close"].ewm(span=kc_length, adjust=False).mean()
-    df["atr"] = _compute_atr(df["high"], df["low"], df["close"], length=kc_length)
-    df["kc_upper"] = df["kc_middle"] + (kc_mult * df["atr"])
-    df["kc_lower"] = df["kc_middle"] - (kc_mult * df["atr"])
+    from core.services.technical_indicators import compute_keltner_channels
+    kc = compute_keltner_channels(df)
+    df["kc_middle"] = kc["kc_middle"]
+    df["atr"] = kc["atr"]
+    df["kc_upper"] = kc["kc_upper"]
+    df["kc_lower"] = kc["kc_lower"]
 
     df["ma3"] = df["close"].rolling(window=fast_ma_length, min_periods=1).mean()
     df["ma15"] = df["close"].rolling(window=slow_ma_length, min_periods=1).mean()
@@ -362,7 +340,7 @@ def calculate_squeeze_kc_breakout_strategy(
 def calculate_full_kc_bb_strategy(
     df: pd.DataFrame,
     kc_length: int = 20,
-    kc_mult: float = 2.0,
+    kc_mult: float = 1.5,
     bb_length: int = 20,
     bb_std: float = 2.0,
     min_kc_slope: float = 0.0003,
@@ -374,14 +352,15 @@ def calculate_full_kc_bb_strategy(
     KC + BB Squeeze 雙向 (多頭/空頭) 大波段跟蹤策略 (Trend Riding & Parabolic Lock)
 
     參數設定：
-    - kc_length: KC 通道週期 (預設 20)
-    - kc_mult: KC ATR 乘數 (預設 2.0)
+    - KC 固定使用 EMA20 / SMA ATR14 / 1.5
     - bb_length / bb_std: 布林通道週期與標準差
     - min_kc_slope: KC 中軌最小斜率 (過濾平坦走勢)
     - min_ma_dist: MA3 與中軌最小距離 (%)，過濾貼著走黏著盤
     - trailing_stop_pct: 大波段移動止盈回檔門檻 (預設 1.8%)
     """
     df = df.copy()
+    if kc_length != 20 or kc_mult != 1.5:
+        raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
 
     # -------------------------------------------------------------------------
     # 1. 基礎指標計算 (KC, BB, MA3, MA15)
@@ -390,10 +369,12 @@ def calculate_full_kc_bb_strategy(
     df["ma15"] = df["close"].ewm(span=15, adjust=False).mean()
 
     # KC 通道
-    df["kc_middle"] = df["close"].ewm(span=kc_length, adjust=False).mean()
-    df["atr"] = _compute_atr(df["high"], df["low"], df["close"], length=kc_length)
-    df["kc_upper"] = df["kc_middle"] + (kc_mult * df["atr"])
-    df["kc_lower"] = df["kc_middle"] - (kc_mult * df["atr"])
+    from core.services.technical_indicators import compute_keltner_channels
+    kc = compute_keltner_channels(df)
+    df["kc_middle"] = kc["kc_middle"]
+    df["atr"] = kc["atr"]
+    df["kc_upper"] = kc["kc_upper"]
+    df["kc_lower"] = kc["kc_lower"]
 
     # 布林通道 (BB)
     df["bb_middle"] = df["close"].rolling(window=bb_length, min_periods=1).mean()

@@ -18,6 +18,8 @@ from typing import Any, Dict, Optional
 import numpy as np
 import pandas as pd
 
+from core.services.technical_indicators import compute_keltner_channels
+
 
 def compute_ema(series: pd.Series, span: int) -> pd.Series:
     return series.astype(float).ewm(span=span, adjust=False).mean()
@@ -42,37 +44,99 @@ def compute_adx(df: pd.DataFrame, period: int = 14) -> Optional[float]:
 
 
 def resample_1m_to_tf(df_1m: pd.DataFrame, interval_ms: int) -> pd.DataFrame:
-    """Resample 1m OHLCV DataFrame into arbitrary timeframe bars with EMA13, MA5, MA15, KC(20, 2.0)."""
+    """Aggregate only complete, UTC-aligned 1m candles into confirmed timeframe bars."""
     if df_1m is None or df_1m.empty:
+        return pd.DataFrame()
+    if interval_ms < 60_000 or interval_ms % 60_000:
         return pd.DataFrame()
     work = df_1m.copy()
     ts_col = "timestamp" if "timestamp" in work.columns else "time"
     if ts_col not in work.columns:
         return pd.DataFrame()
-    ts_vals = work[ts_col].astype(float)
-    if ts_vals.iloc[-1] < 1e11:
+    if not {"open", "high", "low", "close"}.issubset(work.columns):
+        return pd.DataFrame()
+
+    ts_vals = pd.to_numeric(work[ts_col], errors="coerce")
+    if ts_vals.isna().any() or not np.isfinite(ts_vals.to_numpy(dtype=float)).all():
+        return pd.DataFrame()
+    if float(ts_vals.max()) < 1e11:
         ts_vals = ts_vals * 1000.0
-    work["_bucket"] = (ts_vals // interval_ms).astype(int) * interval_ms
-    agg = {
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-    }
-    if "volume" in work.columns:
-        agg["volume"] = "sum"
-    df_tf = work.groupby("_bucket", sort=True).agg(agg).reset_index()
-    df_tf.rename(columns={"_bucket": "timestamp"}, inplace=True)
+    ts_vals = ts_vals.round().astype("int64")
+    if ts_vals.duplicated().any():
+        return pd.DataFrame()
+
+    work["_source_timestamp"] = ts_vals
+    work["_bucket"] = (ts_vals // interval_ms) * interval_ms
+    if "is_closed" in work.columns:
+        closed_values = work["is_closed"]
+        if not closed_values.map(lambda value: isinstance(value, (bool, np.bool_))).all():
+            return pd.DataFrame()
+        work["_source_closed"] = closed_values.astype(bool)
+    else:
+        work["_source_closed"] = bool(df_1m.attrs.get("is_closed_only", False))
+
+    expected_count = interval_ms // 60_000
+    records = []
+    for bucket, group in work.groupby("_bucket", sort=True):
+        group = group.sort_values("_source_timestamp")
+        expected = np.arange(
+            bucket,
+            bucket + interval_ms,
+            60_000,
+            dtype=np.int64,
+        )
+        timestamps = group["_source_timestamp"].to_numpy(dtype=np.int64)
+        numeric_ohlc = group[["open", "high", "low", "close"]].apply(
+            pd.to_numeric, errors="coerce"
+        )
+        ohlc_values = numeric_ohlc.to_numpy(dtype=float)
+        ohlc_valid = bool(
+            np.isfinite(ohlc_values).all()
+            and (ohlc_values > 0).all()
+            and (numeric_ohlc["high"] >= numeric_ohlc[["open", "close"]].max(axis=1)).all()
+            and (numeric_ohlc["low"] <= numeric_ohlc[["open", "close"]].min(axis=1)).all()
+            and (numeric_ohlc["high"] >= numeric_ohlc["low"]).all()
+        )
+        complete = (
+            len(group) == expected_count
+            and np.array_equal(timestamps, expected)
+            and bool(group["_source_closed"].all())
+            and ohlc_valid
+        )
+        row = {
+            "timestamp": int(bucket),
+            "open": numeric_ohlc["open"].iloc[0],
+            "high": numeric_ohlc["high"].max(),
+            "low": numeric_ohlc["low"].min(),
+            "close": numeric_ohlc["close"].iloc[-1],
+            "is_closed": bool(complete),
+            "data_quality": (
+                "VALID" if complete else
+                "INVALID_DATA" if not ohlc_valid else
+                "INCOMPLETE"
+            ),
+        }
+        if "volume" in group.columns:
+            volume = pd.to_numeric(group["volume"], errors="coerce")
+            row["volume"] = volume.sum(min_count=expected_count)
+            if volume.isna().any() or (volume < 0).any():
+                row["data_quality"] = "INVALID_DATA"
+                row["is_closed"] = False
+        records.append(row)
+
+    df_tf = pd.DataFrame.from_records(records)
+    df_tf.attrs["timeframe_ms"] = interval_ms
+    df_tf.attrs["is_closed_only"] = False
     return enrich_indicators(df_tf)
 
 
 def resample_1m_to_3m(df_1m: pd.DataFrame) -> pd.DataFrame:
-    """Resample 1m OHLCV DataFrame into 3m bars with EMA13, MA5, MA15, KC(20, 2.0)."""
+    """Resample complete 1m candles into 3m bars with canonical KC indicators."""
     return resample_1m_to_tf(df_1m, 180_000)
 
 
 def enrich_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensure ma5, ma15, ema13, ema40, kc_middle, kc_upper, kc_lower, atr exist."""
+    """Enrich OHLC data and always recompute KC from the canonical formula."""
     if df is None or df.empty:
         return pd.DataFrame()
     out = df.copy()
@@ -87,19 +151,11 @@ def enrich_indicators(df: pd.DataFrame) -> pd.DataFrame:
         out["ema13"] = compute_ema(close, 13)
     if "ema40" not in out.columns:
         out["ema40"] = compute_ema(close, 40)
-    if "kc_middle" not in out.columns:
-        out["kc_middle"] = compute_ema(close, 20)
-    if "atr" not in out.columns:
-        prev_c = close.shift(1).fillna(close)
-        tr = pd.concat(
-            [(high - low).abs(), (high - prev_c).abs(), (low - prev_c).abs()],
-            axis=1,
-        ).max(axis=1)
-        out["atr"] = tr.rolling(14, min_periods=1).mean()
-    if "kc_upper" not in out.columns:
-        out["kc_upper"] = out["kc_middle"] + 2.0 * out["atr"]
-    if "kc_lower" not in out.columns:
-        out["kc_lower"] = out["kc_middle"] - 2.0 * out["atr"]
+    kc = compute_keltner_channels(out)
+    out["atr"] = kc["atr"]
+    out["kc_middle"] = kc["kc_middle"]
+    out["kc_upper"] = kc["kc_upper"]
+    out["kc_lower"] = kc["kc_lower"]
     return out
 
 

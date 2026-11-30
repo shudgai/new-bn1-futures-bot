@@ -124,6 +124,8 @@ class DataPipeline:
             if len(closed_df) < 20:
                 return None
             is_fallback_for_position = True
+        elif isinstance(closed_df, pd.DataFrame):
+            closed_df.attrs["is_closed_only"] = True
 
         # 計算必要均線與指標 (純數學，嚴格只在 closed_df 上運算)
         close = closed_df["close"]

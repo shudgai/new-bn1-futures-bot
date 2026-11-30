@@ -40,7 +40,7 @@ def prepare_indicators_1m(df: pd.DataFrame) -> pd.DataFrame:
 
     # Keltner Channel (KC 週期 20, ATR 14, 乘數 1.5，統一單一真理來源，無前視偏差)
     from core.services.technical_indicators import compute_keltner_channels
-    kc_df = compute_keltner_channels(df, ema_period=20, atr_period=14, multiplier=1.5)
+    kc_df = compute_keltner_channels(df)
     df["atr"] = kc_df["atr"]
     df["kc_basis"] = kc_df["kc_middle"]
     df["kc_upper"] = kc_df["kc_upper"]

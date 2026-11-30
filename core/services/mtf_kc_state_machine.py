@@ -1330,7 +1330,7 @@ def evaluate_mtf_entry(
     )
     from core.services.technical_indicators import compute_keltner_channels
 
-    kc = compute_keltner_channels(live_frame, ema_period=20, atr_period=14, multiplier=1.5)
+    kc = compute_keltner_channels(live_frame)
     middle = _number(kc.iloc[-1], "kc_middle")
     middle_previous = _number(kc.iloc[-2], "kc_middle") if len(kc) >= 2 else None
     upper = _number(kc.iloc[-1], "kc_upper")

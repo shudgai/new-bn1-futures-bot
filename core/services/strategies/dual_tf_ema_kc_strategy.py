@@ -38,6 +38,8 @@ class DualTimeframeEmaKcStrategy:
         self.atr_period = atr_period
         self.left_bars = left_bars
         self.right_bars = right_bars
+        if self.kc_length != 20 or self.kc_mult != 1.5 or self.atr_period != 14:
+            raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
 
     @staticmethod
     def compute_indicators(df: pd.DataFrame, kc_length: int = 20, kc_mult: float = 1.5, atr_len: int = 14) -> pd.DataFrame:
@@ -52,17 +54,14 @@ class DualTimeframeEmaKcStrategy:
         df["ema15_slope"] = df["ema15"].diff(2)
         df["ema40_slope"] = df["ema40"].diff(2)
 
-        # ATR 14
-        tr1 = high - low
-        tr2 = (high - close.shift(1)).abs()
-        tr3 = (low - close.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        df["atr"] = tr.rolling(atr_len).mean()
-
-        # KC 通道 (中軌 EMA20, 上下軌 +/- kc_mult * ATR)
-        df["kc_middle"] = close.ewm(span=kc_length, adjust=False).mean()
-        df["kc_upper"] = df["kc_middle"] + (kc_mult * df["atr"])
-        df["kc_lower"] = df["kc_middle"] - (kc_mult * df["atr"])
+        if kc_length != 20 or atr_len != 14 or kc_mult != 1.5:
+            raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
+        from core.services.technical_indicators import compute_keltner_channels
+        kc = compute_keltner_channels(df)
+        df["atr"] = kc["atr"]
+        df["kc_middle"] = kc["kc_middle"]
+        df["kc_upper"] = kc["kc_upper"]
+        df["kc_lower"] = kc["kc_lower"]
         df["kc_middle_slope"] = df["kc_middle"].diff(2)
 
         return df

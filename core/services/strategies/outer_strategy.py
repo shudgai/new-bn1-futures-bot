@@ -42,10 +42,16 @@ def ma5_ma15_trend_confirmed(ma5_values, ma15_values, side):
 def ck_momentum_fading(frame, side):
     """Return closed-bar directional fading, or None for invalid data."""
     try:
-        if side not in ('LONG', 'SHORT') or frame is None or len(frame) < 5:
+        if side not in ('LONG', 'SHORT') or frame is None:
             return None
-        key = 'kc_middle' if 'kc_middle' in frame.columns else 'ema_20'
-        values = [float(v) for v in frame.iloc[-5:-1][key]]
+        from core.services.candle_data import closed_entry_candles
+        from core.services.technical_indicators import compute_keltner_channels
+
+        closed = closed_entry_candles(frame)
+        if len(closed) < 4 or not {"high", "low", "close"}.issubset(closed.columns):
+            return None
+        middle = compute_keltner_channels(closed)["kc_middle"]
+        values = [float(value) for value in middle.iloc[-4:]]
         if not all(math.isfinite(v) and v > 0 for v in values):
             return None
         sign = 1 if side == 'LONG' else -1
@@ -61,9 +67,14 @@ def ck_momentum_fading(frame, side):
 def ck_entry_momentum_ready(frame, side):
     """Relaxed for high volatility: Only requires the latest closed CK (middle band) slope to be in the correct direction, ignoring momentum acceleration and fading requirements."""
     try:
-        # 取消 ck_momentum_fading 的攔截
-        key = 'kc_middle' if 'kc_middle' in frame.columns else 'ema_20'
-        a, b, c = [float(v) for v in frame.iloc[-4:-1][key]]
+        from core.services.candle_data import closed_entry_candles
+        from core.services.technical_indicators import compute_keltner_channels
+
+        closed = closed_entry_candles(frame)
+        if len(closed) < 2 or not {"high", "low", "close"}.issubset(closed.columns):
+            return False
+        middle = compute_keltner_channels(closed)["kc_middle"]
+        b, c = [float(value) for value in middle.iloc[-2:]]
         sign = 1 if side == 'LONG' else -1
         latest = sign * (c - b)
         
@@ -111,43 +122,20 @@ def resolve_kc_direction(
 def ck_direction(frame, *, has_forming_bar=True):
     """Latest closed KC direction; set has_forming_bar=False for closed-only frames."""
     try:
-        if frame is None or len(frame) < (3 if has_forming_bar else 2):
+        if frame is None:
             return None
-        key = 'kc_middle' if 'kc_middle' in frame.columns else 'ema_20'
-        confirmed = frame.iloc[-3:-1] if has_forming_bar else frame.iloc[-2:]
-        rows = [[float(row[k]) for k in ('kc_lower', key, 'kc_upper')]
-                for _, row in confirmed.iterrows()]
-        if any(not all(math.isfinite(v) and v > 0 for v in row)
-               or not row[0] < row[1] < row[2] for row in rows):
+        from core.services.candle_data import closed_entry_candles
+        from core.services.technical_indicators import compute_keltner_channels
+
+        confirmed = closed_entry_candles(frame)
+        if len(confirmed) < 2 or not {"high", "low", "close"}.issubset(confirmed.columns):
             return None
-        a, b = rows
-        closed_row = confirmed.iloc[-1]
-        direction_fields = ('atr', 'close', 'ma5', 'ma15')
-        if all(field in confirmed.columns for field in direction_fields):
-            scale, price, fast, slow = [float(closed_row[field]) for field in direction_fields]
-            if all(math.isfinite(value) and value > 0 for value in (scale, price, fast, slow)):
-                resolved = resolve_kc_direction(
-                    (b[1] - a[1]) / scale, price, b[1], fast, slow, scale,
-                )
-                if resolved != 'UNKNOWN':
-                    return 'LONG' if resolved == 'UP' else 'SHORT'
-                return None
-        direction = None
-        
-        # 嚴格盤整過濾：要求 kc_middle (中軌) 與外軌的變化必須大於一個極小的有效閾值，否則視為無方向（盤整平緩）
-        min_slope = a[1] * 0.00015
-        
-        if (b[1] - a[1]) > min_slope and (b[2] - a[2]) > min_slope:
-            direction = 'LONG'
-        elif (a[1] - b[1]) > min_slope and (a[0] - b[0]) > min_slope:
-            direction = 'SHORT'
-            
-        import logging
-        if direction:
-            logging.getLogger("OuterStrategy").info(f"偵測到 CK 翻向為：{direction}")
-        
-        return direction
-    except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+        middle = compute_keltner_channels(confirmed)["kc_middle"]
+        current, previous = float(middle.iloc[-1]), float(middle.iloc[-2])
+        if not math.isfinite(current) or not math.isfinite(previous):
+            return None
+        return "LONG" if current > previous else "SHORT" if current < previous else None
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
         return None
 
 

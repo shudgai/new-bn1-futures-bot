@@ -164,6 +164,7 @@ def calculate_staged_net_pnl_and_roe(
         position.get("initial_margin")
         or extra.get("initial_margin")
         or position.get("margin")
+        or extra.get("margin")
         or 0.0
     )
     if not (math.isfinite(margin) and margin > 0):
@@ -187,7 +188,16 @@ def calculate_staged_net_pnl_and_roe(
     exit_fee = curr_p * qty * fee_rate
     slippage_cost = curr_p * qty * slippage_pct
     accumulated_funding = float(
-        position.get("accumulated_funding_fee", extra.get("accumulated_funding_fee", 0.0))
+        position.get(
+            "accumulated_funding_fee",
+            extra.get(
+                "accumulated_funding_fee",
+                position.get(
+                    "funding_fee",
+                    extra.get("funding_fee", position.get("realized_funding_fee", 0.0)),
+                ),
+            ),
+        )
     )
 
     total_costs = entry_fee + exit_fee + slippage_cost + accumulated_funding
@@ -219,9 +229,17 @@ def update_net_roi_profit_lock_state(
         if not all(math.isfinite(value) and value > 0 for value in (entry, qty, leverage)):
             return None
 
-        initial_margin = entry * qty / leverage
-        position["initial_margin"] = initial_margin
         extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
+        initial_margin = float(
+            position.get("initial_margin")
+            or extra.get("initial_margin")
+            or position.get("margin")
+            or extra.get("margin")
+            or 0.0
+        )
+        if not math.isfinite(initial_margin) or initial_margin <= 0:
+            initial_margin = entry * qty / leverage
+        position["initial_margin"] = initial_margin
         extra["initial_margin"] = initial_margin
         if "extra" in position:
             position["extra"] = extra

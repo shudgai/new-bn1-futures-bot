@@ -131,14 +131,10 @@ def evaluate_ma5_kc_midline_cross(
         ma5_now = float(ma5_series.iloc[-1])
         ma5_prev = float(ma5_series.iloc[-2])
 
-        if "kc_middle" in closed.columns:
-            kc_mid_now = float(current["kc_middle"])
-            kc_mid_prev = float(previous["kc_middle"])
-        elif "kc_upper" in closed.columns and "kc_lower" in closed.columns:
-            kc_mid_now = (float(current["kc_upper"]) + float(current["kc_lower"])) / 2.0
-            kc_mid_prev = (float(previous["kc_upper"]) + float(previous["kc_lower"])) / 2.0
-        else:
+        if "kc_middle" not in closed.columns:
             return False, "MISSING_KC_MIDDLE_INDICATOR", details
+        kc_mid_now = float(current["kc_middle"])
+        kc_mid_prev = float(previous["kc_middle"])
 
     except (TypeError, ValueError, OverflowError, IndexError, KeyError):
         return False, "INDICATOR_CALCULATION_ERROR", details

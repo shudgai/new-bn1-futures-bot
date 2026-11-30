@@ -11,6 +11,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Literal, Optional, Set, Tuple
 
+import pandas as pd
+
 Side = Literal["long", "short"]
 
 
@@ -64,7 +66,7 @@ class ExitSignal:
 class StrategyConfig:
     # 指標參數
     kc_ema_period: int = 20
-    atr_period: int = 20
+    atr_period: int = 14
     kc_atr_multiplier: float = 1.5
     ma_fast_period: int = 3
     ma_slow_period: int = 15
@@ -140,6 +142,12 @@ class StrategyConfig:
 class KCTrendStrategy:
     def __init__(self, config: Optional[StrategyConfig] = None):
         self.cfg = config or StrategyConfig()
+        if (
+            self.cfg.kc_ema_period != 20
+            or self.cfg.atr_period != 14
+            or self.cfg.kc_atr_multiplier != 1.5
+        ):
+            raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
         self.bars: Deque[Bar] = deque(maxlen=500)
         self.current_bar: Optional[Bar] = None
 
@@ -210,38 +218,41 @@ class KCTrendStrategy:
         closes = [b.close for b in bars]
         volumes = [b.volume for b in bars]
 
-        true_ranges: List[float] = []
-        for i, b in enumerate(bars):
-            if i == 0:
-                tr = b.high - b.low
-            else:
-                prev_close = bars[i - 1].close
-                tr = max(b.high - b.low, abs(b.high - prev_close), abs(b.low - prev_close))
-            true_ranges.append(max(0.0, tr))
+        from core.services.technical_indicators import compute_keltner_channels
 
-        atr = self._sma(true_ranges, self.cfg.atr_period)
-        kc_mid = self._ema(closes, self.cfg.kc_ema_period)
+        kc = compute_keltner_channels(pd.DataFrame({
+            "high": [bar.high for bar in bars],
+            "low": [bar.low for bar in bars],
+            "close": closes,
+        }))
+        atr = float(kc["atr"].iloc[-1])
+        kc_mid = float(kc["kc_middle"].iloc[-1])
         ma3 = self._sma(closes, self.cfg.ma_fast_period)
         ma15 = self._sma(closes, self.cfg.ma_slow_period)
 
-        if atr is None or kc_mid is None or ma3 is None or ma15 is None or atr <= 0:
+        if not math.isfinite(atr) or not math.isfinite(kc_mid) or ma3 is None or ma15 is None or atr <= 0:
             return None
 
-        kc_upper = kc_mid + self.cfg.kc_atr_multiplier * atr
-        kc_lower = kc_mid - self.cfg.kc_atr_multiplier * atr
+        kc_upper = float(kc["kc_upper"].iloc[-1])
+        kc_lower = float(kc["kc_lower"].iloc[-1])
 
         # KC middle-line slope, normalized by current ATR.
         kc_slope_n = max(1, self.cfg.kc_mid_slope_lookback)
-        kc_mid_old = self._ema(closes[:-kc_slope_n], self.cfg.kc_ema_period)
+        kc_mid_old = (
+            float(kc["kc_middle"].iloc[-kc_slope_n - 1])
+            if len(kc) > kc_slope_n and pd.notna(kc["kc_middle"].iloc[-kc_slope_n - 1])
+            else None
+        )
         kc_mid_slope_atr = 0.0 if kc_mid_old is None else (kc_mid - kc_mid_old) / atr
 
         # Compare raw KC width now with width several bars ago to detect fast contraction.
         width_n = max(1, self.cfg.kc_width_contraction_lookback)
-        old_closes = closes[:-width_n]
-        old_true_ranges = true_ranges[:-width_n]
-        old_mid = self._ema(old_closes, self.cfg.kc_ema_period)
-        old_atr = self._sma(old_true_ranges, self.cfg.atr_period)
-        old_width = (2.0 * self.cfg.kc_atr_multiplier * old_atr) if old_atr is not None else None
+        old_atr = (
+            float(kc["atr"].iloc[-width_n - 1])
+            if len(kc) > width_n and pd.notna(kc["atr"].iloc[-width_n - 1])
+            else None
+        )
+        old_width = 2.0 * self.cfg.kc_atr_multiplier * old_atr if old_atr is not None else None
         current_width = kc_upper - kc_lower
         contraction_ratio = (
             (old_width - current_width) / old_width

@@ -196,7 +196,7 @@ def close_5m_pivot_authority(
     frame_15m: Any = None,
     atr_override: Optional[float] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """Require a confirmed 5m pivot and a weakening 15m trend before ordinary close."""
+    """Authorize a confirmed post-entry 5m pivot without waiting for 15m reversal."""
     candidate = frame_5m
     if candidate is None:
         attrs = getattr(frame, "attrs", {}) if frame is not None else {}
@@ -278,46 +278,8 @@ def close_5m_pivot_authority(
         return False, "NOT_TRUE_PIVOT_5M_BEFORE_POSITION_ENTRY", details
 
     side_u = str(held_side or "").upper()
-    attrs = getattr(frame, "attrs", {}) if frame is not None else {}
-    if not isinstance(attrs, dict):
-        attrs = {}
-    resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
-    resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
-    try:
-        from core.gates.htf_trend_lock import _five_line_direction, _resolve_pairs
-
-        pairs = _resolve_pairs(frame, resolved_5m, resolved_15m)
-        macro = pairs.get("15m") or pairs.get("5m")
-        if not isinstance(macro, dict):
-            return False, "VETO_HTF_TREND_DATA_UNAVAILABLE", details
-        macro_direction = _five_line_direction(macro)
-        ma15 = float(macro["ma15"])
-        prev_ma15 = float(macro["prev_ma15"])
-        close = float(macro["close"])
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        return False, "VETO_HTF_TREND_DATA_INVALID", {**details, "error": str(exc)}
-
-    if not all(math.isfinite(value) and value > 0 for value in (ma15, prev_ma15, close)):
-        return False, "VETO_HTF_TREND_DATA_INVALID", details
-    expected_direction = "UPTREND" if side_u == "LONG" else "DOWNTREND"
-    trend_holds = (
-        macro_direction == expected_direction
-        or side_u == "LONG" and ma15 > prev_ma15 and close >= ma15
-    ) or (
-        side_u == "SHORT" and ma15 < prev_ma15 and close <= ma15
-    )
-    if trend_holds:
-        return False, "VETO_HTF_TREND_CONTINUES", {
-            **details,
-            "timeframe": "15m" if pairs.get("15m") is not None else "5m",
-            "htf_direction": macro_direction,
-            "htf_close": close,
-            "htf_ma15": ma15,
-            "htf_prev_ma15": prev_ma15,
-        }
-
     pivot_type = "PEAK" if side_u == "LONG" else "VALLEY"
-    details = {**details, "timeframe": "5m"}
+    details = {**details, "timeframe": "5m", "15m_veto_applied": False}
     return True, f"EXIT_BY_HTF_5M_TRUE_{pivot_type}", details
 
 

@@ -26,32 +26,17 @@ def evaluate_kc_outer_run_lock(
         return result
 
     work = df.copy()
+    if not {"open", "high", "low", "close"}.issubset(work.columns):
+        return result
+    from core.services.technical_indicators import compute_keltner_channels
+
+    kc = compute_keltner_channels(work)
     close = pd.to_numeric(work["close"], errors="coerce")
     high = pd.to_numeric(work["high"], errors="coerce")
     low = pd.to_numeric(work["low"], errors="coerce")
-    if "kc_middle" in work.columns:
-        middle = pd.to_numeric(work["kc_middle"], errors="coerce")
-    elif "ema_20" in work.columns:
-        middle = pd.to_numeric(work["ema_20"], errors="coerce")
-    else:
-        middle = close.ewm(span=20, adjust=False).mean()
-    if "atr" in work.columns:
-        atr = pd.to_numeric(work["atr"], errors="coerce")
-    else:
-        previous_close = close.shift(1)
-        tr = pd.concat([
-            high - low, (high - previous_close).abs(), (low - previous_close).abs(),
-        ], axis=1).max(axis=1)
-        atr = tr.rolling(10, min_periods=3).mean()
-    from core.config import KELTNER_ATR_MULTIPLIER
-    upper = (
-        pd.to_numeric(work["kc_upper"], errors="coerce")
-        if "kc_upper" in work.columns else middle + atr * KELTNER_ATR_MULTIPLIER
-    )
-    lower = (
-        pd.to_numeric(work["kc_lower"], errors="coerce")
-        if "kc_lower" in work.columns else middle - atr * KELTNER_ATR_MULTIPLIER
-    )
+    middle = kc["kc_middle"]
+    upper = kc["kc_upper"]
+    lower = kc["kc_lower"]
     values = [work["open"].iloc[-1], close.iloc[-1], high.iloc[-1], low.iloc[-1],
               upper.iloc[-1], middle.iloc[-1], lower.iloc[-1]]
     if any(pd.isna(value) for value in values):

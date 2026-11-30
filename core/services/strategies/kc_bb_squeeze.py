@@ -23,14 +23,14 @@ from core.services.strategies.kc_bb_squeeze_trailing import (
 class KCBBStrategy:
     """KC + BB Squeeze + KC 中軌斜率過濾 + 順勢突破開倉策略
 
-    參數皆可在實例化時調整，方便回測與優化。
+    KC 參數固定；其他策略參數可在實例化時調整。
     """
 
     def __init__(
         self,
         kc_len: int = 20,
-        kc_mult: float = 2.0,
-        atr_len: int = 20,
+        kc_mult: float = 1.5,
+        atr_len: int = 14,
         bb_len: int = 20,
         bb_std_mult: float = 2.0,
         squeeze_min_slope: float = 0.0003,
@@ -59,36 +59,21 @@ class KCBBStrategy:
         self.trailing_stop_pct = trailing_stop_pct
         self.overbought_trailing_pct = overbought_trailing_pct
         self.waterfall_drop_pct = waterfall_drop_pct
+        if self.kc_len != 20 or self.kc_mult != 1.5 or self.atr_len != 14:
+            raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
 
     # ---------------------------------------------------------------------
     # 內部工具函式
     # ---------------------------------------------------------------------
-    @staticmethod
-    def _ema(series: pd.Series, span: int) -> pd.Series:
-        """計算 EMA，使用 pandas 的 ewm 方法。"""
-        return series.ewm(span=span, adjust=False).mean()
-
-    @staticmethod
-    def _atr(df: pd.DataFrame, period: int) -> pd.Series:
-        """Average True Range (ATR) 計算。
-        依照傳統定義：TR = max(high-low, abs(high-prev_close), abs(low-prev_close))
-        """
-        high_low = df['high'] - df['low']
-        high_prev = (df['high'] - df['close'].shift(1)).abs()
-        low_prev = (df['low'] - df['close'].shift(1)).abs()
-        tr = pd.concat([high_low, high_prev, low_prev], axis=1).max(axis=1)
-        atr = tr.rolling(window=period, min_periods=1).mean()
-        return atr
-
     def _calc_kc(self, df: pd.DataFrame) -> pd.DataFrame:
-        """計算 Keltner Channel 指標。
-        - kc_middle: EMA(close, kc_len)
-        - kc_upper / kc_lower: 中軌 ± kc_mult * ATR
-        """
-        df['kc_middle'] = self._ema(df['close'], self.kc_len)
-        df['atr'] = self._atr(df, self.atr_len)
-        df['kc_upper'] = df['kc_middle'] + self.kc_mult * df['atr']
-        df['kc_lower'] = df['kc_middle'] - self.kc_mult * df['atr']
+        """Calculate canonical EMA20 / SMA ATR14 / 1.5 Keltner channels."""
+        from core.services.technical_indicators import compute_keltner_channels
+
+        kc = compute_keltner_channels(df)
+        df["atr"] = kc["atr"]
+        df["kc_middle"] = kc["kc_middle"]
+        df["kc_upper"] = kc["kc_upper"]
+        df["kc_lower"] = kc["kc_lower"]
         return df
 
     def _calc_bb(self, df: pd.DataFrame) -> pd.DataFrame:

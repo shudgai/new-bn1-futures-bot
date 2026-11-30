@@ -606,9 +606,14 @@ async def execute_step4_live_waterfall_exit(
         intent, position=position, current_price=float(quote),
     )
     if not result.success:
-        state_machine.status = PositionStatus.OPEN
-        position.status = PositionStatus.OPEN
-        close_in_progress.discard(close_key)
+        if _order_result_requires_reconciliation(result):
+            _mark_execution_reconciliation_required(
+                state_machine, account, str(state_key), result, persist,
+            )
+        else:
+            state_machine.status = PositionStatus.OPEN
+            position.status = PositionStatus.OPEN
+            close_in_progress.discard(close_key)
         logger.error(
             "STEP4_LIVE_WATERFALL_CLOSE_FAILED symbol=%s side=%s reason=%s",
             state_key, side.value, result.message,
@@ -696,6 +701,52 @@ def _update_step4_net_lock(
     if updated and persist:
         state_machine.save()
     return reason
+
+
+def _order_result_requires_reconciliation(result: Any) -> bool:
+    return str(getattr(result, "status", "") or "").upper() in {
+        "UNKNOWN", "PARTIALLY_FILLED", "POSITION_REMAINS",
+        "PENDING", "NEW", "OPEN",
+    }
+
+
+def _mark_execution_reconciliation_required(
+    state_machine: Any, account: Any, symbol: str, result: Any,
+    persist: bool,
+) -> None:
+    status = str(getattr(result, "status", "") or "UNKNOWN").upper()
+    state_machine.manual_review = True
+    state_machine.reconciliation_required = True
+    position = getattr(state_machine, "current_position", None)
+    if position is not None:
+        position.status = PositionStatus.CLOSING
+        if isinstance(getattr(position, "extra", None), dict):
+            position.extra.update({
+                "execution_reconciliation_required": True,
+                "execution_order_id": str(getattr(result, "order_id", "") or ""),
+                "execution_order_status": status,
+            })
+            if position.extra.get("htf_exit_state") == "EXIT_EXECUTING":
+                position.extra["htf_exit_state"] = "RECONCILIATION_REQUIRED"
+    if account is not None:
+        account.manual_review = True
+        account.reconciliation_required = True
+        position_meta = getattr(account, "position_meta", None)
+        if isinstance(position_meta, dict):
+            position_meta.setdefault(symbol, {}).update({
+                "manual_review": True,
+                "reconciliation_required": True,
+                "execution_order_id": str(getattr(result, "order_id", "") or ""),
+                "execution_order_status": status,
+            })
+        if hasattr(account, "save_state"):
+            account.save_state()
+    if persist:
+        state_machine.save()
+    logger.critical(
+        "STEP4_EXECUTION_RECONCILIATION_REQUIRED symbol=%s status=%s order_id=%s message=%s",
+        symbol, status, getattr(result, "order_id", ""), getattr(result, "message", ""),
+    )
 
 
 def _kc2bar_candidates(frame, symbol, quote):
@@ -1737,8 +1788,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 if persist_enabled:
                     sm.save()
             else:
-                sm.status = PositionStatus.OPEN
-                pos_now.status = PositionStatus.OPEN
+                if _order_result_requires_reconciliation(bs_exec):
+                    _mark_execution_reconciliation_required(
+                        sm, getattr(engine, "account", None), symbol, bs_exec,
+                        persist_enabled,
+                    )
+                else:
+                    sm.status = PositionStatus.OPEN
+                    pos_now.status = PositionStatus.OPEN
             return
 
         # ── [TICK_HARD_STOP] P0/P1/P2 毫秒級即時止損（優先於 same_entry_bar 與一切 K 線週期判斷）──
@@ -1812,8 +1869,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, pos_now.side.value, _tick_pnl, _tick_cooldown_bars,
                     )
                 else:
-                    sm.status = PositionStatus.OPEN
-                    pos_now.status = PositionStatus.OPEN
+                    if _order_result_requires_reconciliation(_tick_exec):
+                        _mark_execution_reconciliation_required(
+                            sm, getattr(engine, "account", None), symbol, _tick_exec,
+                            persist_enabled,
+                        )
+                    else:
+                        sm.status = PositionStatus.OPEN
+                        pos_now.status = PositionStatus.OPEN
                     logger.error(
                         "❌ [TICK_HARD_STOP_EXEC_FAIL] symbol=%s reason=%s", symbol, _tick_reason
                     )
@@ -2005,7 +2068,13 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         })
     elif not is_paper_account and position_before is not None:
         from core.gates.htf_trend_lock import has_htf_trend_data, htf_cycle_ended_evidence
-        if has_htf_trend_data(frame) and htf_cycle_ended_evidence(frame, position_before.side.value) is not None:
+        intent_reason_upper = str(intent.reason or "").upper()
+        intent_is_urgent_exit = intent.is_close and any(token in intent_reason_upper for token in (
+            "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY", "HARD_STOP", "STOP_LOSS",
+        ))
+        if intent_is_urgent_exit:
+            pass
+        elif has_htf_trend_data(frame) and htf_cycle_ended_evidence(frame, position_before.side.value) is not None:
             intent = TradeIntent(
                 intent_type=IntentType.CLOSE_ALL,
                 symbol=symbol,
@@ -2037,6 +2106,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         staged_lock_reason = _update_step4_net_lock(
             sm, position_before, frame, float(quote), persist_enabled,
         )
+        intent_reason_upper = str(intent.reason or "").upper()
+        if intent.is_close and any(token in intent_reason_upper for token in (
+            "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY", "HARD_STOP", "STOP_LOSS",
+        )):
+            staged_lock_reason = str(intent.reason)
 
         # ── [HTF_CYCLE_EXIT] 大週期結束檢查（比 htf_only_exit 更早、更敏感）──
         # 只要 htf_cycle_ended_evidence() 返回非 None（FLAT 或反轉），即放行平倉
@@ -2075,6 +2149,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     frame_5m=attrs_ts.get("df_5m"),
                     frame_15m=attrs_ts.get("df_15m"),
                 )
+                exit_stage = str(_ts_det.get("stage") or "EXIT_WATCH")
+                if isinstance(position_before.extra, dict):
+                    state_update = {
+                        "htf_exit_state": exit_stage,
+                        "htf_exit_reason": str(_ts_reason or ""),
+                        "htf_exit_5m_bar_timestamp": _ts_det.get("5m_bar_timestamp"),
+                    }
+                    if any(position_before.extra.get(key) != value for key, value in state_update.items()):
+                        position_before.extra.update(state_update)
+                        if persist_enabled:
+                            sm.save()
                 if _ts_ok:
                     htf_two_stage_ok = True
                     htf_two_stage_reason = _ts_reason
@@ -2155,6 +2240,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 logger.info(
                     "STEP4_5M_TRUE_PIVOT_EXIT_AUTHORIZED symbol=%s side=%s reason=%s pivot=%s",
                     symbol, position_before.side.value, pivot_reason, pivot_details,
+                )
+            elif htf_two_stage_ok:
+                logger.info(
+                    "STEP4_5M_STRUCTURE_REVERSAL_EXIT_AUTHORIZED symbol=%s side=%s reason=%s",
+                    symbol, position_before.side.value, htf_two_stage_reason,
                 )
             else:
                 if authorized_exit:
@@ -2738,7 +2828,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 except Exception:
                     # Keep the in-progress marker after an unknown gateway outcome.
                     raise
-                if isinstance(getattr(engine, "account", None), PaperAccount) and not result.success:
+                if not result.success and _order_result_requires_reconciliation(result):
+                    _mark_execution_reconciliation_required(
+                        sm, getattr(engine, "account", None), symbol, result,
+                        persist_enabled,
+                    )
+                elif isinstance(getattr(engine, "account", None), PaperAccount) and not result.success:
                     engine.account._step4_entry_in_progress.discard(canonical_symbol)
                 if result.success:
                     exec_guard.record_open()
@@ -2996,6 +3091,18 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             if isinstance(getattr(engine, "account", None), PaperAccount):
                 close_in_progress = engine.account._step4_close_in_progress
                 close_in_progress.add(close_symbol_key)
+            is_5m_trend_exit = str(intent.reason or "").startswith((
+                "EXIT_BY_HTF_TWO_STAGE_REVERSAL",
+                "EXIT_BY_HTF_5M_TRUE_",
+            ))
+            if (
+                is_5m_trend_exit
+                and sm.current_position is not None
+                and isinstance(sm.current_position.extra, dict)
+            ):
+                sm.current_position.extra["htf_exit_state"] = "EXIT_EXECUTING"
+                if persist_enabled:
+                    sm.save()
             sm.on_close_initiated()
             try:
                 result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
@@ -3003,11 +3110,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 # Keep CLOSING and the in-progress marker after an unknown outcome.
                 raise
             if not result.success:
-                if sm.current_position:
-                    sm.status = PositionStatus.OPEN
-                    sm.current_position.status = PositionStatus.OPEN
-                if close_in_progress is not None:
-                    close_in_progress.discard(close_symbol_key)
+                if _order_result_requires_reconciliation(result):
+                    _mark_execution_reconciliation_required(
+                        sm, getattr(engine, "account", None), symbol, result,
+                        persist_enabled,
+                    )
+                else:
+                    if sm.current_position:
+                        sm.status = PositionStatus.OPEN
+                        sm.current_position.status = PositionStatus.OPEN
+                        if is_5m_trend_exit and isinstance(sm.current_position.extra, dict):
+                            sm.current_position.extra["htf_exit_state"] = "EXIT_FAILED"
+                            if persist_enabled:
+                                sm.save()
+                    if close_in_progress is not None:
+                        close_in_progress.discard(close_symbol_key)
             if result.success:
                 if intent.intent_type == IntentType.CLOSE_PARTIAL:
                     if sm.current_position:
@@ -3125,6 +3242,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "kc_midline_guard_applied": paper_midline_guard_applied,
                                 "kc_midline_guard_skip_reason": paper_midline_skip_reason,
                                 "kc_midline_exit_evidence": paper_midline_evidence,
+                                **({"htf_exit_state": "EXIT_COMPLETED"} if is_5m_trend_exit else {}),
                             },
                             close_fee=close_fee,
                             position_id=position_id,
@@ -3147,10 +3265,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     if current_bar_open_ms:
                         sm.last_exit_5m_bar_ms = (int(current_bar_open_ms) // 300_000) * 300_000
                     try:
-                        from core.gates.htf_trend_lock import htf_direction
+                        from core.gates.htf_trend_lock import htf_direction, htf_frame_direction
                         _attrs_cl = getattr(frame, "attrs", {}) or {}
                         sm.last_exit_5m_trend = str(htf_direction(frame, frame_5m=_attrs_cl.get("df_5m"), frame_15m=None) or "")
-                        sm.last_exit_15m_trend = str(htf_direction(frame, frame_5m=None, frame_15m=_attrs_cl.get("df_15m")) or "")
+                        sm.last_exit_15m_trend = htf_frame_direction(_attrs_cl.get("df_15m"), "15m")
                     except Exception:
                         pass
                     sm.position_uid = ""

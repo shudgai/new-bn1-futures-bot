@@ -92,6 +92,8 @@ def compute_slot_indicators(
 ) -> pd.DataFrame:
     """為個別 Slot 獨立計算所有技術指標，杜絕前視偏差與跨標的資料混淆。"""
     df = df.copy()
+    if kc_span != 20 or atr_period != 14 or kc_mult != 1.5:
+        raise ValueError("KC parameters are fixed at EMA20 / SMA ATR14 / 1.5")
 
     # 確保數值型別
     for col in ("open", "high", "low", "close", "volume"):
@@ -103,18 +105,13 @@ def compute_slot_indicators(
     df["ema_fast"] = df["close"].ewm(span=ema_fast_span, adjust=False).mean()
     df["ema_slow"] = df["close"].ewm(span=ema_slow_span, adjust=False).mean()
 
-    # 2. ATR (True Range 週期平均)
-    prev_close = df["close"].shift(1)
-    tr1 = df["high"] - df["low"]
-    tr2 = (df["high"] - prev_close).abs()
-    tr3 = (df["low"] - prev_close).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    df["atr"] = tr.rolling(window=atr_period, min_periods=1).mean()
-
-    # 3. Keltner Channels (KC 通道)
-    df["kc_middle"] = df["close"].rolling(window=kc_span, min_periods=1).mean()
-    df["kc_upper"] = df["kc_middle"] + kc_mult * df["atr"]
-    df["kc_lower"] = df["kc_middle"] - kc_mult * df["atr"]
+    # 2. Canonical Keltner Channels and ATR
+    from core.services.technical_indicators import compute_keltner_channels
+    kc = compute_keltner_channels(df)
+    df["atr"] = kc["atr"]
+    df["kc_middle"] = kc["kc_middle"]
+    df["kc_upper"] = kc["kc_upper"]
+    df["kc_lower"] = kc["kc_lower"]
 
     # 4. RSI (相對強弱指標)
     delta = df["close"].diff()

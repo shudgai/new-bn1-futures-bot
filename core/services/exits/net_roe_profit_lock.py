@@ -97,21 +97,13 @@ def calculate_net_roe_pct(
         leverage = float(position.get('leverage') or 5.0)
         if not math.isfinite(leverage) or leverage <= 0:
             return None
-        initial_margin = (entry * qty) / leverage
-        if not math.isfinite(initial_margin) or initial_margin <= 0:
-            return None
+        from core.services.exits.staged_profit_lock import (
+            calculate_staged_net_pnl_and_roe,
+        )
 
-        from core.config import SLIPPAGE_PCT, TAKER_FEE_RATE
-        from core.services.exits.peak_trailing_exit import estimated_display_net_pnl
-
-        sign = 1 if pos_side == 'LONG' else -1
-        funding_fee = float(position.get('funding_fee') or position.get('realized_funding_fee') or 0.0)
-        if not math.isfinite(funding_fee):
-            funding_fee = 0.0
-        net_pnl = estimated_display_net_pnl(
-            entry, curr_price, qty, sign, TAKER_FEE_RATE, SLIPPAGE_PCT,
-        ) - funding_fee
-        net_roe = (net_pnl / initial_margin) * 100.0
+        _, net_roe, _, _ = calculate_staged_net_pnl_and_roe(
+            position, curr_price, pos_side,
+        )
         return net_roe if math.isfinite(net_roe) else None
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None

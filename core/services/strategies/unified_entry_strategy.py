@@ -776,7 +776,7 @@ def evaluate_closed_entry(
     curr_ma15 = float(c.get('ma15', c_close))
     kc_upper = float(c.get('kc_upper', 0.0))
     kc_lower = float(c.get('kc_lower', 0.0))
-    kc_middle = float(c.get('kc_middle', (kc_upper + kc_lower) / 2.0 if kc_upper > kc_lower else 0.0))
+    kc_middle = float(c.get('kc_middle', 0.0))
     prev_kc_middle = float(prev_c.get('kc_middle', kc_middle))
 
     candle_range = c_high - c_low

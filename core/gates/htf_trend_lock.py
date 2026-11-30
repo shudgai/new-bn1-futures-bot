@@ -224,7 +224,7 @@ def validate_htf_entry_trend(
             "valid_frames": [key for key, value in pairs.items() if value is not None],
         }
     want_up = side == "LONG"
-    primary_label = "15m" if pairs.get("15m") is not None else "5m"
+    primary_label = "5m"
     overall_dir = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
     expected_dir = "UPTREND" if want_up else "DOWNTREND"
     cycle_start = htf_cycle_start_evidence(
@@ -281,9 +281,9 @@ def validate_htf_entry_trend(
             MTF_KC_DIRECTIONAL_ENTRY,
             MacroCandleStructureGate,
         )
-        closed = closed_entry_candles(frame)
+        closed = closed_entry_candles(resolved_5m)
         if closed.empty:
-            return False, "BLOCKED_MACRO_CANDLE_DATA_UNAVAILABLE", details
+            return False, "BLOCKED_MACRO_5M_CANDLE_DATA_UNAVAILABLE", details
         current = closed.iloc[-1]
         indicators = {
             "kc_upper": float(current["kc_upper"]),
@@ -299,7 +299,7 @@ def validate_htf_entry_trend(
             indicators["ma5_current"] = float(current["ma5"])
         resolved_symbol = symbol or (getattr(frame, "attrs", {}) or {}).get("symbol")
         macro_allowed, macro_reason = MacroCandleStructureGate(
-            max_bias_atr=2.0,
+            max_bias_atr=1.2,
         ).can_open(
             side,
             current.to_dict(),
@@ -321,25 +321,32 @@ def validate_htf_entry_trend(
 def htf_direction(
     frame: Any, frame_5m: Any = None, frame_15m: Any = None,
 ) -> str:
-    """Return direction only when all five primary-HTF lines agree."""
+    """Return the 5m core direction; 15m is contextual and cannot override it."""
     pairs = _resolve_pairs(frame, frame_5m, frame_15m)
-    primary = pairs.get("15m") or pairs.get("5m")
+    primary = pairs.get("5m")
     if primary is None:
         return "UNKNOWN"
-    direction = _five_line_direction(primary)
-    up = direction == "UPTREND"
-    down = direction == "DOWNTREND"
-    if up:
-        other = pairs.get("5m") if primary is pairs.get("15m") else None
-        if other is not None and _five_line_direction(other) == "DOWNTREND":
-            return "FLAT"
-        return "UPTREND"
-    if down:
-        other = pairs.get("5m") if primary is pairs.get("15m") else None
-        if other is not None and _five_line_direction(other) == "UPTREND":
-            return "FLAT"
-        return "DOWNTREND"
-    return "FLAT"
+    try:
+        middle_delta = float(primary["mid"]) - float(primary["prev_mid"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "UNKNOWN"
+    if not math.isfinite(middle_delta):
+        return "UNKNOWN"
+    return "UPTREND" if middle_delta > 0 else "DOWNTREND" if middle_delta < 0 else "FLAT"
+
+
+def htf_frame_direction(frame: Any, timeframe: str) -> str:
+    """Classify one confirmed timeframe by the exact KC middle-line delta."""
+    timeframe_ms = {"5m": 300_000, "15m": 900_000}.get(str(timeframe).lower())
+    if timeframe_ms is None:
+        return "UNKNOWN"
+    data = _closed_pair(frame, timeframe_ms)
+    if data is None:
+        return "UNKNOWN"
+    delta = float(data["mid"]) - float(data["prev_mid"])
+    if not math.isfinite(delta):
+        return "UNKNOWN"
+    return "UPTREND" if delta > 0 else "DOWNTREND" if delta < 0 else "FLAT"
 
 
 def htf_cycle_ended_evidence(
@@ -350,7 +357,7 @@ def htf_cycle_ended_evidence(
     if side not in {"LONG", "SHORT"}:
         return None
     pairs = _resolve_pairs(frame, frame_5m, frame_15m)
-    primary_label = "15m" if pairs.get("15m") is not None else ("5m" if pairs.get("5m") is not None else None)
+    primary_label = "5m" if pairs.get("5m") is not None else None
     if primary_label is None:
         return None
     primary = pairs[primary_label]
@@ -392,33 +399,35 @@ def has_htf_trend_data(
 def htf_reversal_evidence(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    """Require all five lines on both 5m and 15m to reverse the position."""
+    """Return confirmed 5m KC middle-line reversal evidence for the held side."""
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"}:
         return None
     pairs = _resolve_pairs(frame, frame_5m, frame_15m)
-    if any(value is None for value in pairs.values()):
+    if pairs.get("5m") is None:
         return None
     evidence: Dict[str, Any] = {}
-    expected = "DOWNTREND" if side == "LONG" else "UPTREND"
-    for label, data in pairs.items():
-        if _five_line_direction(data) != expected:
-            return None
-        evidence[f"htf_{label}"] = {
-            "kc_middle": data["mid"], "prev_kc_middle": data["prev_mid"],
-            "ma5": data["ma5"], "ma15": data["ma15"],
-            "line_slopes": {
-                line: float(data[current]) - float(data[previous])
-                for line, (previous, current) in _HTF_LINES.items()
-            },
-        }
+    data = pairs["5m"]
+    if (
+        (side == "LONG" and float(data["mid"]) >= float(data["prev_mid"]))
+        or (side == "SHORT" and float(data["mid"]) <= float(data["prev_mid"]))
+    ):
+        return None
+    evidence["htf_5m"] = {
+        "kc_middle": data["mid"], "prev_kc_middle": data["prev_mid"],
+        "ma5": data["ma5"], "ma15": data["ma15"],
+        "line_slopes": {
+            line: float(data[current]) - float(data[previous])
+            for line, (previous, current) in _HTF_LINES.items()
+        },
+    }
     return evidence
 
 
 def is_htf_aligned_with_position(
     frame: Any, side: str, frame_5m: Any = None, frame_15m: Any = None,
 ) -> bool:
-    """Return True only when primary HTF (15m/5m) trend strictly aligns with the held position."""
+    """Return True only when the 5m KC middle-line direction aligns with the position."""
     side_upper = str(side or "").upper()
     if side_upper not in {"LONG", "SHORT"}:
         return False

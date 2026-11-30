@@ -591,16 +591,13 @@ def _compute_live_ma15_and_adx(
 
 
 def _resolve_kc_bands(working: pd.DataFrame, closed: pd.DataFrame) -> Tuple[float, float, float]:
-    """優先讀取已計算之 KC 上/中/下軌；缺少欄位時即時計算。"""
-    ref = closed.iloc[-1] if not closed.empty else working.iloc[-1]
-    kc_u = _safe_float(ref.get("kc_upper"))
-    kc_m = _safe_float(ref.get("kc_middle"))
-    kc_l = _safe_float(ref.get("kc_lower"))
-    if all(math.isfinite(v) and v > 0 for v in (kc_u, kc_m, kc_l)) and kc_l < kc_m < kc_u:
-        return kc_u, kc_m, kc_l
-
-    if len(closed) >= 20:
-        kc = compute_keltner_channels(closed, ema_period=20, atr_period=20, multiplier=2.0)
+    """Resolve canonical KC bands from OHLC rather than trusting cached columns."""
+    if (
+        closed is not None
+        and len(closed) >= 14
+        and {"high", "low", "close"}.issubset(closed.columns)
+    ):
+        kc = compute_keltner_channels(closed)
         kc_u = _safe_float(kc["kc_upper"].iloc[-1])
         kc_m = _safe_float(kc["kc_middle"].iloc[-1])
         kc_l = _safe_float(kc["kc_lower"].iloc[-1])
@@ -627,6 +624,10 @@ def build_live_flip_frame(df: pd.DataFrame, live_price: float) -> pd.DataFrame:
             live_df["ma15"] = closes.rolling(15, min_periods=15).mean().combine_first(existing_ma15).fillna(ma15_live)
         else:
             live_df["ma15"] = ma15_live
+        if {"high", "low"}.issubset(live_df.columns):
+            kc = compute_keltner_channels(live_df)
+            for col in ("atr", "kc_middle", "kc_upper", "kc_lower"):
+                live_df[col] = kc[col]
     return live_df
 
 
@@ -854,40 +855,22 @@ def _resolve_closed_kc_state(closed: pd.DataFrame) -> Tuple[float, float, float,
     回傳：(closed_kc_u, closed_kc_m, closed_kc_l, prev_closed_kc_m, closed_kc_dir)
     closed_kc_dir ∈ {"LONG", "SHORT", "FLAT"}
     """
-    if closed is None or not isinstance(closed, pd.DataFrame) or closed.empty:
-        return float("nan"), float("nan"), float("nan"), float("nan"), "FLAT"
+    if closed is None or not isinstance(closed, pd.DataFrame) or len(closed) < 2:
+        return float("nan"), float("nan"), float("nan"), float("nan"), "UNKNOWN"
 
     kc_u, kc_m, kc_l = _resolve_kc_bands(closed, closed)
     prev_kc_m = float("nan")
-    if "kc_middle" in closed.columns and len(closed) >= 2:
-        kcm_s = pd.to_numeric(closed["kc_middle"], errors="coerce").dropna()
-        if len(kcm_s) >= 2:
-            kc_m = _safe_float(kcm_s.iloc[-1], default=kc_m)
-            prev_kc_m = _safe_float(kcm_s.iloc[-2])
-
-    if (not math.isfinite(prev_kc_m) or prev_kc_m <= 0) and len(closed) >= 20 and {"high", "low", "close"}.issubset(closed.columns):
-        kc = compute_keltner_channels(closed, ema_period=20, atr_period=20, multiplier=2.0)
-        kc_u = _safe_float(kc["kc_upper"].iloc[-1], default=kc_u)
+    closed_kc_dir = "UNKNOWN"
+    if {"high", "low", "close"}.issubset(closed.columns):
+        kc = compute_keltner_channels(closed)
         kc_m = _safe_float(kc["kc_middle"].iloc[-1], default=kc_m)
-        kc_l = _safe_float(kc["kc_lower"].iloc[-1], default=kc_l)
         prev_kc_m = _safe_float(kc["kc_middle"].iloc[-2])
-
-    # 沿用原本的 KC 趨勢方向判斷（ck_direction 比較最近兩根已收盤 KC 中軌斜率）
-    raw_dir = ck_direction(closed, has_forming_bar=False)
-    if math.isfinite(kc_m) and math.isfinite(prev_kc_m) and prev_kc_m > 0:
-        kc_delta = kc_m - prev_kc_m
-        # 極微幅走平視為盤整（FLAT），避免把持平橫盤誤當明確趨勢
-        flat_eps = max(1e-12, abs(prev_kc_m) * 1e-6)
-        if abs(kc_delta) <= flat_eps:
-            closed_kc_dir = "FLAT"
-        elif raw_dir in ("LONG", "SHORT"):
-            closed_kc_dir = raw_dir
-        else:
-            closed_kc_dir = "LONG" if kc_delta > flat_eps else "SHORT"
-    elif raw_dir in ("LONG", "SHORT"):
-        closed_kc_dir = raw_dir
-    else:
-        closed_kc_dir = "FLAT"
+        if math.isfinite(kc_m) and math.isfinite(prev_kc_m):
+            closed_kc_dir = (
+                "LONG" if kc_m > prev_kc_m
+                else "SHORT" if kc_m < prev_kc_m
+                else "FLAT"
+            )
 
     return kc_u, kc_m, kc_l, prev_kc_m, closed_kc_dir
 
@@ -1896,31 +1879,10 @@ def _norm_bar_ms(bid: Any) -> Optional[int]:
 
 
 def resample_1m_to_5m(df_1m: Optional[pd.DataFrame]) -> pd.DataFrame:
-    """從 1M OHLCV DataFrame 重採樣為 5M OHLCV（保留當前未收線動態棒）。"""
-    if df_1m is None or not isinstance(df_1m, pd.DataFrame) or df_1m.empty:
-        return pd.DataFrame()
-    ts_col = "timestamp" if "timestamp" in df_1m.columns else ("time" if "time" in df_1m.columns else None)
-    if ts_col is None or not {"open", "high", "low", "close"}.issubset(df_1m.columns):
-        return pd.DataFrame()
-    ts_vals = pd.to_numeric(df_1m[ts_col], errors="coerce")
-    valid_mask = ts_vals.notna() & (ts_vals > 0)
-    if not valid_mask.any():
-        return pd.DataFrame()
-    work = df_1m.loc[valid_mask].copy()
-    ts_num = ts_vals.loc[valid_mask].astype(float)
-    ts_ms = ts_num.where(ts_num >= 1e11, ts_num * 1000.0).round().astype("int64")
-    work["_bucket_5m"] = (ts_ms // 300_000) * 300_000
-    agg_spec: Dict[str, Any] = {
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-    }
-    if "volume" in work.columns:
-        agg_spec["volume"] = "sum"
-    grouped = work.sort_values("_bucket_5m").groupby("_bucket_5m", as_index=False).agg(agg_spec)
-    grouped = grouped.rename(columns={"_bucket_5m": "timestamp"})
-    return grouped
+    """Aggregate complete, UTC-aligned 1m candles using the shared timeframe contract."""
+    from core.services.dual_trend_engine import resample_1m_to_tf
+
+    return resample_1m_to_tf(df_1m, 300_000)
 
 
 def _ensure_working_indicators(working: pd.DataFrame) -> pd.DataFrame:
@@ -1934,21 +1896,10 @@ def _ensure_working_indicators(working: pd.DataFrame) -> pd.DataFrame:
         calc_ma15 = closes.rolling(15, min_periods=1).mean()
         df_out["ma15"] = pd.to_numeric(df_out["ma15"], errors="coerce").combine_first(calc_ma15) if "ma15" in df_out.columns else calc_ma15
 
-    need_kc = (
-        not {"kc_upper", "kc_middle", "kc_lower"}.issubset(df_out.columns)
-        or df_out[["kc_upper", "kc_middle", "kc_lower"]].isna().any().any()
-    )
-    if need_kc:
-        if len(df_out) >= 20 and {"high", "low", "close"}.issubset(df_out.columns):
-            kc = compute_keltner_channels(df_out, ema_period=20, atr_period=20, multiplier=2.0)
-            for col in ("kc_upper", "kc_middle", "kc_lower"):
-                if col in df_out.columns:
-                    df_out[col] = pd.to_numeric(df_out[col], errors="coerce").combine_first(kc[col])
-                else:
-                    df_out[col] = kc[col]
-        elif "kc_middle" not in df_out.columns or df_out["kc_middle"].isna().any():
-            ema20 = closes.ewm(span=20, adjust=False).mean()
-            df_out["kc_middle"] = pd.to_numeric(df_out["kc_middle"], errors="coerce").combine_first(ema20) if "kc_middle" in df_out.columns else ema20
+    if {"high", "low", "close"}.issubset(df_out.columns):
+        kc = compute_keltner_channels(df_out)
+        for col in ("kc_upper", "kc_middle", "kc_lower", "atr"):
+            df_out[col] = kc[col]
     return df_out
 
 
@@ -2014,15 +1965,8 @@ def evaluate_5m_trend_filter(
     ma15_curr = _safe_float(ma15_series.iloc[-1])
     ma15_prev = _safe_float(ma15_series.iloc[-2])
 
-    if "kc_middle" in w5.columns and math.isfinite(_safe_float(w5["kc_middle"].iloc[-1])) and len(w5) < 20:
-        kcm_5m = _safe_float(w5["kc_middle"].iloc[-1])
-    elif len(w5) >= 20 and {"high", "low", "close"}.issubset(w5.columns):
-        kc5 = compute_keltner_channels(w5, ema_period=20, atr_period=20, multiplier=2.0)
-        kcm_5m = _safe_float(kc5["kc_middle"].iloc[-1])
-    elif "kc_middle" in w5.columns and math.isfinite(_safe_float(w5["kc_middle"].iloc[-1])):
-        kcm_5m = _safe_float(w5["kc_middle"].iloc[-1])
-    else:
-        kcm_5m = _safe_float(closes_5m.ewm(span=20, adjust=False).mean().iloc[-1])
+    kc5 = compute_keltner_channels(w5) if {"high", "low", "close"}.issubset(w5.columns) else pd.DataFrame()
+    kcm_5m = _safe_float(kc5["kc_middle"].iloc[-1]) if not kc5.empty else float("nan")
 
     close_5m = _safe_float(closes_5m.iloc[-1])
     if not all(math.isfinite(v) and v > 0 for v in (ma15_curr, ma15_prev, kcm_5m, close_5m)):

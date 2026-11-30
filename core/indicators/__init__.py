@@ -1,3 +1,4 @@
+import math
 import time
 
 import pandas as pd
@@ -273,7 +274,7 @@ def evaluate_minimum_kc_wave(
     if (
         df is None
         or df.empty
-        or not {"high", "low"}.issubset(df.columns)
+        or not {"high", "low", "close"}.issubset(df.columns)
     ):
         return empty
 
@@ -284,18 +285,11 @@ def evaluate_minimum_kc_wave(
     if pivot_index < 1 or pivot_index >= size:
         return empty
 
-    pivot = df.iloc[pivot_index]
-    if {"kc_upper", "kc_lower"}.issubset(df.columns):
-        kc_upper = float(pivot["kc_upper"])
-        kc_lower = float(pivot["kc_lower"])
-    elif "ema_20" in df.columns and "atr" in df.columns:
-        from core.config import KELTNER_ATR_MULTIPLIER
-        middle = float(pivot["ema_20"])
-        atr = float(pivot["atr"])
-        kc_upper = middle + atr * KELTNER_ATR_MULTIPLIER
-        kc_lower = middle - atr * KELTNER_ATR_MULTIPLIER
-    else:
-        return empty
+    from core.services.technical_indicators import compute_keltner_channels
+
+    kc = compute_keltner_channels(df)
+    kc_upper = float(kc["kc_upper"].iloc[pivot_index])
+    kc_lower = float(kc["kc_lower"].iloc[pivot_index])
 
     kc_width = kc_upper - kc_lower
     if not np.isfinite(kc_width) or kc_width <= 0:
@@ -423,12 +417,20 @@ def detect_ma3_ma15_cross_and_turn(df, allow_live_pivot=False):
         return {"signal": None, "reason": "Not enough data", "pivot_confirmed": False, "pivot_score": 0}
 
     df = df.copy()
+    if not {"open", "high", "low", "close"}.issubset(df.columns):
+        return {"signal": None, "reason": "OHLC data unavailable", "pivot_confirmed": False, "pivot_score": 0}
+    from core.services.technical_indicators import compute_keltner_channels
+
+    kc = compute_keltner_channels(df)
+    df["atr"] = kc["atr"]
+    df["kc_middle"] = kc["kc_middle"]
+    df["kc_upper"] = kc["kc_upper"]
+    df["kc_lower"] = kc["kc_lower"]
+    df["ema_20"] = kc["kc_middle"]
     if 'ma3' not in df.columns:
         df['ma3'] = df['close'].rolling(window=3).mean()
     if 'ema_10' not in df.columns:
         df['ema_10'] = df['close'].ewm(span=10, adjust=False).mean()
-    if 'ema_20' not in df.columns:
-        df['ema_20'] = df['close'].ewm(span=20, adjust=False).mean()
     if 'ma15' not in df.columns:
         df['ma15'] = df['close'].rolling(window=15).mean()
 
@@ -447,21 +449,9 @@ def detect_ma3_ma15_cross_and_turn(df, allow_live_pivot=False):
     current_slope = ma3_curr - ma3_prev
     ma_alignment = "ABOVE" if ma3_curr > ma15_curr else "BELOW" if ma3_curr < ma15_curr else "EQUAL"
 
-    atr_raw = float(df['atr'].iloc[-1]) if 'atr' in df.columns else float("nan")
-    if pd.notna(atr_raw) and atr_raw > 0:
-        atr = atr_raw
-    else:
-        # 連續模式直接取得交易所原始 1m K 線，尚未預先加上 atr 欄位。
-        # 以實際 True Range 算 ATR，不能用價格的固定百分比代替，否則
-        # MA3 斜率與「離 MA3 多遠」的門檻會和當前波動完全失真。
-        previous_close = df['close'].shift(1)
-        true_range = pd.concat([
-            df['high'] - df['low'],
-            (df['high'] - previous_close).abs(),
-            (df['low'] - previous_close).abs(),
-        ], axis=1).max(axis=1)
-        calculated_atr = float(true_range.rolling(14, min_periods=5).mean().iloc[-1])
-        atr = calculated_atr if pd.notna(calculated_atr) and calculated_atr > 0 else float(df['close'].iloc[-1]) * 0.015
+    atr = float(df["atr"].iloc[-1])
+    if not math.isfinite(atr) or atr <= 0:
+        return {"signal": None, "reason": "KC ATR unavailable", "pivot_confirmed": False, "pivot_score": 0}
     ma15_distance = abs(ma3_curr - ma15_curr)
     ma15_distance_weight = ma15_distance / max(abs(atr), 1e-12)
     ma15_far_enough = ma15_distance_weight >= 0.75
@@ -481,12 +471,9 @@ def detect_ma3_ma15_cross_and_turn(df, allow_live_pivot=False):
     min_directional_range = max(abs(atr) * 0.08, abs(ma3_curr) * 0.0002)
 
     current_candle = df.iloc[-1]
-    kc_middle_now = float(df["ema_20"].iloc[-1])
-    
-    # 計算 Keltner Channel 外軌
-    from core.config import KELTNER_ATR_MULTIPLIER
-    kc_upper_now = kc_middle_now + atr * KELTNER_ATR_MULTIPLIER
-    kc_lower_now = kc_middle_now - atr * KELTNER_ATR_MULTIPLIER
+    kc_middle_now = float(df["kc_middle"].iloc[-1])
+    kc_upper_now = float(df["kc_upper"].iloc[-1])
+    kc_lower_now = float(df["kc_lower"].iloc[-1])
 
     current_close = float(current_candle["close"])
     current_is_red = current_close < float(current_candle["open"])
@@ -569,9 +556,9 @@ def detect_ma3_ma15_cross_and_turn(df, allow_live_pivot=False):
             "required_wave_distance": full_wave["kc_width"],
         }
     
-    kc_middle_at_pivot = float(df["ema_20"].iloc[pivot_offset])
-    kc_upper_at_pivot = kc_middle_at_pivot + atr * KELTNER_ATR_MULTIPLIER
-    kc_lower_at_pivot = kc_middle_at_pivot - atr * KELTNER_ATR_MULTIPLIER
+    kc_middle_at_pivot = float(df["kc_middle"].iloc[pivot_offset])
+    kc_upper_at_pivot = float(df["kc_upper"].iloc[pivot_offset])
+    kc_lower_at_pivot = float(df["kc_lower"].iloc[pivot_offset])
     ma3_at_pivot = float(df["ma3"].iloc[pivot_offset])
     zone_buffer = kc_width * PIVOT_MIN_LINE_DISTANCE_KC_WIDTH_PCT
 
@@ -595,8 +582,12 @@ def detect_ma3_ma15_cross_and_turn(df, allow_live_pivot=False):
             c_close = float(df["close"].iloc[i])
             c_open = float(df["open"].iloc[i])
             if c_close < c_open:
-                mid_i = float(df["ema_20"].iloc[i])
-                rail_i = mid_i + atr * KELTNER_ATR_MULTIPLIER if confirmation_rail_name == "KC上軌" else mid_i if confirmation_rail_name == "KC中軌" else mid_i - atr * KELTNER_ATR_MULTIPLIER
+                mid_i = float(df["kc_middle"].iloc[i])
+                rail_i = float(
+                    df["kc_upper"].iloc[i] if confirmation_rail_name == "KC上軌"
+                    else mid_i if confirmation_rail_name == "KC中軌"
+                    else df["kc_lower"].iloc[i]
+                )
                 if c_close < rail_i and c_open < rail_i:
                     crossed_any_rail = True
                     break
@@ -613,8 +604,12 @@ def detect_ma3_ma15_cross_and_turn(df, allow_live_pivot=False):
             c_close = float(df["close"].iloc[i])
             c_open = float(df["open"].iloc[i])
             if c_close > c_open:
-                mid_i = float(df["ema_20"].iloc[i])
-                rail_i = mid_i - atr * KELTNER_ATR_MULTIPLIER if confirmation_rail_name == "KC下軌" else mid_i if confirmation_rail_name == "KC中軌" else mid_i + atr * KELTNER_ATR_MULTIPLIER
+                mid_i = float(df["kc_middle"].iloc[i])
+                rail_i = float(
+                    df["kc_lower"].iloc[i] if confirmation_rail_name == "KC下軌"
+                    else mid_i if confirmation_rail_name == "KC中軌"
+                    else df["kc_upper"].iloc[i]
+                )
                 if c_close > rail_i and c_open > rail_i:
                     crossed_any_rail = True
                     break
@@ -665,9 +660,9 @@ def detect_ma3_ma15_cross_and_turn(df, allow_live_pivot=False):
     shallow_arc = False
     if pivot_shape_detected:
         ma15_at_pivot = float(df["ma15"].iloc[pivot_offset])
-        kc_mid_at_pivot = float(df["ema_20"].iloc[pivot_offset])
-        kc_up_at_pivot = kc_mid_at_pivot + atr * KELTNER_ATR_MULTIPLIER
-        kc_low_at_pivot = kc_mid_at_pivot - atr * KELTNER_ATR_MULTIPLIER
+        kc_mid_at_pivot = float(df["kc_middle"].iloc[pivot_offset])
+        kc_up_at_pivot = float(df["kc_upper"].iloc[pivot_offset])
+        kc_low_at_pivot = float(df["kc_lower"].iloc[pivot_offset])
         
         # 外軌是正常峰谷常出現的位置，不能因貼近外軌而擋掉有效轉向。
         # 盤旋禁區只依用戶指定的 MA15 與 KC 中軌判定。
@@ -865,20 +860,30 @@ def compute_position_trigger(df: pd.DataFrame, side: str, ma_period: int = 20, l
         return empty
 
     df = df.copy()
+    if not {"open", "high", "low", "close"}.issubset(df.columns):
+        return empty
+    from core.services.technical_indicators import compute_keltner_channels
+
+    kc = compute_keltner_channels(df)
+    df["atr"] = kc["atr"]
+    df["kc_middle"] = kc["kc_middle"]
+    df["kc_upper"] = kc["kc_upper"]
+    df["kc_lower"] = kc["kc_lower"]
+    df["ema_20"] = kc["kc_middle"]
     if 'ma5' not in df.columns:
         df['ma5'] = df['close'].rolling(window=5).mean()
     if 'ma3' not in df.columns:
         df['ma3'] = df['close'].rolling(window=3).mean()
     if 'ema_10' not in df.columns:
         df['ema_10'] = df['close'].ewm(span=10, adjust=False).mean()
-    if 'ema_20' not in df.columns:
-        df['ema_20'] = df['close'].ewm(span=20, adjust=False).mean()
 
     ma5_series = df['ma5'].dropna()
     if len(ma5_series) < 5:
         return empty
 
-    atr_val = float(df['atr'].iloc[-1]) if 'atr' in df.columns and not pd.isna(df['atr'].iloc[-1]) else float(df['close'].iloc[-1]) * 0.015
+    atr_val = float(df["atr"].iloc[-1])
+    if not math.isfinite(atr_val) or atr_val <= 0:
+        return empty
     
     ma5_curr = float(ma5_series.iloc[-1])
     ma5_prev = float(ma5_series.iloc[-2])
@@ -908,15 +913,9 @@ def compute_position_trigger(df: pd.DataFrame, side: str, ma_period: int = 20, l
     candle_close = float(curr['close'])
     candle_body = abs(candle_close - candle_open)
     ma3_curr = float(df['ma3'].iloc[-1])
-    kc_middle = float(df['ema_20'].iloc[-1])
-    
-    if 'kc_upper' in df.columns and 'kc_lower' in df.columns:
-        kc_upper = float(df['kc_upper'].iloc[-1])
-        kc_lower = float(df['kc_lower'].iloc[-1])
-    else:
-        from core.config import KELTNER_ATR_MULTIPLIER
-        kc_upper = kc_middle + atr_val * KELTNER_ATR_MULTIPLIER
-        kc_lower = kc_middle - atr_val * KELTNER_ATR_MULTIPLIER
+    kc_middle = float(df["kc_middle"].iloc[-1])
+    kc_upper = float(df["kc_upper"].iloc[-1])
+    kc_lower = float(df["kc_lower"].iloc[-1])
 
     # 快速止損邏輯：一旦發現方向錯誤就立即平倉
     # 多單被強紅K擊中：實體>=0.5ATR 且穿破MA3 就平仓

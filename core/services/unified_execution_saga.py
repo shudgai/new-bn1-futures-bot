@@ -819,13 +819,20 @@ class UnifiedExecutionCoordinator:
             )
 
         close_status = str(getattr(close_res, "status", "") or "").upper()
-        if close_status == "UNKNOWN":
+        if close_status in {
+            "UNKNOWN", "PARTIALLY_FILLED", "POSITION_REMAINS",
+            "PENDING", "NEW", "OPEN",
+        }:
             if self.store is not None and tx_rec is not None:
                 self.store.advance_transaction(
                     flip_tx_id,
                     expected_revision=int(tx_rec["revision"]),
                     stage="CLOSE_SUBMITTED_UNKNOWN",
-                    result_meta={"order_id": getattr(close_res, "order_id", "")},
+                    result_meta={
+                        "order_id": getattr(close_res, "order_id", ""),
+                        "status": close_status,
+                        "filled_qty": getattr(close_res, "filled_qty", 0.0),
+                    },
                 )
                 self.store.mark_manual_review(canon, "FLIP_CLOSE_STATUS_UNKNOWN")
             if account is not None:
@@ -843,7 +850,7 @@ class UnifiedExecutionCoordinator:
                 old_position_uid=old_uid,
                 confirmed_old_position_qty=orig_qty,
                 manual_review=True,
-                reason="CLOSE_STATUS_UNKNOWN",
+                reason=f"CLOSE_STATUS_{close_status}",
             )
 
         if not getattr(close_res, "success", False):
@@ -1055,7 +1062,10 @@ class UnifiedExecutionCoordinator:
                 reason=f"OPEN_UNKNOWN:{exc}",
             )
 
-        if str(getattr(open_res, "status", "") or "").upper() == "UNKNOWN":
+        open_status = str(getattr(open_res, "status", "") or "").upper()
+        if open_status in {
+            "UNKNOWN", "PARTIALLY_FILLED", "PENDING", "NEW", "OPEN",
+        }:
             if self.store is not None and tx_rec is not None:
                 self.store.advance_transaction(
                     flip_tx_id,
@@ -1079,7 +1089,7 @@ class UnifiedExecutionCoordinator:
                 old_position_uid=old_uid,
                 confirmed_old_position_qty=0.0,
                 manual_review=True,
-                reason="OPEN_STATUS_UNKNOWN",
+                reason=f"OPEN_STATUS_{open_status}",
             )
 
         if not getattr(open_res, "success", False):

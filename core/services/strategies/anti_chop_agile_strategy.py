@@ -88,8 +88,8 @@ class AntiChopEntryGate:
             atr = max(c_high - c_low, 1e-8)
 
         kc_mid = float(bar_curr.get("kc_middle", (float(bar_curr.get("kc_upper", c_close)) + float(bar_curr.get("kc_lower", c_close))) / 2.0))
-        kc_up = float(bar_curr.get("kc_upper", kc_mid + 2.0 * atr))
-        kc_low = float(bar_curr.get("kc_lower", kc_mid - 2.0 * atr))
+        kc_up = float(bar_curr.get("kc_upper", kc_mid + 1.5 * atr))
+        kc_low = float(bar_curr.get("kc_lower", kc_mid - 1.5 * atr))
 
         # 中軌斜率提取
         if "kc_middle_slope" in bar_curr and math.isfinite(float(bar_curr["kc_middle_slope"])):

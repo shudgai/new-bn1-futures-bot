@@ -45,13 +45,12 @@ def _extract_closed_bars(
     df: Any,
     min_bars: int = 3,
 ) -> Optional[pd.DataFrame]:
-    """只取已收盤 K 棒（若含 is_closed 欄位則過濾之，否則預設最後一根可能未收盤或依 closed_entry_candles）。"""
+    """Use the shared finality contract; unknown or unverified bars fail closed."""
     if not isinstance(df, pd.DataFrame) or df.empty:
         return None
-    if "is_closed" in df.columns:
-        closed = df[df["is_closed"] == True]  # noqa: E712
-    else:
-        closed = df
+    from core.services.candle_data import closed_entry_candles
+
+    closed = closed_entry_candles(df)
     if len(closed) < min_bars:
         return None
     return closed
@@ -83,6 +82,24 @@ def _build_tf_metrics_from_df(df: Any) -> Optional[Dict[str, Any]]:
 
     slope_curr = mid0 - mid1
     slope_prev = mid1 - mid2
+    swing_high = None
+    swing_low = None
+    for index in range(len(closed) - 2, 0, -1):
+        pivot = closed.iloc[index]
+        left = closed.iloc[index - 1]
+        right = closed.iloc[index + 1]
+        pivot_high = _safe_float(pivot.get("high"))
+        left_high = _safe_float(left.get("high"))
+        right_high = _safe_float(right.get("high"))
+        pivot_low = _safe_float(pivot.get("low"))
+        left_low = _safe_float(left.get("low"))
+        right_low = _safe_float(right.get("low"))
+        if swing_high is None and pivot_high > left_high and pivot_high > right_high:
+            swing_high = (pivot_high, pivot.get("timestamp"))
+        if swing_low is None and pivot_low < left_low and pivot_low < right_low:
+            swing_low = (pivot_low, pivot.get("timestamp"))
+        if swing_high is not None and swing_low is not None:
+            break
 
     return {
         "mid": mid0,
@@ -98,6 +115,10 @@ def _build_tf_metrics_from_df(df: Any) -> Optional[Dict[str, Any]]:
         "prev_close": close1,
         "prev_open": open1,
         "bar_ts": b0.get("timestamp"),
+        "last_confirmed_swing_high": swing_high[0] if swing_high else None,
+        "last_confirmed_swing_high_ts": swing_high[1] if swing_high else None,
+        "last_confirmed_swing_low": swing_low[0] if swing_low else None,
+        "last_confirmed_swing_low_ts": swing_low[1] if swing_low else None,
     }
 
 
@@ -180,18 +201,19 @@ def evaluate_htf_two_stage_exit(
         return False, "INVALID_SIDE", {}
 
     m5, m15 = _resolve_5m_15m_metrics(frame_1m, frame_5m=frame_5m, frame_15m=frame_15m)
-    if m5 is None or m15 is None:
-        return False, "HTF_TWO_STAGE_DATA_UNAVAILABLE", {"has_5m": m5 is not None, "has_15m": m15 is not None}
+    if m5 is None:
+        return False, "HTF_TWO_STAGE_DATA_UNAVAILABLE", {"has_5m": False, "has_15m": m15 is not None}
 
     ev_5m: List[str] = []
     ev_15m: List[str] = []
+    p15_still_strong_support = False
 
     if side == "SHORT":
         # ── 5M 空頭衰竭／多頭反轉證據 ──
         # 1. 5M KC 中軌下行斜率減弱或轉平/向上
         if m5["slope_curr"] >= 0:
             ev_5m.append("5M_KC_MID_FLAT_OR_UP")
-        elif m5["slope_prev"] < 0 and abs(m5["slope_curr"]) < abs(m5["slope_prev"]) * 0.85:
+        elif m5["slope_prev"] < 0 and abs(m5["slope_curr"]) < abs(m5["slope_prev"]):
             ev_5m.append("5M_KC_MID_DOWN_WEAKENING")
 
         # 2. 5M 出現連續收盤反彈 K 棒（近 2 根收紅陽線或收盤抬高且最新陽線）
@@ -211,30 +233,29 @@ def evaluate_htf_two_stage_exit(
             ev_5m.append("5M_MA5_MA15_BULL_STRUCTURE")
 
         # ── 15M 空頭動能衰竭／失去強支持證據（不要求 15M 完全反向排列）──
-        if m15["slope_curr"] >= 0:
-            ev_15m.append("15M_KC_MID_FLAT_OR_UP")
-        elif m15["slope_prev"] < 0 and abs(m15["slope_curr"]) < abs(m15["slope_prev"]) * 0.90:
-            ev_15m.append("15M_KC_MID_DOWN_WEAKENING")
-        if m15["ma5"] > m15["prev_ma5"] or m15["close"] > m15["ma5"]:
-            ev_15m.append("15M_MOMENTUM_EXHAUSTION_OR_REBOUND")
-        if m15["close"] > m15["mid"]:
-            ev_15m.append("15M_CLOSE_ABOVE_KC_MID")
-
-        # 檢查 15M 是否仍「強勢無衰竭地」支持空頭（正常回調 vs 真正反轉核心分界）
-        p15_strong_bear = (
-            m15["slope_curr"] < 0
-            and abs(m15["slope_curr"]) >= abs(m15["slope_prev"]) * 0.90
-            and m15["ma5"] <= m15["prev_ma5"]
-            and m15["ma15"] <= m15["prev_ma15"]
-            and m15["close"] < m15["mid"]
-            and m15["close"] <= m15["ma5"]
-        )
+        if m15 is not None:
+            if m15["slope_curr"] >= 0:
+                ev_15m.append("15M_KC_MID_FLAT_OR_UP")
+            elif m15["slope_prev"] < 0 and abs(m15["slope_curr"]) < abs(m15["slope_prev"]):
+                ev_15m.append("15M_KC_MID_DOWN_WEAKENING")
+            if m15["ma5"] > m15["prev_ma5"] or m15["close"] > m15["ma5"]:
+                ev_15m.append("15M_MOMENTUM_EXHAUSTION_OR_REBOUND")
+            if m15["close"] > m15["mid"]:
+                ev_15m.append("15M_CLOSE_ABOVE_KC_MID")
+            p15_still_strong_support = (
+                m15["slope_curr"] < 0
+                and abs(m15["slope_curr"]) >= abs(m15["slope_prev"])
+                and m15["ma5"] <= m15["prev_ma5"]
+                and m15["ma15"] <= m15["prev_ma15"]
+                and m15["close"] < m15["mid"]
+                and m15["close"] <= m15["ma5"]
+            )
     else:
         # ── LONG 持倉：100% 完全鏡像對稱 ──
         # 1. 5M KC 中軌上行斜率減弱或轉平/向下
         if m5["slope_curr"] <= 0:
             ev_5m.append("5M_KC_MID_FLAT_OR_DOWN")
-        elif m5["slope_prev"] > 0 and abs(m5["slope_curr"]) < abs(m5["slope_prev"]) * 0.85:
+        elif m5["slope_prev"] > 0 and abs(m5["slope_curr"]) < abs(m5["slope_prev"]):
             ev_5m.append("5M_KC_MID_UP_WEAKENING")
 
         # 2. 5M 出現連續收盤下跌 K 棒
@@ -254,30 +275,88 @@ def evaluate_htf_two_stage_exit(
             ev_5m.append("5M_MA5_MA15_BEAR_STRUCTURE")
 
         # ── 15M 多頭動能衰竭／失去強支持證據 ──
-        if m15["slope_curr"] <= 0:
-            ev_15m.append("15M_KC_MID_FLAT_OR_DOWN")
-        elif m15["slope_prev"] > 0 and abs(m15["slope_curr"]) < abs(m15["slope_prev"]) * 0.90:
-            ev_15m.append("15M_KC_MID_UP_WEAKENING")
-        if m15["ma5"] < m15["prev_ma5"] or m15["close"] < m15["ma5"]:
-            ev_15m.append("15M_MOMENTUM_EXHAUSTION_OR_DROP")
-        if m15["close"] < m15["mid"]:
-            ev_15m.append("15M_CLOSE_BELOW_KC_MID")
-
-        p15_strong_bear = (
-            m15["slope_curr"] > 0
-            and abs(m15["slope_curr"]) >= abs(m15["slope_prev"]) * 0.90
-            and m15["ma5"] >= m15["prev_ma5"]
-            and m15["ma15"] >= m15["prev_ma15"]
-            and m15["close"] > m15["mid"]
-            and m15["close"] >= m15["ma5"]
+        if m15 is not None:
+            if m15["slope_curr"] <= 0:
+                ev_15m.append("15M_KC_MID_FLAT_OR_DOWN")
+            elif m15["slope_prev"] > 0 and abs(m15["slope_curr"]) < abs(m15["slope_prev"]):
+                ev_15m.append("15M_KC_MID_UP_WEAKENING")
+            if m15["ma5"] < m15["prev_ma5"] or m15["close"] < m15["ma5"]:
+                ev_15m.append("15M_MOMENTUM_EXHAUSTION_OR_DROP")
+            if m15["close"] < m15["mid"]:
+                ev_15m.append("15M_CLOSE_BELOW_KC_MID")
+            p15_still_strong_support = (
+                m15["slope_curr"] > 0
+                and abs(m15["slope_curr"]) >= abs(m15["slope_prev"])
+                and m15["ma5"] >= m15["prev_ma5"]
+                and m15["ma15"] >= m15["prev_ma15"]
+                and m15["close"] > m15["mid"]
+                and m15["close"] >= m15["ma5"]
+            )
+    if side == "LONG":
+        position_opened_at = _safe_float(
+            (position or {}).get("open_timestamp_ms")
+            or (position or {}).get("entry_timestamp_ms")
+        )
+        swing_timestamp = _safe_float(m5.get("last_confirmed_swing_low_ts"))
+        if 0 < position_opened_at < 100_000_000_000:
+            position_opened_at *= 1000.0
+        if 0 < swing_timestamp < 100_000_000_000:
+            swing_timestamp *= 1000.0
+        structure_broken = bool(
+            m5.get("last_confirmed_swing_low") is not None
+            and swing_timestamp >= position_opened_at > 0
+            and m5["close"] < float(m5["last_confirmed_swing_low"])
+        )
+        midline_reversed = m5["slope_curr"] < 0
+        slope_weakening = (
+            m5["slope_curr"] <= 0
+            or (
+                m5["slope_prev"] > 0
+                and abs(m5["slope_curr"]) < abs(m5["slope_prev"])
+            )
+        )
+        price_lost_midline = "5M_CLOSE_BELOW_KC_MID" in ev_5m
+        momentum_evidence = (
+            "5M_CONSECUTIVE_BEAR_DROP" in ev_5m
+            or "5M_MA5_MA15_BEAR_STRUCTURE" in ev_5m
+        )
+    else:
+        position_opened_at = _safe_float(
+            (position or {}).get("open_timestamp_ms")
+            or (position or {}).get("entry_timestamp_ms")
+        )
+        swing_timestamp = _safe_float(m5.get("last_confirmed_swing_high_ts"))
+        if 0 < position_opened_at < 100_000_000_000:
+            position_opened_at *= 1000.0
+        if 0 < swing_timestamp < 100_000_000_000:
+            swing_timestamp *= 1000.0
+        structure_broken = bool(
+            m5.get("last_confirmed_swing_high") is not None
+            and swing_timestamp >= position_opened_at > 0
+            and m5["close"] > float(m5["last_confirmed_swing_high"])
+        )
+        midline_reversed = m5["slope_curr"] > 0
+        slope_weakening = (
+            m5["slope_curr"] >= 0
+            or (
+                m5["slope_prev"] < 0
+                and abs(m5["slope_curr"]) < abs(m5["slope_prev"])
+            )
+        )
+        price_lost_midline = "5M_CLOSE_ABOVE_KC_MID" in ev_5m
+        momentum_evidence = (
+            "5M_CONSECUTIVE_BULL_REBOUND" in ev_5m
+            or "5M_MA5_MA15_BULL_STRUCTURE" in ev_5m
         )
 
-    p15_still_strong_support = p15_strong_bear  # LONG 時為 p15_strong_bull
-    has_5m_structure_break = (
-        ("5M_CLOSE_ABOVE_KC_MID" in ev_5m or "5M_CLOSE_BELOW_KC_MID" in ev_5m)
-        and ("5M_MA5_MA15_BULL_STRUCTURE" in ev_5m or "5M_MA5_MA15_BEAR_STRUCTURE" in ev_5m)
+    has_5m_structure_break = structure_broken and price_lost_midline
+    has_5m_strong_reversal = bool(
+        midline_reversed and has_5m_structure_break and momentum_evidence
     )
-    has_5m_strong_reversal = len(ev_5m) >= 3 or (len(ev_5m) >= 2 and has_5m_structure_break)
+    has_5m_reversal_candidate = bool(
+        slope_weakening and price_lost_midline
+        and momentum_evidence
+    )
 
     details: Dict[str, Any] = {
         "side": side,
@@ -285,31 +364,37 @@ def evaluate_htf_two_stage_exit(
         "ev_15m": ev_15m,
         "p15_still_strong_support": p15_still_strong_support,
         "has_5m_strong_reversal": has_5m_strong_reversal,
+        "has_5m_structure_break": has_5m_structure_break,
+        "midline_reversed": midline_reversed,
+        "stage": "EXIT_VALIDATED" if has_5m_strong_reversal else (
+            "EXIT_CANDIDATE" if has_5m_reversal_candidate else "EXIT_WATCH"
+        ),
         "5m_mid_slope_curr": m5["slope_curr"],
         "5m_mid_slope_prev": m5["slope_prev"],
-        "15m_mid_slope_curr": m15["slope_curr"],
-        "15m_mid_slope_prev": m15["slope_prev"],
+        "5m_bar_timestamp": m5.get("bar_ts"),
+        "15m_mid_slope_curr": m15["slope_curr"] if m15 is not None else None,
+        "15m_mid_slope_prev": m15["slope_prev"] if m15 is not None else None,
     }
 
     # ── 第二階段：確認反轉退出 ──
-    # 條件：(1) 5M 結構反轉達門檻 AND (2) 15M 出現動能衰竭或已非強勢支持（不要求 15M 完全反向排列）
-    if has_5m_strong_reversal and (len(ev_15m) >= 1 or not p15_still_strong_support):
-        details["stage"] = "CONFIRMED_REVERSAL_EXIT"
+    # 5M 已確認反轉即可退出；15M 僅提供背景資訊，不得延遲平倉。
+    if has_5m_strong_reversal:
+        details["stage"] = "EXIT_VALIDATED"
         logger.info(
             "🔄 [HTF_TWO_STAGE_EXIT_CONFIRMED] symbol=%s side=%s 5m=%s 15m=%s",
             (position or {}).get("symbol", "?"), side, ev_5m, ev_15m,
         )
         return True, EXIT_REASON_HTF_TWO_STAGE_REVERSAL, details
 
-    # ── 第一階段：趨勢衰竭預警（5M 已有 ≥ 2 項反向證據，或 5M 與 15M 皆出現衰竭但尚未達確認退出門檻）──
-    if len(ev_5m) >= 2 or (len(ev_5m) >= 1 and len(ev_15m) >= 1):
-        details["stage"] = "EXHAUSTION_WARNING"
+    # ── 第一階段：5M 趨勢衰退候選 ──
+    if has_5m_reversal_candidate:
+        details["stage"] = "EXIT_CANDIDATE"
         logger.info(
             "⚠️ [HTF_TWO_STAGE_EXHAUSTION_WARNING] symbol=%s side=%s 5m=%s 15m=%s p15_strong=%s",
             (position or {}).get("symbol", "?"), side, ev_5m, ev_15m, p15_still_strong_support,
         )
-        return False, "EXHAUSTION_WARNING", details
+        return False, "EXIT_CANDIDATE", details
 
     # ── 正常回調：續抱 ──
-    details["stage"] = "PULLBACK_HOLD"
+    details["stage"] = "EXIT_WATCH"
     return False, "PULLBACK_HOLD", details

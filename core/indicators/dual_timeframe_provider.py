@@ -18,6 +18,8 @@ class DualTimeframeProvider:
         for col in ['open', 'high', 'low', 'close', 'volume']:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
+        if "is_closed" not in df.columns and df.attrs.get("is_closed_only") is True:
+            df["is_closed"] = True
 
         # 均線計算
         if 'close' in df.columns:
@@ -26,23 +28,12 @@ class DualTimeframeProvider:
             if 'ma15' not in df.columns or df['ma15'].isna().all():
                 df['ma15'] = df['close'].rolling(window=15, min_periods=1).mean()
 
-        # KC 通道與 ATR 計算 (統一標準: Middle=EMA20, Mult=1.5, ATR=14)
-        if (
-            'kc_middle' not in df.columns or df['kc_middle'].isna().all()
-            or 'kc_upper' not in df.columns or df['kc_upper'].isna().all()
-            or 'kc_lower' not in df.columns or df['kc_lower'].isna().all()
-            or 'atr' not in df.columns or df['atr'].isna().all()
-        ):
-            from core.services.technical_indicators import compute_keltner_channels
-            kc_df = compute_keltner_channels(df, ema_period=20, atr_period=14, multiplier=1.5)
-            if 'atr' not in df.columns or df['atr'].isna().all():
-                df['atr'] = kc_df['atr']
-            if 'kc_middle' not in df.columns or df['kc_middle'].isna().all():
-                df['kc_middle'] = kc_df['kc_middle']
-            if 'kc_upper' not in df.columns or df['kc_upper'].isna().all():
-                df['kc_upper'] = kc_df['kc_upper']
-            if 'kc_lower' not in df.columns or df['kc_lower'].isna().all():
-                df['kc_lower'] = kc_df['kc_lower']
+        from core.services.technical_indicators import compute_keltner_channels
+        kc_df = compute_keltner_channels(df)
+        df['atr'] = kc_df['atr']
+        df['kc_middle'] = kc_df['kc_middle']
+        df['kc_upper'] = kc_df['kc_upper']
+        df['kc_lower'] = kc_df['kc_lower']
 
         return df
 
@@ -70,18 +61,33 @@ class DualTimeframeProvider:
         # 嚴格取已收盤棒 (若最後一根尚未收盤取 iloc[-2]，若已收盤取 iloc[-1])
         if 'is_closed' in df.columns:
             closed = df[df['is_closed'] == True]
-            if len(closed) >= 2:
-                curr_bar = closed.iloc[-1]
-                prev_bar = closed.iloc[-2]
-                prev2_bar = closed.iloc[-3] if len(closed) >= 3 else prev_bar
-            else:
-                curr_bar = df.iloc[-1]
-                prev_bar = df.iloc[-2]
-                prev2_bar = prev_bar
+            if len(closed) < 2:
+                return {
+                    '15m_big_trend': 'RANGE',
+                    '15m_kc_trend': 'UNKNOWN',
+                    '15m_close': 0.0,
+                    '15m_ma5': 0.0,
+                    '15m_ma15': 0.0,
+                    '15m_ma15_slope': 0.0,
+                    '15m_kc_middle': 0.0,
+                    '15m_kc_upper': 0.0,
+                    '15m_kc_lower': 0.0,
+                }
+            curr_bar = closed.iloc[-1]
+            prev_bar = closed.iloc[-2]
+            prev2_bar = closed.iloc[-3] if len(closed) >= 3 else prev_bar
         else:
-            curr_bar = df.iloc[-1]
-            prev_bar = df.iloc[-2]
-            prev2_bar = df.iloc[-3] if len(df) >= 3 else prev_bar
+            return {
+                '15m_big_trend': 'RANGE',
+                '15m_kc_trend': 'UNKNOWN',
+                '15m_close': 0.0,
+                '15m_ma5': 0.0,
+                '15m_ma15': 0.0,
+                '15m_ma15_slope': 0.0,
+                '15m_kc_middle': 0.0,
+                '15m_kc_upper': 0.0,
+                '15m_kc_lower': 0.0,
+            }
 
         close_15m = float(curr_bar['close'])
         ma5_15m = float(curr_bar['ma5'])
@@ -95,18 +101,30 @@ class DualTimeframeProvider:
 
         upper_15m = float(curr_bar['kc_upper'])
         lower_15m = float(curr_bar['kc_lower'])
+        if not np.isfinite(
+            [close_15m, ma5_15m, ma15_15m, prev_ma15, mid_15m, prev_mid, upper_15m, lower_15m]
+        ).all() or min(close_15m, ma5_15m, ma15_15m, mid_15m, upper_15m, lower_15m) <= 0:
+            return {
+                '15m_big_trend': 'RANGE',
+                '15m_kc_trend': 'UNKNOWN',
+                '15m_close': 0.0,
+                '15m_ma5': 0.0,
+                '15m_ma15': 0.0,
+                '15m_ma15_slope': 0.0,
+                '15m_kc_middle': 0.0,
+                '15m_kc_upper': 0.0,
+                '15m_kc_lower': 0.0,
+            }
 
         # Numeric closed KC midline slope is authoritative. Cached labels and MA
         # alignment describe context, but must not reverse the channel direction.
         mid_diff = mid_15m - prev_mid
-        atr_15m = float(curr_bar.get('atr', mid_15m * 0.01))
-        deadband = max(atr_15m * 0.04, mid_15m * 0.0001)
-        if mid_diff > deadband:
+        if mid_diff > 0:
             kc_trend_15m = 'UP'
-        elif mid_diff < -deadband:
+        elif mid_diff < 0:
             kc_trend_15m = 'DOWN'
         else:
-            kc_trend_15m = 'RANGE'
+            kc_trend_15m = 'FLAT'
 
         # 15M 大趨勢判定 (15m_big_trend)
         is_bull = (close_15m >= ma15_15m) and (kc_trend_15m == 'UP') and (ma15_slope_15m >= -1e-6)
@@ -153,7 +171,40 @@ class DualTimeframeProvider:
         # 判斷最後一根是否已收盤
         # 依規格：一般情況取已確認收盤 K 棒，但允許 5M 盤中強動能即時觸發 (Intra-bar Early Trigger)：
         # 若最後一根未收盤 (is_closed == False)，檢查即時 K 棒是否具備強動能 (累計波動 >= 0.35 ATR 且穿破軌道)
-        last_is_closed = bool(df.iloc[-1].get('is_closed', True))
+        if "is_closed" not in df.columns:
+            if df.attrs.get("is_closed_only") is not True:
+                return {
+                    '5m_close': 0.0, '5m_open': 0.0, '5m_high': 0.0, '5m_low': 0.0,
+                    '5m_body': 0.0, '5m_atr': 0.0, '5m_ma5': 0.0, '5m_ma15': 0.0,
+                    '5m_ma5_slope': 0.0, '5m_ma15_slope': 0.0,
+                    '5m_kc_upper': 0.0, '5m_kc_middle': 0.0, '5m_kc_lower': 0.0,
+                    'ma_cross': 'NONE', 'cross_bars_ago': 999,
+                }
+            last_is_closed = True
+        else:
+            closed_values = df["is_closed"]
+            if not closed_values.map(lambda value: isinstance(value, (bool, np.bool_))).all():
+                return {
+                    '5m_close': 0.0, '5m_open': 0.0, '5m_high': 0.0, '5m_low': 0.0,
+                    '5m_body': 0.0, '5m_atr': 0.0, '5m_ma5': 0.0, '5m_ma15': 0.0,
+                    '5m_ma5_slope': 0.0, '5m_ma15_slope': 0.0,
+                    '5m_kc_upper': 0.0, '5m_kc_middle': 0.0, '5m_kc_lower': 0.0,
+                    'ma_cross': 'NONE', 'cross_bars_ago': 999,
+                }
+            last_is_closed = bool(closed_values.iloc[-1])
+        closed_rows = (
+            df[df["is_closed"]]
+            if "is_closed" in df.columns
+            else df
+        )
+        if len(closed_rows) < 2:
+            return {
+                '5m_close': 0.0, '5m_open': 0.0, '5m_high': 0.0, '5m_low': 0.0,
+                '5m_body': 0.0, '5m_atr': 0.0, '5m_ma5': 0.0, '5m_ma15': 0.0,
+                '5m_ma5_slope': 0.0, '5m_ma15_slope': 0.0,
+                '5m_kc_upper': 0.0, '5m_kc_middle': 0.0, '5m_kc_lower': 0.0,
+                'ma_cross': 'NONE', 'cross_bars_ago': 999,
+            }
         use_live_bar = False
         if not last_is_closed and len(df) >= 2:
             live_bar = df.iloc[-1]
@@ -168,10 +219,12 @@ class DualTimeframeProvider:
                 if (c_live > upper_live and c_live > o_live) or (c_live < lower_live and c_live < o_live):
                     use_live_bar = True
 
-        if not last_is_closed and len(df) >= 3 and not use_live_bar:
-            closed_df = df.iloc[:-1]
-        else:
-            closed_df = df
+        closed_df = closed_rows
+        if not last_is_closed and use_live_bar:
+            closed_df = pd.concat(
+                [closed_rows, df.iloc[[-1]]],
+                ignore_index=True,
+            )
 
         curr = closed_df.iloc[-1]
         prev = closed_df.iloc[-2] if len(closed_df) >= 2 else curr
@@ -183,8 +236,6 @@ class DualTimeframeProvider:
         l = float(curr['low'])
         body = abs(c - o)
         atr = float(curr.get('atr', 1e-4))
-        if atr <= 0:
-            atr = 1e-4
 
         ma5 = float(curr['ma5'])
         prev_ma5 = float(prev['ma5'])
@@ -198,6 +249,18 @@ class DualTimeframeProvider:
         mid = float(curr['kc_middle'])
         upper = float(curr['kc_upper'])
         lower = float(curr['kc_lower'])
+        if (
+            not np.isfinite([c, o, h, l, body, atr, ma5, prev_ma5, ma15, prev_ma15, mid, upper, lower]).all()
+            or min(c, o, h, l, atr, ma5, prev_ma5, ma15, prev_ma15, mid, upper, lower) <= 0
+            or not lower < mid < upper
+        ):
+            return {
+                '5m_close': 0.0, '5m_open': 0.0, '5m_high': 0.0, '5m_low': 0.0,
+                '5m_body': 0.0, '5m_atr': 0.0, '5m_ma5': 0.0, '5m_ma15': 0.0,
+                '5m_ma5_slope': 0.0, '5m_ma15_slope': 0.0,
+                '5m_kc_upper': 0.0, '5m_kc_middle': 0.0, '5m_kc_lower': 0.0,
+                'ma_cross': 'NONE', 'cross_bars_ago': 999,
+            }
 
         # 檢測過去 1~6 根內是否有 MA5/MA15 真交叉
         ma_cross = 'NONE'

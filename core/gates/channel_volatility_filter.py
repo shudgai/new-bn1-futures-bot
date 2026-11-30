@@ -48,10 +48,12 @@ class ChannelVolatilityFilter:
 
         # 1. 取得通道上下軌與中軌 (優先使用已計算好的欄位)
         channel_type_upper = channel_type.upper()
-        if channel_type_upper == 'KC' and 'kc_upper' in df.columns and 'kc_lower' in df.columns and 'kc_middle' in df.columns:
-            upper = df['kc_upper']
-            lower = df['kc_lower']
-            middle = df['kc_middle']
+        if channel_type_upper == 'KC':
+            from core.services.technical_indicators import compute_keltner_channels
+            kc_df = compute_keltner_channels(df)
+            middle = kc_df['kc_middle']
+            upper = kc_df['kc_upper']
+            lower = kc_df['kc_lower']
         elif 'bb_upper' in df.columns and 'bb_lower' in df.columns and 'bb_middle' in df.columns:
             upper = df['bb_upper']
             lower = df['bb_lower']
@@ -59,7 +61,7 @@ class ChannelVolatilityFilter:
         else:
             # 即時動態推導 Keltner Channel (中軌: EMA20, 寬度: 1.5 * ATR14，統一單一真理來源)
             from core.services.technical_indicators import compute_keltner_channels
-            kc_df = compute_keltner_channels(df, ema_period=20, atr_period=14, multiplier=1.5)
+            kc_df = compute_keltner_channels(df)
             middle = kc_df['kc_middle']
             upper = kc_df['kc_upper']
             lower = kc_df['kc_lower']

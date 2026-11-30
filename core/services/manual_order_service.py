@@ -175,18 +175,22 @@ async def process_manual_order(
             }
 
         required_cols = {"ma5", "ma15", "kc_upper", "kc_middle", "kc_lower", "atr"}
-        if not required_cols.issubset(entry_gate_frame.columns):
-            from core.services.technical_indicators import compute_technical_indicators
-            try:
-                entry_gate_frame = compute_technical_indicators(
-                    entry_gate_frame,
-                    atr_period=14,
-                    atr_multiplier=2.0,
-                    adx_period=14,
-                    keltner_atr_multiplier=1.5,
-                )
-            except Exception as e:
-                logger.warning(f"Failed to enrich technical indicators for manual order: {e}")
+        from core.services.technical_indicators import compute_technical_indicators
+        try:
+            entry_gate_frame = compute_technical_indicators(
+                entry_gate_frame,
+                atr_period=14,
+                atr_multiplier=2.0,
+                adx_period=14,
+                keltner_atr_multiplier=1.5,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning(f"Failed to enrich technical indicators for manual order: {exc}")
+            return {
+                "success": False,
+                "status_code": 400,
+                "detail": "MA5/MA15 entry gate unavailable: canonical indicators could not be calculated",
+            }
 
         # Get real ATR if available, else fallback
         atr = exec_price * 0.015

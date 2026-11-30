@@ -716,7 +716,7 @@ PULLBACK_SCORE_THRESHOLD = int(os.getenv("PULLBACK_SCORE_THRESHOLD", "48"))
 # 53~63%，通道被誤降到1.0倍之後勝率掉到13~17%——通道太窄代表「真突破」
 # 的確認門檻變低，容易讓假突破混進來。進場價不再靠通道變窄來壓低，
 # 改由下方 evaluate_signal() 一律用回踩機制決定（見 PULLBACK_TARGET_DEPTH_TIERS）。
-KELTNER_ATR_MULTIPLIER = float(os.getenv("KELTNER_ATR_MULTIPLIER", "1.5"))
+KELTNER_ATR_MULTIPLIER = 1.5
 # KELTNER_BREAKOUT_MARGIN_PCT 改為 0.0：close 超過 KC 上軌即算突破，不再要求額外距離（避免進場點過熱）
 KELTNER_BREAKOUT_MARGIN_PCT = float(os.getenv("KELTNER_BREAKOUT_MARGIN_PCT", "0.0"))
 KELTNER_MIN_VOLUME_RATIO = float(os.getenv("KELTNER_MIN_VOLUME_RATIO", "0.5"))  # 放寬量能門檻

@@ -206,36 +206,25 @@ def _resolve_5m_trend_state(
         "kc_middle_5m": None,
     }
     src = df_5m
-    if src is None or not isinstance(src, pd.DataFrame) or (
-        len(src) < 16 and not (len(src) >= 2 and {"ma15", "kc_middle", "close"}.issubset(src.columns))
+    if (
+        src is None
+        or not isinstance(src, pd.DataFrame)
+        or len(src) < 16
+        or not {"open", "high", "low", "close"}.issubset(src.columns)
     ):
-        if isinstance(df_1m, pd.DataFrame) and len(df_1m) >= 80 and {"open", "high", "low", "close"}.issubset(df_1m.columns):
-            tmp = df_1m.copy()
-            ts_col = "timestamp" if "timestamp" in tmp.columns else ("time" if "time" in tmp.columns else None)
-            if ts_col is not None:
-                ts_vals = pd.to_numeric(tmp[ts_col], errors="coerce").astype(float)
-                # 若末根時間為 NaN，依序往前補齊 60s
-                if ts_vals.isna().any():
-                    ts_vals = ts_vals.ffill()
-                    # 若依然有 NaN，遞補時間
-                    if ts_vals.isna().any():
-                        ts_vals = ts_vals.bfill()
-                ts_ms = ts_vals.where(ts_vals >= 1e11, ts_vals * 1000.0)
-                b5_raw = ts_ms // 300_000.0
-                if b5_raw.isna().any():
-                    tmp["_b5"] = np.arange(len(tmp)) // 5
-                else:
-                    tmp["_b5"] = b5_raw.astype("int64")
-            else:
-                tmp["_b5"] = np.arange(len(tmp)) // 5
-            agg_dict: Dict[str, str] = {"open": "first", "high": "max", "low": "min", "close": "last"}
-            if "volume" in tmp.columns:
-                agg_dict["volume"] = "sum"
-            src = tmp.groupby("_b5", sort=True).agg(agg_dict).reset_index(drop=True)
-        else:
-            src = None
+        if isinstance(df_1m, pd.DataFrame):
+            from core.services.dual_trend_engine import resample_1m_to_tf
 
-    if src is None or src.empty or "close" not in src.columns:
+            src = resample_1m_to_tf(df_1m, 300_000)
+
+    if src is None or src.empty or not {"open", "high", "low", "close"}.issubset(src.columns):
+        return neutral
+    if "is_closed" not in src.columns:
+        return neutral
+    closed_flags = src["is_closed"]
+    if not closed_flags.map(lambda value: isinstance(value, (bool, np.bool_))).all():
+        return neutral
+    if int(closed_flags.astype(bool).sum()) < 2:
         return neutral
 
     w5 = src.copy()
@@ -261,29 +250,22 @@ def _resolve_5m_trend_state(
     ma15_curr = float(ma15_s.iloc[-1])
     ma15_prev = float(ma15_s.iloc[-2])
     close_5m = float(closes.iloc[-1])
-    if "kc_middle" in w5.columns and pd.notna(w5["kc_middle"].iloc[-1]):
-        kcm_5m = float(pd.to_numeric(w5["kc_middle"].iloc[-1], errors="coerce"))
-    else:
-        kcm_5m = float(closes.ewm(span=20, adjust=False).mean().iloc[-1])
+    kc5 = compute_keltner_channels(w5)
+    kc_mid_s = kc5["kc_middle"]
+    kc_upper_s = kc5["kc_upper"]
+    kc_lower_s = kc5["kc_lower"]
+    kcm_5m = float(kc_mid_s.iloc[-1])
 
     if not all(math.isfinite(v) and v > 0 for v in (ma15_curr, ma15_prev, close_5m, kcm_5m)):
         return neutral
 
-    # 5M KC 通道計算（若有）
-    kc_u_5m = float("nan")
-    kc_l_5m = float("nan")
-    if {"kc_upper", "kc_lower"}.issubset(w5.columns):
-        kc_u_5m = float(pd.to_numeric(w5["kc_upper"].iloc[-1], errors="coerce"))
-        kc_l_5m = float(pd.to_numeric(w5["kc_lower"].iloc[-1], errors="coerce"))
-    elif len(w5) >= 20 and {"high", "low", "close"}.issubset(w5.columns):
-        kc5 = compute_keltner_channels(w5, ema_period=20, atr_period=20, multiplier=2.0)
-        kc_u_5m = float(kc5["kc_upper"].iloc[-1])
-        kc_l_5m = float(kc5["kc_lower"].iloc[-1])
+    kc_u_5m = float(kc_upper_s.iloc[-1])
+    kc_l_5m = float(kc_lower_s.iloc[-1])
 
     slope_5m_pct = (ma15_curr - ma15_prev) / ma15_prev
     kcm_slope_5m_pct = 0.0
-    if len(closes) >= 2:
-        kcm_prev = float(closes.ewm(span=20, adjust=False).mean().iloc[-2])
+    if len(kc_mid_s) >= 2:
+        kcm_prev = float(kc_mid_s.iloc[-2])
         if kcm_prev > 0:
             kcm_slope_5m_pct = (kcm_5m - kcm_prev) / kcm_prev
 
@@ -373,6 +355,14 @@ def evaluate_peak_valley_inflection_entry(
         if filtered:
             cfg = replace(cfg, **filtered)
 
+    if (cfg.kc_ema_period, cfg.kc_atr_period, cfg.kc_multiplier) != (20, 14, 1.5):
+        return {
+            "action": "HOLD",
+            "side": None,
+            "reason": "NONCANONICAL_KC_PARAMETERS",
+            "is_consolidation": True,
+        }
+
     if df is None or not isinstance(df, pd.DataFrame) or len(df) < 15:
         return {
             "action": "HOLD",
@@ -408,32 +398,11 @@ def evaluate_peak_valley_inflection_entry(
             "is_consolidation": True,
         }
 
-    # 若 live_price 修改了最新收盤價，重新動態更新 MA5/MA15/KC/ADX 避免使用舊快照產生滯後或前視偏差
-    need_recompute_kc = has_live_override or not {"kc_upper", "kc_middle", "kc_lower"}.issubset(working.columns)
-    if need_recompute_kc and len(working) >= max(cfg.kc_ema_period, cfg.kc_atr_period + 1):
-        kc = compute_keltner_channels(
-            working,
-            ema_period=cfg.kc_ema_period,
-            atr_period=cfg.kc_atr_period,
-            multiplier=cfg.kc_multiplier,
-        )
-        kc_upper_s = kc["kc_upper"]
-        kc_mid_s = kc["kc_middle"]
-        kc_lower_s = kc["kc_lower"]
-    elif {"kc_upper", "kc_middle", "kc_lower"}.issubset(working.columns):
-        kc_upper_s = pd.to_numeric(working["kc_upper"], errors="coerce").astype(float)
-        kc_mid_s = pd.to_numeric(working["kc_middle"], errors="coerce").astype(float)
-        kc_lower_s = pd.to_numeric(working["kc_lower"], errors="coerce").astype(float)
-    else:
-        kc = compute_keltner_channels(
-            working,
-            ema_period=cfg.kc_ema_period,
-            atr_period=min(cfg.kc_atr_period, max(2, len(working) - 1)),
-            multiplier=cfg.kc_multiplier,
-        )
-        kc_upper_s = kc["kc_upper"]
-        kc_mid_s = kc["kc_middle"]
-        kc_lower_s = kc["kc_lower"]
+    # Recompute after any live quote override; cached KC columns may use another formula.
+    kc = compute_keltner_channels(working)
+    kc_upper_s = kc["kc_upper"]
+    kc_mid_s = kc["kc_middle"]
+    kc_lower_s = kc["kc_lower"]
 
     need_recompute_ma = has_live_override or not {"ma5", "ma15"}.issubset(working.columns)
     ma5_s = close_s.rolling(5, min_periods=5).mean() if need_recompute_ma else pd.to_numeric(working["ma5"], errors="coerce").astype(float)
@@ -907,7 +876,7 @@ def evaluate_realtime_ma_kc_entry(
     ema5_s, zlema5_s = compute_ema5_and_zlema5(close_s)
     fast_s = zlema5_s if use_zlema else ema5_s
 
-    kc = compute_keltner_channels(working, ema_period=20, atr_period=14, multiplier=1.5)
+    kc = compute_keltner_channels(working)
     kc_mid_s = kc["kc_middle"]
     atr_s = kc["atr"]
 

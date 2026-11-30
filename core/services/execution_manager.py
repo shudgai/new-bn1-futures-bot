@@ -2422,7 +2422,6 @@ class ExecutionManager:
             # compatibility helper below is retired and does not set live floors.
             from core.services.exits.staged_profit_lock import (
                 check_exit_conditions,
-                evaluate_staged_profit_lock,
             )
             curr_profit_margin = ((curr_quote - pos_entry) / pos_entry) if pos_side == "LONG" else ((pos_entry - curr_quote) / pos_entry) if pos_entry > 0 else 0.0
             stored_highest_margin = float(current_position.get("highest_profit_margin", 0.0) or 0.0)
@@ -2432,24 +2431,42 @@ class ExecutionManager:
             from core.services.swing_pivot_rules import is_pivot_cycle_position
 
             pivot_cycle_position = is_pivot_cycle_position(current_position)
-            from core.paper_account import PaperAccount
-            if isinstance(account, PaperAccount):
-                from core.services.paper_dual_trend_policy import paper_staged_profit_lock
+            from core.services.paper_dual_trend_policy import paper_staged_profit_lock
 
-                staged_lock_reason = paper_staged_profit_lock(current_position, raw_df)
-                staged_lock_hit = staged_lock_reason is not None
-                staged_lock_meta = {
-                    "decision_basis": "LATEST_CLOSED_CANDLE",
-                    "reason": staged_lock_reason,
-                }
-            else:
-                staged_lock_hit, staged_lock_reason, staged_lock_meta = evaluate_staged_profit_lock(
-                    position=current_position,
-                    current_price=curr_quote,
-                    side=pos_side,
-                    current_ma3=m3_c,
-                    current_ma15=m15_c,
+            staged_lock_reason = paper_staged_profit_lock(
+                current_position, raw_df, current_price=curr_quote,
+            )
+            staged_lock_hit = staged_lock_reason is not None
+            staged_lock_meta = {
+                "decision_basis": "LIVE_QUOTE",
+                "reason": staged_lock_reason,
+            }
+            gate_should_exit, gate_reason, gate_meta = ExitGate.evaluate(
+                pos=current_position,
+                market_data=market_data,
+                account=account,
+            )
+            if (
+                gate_should_exit
+                and gate_reason in ExitGate.ABSOLUTE_SAFETY_REASONS
+            ):
+                success = await cls.close_position(
+                    account=account,
+                    symbol=symbol,
+                    price=curr_quote,
+                    reason=gate_reason,
+                    meta={**(gate_meta or {}), "raw_df": raw_df},
                 )
+                return {
+                    "status": "EXIT_EXECUTED" if success else "HOLD",
+                    "symbol": symbol,
+                    "reason": (
+                        gate_reason
+                        if success else f"EXIT_BLOCKED_HOLD:{gate_reason}"
+                    ),
+                    "success": success,
+                }
+
             if pivot_cycle_position:
                 scheme1_action = "HOLD"
             else:
@@ -2476,7 +2493,7 @@ class ExecutionManager:
                     account=account,
                     symbol=symbol,
                     price=curr_quote,
-                    reason="EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+                    reason=lock_reason,
                     meta={
                         **(staged_lock_meta or {}),
                         "raw_df": raw_df,
@@ -2497,11 +2514,6 @@ class ExecutionManager:
                 pv_pos_meta if isinstance(pv_pos_meta, dict) else None,
                 raw_df,
             )
-            gate_should_exit, gate_reason, gate_meta = ExitGate.evaluate(
-                pos=current_position,
-                market_data=market_data,
-                account=account,
-            )
             paper_policy_exit_reasons = {
                 "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP",
                 "EXIT_BY_DUAL_TREND_REVERSAL",
@@ -2510,6 +2522,7 @@ class ExecutionManager:
                 "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE",
                 "EXIT_BY_1_2_ATR_TRAILING_LOCK",
                 "EXIT_BY_GROSS_STAGED_PROFIT_LOCK",
+                "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK",
                 "EXIT_BY_HTF_CYCLE_END",
             }
             if (
@@ -2542,26 +2555,6 @@ class ExecutionManager:
                     and not confirmed_pivot_reason
                 ):
                     gate_should_exit = False
-            if (
-                gate_should_exit
-                and gate_reason in ExitGate.ABSOLUTE_SAFETY_REASONS
-            ):
-                success = await cls.close_position(
-                    account=account,
-                    symbol=symbol,
-                    price=curr_quote,
-                    reason=gate_reason,
-                    meta={**(gate_meta or {}), "raw_df": raw_df},
-                )
-                return {
-                    "status": "EXIT_EXECUTED" if success else "HOLD",
-                    "symbol": symbol,
-                    "reason": (
-                        gate_reason
-                        if success else f"EXIT_BLOCKED_HOLD:{gate_reason}"
-                    ),
-                    "success": success,
-                }
             from core.services.exits.strict_true_pivot import PROFIT_PIVOT_REASONS
             if (
                 gate_should_exit
@@ -4536,7 +4529,10 @@ class ExecutionManager:
                     s_close_w = raw_df["close"].astype(float)
                     s_entry_ma5_w = raw_df["ma5"].astype(float) if "ma5" in raw_df.columns else s_close_w.rolling(5, min_periods=5).mean()
                     s_ma15_w = raw_df["ma15"].astype(float) if "ma15" in raw_df.columns else s_close_w.rolling(15, min_periods=1).mean()
-                    s_kcm_w = raw_df["kc_middle"].astype(float) if "kc_middle" in raw_df.columns else s_close_w.ewm(span=20, adjust=False).mean()
+                    from core.services.technical_indicators import compute_keltner_channels
+                    if not {"high", "low", "close"}.issubset(raw_df.columns):
+                        raise ValueError("Canonical KC OHLC data unavailable")
+                    s_kcm_w = compute_keltner_channels(raw_df)["kc_middle"]
                     diff_mid_sign = (s_entry_ma5_w - s_kcm_w).iloc[-8:].apply(lambda v: 1 if v >= 0 else -1)
                     diff_m15_sign = (s_entry_ma5_w - s_ma15_w).iloc[-8:].apply(lambda v: 1 if v >= 0 else -1)
                     entry_ma5_mid_cross_8 = int((diff_mid_sign.diff().abs() > 0).sum())
