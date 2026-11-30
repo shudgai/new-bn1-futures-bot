@@ -483,15 +483,26 @@ class OrderGateway:
                 if effective_price and effective_price > 0 and intent.price > 0:
                     slippage = abs(effective_price - intent.price) / intent.price
                     if slippage > self.slippage_tolerance_pct:
-                        logger.warning(
-                            "🛑 [GATEWAY_SLIPPAGE_BLOCKED] 平倉滑點超標: symbol=%s intent_price=%.6f quote=%.6f slippage=%.4f > tol=%.4f",
-                            intent.symbol, intent.price, effective_price, slippage, self.slippage_tolerance_pct,
-                        )
-                        return OrderResult(
-                            success=False, order_id="", symbol=intent.symbol,
-                            side="", order_type="MARKET", qty=0.0, status="REJECTED",
-                            message=f"EXCESSIVE_SLIPPAGE_{slippage:.4f}_EXCEEDS_{self.slippage_tolerance_pct:.4f}",
-                        )
+                        from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
+
+                        if is_urgent_safety_exit_reason(intent.reason):
+                            logger.warning(
+                                "⚠️ [GATEWAY_EMERGENCY_SLIPPAGE_BYPASS] "
+                                "symbol=%s reason=%s intent_price=%.6f quote=%.6f "
+                                "slippage=%.4f > tol=%.4f; sending market close",
+                                intent.symbol, intent.reason, intent.price,
+                                effective_price, slippage, self.slippage_tolerance_pct,
+                            )
+                        else:
+                            logger.warning(
+                                "🛑 [GATEWAY_SLIPPAGE_BLOCKED] 平倉滑點超標: symbol=%s intent_price=%.6f quote=%.6f slippage=%.4f > tol=%.4f",
+                                intent.symbol, intent.price, effective_price, slippage, self.slippage_tolerance_pct,
+                            )
+                            return OrderResult(
+                                success=False, order_id="", symbol=intent.symbol,
+                                side="", order_type="MARKET", qty=0.0, status="REJECTED",
+                                message=f"EXCESSIVE_SLIPPAGE_{slippage:.4f}_EXCEEDS_{self.slippage_tolerance_pct:.4f}",
+                            )
 
                 close_side = "SELL" if position.side == Side.LONG else "BUY"
 

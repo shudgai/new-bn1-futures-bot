@@ -4809,6 +4809,8 @@ class BinanceTestnetAccount:
         from core.services.math_execution_gate import (
             is_emergency_exit, validate_exit_at_execution,
         )
+        from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
+
         math_allowed, math_reason, math_details = validate_exit_at_execution(
             self, symbol, position, current_price, close_reason,
         )
@@ -4820,6 +4822,7 @@ class BinanceTestnetAccount:
             )
             return False
         emergency_exit = is_emergency_exit(close_reason)
+        urgent_safety_exit = is_urgent_safety_exit_reason(close_reason)
         from core.services.exits.authorized_position_exit import (
             UltimateExitGatekeeper,
         )
@@ -4973,15 +4976,12 @@ class BinanceTestnetAccount:
                     "WARNING"
                 )
                 return False
-        # ✅ 修正：HARD_STOP 具最高優先權，無條件跳過冷卻計時器；
-        #          一般策略平倉仍受冷卻保護，手動平倉也跳過。
+        # Urgent safety and priority exits bypass the ordinary close retry delay.
         _now = time.time()
-        is_hard_stop_close = (
-            "HARD_STOP" in str(close_reason) or priority_exit
-        )
+        urgent_close = urgent_safety_exit or priority_exit
         strategy_close = str(close_reason).strip() != "手動平倉"
         _retry_after = getattr(self, "_close_retry_after", {}).get(symbol, 0.0)
-        if not is_hard_stop_close and (not is_manual or strategy_close) and _now < _retry_after:
+        if not urgent_close and (not is_manual or strategy_close) and _now < _retry_after:
             return False
         self.closing_lock.add(symbol)
         self.last_closed_at[symbol] = _now
@@ -4989,10 +4989,9 @@ class BinanceTestnetAccount:
         self.last_closed_side[symbol] = position.get("side", "")
         self.last_closed_price[symbol] = float(position.get("entry_price", 0.0))
         try:
-            # ✅ A. 極速執行：HARD_STOP 優先送出市價平倉單，跳過撤單等待；一般平倉照舊先撤單
+            # Urgent safety exits must not wait for ordinary order cleanup or limit fills.
             close_side = "sell" if position["side"] == "LONG" else "buy"
-            is_hard_stop_now = "HARD_STOP" in str(close_reason) or priority_exit
-            if not is_hard_stop_now:
+            if not (urgent_safety_exit or priority_exit):
                 if _is_trend_lock_managed(position, meta):
                     cleanup_ok = await self._cancel_trend_lock_native_profit_exits(
                         {symbol},
@@ -5005,7 +5004,36 @@ class BinanceTestnetAccount:
                     await self._cancel_all_orders(symbol)
 
             is_ratchet_lock = "RATCHET_PROFIT_LOCK" in str(close_reason) or (is_limit and limit_price is not None)
-            if is_wild_swing:
+            if urgent_safety_exit:
+                self.log(
+                    f"🚨 [URGENT_MARKET_CLOSE] {symbol} {close_side} "
+                    f"使用 reduceOnly 市價平倉 ({close_reason})",
+                    "DANGER",
+                )
+                order = await self._send_order(
+                    symbol,
+                    "market",
+                    close_side,
+                    float(position["qty"]),
+                    None,
+                    {"reduceOnly": True, "newOrderRespType": "RESULT"},
+                )
+                order_status = str((order or {}).get("status") or "").lower()
+                order_id = (order or {}).get("id") or (order or {}).get("orderId")
+                if order_id and order_status not in ("closed", "filled"):
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        fetched = await self.exchange.fetch_order(str(order_id), symbol)
+                        if isinstance(fetched, dict):
+                            order = fetched
+                            order_status = str(order.get("status") or "").lower()
+                            if order_status in (
+                                "closed", "filled", "canceled", "cancelled",
+                                "expired", "rejected",
+                            ):
+                                break
+                        await asyncio.sleep(0.15)
+            elif is_wild_swing:
                 from core.gates.trend_riding_strategy import AntiSlippageOrderExecutor
                 completed, order = await AntiSlippageOrderExecutor.execute_confirmed_limit_close(
                     account=self,
@@ -5179,11 +5207,10 @@ class BinanceTestnetAccount:
                     pass
             return True
         except Exception as exc:
-            # ✅ 修正：HARD_STOP 失敗後冷卻縮短至 5 秒快速重試；一般失敗維持 30 秒冷卻
-            is_hard_stop_close = "HARD_STOP" in str(close_reason)
+            # Keep urgent exit failures on a short retry interval without clearing the position.
             cooldown_secs = (
                 3.0 if is_wild_swing
-                else 5.0 if is_hard_stop_close or str(close_reason).startswith("REVERSE_ON_")
+                else 5.0 if urgent_safety_exit or str(close_reason).startswith("REVERSE_ON_")
                 else 30.0
             )
             self._close_retry_after[symbol] = time.time() + cooldown_secs

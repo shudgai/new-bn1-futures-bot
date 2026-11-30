@@ -515,6 +515,120 @@ async def test_testnet_account_manual_close_is_reduce_only(tmp_path, monkeypatch
 
 
 @pytest.mark.anyio
+async def test_emergency_close_uses_market_before_order_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(testnet_module, "STATE_FILE", str(tmp_path / "testnet.json"))
+    monkeypatch.setattr(
+        BinanceTestnetAccount,
+        "credentials_configured",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        testnet_module,
+        "entry_candle_exit_allowed",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        "core.services.math_execution_gate.validate_exit_at_execution",
+        lambda *_args, **_kwargs: (True, "TEST_EMERGENCY_AUTHORIZED", {}),
+    )
+    monkeypatch.setattr(
+        "core.services.exits.authorized_position_exit.UltimateExitGatekeeper.can_execute_exit",
+        staticmethod(lambda *_args, **_kwargs: True),
+    )
+    exchange = FakeTestnetExchange()
+    account = BinanceTestnetAccount(exchange)
+    await account.initialize()
+    opened = await _open_account_transport(
+        account,
+        "DOGE/USDT", "LONG", 100.0, 50.0, 98.0, 103.0, "test", leverage=5,
+    )
+    assert opened is True
+
+    events = []
+    original_create_order = exchange.create_order
+    original_cancel_all_orders = exchange.cancel_all_orders
+
+    async def record_create_order(symbol, order_type, side, qty, price=None, params=None):
+        if (params or {}).get("reduceOnly"):
+            events.append(f"close:{order_type}")
+        return await original_create_order(symbol, order_type, side, qty, price, params)
+
+    async def record_cancel_all_orders(symbol):
+        events.append("cancel")
+        await original_cancel_all_orders(symbol)
+
+    monkeypatch.setattr(exchange, "create_order", record_create_order)
+    monkeypatch.setattr(exchange, "cancel_all_orders", record_cancel_all_orders)
+
+    closed = await account.close_position(
+        "DOGE/USDT", 90.0, "EXIT_BY_EXTREME_WATERFALL",
+    )
+
+    assert closed is True
+    assert events[0] == "close:market"
+    assert "cancel" in events[1:]
+    assert exchange.orders[-1]["params"]["reduceOnly"] is True
+    assert "DOGE/USDT" not in account.positions
+
+
+@pytest.mark.anyio
+async def test_failed_emergency_market_close_keeps_position_and_retries_quickly(
+    tmp_path, monkeypatch,
+):
+    import time
+
+    monkeypatch.setattr(testnet_module, "STATE_FILE", str(tmp_path / "testnet.json"))
+    monkeypatch.setattr(
+        BinanceTestnetAccount,
+        "credentials_configured",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        testnet_module,
+        "entry_candle_exit_allowed",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        "core.services.math_execution_gate.validate_exit_at_execution",
+        lambda *_args, **_kwargs: (True, "TEST_EMERGENCY_AUTHORIZED", {}),
+    )
+    monkeypatch.setattr(
+        "core.services.exits.authorized_position_exit.UltimateExitGatekeeper.can_execute_exit",
+        staticmethod(lambda *_args, **_kwargs: True),
+    )
+    exchange = FakeTestnetExchange()
+    account = BinanceTestnetAccount(exchange)
+    await account.initialize()
+    opened = await _open_account_transport(
+        account,
+        "DOGE/USDT", "LONG", 100.0, 50.0, 98.0, 103.0, "test", leverage=5,
+    )
+    assert opened is True
+
+    original_create_order = exchange.create_order
+
+    async def reject_reduce_order(symbol, order_type, side, qty, price=None, params=None):
+        if (params or {}).get("reduceOnly"):
+            return {
+                "id": "rejected-emergency-close",
+                "status": "rejected",
+                "amount": qty,
+                "filled": 0.0,
+            }
+        return await original_create_order(symbol, order_type, side, qty, price, params)
+
+    monkeypatch.setattr(exchange, "create_order", reject_reduce_order)
+    closed = await account.close_position(
+        "DOGE/USDT", 90.0, "EXIT_BY_EXTREME_WATERFALL",
+    )
+
+    assert closed is False
+    assert "DOGE/USDT" in account.positions
+    retry_delay = account._close_retry_after["DOGE/USDT"] - time.time()
+    assert 0.0 < retry_delay <= 5.0
+
+
+@pytest.mark.anyio
 async def test_partial_fill_limit_entry_records_actual_margin(tmp_path, monkeypatch):
     """限價單只部分成交時，開倉交易紀錄的「金額」要用實際成交的
     qty×成交價÷槓桿反推，不能直接沿用原本預算的 amount_usdt——否則開倉/

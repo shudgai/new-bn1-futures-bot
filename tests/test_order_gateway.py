@@ -235,6 +235,50 @@ def test_order_gateway_close_all_cleans_stop_market(monkeypatch):
     assert mock_ex.orders[0]["amount"] == 1000.0
 
 
+def test_order_gateway_emergency_close_bypasses_slippage_guard(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: True)
+    monkeypatch.setattr("core.gateway.order_gateway.CLOSE_ONLY_MODE", False)
+    mock_ex = MockExchange()
+    gateway = OrderGateway(exchange=mock_ex, slippage_tolerance_pct=0.005)
+    position = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=1.0,
+    )
+
+    ordinary_close = TradeIntent(
+        intent_type=IntentType.CLOSE_ALL,
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        price=100.0,
+        reason="ORDINARY_EXIT",
+    )
+    ordinary_result = asyncio.run(
+        gateway.execute_intent(ordinary_close, position=position, current_price=101.0)
+    )
+    assert ordinary_result.success is False
+    assert "EXCESSIVE_SLIPPAGE" in ordinary_result.message
+    assert mock_ex.orders == []
+
+    emergency_close = TradeIntent(
+        intent_type=IntentType.CLOSE_ALL,
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        price=100.0,
+        reason="EXIT_BY_EXTREME_WATERFALL",
+    )
+    emergency_result = asyncio.run(
+        gateway.execute_intent(emergency_close, position=position, current_price=101.0)
+    )
+
+    assert emergency_result.success is True
+    assert len(mock_ex.orders) == 1
+    assert mock_ex.orders[0]["type"].upper() == "MARKET"
+    assert mock_ex.orders[0]["params"]["reduceOnly"] is True
+    assert mock_ex.orders[0]["params"]["reason"] == "EXIT_BY_EXTREME_WATERFALL"
+
+
 def test_order_gateway_partial_close_adjusts_stop_market(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: True)
     monkeypatch.setattr("core.gateway.order_gateway.CLOSE_ONLY_MODE", False)
