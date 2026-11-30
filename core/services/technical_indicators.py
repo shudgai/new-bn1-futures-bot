@@ -33,6 +33,9 @@ def compute_keltner_channels(
     tr1 = high - low
     tr2 = (high - close.shift(1)).abs()
     tr3 = (low - close.shift(1)).abs()
+    # pandas.concat compares Series.attrs; nested DataFrames make dict equality ambiguous.
+    for component in (tr1, tr2, tr3):
+        component.attrs = {}
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     atr = tr.rolling(window=atr_period).mean()
 

@@ -105,6 +105,16 @@ def test_backtest_and_main_trading_consistency():
     np.testing.assert_allclose(width, expected_width, rtol=1e-9)
 
 
+def test_keltner_calculation_ignores_nested_dataframe_attrs():
+    df = _generate_ohlcv_data(60)
+    expected = compute_keltner_channels(df)
+    df.attrs["df_5m"] = _generate_ohlcv_data(30, seed=101)
+    df.attrs["df_15m"] = _generate_ohlcv_data(30, seed=303)
+
+    actual = compute_keltner_channels(df)
+    pd.testing.assert_frame_equal(actual, expected)
+
+
 def test_fallback_modules_use_ema20_and_1_5x_multiplier():
     """3. 驗證 dual_timeframe_provider 和 channel_volatility_filter 不再因 fallback 使用 SMA20 或 2.0 倍。"""
     df = _generate_ohlcv_data(40)
