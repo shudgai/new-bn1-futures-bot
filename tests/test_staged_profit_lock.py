@@ -1,4 +1,4 @@
-"""Tests for Staged Profit Lock (三階段階梯式移動鎖利引擎).
+"""Regression tests for the active account-equity gross ROI lock adapter.
 
 涵蓋第七章/第八章 12 項完整驗證情境：
 1. 淨利 < 10%：MA3 與中軌交叉、回踩中軌，檢驗回傳 (False, "VETO_HOLD")，不觸發平倉。
@@ -58,11 +58,18 @@ def create_mock_position(
         "quantity": qty,
         "leverage": leverage,
         "margin": margin,
+        "account_balance": margin,
         "fee_rate": fee_rate,
         "slippage_pct": slippage_pct,
         "accumulated_funding_fee": 0.0,
         "open_timestamp": 1700000000.0,
     }
+
+
+def _price_for_gross_roi(roi_pct: float, side: str = "LONG", entry: float = 100.0,
+                         qty: float = 5.0, account_balance: float = 100.0) -> float:
+    sign = 1.0 if side == "LONG" else -1.0
+    return entry + sign * (roi_pct / 100.0 * account_balance) / qty
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -91,25 +98,17 @@ def test_scenario_1_stage0_ignores_ma3_and_midline_cross():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 測試情境 2：歷史最高淨利率達到 10% 啟動階段 1
+# 測試情境 2：帳戶餘額毛 ROI 達到 8% 啟動階段 1
 # ─────────────────────────────────────────────────────────────────────────────
 def test_scenario_2_peak_net_roe_reaches_10pct_arms_stage_1():
     pos = create_mock_position(side="LONG", entry_price=100.0, margin=100.0)
-    # 為使淨利達到 10.0U (10.0%)，毛利需為 10.0 + 手續費 (~0.6U) = 10.6U
-    # price = 102.12
-    # 測試逐步漲到 10% 淨利
-    price_for_10pct = 102.2
-    net_pnl, net_roe, _, _ = calculate_staged_net_pnl_and_roe(pos, price_for_10pct, "LONG")
-    assert net_roe >= 10.0
-
-    state = update_staged_profit_lock_state(pos, price_for_10pct, "LONG")
+    state = update_staged_profit_lock_state(
+        pos, _price_for_gross_roi(8.0), "LONG",
+    )
     assert state["stage"] == 1
     assert state["armed"] is True
     assert pos["profit_lock_armed"] is True
-    assert state["lock_floor_net_pnl"] is not None
-    # 鎖利底線應為最高淨利的 70%
-    expected_floor_pnl = round(state["highest_net_pnl"] * 0.70, 6)
-    assert math.isclose(state["lock_floor_net_pnl"], expected_floor_pnl, rel_tol=1e-5)
+    assert math.isclose(state["lock_floor_net_pnl"], 4.0, abs_tol=0.01)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -129,24 +128,26 @@ def test_scenario_3_stage_1_giveback_triggers_tier1():
         "armed": True,
     }
 
+    evaluate_staged_profit_lock(pos, _price_for_gross_roi(12.0), "LONG")
     # 1. 淨利在 9.5U (回吐未達 30%) -> 不出場
     # 計算此時價格
-    should_exit_safe, _, _ = evaluate_staged_profit_lock(pos, 102.05, "LONG")
-    net_pnl_safe, _, _, _ = calculate_staged_net_pnl_and_roe(pos, 102.05, "LONG")
+    safe_price = _price_for_gross_roi(9.0)
+    should_exit_safe, _, _ = evaluate_staged_profit_lock(pos, safe_price, "LONG")
+    net_pnl_safe, _, _, _ = calculate_staged_net_pnl_and_roe(pos, safe_price, "LONG")
     if net_pnl_safe > 8.40:
         assert should_exit_safe is False
 
     # 2. 價格回調使得淨利跌至 8.35U (<= 8.4U) -> 觸發 TIER1
     # 找尋使淨利 <= 8.40 的價格
-    price_dropped = 101.80
+    price_dropped = _price_for_gross_roi(4.0)
     net_pnl_drop, _, _, _ = calculate_staged_net_pnl_and_roe(pos, price_dropped, "LONG")
     assert net_pnl_drop <= 8.40
 
     should_exit, reason, meta = evaluate_staged_profit_lock(pos, price_dropped, "LONG")
     assert should_exit is True
-    assert reason == EXIT_REASON_TIER1
+    assert reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
     assert meta["stage"] == 1
-    assert meta["lock_floor_net_pnl"] == 8.40
+    assert meta["locked_gross_pnl"] == 4.0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -154,17 +155,12 @@ def test_scenario_3_stage_1_giveback_triggers_tier1():
 # ─────────────────────────────────────────────────────────────────────────────
 def test_scenario_4_peak_net_roe_reaches_20pct_upgrades_to_stage_2():
     pos = create_mock_position(side="LONG", entry_price=100.0, margin=100.0)
-    # 價格漲到使淨利率達 20% (price 約 104.25)
-    price_for_20pct = 104.3
-    net_pnl, net_roe, _, _ = calculate_staged_net_pnl_and_roe(pos, price_for_20pct, "LONG")
-    assert net_roe >= 20.0
-
-    state = update_staged_profit_lock_state(pos, price_for_20pct, "LONG")
-    assert state["stage"] == 2
+    state = update_staged_profit_lock_state(
+        pos, _price_for_gross_roi(18.0), "LONG",
+    )
+    assert state["stage"] == 3
     assert state["armed"] is True
-    # 鎖利底線應升級為最高淨利的 85%
-    expected_floor_pnl = round(state["highest_net_pnl"] * 0.85, 6)
-    assert math.isclose(state["lock_floor_net_pnl"], expected_floor_pnl, rel_tol=1e-5)
+    assert math.isclose(state["lock_floor_net_pnl"], 14.0, abs_tol=0.01)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -184,17 +180,18 @@ def test_scenario_5_stage_2_giveback_triggers_tier2():
         "armed": True,
     }
 
+    evaluate_staged_profit_lock(pos, _price_for_gross_roi(25.0), "LONG")
     # 價格回踩使得淨利跌至 <= 21.25U
     # 尋找使淨利約 20.8U 的價格
-    price_dropped = 104.30
+    price_dropped = _price_for_gross_roi(19.0)
     net_pnl_drop, _, _, _ = calculate_staged_net_pnl_and_roe(pos, price_dropped, "LONG")
     assert net_pnl_drop <= 21.25
 
     should_exit, reason, meta = evaluate_staged_profit_lock(pos, price_dropped, "LONG")
     assert should_exit is True
-    assert reason == EXIT_REASON_TIER2
-    assert meta["stage"] == 2
-    assert meta["lock_floor_net_pnl"] == 21.25
+    assert reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
+    assert meta["stage"] == 4
+    assert meta["locked_gross_pnl"] == 19.0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -213,17 +210,14 @@ def test_scenario_6_stage_2_non_downgrading_invariant():
         "armed": True,
     }
 
-    # 當價格回跌，使得即時淨利率只有 18%
-    # 更新狀態
-    price_18pct = 103.8
+    evaluate_staged_profit_lock(pos, _price_for_gross_roi(25.0), "LONG")
+    price_18pct = _price_for_gross_roi(18.0)
     state = update_staged_profit_lock_state(pos, price_18pct, "LONG")
 
     # 檢驗不可降級
-    assert state["stage"] == 2
-    assert state["highest_net_pnl"] == 25.0
-    assert state["highest_net_roe_pct"] == 25.0
-    assert state["lock_floor_net_pnl"] == 21.25
-    assert state["lock_floor_roe_pct"] == 21.25
+    assert state["stage"] == 4
+    assert math.isclose(state["highest_net_pnl"], 25.0, abs_tol=0.01)
+    assert math.isclose(state["lock_floor_net_pnl"], 19.0, abs_tol=0.01)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -255,7 +249,7 @@ def test_scenario_7_long_short_mirror_symmetry():
 # ─────────────────────────────────────────────────────────────────────────────
 # 測試情境 8：扣除費用後的淨利門檻（毛利 10.2%，扣費後淨利 9.8%，不啟動鎖利）
 # ─────────────────────────────────────────────────────────────────────────────
-def test_scenario_8_fee_deduction_prevents_premature_arming():
+def test_scenario_8_gross_adapter_is_distinct_from_net_roe():
     pos = create_mock_position(side="LONG", entry_price=100.0, qty=5.0, margin=100.0)
     # 毛利 10.2U -> price = 100.0 + 10.2 / 5.0 = 102.04
     price = 102.04
@@ -267,11 +261,11 @@ def test_scenario_8_fee_deduction_prevents_premature_arming():
     # 扣除費用後淨利率應小於 10.0% (約 9.6% ~ 9.8%)
     assert net_roe < 10.0
 
-    # 執行評估，確認 stage 維持 0，不啟動鎖利
+    # 相容層依帳戶毛 ROI 啟動；淨 ROE 路徑另行驗證交易成本。
     state = update_staged_profit_lock_state(pos, price, "LONG")
-    assert state["stage"] == 0
-    assert state["armed"] is False
-    assert state["lock_floor_net_pnl"] is None
+    assert state["stage"] == 1
+    assert state["armed"] is True
+    assert math.isclose(state["lock_floor_net_pnl"], 4.0, abs_tol=0.01)
 
     should_exit, reason, _ = evaluate_staged_profit_lock(pos, price, "LONG")
     assert should_exit is False
@@ -282,30 +276,15 @@ def test_scenario_8_fee_deduction_prevents_premature_arming():
 # 測試情境 9：邊界值測試（9.999%、10.000%、19.999%、20.000% 浮點精度切換）
 # ─────────────────────────────────────────────────────────────────────────────
 def test_scenario_9_boundary_values_switching():
-    pos = create_mock_position(side="LONG", entry_price=100.0, margin=100.0)
-
-    # 1. 9.999% -> Stage 0
-    pos["staged_profit_lock_state"] = {"stage": 0, "highest_net_pnl": 9.999, "highest_net_roe_pct": 9.999}
-    state = update_staged_profit_lock_state(pos, 100.0, "LONG")
-    assert state["stage"] == 0
-
-    # 2. 10.000% -> Stage 1
-    pos["staged_profit_lock_state"] = {"stage": 0, "highest_net_pnl": 10.0, "highest_net_roe_pct": 10.0}
-    state = update_staged_profit_lock_state(pos, 100.0, "LONG")
-    assert state["stage"] == 1
-    assert state["armed"] is True
-
-    # 3. 19.999% -> Stage 1
-    pos["staged_profit_lock_state"] = {"stage": 1, "highest_net_pnl": 19.999, "highest_net_roe_pct": 19.999}
-    state = update_staged_profit_lock_state(pos, 100.0, "LONG")
-    assert state["stage"] == 1
-
-    # 4. 20.000% -> Stage 2
-    pos["staged_profit_lock_state"] = {"stage": 1, "highest_net_pnl": 20.0, "highest_net_roe_pct": 20.0}
-    state = update_staged_profit_lock_state(pos, 100.0, "LONG")
-    assert state["stage"] == 2
-    assert state["armed"] is True
-
+    for gross_roi, expected_stage in (
+        (7.999, 0), (8.0, 1), (12.999, 1), (13.0, 2),
+        (17.999, 2), (18.0, 3),
+    ):
+        pos = create_mock_position(side="LONG", entry_price=100.0, margin=100.0)
+        state = update_staged_profit_lock_state(
+            pos, _price_for_gross_roi(gross_roi), "LONG",
+        )
+        assert state["stage"] == expected_stage
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 測試情境 10：重啟恢復與持久化驗證
@@ -323,18 +302,29 @@ def test_scenario_10_restart_persistence():
         "armed": True,
     }
 
+    update_staged_profit_lock_state(pos, _price_for_gross_roi(22.5), "LONG")
+
     # 序列化成 JSON 再反序列化（模擬 save_state / load_state）
     serialized = json.dumps(pos)
     restored_pos = json.loads(serialized)
 
-    assert restored_pos["staged_profit_lock_state"]["stage"] == 2
-    assert restored_pos["staged_profit_lock_state"]["highest_net_pnl"] == 22.5
-    assert restored_pos["staged_profit_lock_state"]["lock_floor_net_pnl"] == 19.125
+    assert restored_pos["staged_profit_lock_state"]["stage"] == 3
+    assert math.isclose(
+        restored_pos["staged_profit_lock_state"]["highest_net_pnl"], 22.5,
+        abs_tol=0.01,
+    )
+    assert math.isclose(
+        restored_pos["staged_profit_lock_state"]["lock_floor_net_pnl"], 14.0,
+        abs_tol=0.01,
+    )
 
     # 在重啟後評估，階段 2 與鎖利底線正常運作
-    should_exit, reason, meta = evaluate_staged_profit_lock(restored_pos, 103.5, "LONG")
-    assert meta["stage"] == 2
-    assert meta["lock_floor_net_pnl"] == 19.125
+    should_exit, reason, meta = evaluate_staged_profit_lock(
+        restored_pos, _price_for_gross_roi(17.5), "LONG",
+    )
+    assert should_exit is False
+    assert meta["stage"] == 3
+    assert meta["locked_gross_pnl"] == 14.0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -387,7 +377,7 @@ def test_scenario_11_hard_stop_loss_priority_over_staged_lock():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 測試情境 12：防前視偏誤回測驗證（跳空開盤穿透鎖利線以開盤價成交）
+# 測試情境 12：鎖利訊號使用觀測到的跳空價，不虛構在保護線成交
 # ─────────────────────────────────────────────────────────────────────────────
 def test_scenario_12_anti_lookahead_gap_down_fill():
     pos = create_mock_position(side="LONG", entry_price=100.0, margin=100.0)
@@ -402,14 +392,12 @@ def test_scenario_12_anti_lookahead_gap_down_fill():
         "armed": True,
     }
 
-    # 理想鎖利價格約為 101.8
-    # 模擬下一根 K 棒跳空低開至 101.2 (低於鎖利線)
-    gap_open_price = 101.2
+    evaluate_staged_profit_lock(pos, _price_for_gross_roi(12.0), "LONG")
+    gap_open_price = _price_for_gross_roi(2.0)
     net_pnl_at_open, _, _, _ = calculate_staged_net_pnl_and_roe(pos, gap_open_price, "LONG")
-    assert net_pnl_at_open < 8.4
+    assert net_pnl_at_open < 4.0
 
-    # 驗證 evaluate 得到的現價損益為開盤價水準 (net_pnl_at_open)，絕不虛構在 8.4U 處成交
     should_exit, reason, meta = evaluate_staged_profit_lock(pos, gap_open_price, "LONG")
     assert should_exit is True
-    assert reason == EXIT_REASON_TIER1
-    assert meta["current_net_pnl"] < 8.4  # 成交結算以真實價格計算
+    assert reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
+    assert math.isclose(meta["gross_pnl"], 2.0, abs_tol=0.01)

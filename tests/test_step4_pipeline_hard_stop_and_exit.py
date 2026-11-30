@@ -93,12 +93,21 @@ def test_hard_stops_disabled_no_sl_order_and_no_reconcile_sl(monkeypatch):
 def test_step4_entry_writes_none_stop_loss_when_hard_stops_disabled(monkeypatch, tmp_path):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", False)
+    monkeypatch.setattr(
+        "core.gates.htf_trend_lock.evaluate_htf_only_entry",
+        lambda *_args, **_kwargs: ("LONG", "TEST_HTF_ENTRY", {}),
+    )
+    monkeypatch.setattr(
+        "core.gates.htf_regime_gate.evaluate_htf_regime_entry_gate",
+        lambda **_kwargs: (True, "TEST_REGIME_ALLOWED", {}),
+    )
 
     import time
     now_min_sec = (int(time.time()) // 60) * 60
     df = _make_1m_df(count=30, end_open_sec=now_min_sec)
+    df.attrs["entry_finality_verified"] = True
     df.attrs["htf_trend_summary"] = {
-        "5m": {"trend": "BULLISH", "kc_mid_slope": 0.01, "ma5_slope": 0.01, "ma15_slope": 0.01, "kc_upper_slope": 0.01, "kc_lower_slope": 0.01},
+        "5m": {"trend": "BULLISH", "mid": 101.0, "kc_mid_slope": 0.01, "ma5_slope": 0.01, "ma15_slope": 0.01, "kc_upper_slope": 0.01, "kc_lower_slope": 0.01},
         "15m": {"trend": "BULLISH", "kc_mid_slope": 0.01, "ma5_slope": 0.01, "ma15_slope": 0.01, "kc_upper_slope": 0.01, "kc_lower_slope": 0.01},
     }
 
@@ -118,7 +127,7 @@ def test_step4_entry_writes_none_stop_loss_when_hard_stops_disabled(monkeypatch,
     )
     monkeypatch.setattr(
         "core.gates.htf_trend_lock.validate_htf_entry_trend",
-        lambda frame, side: (True, "OK", {}),
+        lambda frame, side, **kwargs: (True, "OK", {}),
     )
     monkeypatch.setattr(
         "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
@@ -314,6 +323,10 @@ def test_short_held_when_htf_bearish_despite_1m_rebound_exit_signal(monkeypatch,
     """Reproduce 0.01477 SHORT + 1m rebound green candle: must hold while HTF remains BEARISH."""
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", False)
+    monkeypatch.setattr(
+        "core.services.symbol_runner._heal_stale_step4_position",
+        lambda *_args, **_kwargs: False,
+    )
 
     import time
     now_min_sec = (int(time.time()) // 60) * 60
@@ -339,6 +352,7 @@ def test_short_held_when_htf_bearish_despite_1m_rebound_exit_signal(monkeypatch,
         })
     df = pd.DataFrame(rows)
     df.attrs["timeframe_ms"] = 60_000
+    df.attrs["entry_finality_verified"] = True
     # 15m and 5m still strictly BEARISH (all 5 lines pointing down)
     bearish_snap = {
         "mid": 0.01480,

@@ -78,20 +78,24 @@ def _weakening_bull_15m() -> pd.DataFrame:
 
 
 def _reversal_bull_5m() -> pd.DataFrame:
-    """5M 出現明確多頭反轉結構：中軌轉平上行、連兩紅陽、站上中軌、MA5 > MA15。"""
+    """5M 多頭反轉包含開倉後確認的峰值與結構突破。"""
     return _make_tf_df([
-        {"timestamp": 1700001500000, "open": 100.0, "close": 99.6, "kc_middle": 100.2, "ma5": 99.8, "ma15": 100.3},
-        {"timestamp": 1700001800000, "open": 99.6, "close": 100.2, "kc_middle": 100.1, "ma5": 100.0, "ma15": 100.2},
-        {"timestamp": 1700002100000, "open": 100.2, "close": 101.0, "kc_middle": 100.3, "ma5": 100.6, "ma15": 100.3},
+        {"timestamp": 1700000900000, "open": 100.2, "high": 100.4, "low": 99.4, "close": 99.6, "kc_middle": 100.6, "ma5": 100.1, "ma15": 100.8},
+        {"timestamp": 1700001200000, "open": 99.6, "high": 100.3, "low": 99.3, "close": 100.0, "kc_middle": 100.2, "ma5": 99.9, "ma15": 100.5},
+        {"timestamp": 1700001500000, "open": 100.2, "high": 101.2, "low": 100.0, "close": 100.8, "kc_middle": 100.1, "ma5": 100.0, "ma15": 100.2},
+        {"timestamp": 1700001800000, "open": 100.4, "high": 100.8, "low": 100.3, "close": 100.7, "kc_middle": 100.2, "ma5": 100.3, "ma15": 100.2},
+        {"timestamp": 1700002100000, "open": 100.8, "high": 101.6, "low": 100.7, "close": 101.5, "kc_middle": 100.4, "ma5": 100.7, "ma15": 100.3},
     ])
 
 
 def _reversal_bear_5m() -> pd.DataFrame:
-    """5M 出現明確空頭反轉結構：中軌轉平下行、連兩黑陰、跌破中軌、MA5 < MA15。"""
+    """5M 空頭反轉包含開倉後確認的谷值與結構突破。"""
     return _make_tf_df([
-        {"timestamp": 1700001500000, "open": 100.0, "close": 100.4, "kc_middle": 99.8, "ma5": 100.2, "ma15": 99.7},
-        {"timestamp": 1700001800000, "open": 100.4, "close": 99.8, "kc_middle": 99.9, "ma5": 100.0, "ma15": 99.8},
-        {"timestamp": 1700002100000, "open": 99.8, "close": 99.0, "kc_middle": 99.7, "ma5": 99.4, "ma15": 99.7},
+        {"timestamp": 1700000900000, "open": 99.8, "high": 100.6, "low": 99.7, "close": 100.4, "kc_middle": 99.4, "ma5": 99.9, "ma15": 99.1},
+        {"timestamp": 1700001200000, "open": 100.4, "high": 100.7, "low": 99.8, "close": 100.0, "kc_middle": 99.8, "ma5": 100.1, "ma15": 99.5},
+        {"timestamp": 1700001500000, "open": 100.0, "high": 100.1, "low": 98.8, "close": 99.2, "kc_middle": 99.9, "ma5": 100.0, "ma15": 99.8},
+        {"timestamp": 1700001800000, "open": 99.5, "high": 99.6, "low": 99.0, "close": 99.1, "kc_middle": 99.8, "ma5": 99.7, "ma15": 99.7},
+        {"timestamp": 1700002100000, "open": 99.0, "high": 99.1, "low": 98.2, "close": 98.4, "kc_middle": 99.5, "ma5": 99.3, "ma15": 99.6},
     ])
 
 
@@ -102,23 +106,23 @@ def _reversal_bear_5m() -> pd.DataFrame:
 class TestSectionA_EarlyHtfExit:
     def test_a01_short_5m_bull_reversal_with_15m_exhaustion_exits_early(self):
         ok, reason, det = evaluate_htf_two_stage_exit(
-            {"side": "SHORT", "symbol": "1000PEPE/USDT"},
+            {"side": "SHORT", "symbol": "1000PEPE/USDT", "open_timestamp_ms": 1_700_000_000_000},
             frame_5m=_reversal_bull_5m(),
             frame_15m=_weakening_bear_15m(),
         )
         assert ok is True
         assert reason == EXIT_REASON_HTF_TWO_STAGE_REVERSAL
-        assert det["stage"] == "CONFIRMED_REVERSAL_EXIT"
+        assert det["stage"] == "EXIT_VALIDATED"
 
     def test_a02_long_5m_bear_reversal_with_15m_exhaustion_exits_early(self):
         ok, reason, det = evaluate_htf_two_stage_exit(
-            {"side": "LONG", "symbol": "龙虾/USDT"},
+            {"side": "LONG", "symbol": "龙虾/USDT", "open_timestamp_ms": 1_700_000_000_000},
             frame_5m=_reversal_bear_5m(),
             frame_15m=_weakening_bull_15m(),
         )
         assert ok is True
         assert reason == EXIT_REASON_HTF_TWO_STAGE_REVERSAL
-        assert det["stage"] == "CONFIRMED_REVERSAL_EXIT"
+        assert det["stage"] == "EXIT_VALIDATED"
 
     def test_a03_short_normal_5m_bounce_with_strong_15m_bear_holds(self):
         """5M 普通反彈（未站上中軌、中軌仍下行）+ 15M 仍強空頭 → 不得平空。"""
@@ -128,7 +132,7 @@ class TestSectionA_EarlyHtfExit:
             {"timestamp": 1700002100000, "open": 99.6, "close": 100.0, "kc_middle": 100.1, "ma5": 99.9, "ma15": 100.6},
         ])
         ok, reason, _ = evaluate_htf_two_stage_exit(
-            {"side": "SHORT"},
+            {"side": "SHORT", "open_timestamp_ms": 1_700_000_000_000},
             frame_5m=mild_bounce_5m,
             frame_15m=_strong_bear_15m(),
         )
@@ -153,7 +157,7 @@ class TestSectionA_EarlyHtfExit:
     def test_a05_5m_major_break_plus_15m_exhaustion_does_not_delay(self):
         """5M 已重大結構破壞且 15M 動能衰竭 → 立即退出，不延遲。"""
         ok, reason, _ = evaluate_htf_two_stage_exit(
-            {"side": "SHORT"},
+            {"side": "SHORT", "open_timestamp_ms": 1_700_000_000_000},
             frame_5m=_reversal_bull_5m(),
             frame_15m=_weakening_bear_15m(),
         )
@@ -165,7 +169,7 @@ class TestSectionA_EarlyHtfExit:
         df15 = _weakening_bear_15m()
         assert float(df15.iloc[-1]["ma5"]) < float(df15.iloc[-1]["ma15"])
         ok, _, _ = evaluate_htf_two_stage_exit(
-            {"side": "SHORT"},
+            {"side": "SHORT", "open_timestamp_ms": 1_700_000_000_000},
             frame_5m=_reversal_bull_5m(),
             frame_15m=df15,
         )
@@ -231,8 +235,8 @@ class TestSectionA_EarlyHtfExit:
     def test_a10_unclosed_5m_bar_ignored_only_closed_bars_used(self):
         """未收盤（is_closed=False）的 5M K 棒不可用來判定 KC 中軌反轉。"""
         df_5m = _reversal_bull_5m().copy()
-        # 把最後一根反轉棒標記為未收盤，前面僅剩 2 根不足 3 根已收盤
-        df_5m.loc[df_5m.index[-1], "is_closed"] = False
+        # 留下不足三根已收盤資料，不以未收線資料補足結構驗證。
+        df_5m.loc[df_5m.index[-3:], "is_closed"] = False
         ok, reason, _ = evaluate_htf_two_stage_exit(
             {"side": "SHORT"},
             frame_5m=df_5m,

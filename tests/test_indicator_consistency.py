@@ -21,12 +21,17 @@ from core.gates.breakout_continuation_entry_gate import BreakoutContinuationEntr
 from core.gates.holding_protection_gate import HoldingProtectionExitGate
 
 
-def _generate_ohlcv_data(num_bars: int = 60, seed: int = 42) -> pd.DataFrame:
+def _generate_ohlcv_data(
+    num_bars: int = 60,
+    seed: int = 42,
+    interval_ms: int = 60_000,
+) -> pd.DataFrame:
     """生成確定性 OHLCV 測試資料。"""
     np.random.seed(seed)
     base_price = 100.0
     records = []
-    current_time = 1700000000000  # ms
+    now_ms = pd.Timestamp.now(tz="UTC").value // 1_000_000
+    current_time = (now_ms // interval_ms - num_bars) * interval_ms
 
     for i in range(num_bars):
         change = np.random.normal(0, 1.5)
@@ -37,16 +42,19 @@ def _generate_ohlcv_data(num_bars: int = 60, seed: int = 42) -> pd.DataFrame:
         vol = 1000.0 + np.random.uniform(100, 500)
 
         records.append({
-            "timestamp": current_time + (i * 60000),
+            "timestamp": current_time + (i * interval_ms),
             "open": round(open_p, 4),
             "high": round(high_p, 4),
             "low": round(low_p, 4),
             "close": round(close_p, 4),
             "volume": round(vol, 2),
+            "is_closed": True,
         })
         base_price = close_p
 
-    return pd.DataFrame(records)
+    df = pd.DataFrame(records)
+    df.attrs["timeframe_ms"] = interval_ms
+    return df
 
 
 def test_main_trading_and_chart_indicators_match():
@@ -168,8 +176,8 @@ def test_no_lookahead_bias_and_atr_warmup():
 def test_different_timeframes_isolation():
     """5. 驗證不同 K 線週期 (1m, 3m, 5m) 的指標與快取互不污染。"""
     df_1m = _generate_ohlcv_data(40, seed=101)
-    df_3m = _generate_ohlcv_data(40, seed=303)
-    df_5m = _generate_ohlcv_data(40, seed=505)
+    df_3m = _generate_ohlcv_data(40, seed=303, interval_ms=180_000)
+    df_5m = _generate_ohlcv_data(40, seed=505, interval_ms=300_000)
 
     snap_1m = DataPipeline.calculate_snapshot("BTC/USDT", df_1m)
     snap_3m = DataPipeline.calculate_snapshot("BTC/USDT", df_3m)
@@ -196,9 +204,11 @@ def test_unclosed_bar_not_treated_as_confirmed_pivot_or_breakout():
             "low": last_c - 0.2,
             "close": last_c + 1.8,
             "volume": 2000.0,
+            "is_closed": True,
         }
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
+    df.loc[df.index[-1], "is_closed"] = False
     snapshot = DataPipeline.calculate_snapshot("BTC/USDT", df)
     assert snapshot is not None
 
@@ -224,17 +234,15 @@ def test_unclosed_bar_not_treated_as_confirmed_pivot_or_breakout():
 
 
 def test_existing_net_roe_profit_lock_still_intact():
-    """7. 驗證透過 NetRoeLockConfig 支援自訂鎖利規則 (如既有 10% 啟動、回吐 3 個百分點平倉) 依然健全通過。"""
+    """7. 驗證現行 5% 啟動及 10% 峰值後回吐 3 個百分點的鎖利規則。"""
     from core.services.exits.net_roe_profit_lock import evaluate_net_roe_profit_lock, NetRoeLockConfig
     from tests.test_unified_net_roe_profit_lock import _price_for_net_roe
 
-    legacy_cfg = NetRoeLockConfig(
-        tier1_start=10.0,
-        tier1_floor=7.0,
+    current_cfg = NetRoeLockConfig(
+        tier1_start=5.0,
+        tier1_floor=0.0,
         tier2_start=10.0,
         tier2_giveback=3.0,
-        tier3_start=30.0,
-        tier3_giveback=3.0,
     )
 
     entry = 100.0
@@ -245,22 +253,24 @@ def test_existing_net_roe_profit_lock_still_intact():
         "qty": 1.0,
         "leverage": 5.0,
         "margin": 20.0,
+        "position_uid": "indicator-test-position",
     }
 
-    # 1. 價格先衝上 +15% 淨 ROE -> 啟動鎖利，底線更新為 +12%
+    # 1. 峰值淨 ROE 達 +15% 後，保護線為峰值減 3 個百分點。
     price_15 = _price_for_net_roe("LONG", 15.0, entry=entry, leverage=5.0)
-    exit_15, reason_15, meta_15 = evaluate_net_roe_profit_lock(pos, price_15, "LONG", config=legacy_cfg)
+    exit_15, reason_15, meta_15 = evaluate_net_roe_profit_lock(pos, price_15, "LONG", config=current_cfg)
     assert exit_15 is False, "推升至 +15% 時不應立即平倉"
-    assert pos.get("profit_lock_armed") is True, "應已啟動鎖利"
-    assert abs(pos.get("highest_net_roe", 0) - 15.0) < 0.1, "最高 ROE 應記錄為 15%"
+    assert pos.get("profit_lock_active") is True, "應已啟動鎖利"
+    assert abs(pos.get("peak_net_roe", 0) - 15.0) < 0.1, "最高 ROE 應記錄為 15%"
+    assert abs(meta_15["profit_lock_floor"] - 12.0) < 0.1
 
-    # 2. 回落至 +13% (回吐 2%，未破 12% 鎖利底線) -> 續抱
+    # 2. 回落至 +13% (高於 12% 鎖利底線) -> 續抱
     price_13 = _price_for_net_roe("LONG", 13.0, entry=entry, leverage=5.0)
-    exit_13, reason_13, meta_13 = evaluate_net_roe_profit_lock(pos, price_13, "LONG", config=legacy_cfg)
+    exit_13, reason_13, meta_13 = evaluate_net_roe_profit_lock(pos, price_13, "LONG", config=current_cfg)
     assert exit_13 is False, f"回吐 2% 不應平倉: {reason_13}"
 
-    # 3. 回落至 +11.9% (回吐超過 3%，跌破 12% 底線) -> 必須觸發平倉
+    # 3. 回落至 +11.9% (跌破 12% 底線) -> 必須觸發平倉
     price_11_9 = _price_for_net_roe("LONG", 11.9, entry=entry, leverage=5.0)
-    exit_11_9, reason_11_9, meta_11_9 = evaluate_net_roe_profit_lock(pos, price_11_9, "LONG", config=legacy_cfg)
+    exit_11_9, reason_11_9, meta_11_9 = evaluate_net_roe_profit_lock(pos, price_11_9, "LONG", config=current_cfg)
     assert exit_11_9 is True, "回吐超過 3% 必須觸發 PROFIT_LOCK 平倉"
     assert "PROFIT_LOCK" in reason_11_9
