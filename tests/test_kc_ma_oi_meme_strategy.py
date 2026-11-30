@@ -81,6 +81,19 @@ def test_strategy_short_signal_on_streamlined_criteria():
     assert intent.suggested_tp_price < intent.price
 
 
+def test_calculate_indicators_ignores_nested_dataframe_attrs():
+    strategy = KCMaOIStrategy()
+    df = _generate_synthetic_df(50)
+    expected = strategy.calculate_indicators(df)
+    df.attrs["df_5m"] = _generate_synthetic_df(30, trend="UP")
+    df.attrs["df_15m"] = _generate_synthetic_df(30, trend="DOWN")
+
+    actual = strategy.calculate_indicators(df)
+
+    for column in expected.columns:
+        assert actual[column].equals(expected[column])
+
+
 def test_strategy_not_blocked_by_extreme_funding_or_oi():
     """Verify that OI plunges and extreme funding rates do NOT block entry anymore."""
     strategy = KCMaOIStrategy()
