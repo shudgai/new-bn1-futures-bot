@@ -120,7 +120,7 @@ def _make_5m_true_peak_df() -> pd.DataFrame:
             "low": low,
             "close": close,
             "volume": 5000.0,
-            "ma5": 100.0,
+            "ma5": 100.5 if index in (2, 3) else 100.0,
             "ma15": 100.0,
             "kc_middle": 100.0,
             "kc_upper": 101.0,
