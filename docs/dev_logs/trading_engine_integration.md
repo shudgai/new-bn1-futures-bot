@@ -75,3 +75,10 @@
 - **Change**: Format exceptions returned by `asyncio.gather` from the original exception traceback; replace DataFrame fallback `or` expressions with explicit `None`/empty checks; normalize snapshot `candles` DataFrames to records before iteration. Add regression coverage for DataFrame and empty-frame fallbacks.
 - **Verification**: Focused regression tests: 5 passed. `compileall` and `git diff --check` passed. A broader scan/entry test run had 30 failures and 38 passes, including dry-run and strategy-gate cases; a complete scan-to-open dry run is therefore not verified. No deployment, restart, or exchange order was performed.
 - **WAIT Gates**: LONG/SHORT, LOBSTER/CAP, live trigger, ATR, bridge, dedupe, consumption, persistence, restart, order safety, and arbitration are NOT_TESTED; doji classification is PASS for specification/static helper trace only. `TRADING_GATE = BLOCK`.
+
+### [2026-12-01 07:21 UTC+8] - Modification Phase: Earlier confirmed 5M pivot exits
+- **Author**: shudgai999 / Copilot
+- **Target Files & Lines**: `core/gates/true_pivot_gate.py`; `core/services/exits/htf_two_stage_exit.py`; `tests/test_htf_two_stage_exit_and_reentry.py`; `tests/test_htf_cycle_exit_and_reentry.py`.
+- **Modification Description**: Give a valid post-entry, CLOSED 5M three-point pivot exit authority before the later two-stage swing-break requirement. LONG requires a local confirmed peak and a bearish confirmation close below both the pivot body midpoint and MA5; SHORT mirrors this. Require consecutive 5M timestamps and valid OHLC. The dedicated pivot exit does not wait for 15M reversal.
+- **Trigger Reason & Requirement**: User reported late exits despite the 5M middle channel turning down and a three-point pivot forming.
+- **Verification & Test Status**: In an isolated source copy, the two focused HTF suites passed (41 passed). An expanded pivot run reported 47 passed and 4 failures; all four failures reproduce on committed `HEAD` and are outside this 5M exit change. A working-tree test run overlapped the active service and detected runtime state-file changes; those files were preserved. No deployment or restart performed.

@@ -99,6 +99,52 @@ def _reversal_bear_5m() -> pd.DataFrame:
     ])
 
 
+def _confirmed_5m_pivot(side: str) -> pd.DataFrame:
+    """最近三根已收線 5M K 形成可執行的峰頂／谷底確認。"""
+    base_ts = 1_700_000_000_000
+    bars = [
+        {
+            "timestamp": base_ts - 300_000, "open": 99.2, "high": 99.8,
+            "low": 99.0, "close": 99.5, "ma5": 99.4,
+            "kc_middle": 101.5, "atr": 1.0,
+        },
+        {
+            "timestamp": base_ts, "open": 99.4, "high": 100.0,
+            "low": 99.0, "close": 99.8, "ma5": 99.5,
+            "kc_middle": 101.2, "atr": 1.0,
+        },
+    ]
+    if side == "LONG":
+        bars.extend([
+            {
+                "timestamp": base_ts + 300_000, "open": 100.0, "high": 102.0,
+                "low": 99.8, "close": 101.8, "ma5": 101.5,
+                "kc_middle": 100.9, "atr": 1.0,
+            },
+            {
+                "timestamp": base_ts + 600_000, "open": 101.7, "high": 101.9,
+                "low": 100.5, "close": 100.7, "ma5": 101.0,
+                "kc_middle": 100.6, "atr": 1.0,
+            },
+        ])
+    else:
+        bars.extend([
+            {
+                "timestamp": base_ts + 300_000, "open": 99.8, "high": 100.0,
+                "low": 98.0, "close": 98.2, "ma5": 98.5,
+                "kc_middle": 100.9, "atr": 1.0,
+            },
+            {
+                "timestamp": base_ts + 600_000, "open": 98.3, "high": 99.4,
+                "low": 98.1, "close": 99.2, "ma5": 99.0,
+                "kc_middle": 100.6, "atr": 1.0,
+            },
+        ])
+    frame = _make_tf_df(bars)
+    frame.attrs["timeframe_ms"] = 300_000
+    return frame
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # A. 大週期提早平倉測試（10 項）
 # ──────────────────────────────────────────────────────────────────────────────
@@ -244,6 +290,30 @@ class TestSectionA_EarlyHtfExit:
         )
         assert ok is False
         assert reason == "HTF_TWO_STAGE_DATA_UNAVAILABLE"
+
+    @pytest.mark.parametrize(
+        ("side", "expected_pivot"),
+        [("LONG", "PEAK"), ("SHORT", "VALLEY")],
+    )
+    def test_confirmed_5m_three_point_pivot_exits_without_later_structure_break(
+        self, side, expected_pivot,
+    ):
+        """中軌下行時，確認的 5M 峰谷不得再等更晚的擺動結構破位。"""
+        position = {
+            "side": side,
+            "open_timestamp_ms": 1_700_000_000_000 - 300_000,
+        }
+
+        should_exit, reason, details = evaluate_htf_two_stage_exit(
+            position,
+            frame_5m=_confirmed_5m_pivot(side),
+        )
+
+        assert should_exit is True
+        assert reason == f"EXIT_BY_HTF_5M_TRUE_{expected_pivot}"
+        assert details["stage"] == "EXIT_VALIDATED"
+        assert details["pivot_timestamp"] == 1_700_000_300_000
+        assert details["confirm_timestamp"] == 1_700_000_600_000
 
 
 # ──────────────────────────────────────────────────────────────────────────────

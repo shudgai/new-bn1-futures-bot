@@ -200,6 +200,35 @@ def evaluate_htf_two_stage_exit(
     if side not in ("LONG", "SHORT"):
         return False, "INVALID_SIDE", {}
 
+    attrs = getattr(frame_1m, "attrs", {}) if frame_1m is not None else {}
+    if not isinstance(attrs, dict):
+        attrs = {}
+    pivot_frame_5m = frame_5m if isinstance(frame_5m, pd.DataFrame) else attrs.get("df_5m")
+    if not isinstance(pivot_frame_5m, pd.DataFrame):
+        pivot_frame_5m = _resample_if_needed(frame_1m, 300_000)
+    if isinstance(pivot_frame_5m, pd.DataFrame):
+        from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+        pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
+            frame_1m,
+            side,
+            position=position,
+            frame_5m=pivot_frame_5m,
+        )
+        if pivot_ok:
+            pivot_type = "PEAK" if side == "LONG" else "VALLEY"
+            return True, pivot_reason, {
+                **pivot_details,
+                "side": side,
+                "stage": "EXIT_VALIDATED",
+                "ev_5m": [f"5M_TRUE_{pivot_type}_PIVOT_CONFIRMED"],
+                "ev_15m": [],
+                "has_5m_strong_reversal": True,
+                "has_5m_structure_break": False,
+                "midline_reversed": None,
+                "5m_bar_timestamp": pivot_details.get("confirm_timestamp"),
+            }
+
     m5, m15 = _resolve_5m_15m_metrics(frame_1m, frame_5m=frame_5m, frame_15m=frame_15m)
     if m5 is None:
         return False, "HTF_TWO_STAGE_DATA_UNAVAILABLE", {"has_5m": False, "has_15m": m15 is not None}

@@ -1,25 +1,8 @@
-"""Mathematically-confirmed true peak / true valley gates (Fail-Closed).
+"""Fail-closed true-pivot authority for entry and position exits.
 
-User directive: 「可以用數學算出是不是真谷底真峰頂嗎？若行不是真峰谷就不要開倉平倉」
-- OPEN_LONG requires a mathematically-confirmed TRUE VALLEY.
-- OPEN_SHORT requires a mathematically-confirmed TRUE PEAK.
-- Closing LONG requires a TRUE PEAK; closing SHORT requires a TRUE VALLEY.
-- Safety exits (① emergency + ④ GROSS_STAGED_PROFIT_LOCK) bypass upstream
-  via holding_protection_gate.is_safety_exit_reason.
-
-Math (closed bars only, never the live bar):
-    closed  = confirmed closed candles (closed_entry_candles)
-    pivot   = closed.iloc[-2]
-    confirm = closed.iloc[-1]
-    left     = the closed candle immediately before the candidate pivot
-    TRUE VALLEY:
-        p.low < left.low; later lows stay above p.low; c.close > c.open;
-        c.close > (p.open + p.close) / 2;
-        |c.close - c.open| >= 0.35 * confirm_atr;
-        (c.close - p.low) >= 0.45 * pivot_atr
-    TRUE PEAK: p.high > left.high; later highs stay below p.high; mirrored
-    candle-body and ATR checks. A swing pivot is local; it need not exceed
-    every earlier high/low in the loaded history.
+Generic pivot checks retain their ATR body/reversal filters. The dedicated 5M
+close authority uses the approved three-bar body-midpoint and MA5 confirmation,
+and does not wait for a later swing-structure break or 15M reversal.
 """
 from __future__ import annotations
 
@@ -39,6 +22,22 @@ def _finite(value: Any) -> Optional[float]:
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) else None
+
+
+def _valid_pivot_ohlc(row: Any) -> Optional[Dict[str, float]]:
+    values = {
+        key: _finite(row.get(key))
+        for key in ("open", "high", "low", "close")
+    }
+    if any(value is None or value <= 0 for value in values.values()):
+        return None
+    opened = values["open"]
+    high = values["high"]
+    low = values["low"]
+    close = values["close"]
+    if high < max(opened, close) or low > min(opened, close) or low > high:
+        return None
+    return {key: float(value) for key, value in values.items()}
 
 
 def _bar_atr(row: Any, atr_override: Optional[float]) -> Optional[float]:
@@ -223,7 +222,7 @@ def close_5m_pivot_authority(
         closed = pd.DataFrame()
     if (
         not isinstance(closed, pd.DataFrame)
-        or len(closed) < _MIN_CLOSED_BARS
+        or len(closed) < 3
         or "timestamp" not in closed.columns
     ):
         return False, "NOT_TRUE_PIVOT_5M_CLOSED_DATA_UNAVAILABLE", {}
@@ -257,30 +256,89 @@ def close_5m_pivot_authority(
     if opened_at < 100_000_000_000:
         opened_at *= 1000.0
 
-    ok, code, details = close_pivot_authority(
-        candidate, held_side, atr_override,
-    )
-    if not ok:
-        return False, f"NOT_TRUE_PIVOT_5M:{code}", details
-
-    pivot_timestamp = _finite(details.get("pivot_timestamp"))
-    confirm_timestamp = _finite(details.get("confirm_timestamp"))
-    if pivot_timestamp is not None and pivot_timestamp < 100_000_000_000:
-        pivot_timestamp *= 1000.0
-    if confirm_timestamp is not None and confirm_timestamp < 100_000_000_000:
-        confirm_timestamp *= 1000.0
-    if (
-        pivot_timestamp is None
-        or confirm_timestamp is None
-        or pivot_timestamp < opened_at
-        or confirm_timestamp < opened_at
-    ):
-        return False, "NOT_TRUE_PIVOT_5M_BEFORE_POSITION_ENTRY", details
-
     side_u = str(held_side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return False, "NOT_TRUE_PIVOT_BAD_SIDE", {}
+    bars = closed.iloc[max(0, len(closed) - 4):]
+    if not {"open", "high", "low", "close", "ma5"}.issubset(bars.columns):
+        return False, "NOT_TRUE_PIVOT_5M_FIELDS_UNAVAILABLE", {}
     pivot_type = "PEAK" if side_u == "LONG" else "VALLEY"
-    details = {**details, "timeframe": "5m", "15m_veto_applied": False}
-    return True, f"EXIT_BY_HTF_5M_TRUE_{pivot_type}", details
+    confirmed_before_entry = False
+    for pivot_idx in range(len(bars) - 2, 0, -1):
+        left, pivot, confirm = (
+            bars.iloc[pivot_idx - 1],
+            bars.iloc[pivot_idx],
+            bars.iloc[pivot_idx + 1],
+        )
+        left_ohlc = _valid_pivot_ohlc(left)
+        pivot_ohlc = _valid_pivot_ohlc(pivot)
+        confirm_ohlc = _valid_pivot_ohlc(confirm)
+        if left_ohlc is None or pivot_ohlc is None or confirm_ohlc is None:
+            return False, "NOT_TRUE_PIVOT_5M_INVALID_OHLC", {}
+
+        pivot_timestamp = _finite(pivot.get("timestamp"))
+        confirm_timestamp = _finite(confirm.get("timestamp"))
+        if pivot_timestamp is not None and pivot_timestamp < 100_000_000_000:
+            pivot_timestamp *= 1000.0
+        if confirm_timestamp is not None and confirm_timestamp < 100_000_000_000:
+            confirm_timestamp *= 1000.0
+        if (
+            pivot_timestamp is None
+            or confirm_timestamp is None
+        ):
+            continue
+
+        confirm_ma5 = _finite(confirm.get("ma5"))
+        if confirm_ma5 is None or confirm_ma5 <= 0:
+            return False, "NOT_TRUE_PIVOT_5M_MA5_UNAVAILABLE", {}
+        pivot_midpoint = (
+            pivot_ohlc["open"] + pivot_ohlc["close"]
+        ) / 2.0
+        later = bars.iloc[pivot_idx + 1:]
+        if side_u == "LONG":
+            confirmed = (
+                pivot_ohlc["high"] > left_ohlc["high"]
+                and bool(
+                    (
+                        pd.to_numeric(later["high"], errors="coerce")
+                        < pivot_ohlc["high"]
+                    ).all()
+                )
+                and confirm_ohlc["close"] < confirm_ohlc["open"]
+                and confirm_ohlc["close"] < pivot_midpoint
+                and confirm_ohlc["close"] < confirm_ma5
+            )
+        else:
+            confirmed = (
+                pivot_ohlc["low"] < left_ohlc["low"]
+                and bool(
+                    (
+                        pd.to_numeric(later["low"], errors="coerce")
+                        > pivot_ohlc["low"]
+                    ).all()
+                )
+                and confirm_ohlc["close"] > confirm_ohlc["open"]
+                and confirm_ohlc["close"] > pivot_midpoint
+                and confirm_ohlc["close"] > confirm_ma5
+            )
+        if confirmed:
+            if pivot_timestamp < opened_at or confirm_timestamp < opened_at:
+                confirmed_before_entry = True
+                continue
+            return True, f"EXIT_BY_HTF_5M_TRUE_{pivot_type}", {
+                "pivot_timestamp": pivot_timestamp,
+                "confirm_timestamp": confirm_timestamp,
+                "pivot_bar": pivot_ohlc,
+                "confirm_bar": confirm_ohlc,
+                "pivot_body_midpoint": pivot_midpoint,
+                "confirm_ma5": confirm_ma5,
+                "timeframe": "5m",
+                "15m_veto_applied": False,
+            }
+
+    if confirmed_before_entry:
+        return False, "NOT_TRUE_PIVOT_5M_BEFORE_POSITION_ENTRY", {}
+    return False, f"NOT_TRUE_PIVOT_5M:{pivot_type}_NOT_CONFIRMED", {}
 
 
 def is_urgent_safety_exit_reason(reason: str) -> bool:
