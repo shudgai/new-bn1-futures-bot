@@ -1,9 +1,8 @@
-"""HTF Cycle End Exit Gate — 大週期「結束」即觸發平倉，比 htf_only_exit 更敏感。
+"""HTF cycle exit gate — ordinary closes require a post-entry 5m true pivot.
 
 規則：
-- 持倉中每根 HTF K 線收盤後呼叫 evaluate_htf_cycle_ended_exit()。
-- htf_cycle_ended_evidence() 返回非 None（FLAT 或反向趨勢）→ 立即放行平倉。
-- 不等 15m 三線同時反向（那是 htf_only_exit 的更嚴格版本）。
+- 已收線的 5m 真峰／真谷是一般平倉依據，不要求 15m 趨勢先轉平或反向。
+- HTF 進入 FLAT 或反向但尚未確認真峰谷時，只記錄等待，不放行平倉。
 - 與 tick_hard_stop 分離：本模組只看已收盤的 HTF K 線，不用即時報價。
 """
 from __future__ import annotations
@@ -22,7 +21,7 @@ def evaluate_htf_cycle_ended_exit(
     frame_5m: Any = None,
     frame_15m: Any = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """判斷大週期是否已結束，決定是否平倉。
+    """判斷是否已有開倉後的 5m 真峰／真谷確認。
 
     Args:
         position: 當前持倉 dict，需含 'side'。
@@ -42,67 +41,41 @@ def evaluate_htf_cycle_ended_exit(
     except ImportError:
         return False, "HTF_CYCLE_EXIT_IMPORT_ERROR", {}
 
-    # 取得大週期結束證據
-    evidence = htf_cycle_ended_evidence(frame, side, frame_5m=frame_5m, frame_15m=frame_15m)
+    from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+    pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
+        frame,
+        side,
+        position=position,
+        frame_5m=frame_5m,
+    )
+    if pivot_ok:
+        logger.info(
+            "[HTF_5M_TRUE_PIVOT_EXIT] symbol=%s side=%s reason=%s",
+            (position or {}).get("symbol", "?"),
+            side,
+            pivot_reason,
+        )
+        return True, pivot_reason, pivot_details
+
+    evidence = htf_cycle_ended_evidence(
+        frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
+    )
+    direction = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
     if evidence is None:
-        # 大週期仍在支撐持倉方向，續抱
-        direction = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
         return False, f"HTF_CYCLE_ACTIVE_{direction}", {
             "htf_direction": direction,
             "held_side": side,
+            "pivot_veto": pivot_reason,
         }
 
-    htf_state = evidence.get("htf_state", "")
-    reason_code = evidence.get("reason", "HTF_CYCLE_ENDED")
-
-    # 大週期五線進入 FLAT → 先平倉觀望，不立即反手
-    if htf_state == "STATE_B_FLAT_EXIT":
-        exit_reason = "EXIT_BY_HTF_CYCLE_ENDED_FLAT"
-        logger.info(
-            "🔚 [HTF_CYCLE_EXIT] symbol=%s side=%s state=FLAT → 大週期趨勢結束(走平)，平倉觀望。"
-            " KC_mid=%.6f prev=%.6f ma5=%.6f ma15=%.6f",
-            (position or {}).get("symbol", "?"), side,
-            float(evidence.get("kc_middle") or 0),
-            float(evidence.get("prev_kc_middle") or 0),
-            float(evidence.get("ma5") or 0),
-            float(evidence.get("ma15") or 0),
-        )
-        return True, exit_reason, {
-            "htf_state": htf_state,
-            "reason_code": reason_code,
-            "primary_tf": evidence.get("primary_tf"),
-            "kc_middle": evidence.get("kc_middle"),
-            "ma5": evidence.get("ma5"),
-            "ma15": evidence.get("ma15"),
-        }
-
-    # 大週期五線明確反轉 → 平倉，並標記允許反手評估
-    if htf_state == "STATE_C_REVERSAL":
-        exit_reason = "EXIT_BY_HTF_CYCLE_ENDED_REVERSAL"
-        opposite_side = "SHORT" if side == "LONG" else "LONG"
-        logger.info(
-            "🔄 [HTF_CYCLE_EXIT] symbol=%s side=%s state=REVERSAL → 大週期趨勢反轉，平倉並標記可評估反手(%s)。"
-            " KC_mid=%.6f prev=%.6f ma5=%.6f ma15=%.6f",
-            (position or {}).get("symbol", "?"), side, opposite_side,
-            float(evidence.get("kc_middle") or 0),
-            float(evidence.get("prev_kc_middle") or 0),
-            float(evidence.get("ma5") or 0),
-            float(evidence.get("ma15") or 0),
-        )
-        return True, exit_reason, {
-            "htf_state": htf_state,
-            "reason_code": reason_code,
-            "primary_tf": evidence.get("primary_tf"),
-            "opposite_side_candidate": opposite_side,
-            "allow_reversal_check": True,  # 告知上游可評估反手，但必須重新驗證開倉條件
-            "kc_middle": evidence.get("kc_middle"),
-            "ma5": evidence.get("ma5"),
-            "ma15": evidence.get("ma15"),
-            "line_slopes": evidence.get("line_slopes", {}),
-        }
-
-    # 其他未知狀態，安全返回不平倉
-    return False, f"HTF_CYCLE_EXIT_UNKNOWN_STATE:{htf_state}", {}
+    return False, "HTF_CYCLE_ENDED_WAITING_5M_TRUE_PIVOT", {
+        "htf_direction": direction,
+        "held_side": side,
+        "htf_state": evidence.get("htf_state"),
+        "reason_code": evidence.get("reason"),
+        "pivot_veto": pivot_reason,
+    }
 
 
 def evaluate_htf_wrong_direction_stop(

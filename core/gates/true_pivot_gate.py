@@ -36,7 +36,7 @@ _MIN_CLOSED_BARS = 4
 def _finite(value: Any) -> Optional[float]:
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) else None
 
@@ -184,3 +184,110 @@ def close_pivot_authority(
     if side_u == "SHORT":
         return true_pivot_confirmed(frame, "VALLEY", atr_override)
     return False, "NOT_TRUE_PIVOT_BAD_SIDE", {}
+
+
+def close_5m_pivot_authority(
+    frame: Any,
+    held_side: str,
+    *,
+    position: Any = None,
+    entry_timestamp_ms: Optional[float] = None,
+    frame_5m: Any = None,
+    atr_override: Optional[float] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Require a confirmed, post-entry 5m peak/valley before an ordinary close."""
+    candidate = frame_5m
+    if candidate is None:
+        attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+        if isinstance(attrs, dict):
+            candidate = attrs.get("df_5m")
+    if candidate is None and isinstance(frame, pd.DataFrame):
+        candidate = frame
+    if not isinstance(candidate, pd.DataFrame):
+        return False, "NOT_TRUE_PIVOT_5M_DATA_UNAVAILABLE", {}
+
+    timeframe_ms = candidate.attrs.get("timeframe_ms")
+    if timeframe_ms is not None:
+        try:
+            if int(timeframe_ms) != 300_000:
+                return False, "NOT_TRUE_PIVOT_5M_TIMEFRAME_MISMATCH", {}
+        except (TypeError, ValueError, OverflowError):
+            return False, "NOT_TRUE_PIVOT_5M_TIMEFRAME_INVALID", {}
+
+    from core.services.candle_data import closed_entry_candles
+
+    try:
+        closed = closed_entry_candles(candidate)
+    except (TypeError, ValueError, KeyError, IndexError, OverflowError):
+        closed = pd.DataFrame()
+    if (
+        not isinstance(closed, pd.DataFrame)
+        or len(closed) < _MIN_CLOSED_BARS
+        or "timestamp" not in closed.columns
+    ):
+        return False, "NOT_TRUE_PIVOT_5M_CLOSED_DATA_UNAVAILABLE", {}
+    timestamps = pd.to_numeric(closed["timestamp"], errors="coerce")
+    diffs = timestamps.diff().iloc[1:]
+    if timestamps.isna().any() or (
+        len(diffs) and not ((diffs == 300_000).all() or (diffs == 300).all())
+    ):
+        return False, "NOT_TRUE_PIVOT_5M_CLOSED_DATA_INVALID", {}
+
+    opened_at = _finite(entry_timestamp_ms)
+    if opened_at is None and position is not None:
+        to_dict = getattr(position, "to_dict", None)
+        position_data = to_dict() if callable(to_dict) else position
+        timestamp_keys = (
+            "open_timestamp_ms", "entry_timestamp_ms", "timestamp_ms",
+            "open_timestamp", "timestamp",
+        )
+        if isinstance(position_data, dict):
+            for key in timestamp_keys:
+                opened_at = _finite(position_data.get(key))
+                if opened_at is not None and opened_at > 0:
+                    break
+        else:
+            for key in timestamp_keys:
+                opened_at = _finite(getattr(position_data, key, None))
+                if opened_at is not None and opened_at > 0:
+                    break
+    if opened_at is None or opened_at <= 0:
+        return False, "NOT_TRUE_PIVOT_POSITION_TIME_UNAVAILABLE", {}
+    if opened_at < 100_000_000_000:
+        opened_at *= 1000.0
+
+    ok, code, details = close_pivot_authority(
+        candidate, held_side, atr_override,
+    )
+    if not ok:
+        return False, f"NOT_TRUE_PIVOT_5M:{code}", details
+
+    pivot_timestamp = _finite(details.get("pivot_timestamp"))
+    confirm_timestamp = _finite(details.get("confirm_timestamp"))
+    if pivot_timestamp is not None and pivot_timestamp < 100_000_000_000:
+        pivot_timestamp *= 1000.0
+    if confirm_timestamp is not None and confirm_timestamp < 100_000_000_000:
+        confirm_timestamp *= 1000.0
+    if (
+        pivot_timestamp is None
+        or confirm_timestamp is None
+        or pivot_timestamp < opened_at
+        or confirm_timestamp < opened_at
+    ):
+        return False, "NOT_TRUE_PIVOT_5M_BEFORE_POSITION_ENTRY", details
+
+    side_u = str(held_side or "").upper()
+    pivot_type = "PEAK" if side_u == "LONG" else "VALLEY"
+    details = {**details, "timeframe": "5m"}
+    return True, f"EXIT_BY_HTF_5M_TRUE_{pivot_type}", details
+
+
+def is_urgent_safety_exit_reason(reason: str) -> bool:
+    """Return whether an account/emergency stop may bypass the 5m pivot exit."""
+    reason_upper = str(reason or "").upper()
+    return any(token in reason_upper for token in (
+        "HARD_STOP", "HARD_SL", "STOP_LOSS", "CIRCUIT_BREAKER",
+        "EMERGENCY", "WATERFALL", "CATASTROPHIC", "LIQUIDATION",
+        "FLASH_CRASH", "OPPOSITE_KC_BAND_BREACH", "DATA_OUTAGE_HARD_STOP",
+        "閃崩", "瀑布",
+    ))

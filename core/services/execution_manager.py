@@ -1060,23 +1060,26 @@ class ExecutionManager:
                     "success": bool(closed),
                 }
 
-            # 開倉後大週期結束就要平倉：優先於 1m priority_exit HOLD，避免被 HOLD_WAVE_STRUCTURE_UNCONFIRMED 鎖死
-            from core.gates.htf_trend_lock import htf_cycle_ended_evidence
-
             pos_side_early = str(position.get("side") or "").upper()
-            reversed_trend_early = "DOWNTREND" if pos_side_early == "LONG" else "UPTREND"
-            htf_ended_early = htf_cycle_ended_evidence(
-                frame_1m, pos_side_early, frame_5m=frame_5m, frame_15m=frame_15m,
+            from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+            pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
+                frame_1m,
+                pos_side_early,
+                position=position,
+                frame_5m=frame_5m,
             )
-            if htf_ended_early is not None:
+            if pivot_ok:
+                reversed_trend_early = "DOWNTREND" if pos_side_early == "LONG" else "UPTREND"
                 cycle_exit_reason = (
                     f"{MTF_KC_EXIT_REASON_PREFIX}{reversed_trend_early}_REVERSAL_EXIT"
                 )
                 cycle_evidence = {
-                    **(htf_ended_early or {}),
+                    **pivot_details,
                     "valid": True,
                     "state": reversed_trend_early,
                     "forced_state_mismatch": True,
+                    "exit_authority": pivot_reason,
                 }
                 if not authorize_mtf_exit(
                     account, symbol, cycle_exit_reason, quote,
@@ -1199,46 +1202,6 @@ class ExecutionManager:
             frame_1m.attrs["htf_trend_summary"] = summarize_htf_frames(
                 frame_5m, frame_15m,
             )
-
-        # P1/waterfall and verified P2 locks run above this point.
-        # 開倉後僅在主大週期五線全數反向時平倉，不以中性或單線走平提早離場。
-        if position is not None:
-            from core.gates.htf_trend_lock import htf_cycle_ended_evidence
-
-            side = str(position.get("side") or "").upper()
-            reversed_trend = "DOWNTREND" if side == "LONG" else "UPTREND"
-            htf_ended = htf_cycle_ended_evidence(
-                frame_1m, side, frame_5m=frame_5m, frame_15m=frame_15m,
-            )
-            if htf_ended is not None:
-                cycle_exit_reason = (
-                    f"{MTF_KC_EXIT_REASON_PREFIX}{reversed_trend}_REVERSAL_EXIT"
-                )
-                cycle_evidence = {
-                    **(htf if isinstance(htf, dict) else {}),
-                    **(htf_ended or {}),
-                    "valid": True,
-                    "state": reversed_trend,
-                    "forced_state_mismatch": True,
-                }
-                if not authorize_mtf_exit(
-                    account, symbol, cycle_exit_reason, quote,
-                    cycle_evidence, allow_direction_mismatch=True,
-                ):
-                    return {
-                        "status": "HOLD", "symbol": symbol,
-                        "reason": "BLOCKED_MTF_CYCLE_END_EXIT_AUTHORITY",
-                        "success": False,
-                    }
-                closed = await cls.close_position(
-                    account, symbol, quote, cycle_exit_reason,
-                    meta={"raw_df": frame_1m, "is_bar_closed": False, "htf_cycle_ended": cycle_evidence},
-                )
-                return {
-                    "status": "EXIT_EXECUTED" if closed else "HOLD",
-                    "symbol": symbol, "reason": cycle_exit_reason,
-                    "success": bool(closed),
-                }
 
         # 大週期仍同向維持時，若為 managed_position 仍需 1m/5m/15m P3 才可平倉
         if managed_position and position is not None:
@@ -7520,6 +7483,29 @@ class ExecutionManager:
             ))
             position_side = str((pos_obj or {}).get("side") or "").upper()
             raw_df = (meta or {}).get("raw_df")
+            if raw_df is None:
+                frames = getattr(account, "_channel_exit_frames", {})
+                if isinstance(frames, dict):
+                    raw_df = frames.get(symbol)
+            confirmed_pivot_exit = False
+            if position_side in ("LONG", "SHORT") and not manual_exit:
+                from core.gates.true_pivot_gate import (
+                    close_5m_pivot_authority,
+                    is_urgent_safety_exit_reason,
+                )
+
+                if not is_urgent_safety_exit_reason(reason):
+                    pivot_ok, pivot_code, _pivot_details = close_5m_pivot_authority(
+                        raw_df, position_side, position=pos_obj,
+                    )
+                    if not pivot_ok:
+                        logger.info(
+                            "CLOSE_WAITING_5M_TRUE_PIVOT symbol=%s side=%s "
+                            "reason=%s veto=%s",
+                            symbol, position_side, reason, pivot_code,
+                        )
+                        return False
+                    confirmed_pivot_exit = True
             from core.paper_account import PaperAccount
             if isinstance(account, PaperAccount) and raw_df is not None:
                 # The account's final math gate re-checks policy-authorized
@@ -7532,7 +7518,7 @@ class ExecutionManager:
                     from core.services.paper_dual_trend_policy import paper_exit_reason
 
                     approved_paper_reason = paper_exit_reason(pos_obj, raw_df, price)
-                    if approved_paper_reason != reason:
+                    if approved_paper_reason != reason and not confirmed_pivot_exit:
                         logger.info(
                             "PAPER_EXIT_POLICY_VETO symbol=%s side=%s requested=%s authorized=%s",
                             symbol, position_side, reason, approved_paper_reason or "HOLD",
@@ -7543,6 +7529,7 @@ class ExecutionManager:
                 position_side in ("LONG", "SHORT")
                 and not manual_exit
                 and not paper_policy_exit
+                and not confirmed_pivot_exit
             ):
                 from core.gates.holding_protection_gate import (
                     is_safety_exit_reason,
@@ -7575,32 +7562,6 @@ class ExecutionManager:
                             symbol, position_side, reason, kc_hold,
                         )
                         return False
-            from core.gates.holding_protection_gate import (
-                is_safety_exit_reason,
-            )
-
-            if (
-                position_side in ("LONG", "SHORT")
-                and not manual_exit
-                and not is_safety_exit_reason(reason)
-            ):
-                from core.gates.true_pivot_gate import close_pivot_authority
-
-                _tp_frame = raw_df
-                if _tp_frame is None:
-                    frames = getattr(account, "_channel_exit_frames", {})
-                    if isinstance(frames, dict):
-                        _tp_frame = frames.get(symbol)
-                _tp_ok, _tp_code, _tp_details = close_pivot_authority(
-                    _tp_frame, position_side
-                )
-                if not _tp_ok:
-                    logger.info(
-                        "🚫 [CLOSE_NOT_TRUE_PIVOT] symbol=%s side=%s reason=%s "
-                        "數學真峰谷未確認（%s）→ 維持持倉",
-                        symbol, position_side, reason, _tp_code,
-                    )
-                    return False
             is_mtf_reversal = reason_upper.startswith(
                 "MTF_KC_STATE_MACHINE_"
             ) and "REVERSAL_EXIT" in reason_upper

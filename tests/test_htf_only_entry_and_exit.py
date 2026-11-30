@@ -103,6 +103,36 @@ def _make_htf_df(tf_ms: int, mode: str, bars: int = 20) -> pd.DataFrame:
     return df
 
 
+def _make_5m_true_peak_df() -> pd.DataFrame:
+    last_open = int(time.time() // 300) * 300_000 - 300_000
+    bars = [
+        (99.5, 100.0, 99.0, 99.8),
+        (100.0, 102.0, 99.8, 101.0),
+        (100.8, 101.5, 100.2, 100.4),
+        (101.2, 101.4, 99.8, 100.0),
+    ]
+    rows = []
+    for index, (opened, high, low, close) in enumerate(bars):
+        rows.append({
+            "timestamp": last_open - (len(bars) - 1 - index) * 300_000,
+            "open": opened,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": 5000.0,
+            "ma5": 100.0,
+            "ma15": 100.0,
+            "kc_middle": 100.0,
+            "kc_upper": 101.0,
+            "kc_lower": 99.0,
+            "atr": 0.4,
+            "is_closed": True,
+        })
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = 300_000
+    return frame
+
+
 def _make_engine(tmp_path, sm: PositionStateMachine) -> SimpleNamespace:
     account = object.__new__(PaperAccount)
     account.balance = 1000.0
@@ -198,8 +228,12 @@ def test_htf_cycle_start_opens_even_when_1m_is_choppy(monkeypatch, tmp_path):
     assert sm.current_position.extra.get("entry_reason", "").startswith("HTF_ONLY_LONG:")
 
 
-def test_htf_cycle_end_closes_position_and_ltf_cannot_close(monkeypatch, tmp_path):
+def test_htf_flat_holds_until_5m_true_peak_and_ltf_cannot_close(monkeypatch, tmp_path):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr(
+        "core.services.symbol_runner._heal_stale_step4_position",
+        lambda *_args, **_kwargs: False,
+    )
     # 1m 策略想平倉，但大週期仍為 BULLISH -> 不應平倉
     monkeypatch.setattr(
         "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
@@ -220,7 +254,7 @@ def test_htf_cycle_end_closes_position_and_ltf_cannot_close(monkeypatch, tmp_pat
         leverage=5,
         margin=200.0,
         stop_loss_price=97.0,
-        timestamp_ms=(time.time() - 600.0) * 1000.0,
+        timestamp_ms=1_700_000_000_000,
     )
     engine = _make_engine(tmp_path, sm)
 
@@ -234,13 +268,21 @@ def test_htf_cycle_end_closes_position_and_ltf_cannot_close(monkeypatch, tmp_pat
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 102.0))
     assert sm.status == PositionStatus.OPEN
 
-    # 現在大週期結束（轉為 CHOP/FLAT）-> 應立即平倉
+    # FLAT alone is not a close authority without a 5m true peak.
     df_5m_flat = _make_htf_df(300_000, "CHOP")
     df_15m_flat = _make_htf_df(900_000, "CHOP")
     df_1m.attrs["df_5m"] = df_5m_flat
     df_1m.attrs["df_15m"] = df_15m_flat
     df_1m.attrs["htf_trend_summary"] = summarize_htf_frames(df_5m_flat, df_15m_flat)
 
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 102.0))
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+
+    # A post-entry 5m true peak authorizes the close even before the 15m trend turns.
+    df_5m_peak = _make_5m_true_peak_df()
+    df_1m.attrs["df_5m"] = df_5m_peak
+    df_1m.attrs["htf_trend_summary"] = summarize_htf_frames(df_5m_peak, df_15m_flat)
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 102.0))
     assert sm.status == PositionStatus.NONE
     assert sm.current_position is None

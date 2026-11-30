@@ -604,74 +604,12 @@ def paper_exit_reason(
             ):
                 return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
 
-        from core.gates.htf_trend_lock import (
-            _resolve_pairs,
-            has_htf_trend_data,
-            htf_cycle_ended_evidence,
-            is_htf_aligned_with_position,
+        from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+        pivot_ok, pivot_reason, _ = close_5m_pivot_authority(
+            frame, side, position=position,
         )
-        if has_htf_trend_data(frame):
-            if htf_cycle_ended_evidence(frame, side) is not None:
-                return "EXIT_BY_HTF_CYCLE_END"
-            if is_htf_aligned_with_position(frame, side):
-                # State A: HTF trend continues -> strictly hold, ignore LTF pullbacks & profit-lock trims.
-                return None
-
-        if include_profit_lock:
-            staged_lock_reason = paper_staged_profit_lock(position, frame, current_price=live_quote)
-            if staged_lock_reason:
-                return staged_lock_reason
-
-        signal = paper_swing_signal(frame)
-        reverse_side = "SHORT" if side == "LONG" else "LONG"
-        if signal.get("target_side") != reverse_side:
-            return None
-        opened_at = float(
-            position.get("open_timestamp_ms")
-            or position.get("open_timestamp")
-            or position.get("timestamp") or 0.0
-        )
-        pivot_ts = float(signal.get("pivot_timestamp") or 0.0)
-        if opened_at > 0 and pivot_ts > 0:
-            opened_at_ms = opened_at * 1000.0 if opened_at < 1e11 else opened_at
-            pivot_ts_ms = pivot_ts * 1000.0 if pivot_ts < 1e11 else pivot_ts
-            if pivot_ts_ms <= opened_at_ms:
-                return None
-
-        # Priority 4 normal-pullback protection: if 15m KC_middle & MA15 remain aligned
-        # with the held position and 1m closed body has not broken both 1m KC_middle & MA15
-        # with MA5 turning, treat as normal pullback and hold.
-        pairs = _resolve_pairs(frame)
-        p15 = pairs.get("15m") if isinstance(pairs, dict) else None
-        if isinstance(p15, dict):
-            p15_aligned = (
-                (p15["mid"] > p15["prev_mid"] and p15["ma15"] > p15["prev_ma15"])
-                if side == "LONG"
-                else (p15["mid"] < p15["prev_mid"] and p15["ma15"] < p15["prev_ma15"])
-            )
-            if p15_aligned and len(closed) >= 2 and {"kc_middle", "ma15", "ma5"}.issubset(closed.columns):
-                curr_c = closed.iloc[-1]
-                prev_c = closed.iloc[-2]
-                c_close = float(curr_c["close"])
-                c_kc_mid = float(curr_c["kc_middle"])
-                c_ma15 = float(curr_c["ma15"])
-                c_ma5 = float(curr_c["ma5"])
-                prev_ma5 = float(prev_c["ma5"])
-                broken_both_and_turned = (
-                    (c_close < c_kc_mid and c_close < c_ma15 and c_ma5 < prev_ma5)
-                    if side == "LONG"
-                    else (c_close > c_kc_mid and c_close > c_ma15 and c_ma5 > prev_ma5)
-                )
-                if not broken_both_and_turned:
-                    return None
-
-        # In ranging conditions a confirmed opposite extreme closes the held
-        # position, but paper_entry_problem keeps the reverse entry locked.
-        return (
-            "EXIT_BY_RANGING_SWING_TURN_NO_REVERSE"
-            if signal.get("market_regime") == "RANGING"
-            else "EXIT_BY_CONFIRMED_SWING_REVERSAL"
-        )
+        return pivot_reason if pivot_ok else None
     except (TypeError, ValueError, KeyError, IndexError, OverflowError):
         return None
     return None

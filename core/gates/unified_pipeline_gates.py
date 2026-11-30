@@ -347,35 +347,42 @@ class ExitGate:
             if authorized_reason:
                 return True, authorized_reason, {
                     **(meta or {}),
-                    "paper_exit_policy": "FROZEN_1_5_ATR_OR_DUAL_REVERSAL_OR_1_2_ATR_TRAIL",
+                    "paper_exit_policy": "FROZEN_HARD_STOP_OR_5M_TRUE_PIVOT",
                 }
-            if should_exit and reason in ExitGate.ABSOLUTE_SAFETY_REASONS:
+            from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
+
+            if should_exit and is_urgent_safety_exit_reason(reason):
                 return result
             return False, ExitGate.GENERAL_EXIT_VETO_REASON, {
                 **(meta or {}),
                 "suppressed_exit_reason": reason if should_exit else None,
-                "paper_exit_policy": "HOLD_UNTIL_AUTHORIZED_EXIT",
+                "paper_exit_policy": "HOLD_UNTIL_5M_TRUE_PIVOT_OR_HARD_SAFETY_EXIT",
             }
         if not should_exit:
             return result
-        if reason == "EXIT_BY_HTF_CYCLE_END":
+        from core.gates.true_pivot_gate import (
+            close_5m_pivot_authority,
+            is_urgent_safety_exit_reason,
+        )
+        if is_urgent_safety_exit_reason(reason):
             return result
-        from core.gates.holding_protection_gate import bar_color_exit_block
         frame = (
             market_data.raw_df if isinstance(market_data, MarketDataSnapshot)
             else market_data.get("raw_df") if isinstance(market_data, dict) else None
         )
-        if not isinstance(frame, pd.DataFrame):
-            return result
-        block = bar_color_exit_block(pos.get("side"), frame, reason)
-        if block is None:
-            return result
-        return False, ExitGate.GENERAL_EXIT_VETO_REASON, {
-            **(meta or {}),
-            "suppressed_exit_reason": reason,
-            "bar_color_guard": block,
-            "cause": "順勢K棒保護鎖：多單遇綠K/空單遇紅K，讓該分鐘走完，非大瀑布異常K不平倉。",
-        }
+        pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
+            frame,
+            str((pos or {}).get("side") or "").upper(),
+            position=pos,
+        )
+        if not pivot_ok:
+            return False, ExitGate.GENERAL_EXIT_VETO_REASON, {
+                **(meta or {}),
+                "suppressed_exit_reason": reason,
+                "pivot_veto": pivot_reason,
+                "exit_policy": "5M_TRUE_PIVOT_REQUIRED",
+            }
+        return True, pivot_reason, {**(meta or {}), **pivot_details}
 
     @staticmethod
     def _evaluate_unguarded(
@@ -403,15 +410,15 @@ class ExitGate:
         evidence = live_adverse_waterfall_evidence(pos, frame, quote)
         if evidence is not None:
             return True, "EXIT_BY_EXTREME_WATERFALL", evidence
-        from core.gates.htf_trend_lock import (
-            has_htf_trend_data,
-            htf_cycle_ended_evidence,
-            is_htf_aligned_with_position,
-        )
+        from core.gates.htf_trend_lock import has_htf_trend_data, is_htf_aligned_with_position
         pos_side_for_htf = str(pos.get("side") or "").upper()
-        htf_ended = htf_cycle_ended_evidence(frame, pos_side_for_htf)
-        if htf_ended is not None:
-            return True, "EXIT_BY_HTF_CYCLE_END", htf_ended
+        from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+        pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
+            frame, pos_side_for_htf, position=pos,
+        )
+        if pivot_ok:
+            return True, pivot_reason, pivot_details
         priority_result = ExitGate._evaluate_core(
             pos, market_data, current_price, atr, kc_slope,
         )

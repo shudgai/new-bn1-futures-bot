@@ -1662,7 +1662,32 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             )
             if legacy_exit == "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP":
                 authorized_exit = legacy_exit
-        # 純大週期模式：停用 dual_trend_engine 的 1m/3m 小週期出場評估，僅由大週期結束與 Tick 硬止損/鎖利平倉
+        from core.gates.true_pivot_gate import (
+            close_5m_pivot_authority,
+            is_urgent_safety_exit_reason,
+        )
+        pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
+            frame,
+            position_before.side.value,
+            position=position_before,
+            frame_5m=(getattr(frame, "attrs", {}) or {}).get("df_5m"),
+        )
+        if not is_urgent_safety_exit_reason(authorized_exit):
+            if pivot_ok:
+                authorized_exit = pivot_reason
+                logger.info(
+                    "STEP4_5M_TRUE_PIVOT_EXIT_AUTHORIZED symbol=%s side=%s reason=%s pivot=%s",
+                    symbol, position_before.side.value, pivot_reason, pivot_details,
+                )
+            else:
+                if authorized_exit:
+                    logger.info(
+                        "STEP4_ORDINARY_EXIT_WAITING_5M_TRUE_PIVOT "
+                        "symbol=%s side=%s reason=%s pivot_veto=%s",
+                        symbol, position_before.side.value, authorized_exit, pivot_reason,
+                    )
+                authorized_exit = None
+        # 一般出場只由開倉後的 5m 真峰／真谷授權；帳戶硬止損與緊急避險仍獨立生效。
 
         if authorized_exit:
             intent = TradeIntent(
@@ -2379,6 +2404,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     )
 
         elif intent.is_close:
+            if _step4_close_pivot_veto(
+                engine,
+                symbol,
+                frame,
+                intent.reason,
+                position_before.side.value,
+                position=position_before,
+            ):
+                return
             current_pos_amt = (
                 float(sm.current_position.qty)
                 if sm.current_position and sm.current_position.is_active
@@ -2716,36 +2750,39 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         close_in_progress.discard(close_symbol_key)
 
 
-def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side):
-    """#20 修正：Step4 平倉真峰谷硬門禁（Fail-Closed）；安全原因（①緊急/④鎖利等）及雙防線反轉/破線轉虧放行。"""
+def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=None):
+    """Block ordinary closes until a post-entry 5m true peak/valley is confirmed."""
     try:
-        reason_str = str(reason or "")
-        if reason_str.startswith(("破線轉虧無條件離場", "趨勢反轉＋重心")):
+        from core.gates.true_pivot_gate import (
+            close_5m_pivot_authority,
+            is_urgent_safety_exit_reason,
+        )
+        if is_urgent_safety_exit_reason(reason):
             return False
-        from core.gates.holding_protection_gate import is_safety_exit_reason
-        if is_safety_exit_reason(reason):
-            return False
-        from core.gates.true_pivot_gate import close_pivot_authority
-        pos = (getattr(engine.account, "positions", {}) or {}).get(symbol, {}) or {}
-        atr_override = None
-        try:
-            ec = pos.get("entry_context") or {}
-            cand = pos.get("signal_atr") or ec.get("signal_atr") or pos.get("entry_atr")
-            if cand:
-                atr_override = float(cand)
-        except Exception:
-            atr_override = None
-        ok, code, _details = close_pivot_authority(frame, str(held_side or "").upper(), atr_override)
+        if position is None:
+            position = (getattr(engine.account, "positions", {}) or {}).get(symbol)
+        if position is None:
+            state_machines = getattr(engine, "_step4_state_machines", {})
+            state_machine = state_machines.get(symbol) if isinstance(state_machines, dict) else None
+            position = getattr(state_machine, "current_position", None)
+        attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+        frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+        ok, code, _details = close_5m_pivot_authority(
+            frame,
+            str(held_side or "").upper(),
+            position=position,
+            frame_5m=frame_5m,
+        )
         if not ok:
             logger.warning(
-                "POSITION_EXIT_VETO_NOT_TRUE_PIVOT symbol=%s side=%s reason=%s code=%s",
+                "POSITION_EXIT_VETO_NOT_5M_TRUE_PIVOT symbol=%s side=%s reason=%s code=%s",
                 symbol, held_side, reason, code,
             )
-            print(f"🚫 [POSITION_EXIT_VETO_NOT_TRUE_PIVOT] {symbol} {held_side} code={code} reason={reason}", flush=True)
+            print(f"🚫 [POSITION_EXIT_VETO_NOT_5M_TRUE_PIVOT] {symbol} {held_side} code={code} reason={reason}", flush=True)
             return True
         return False
     except Exception as exc:
-        logger.error("POSITION_EXIT_VETO_GATE_ERROR symbol=%s err=%s", symbol, exc)
+        logger.error("POSITION_EXIT_VETO_5M_GATE_ERROR symbol=%s err=%s", symbol, exc)
         return True  # Fail-Closed
 
 
@@ -3128,6 +3165,7 @@ async def _process_wild_swing_symbol(
             if _step4_close_pivot_veto(
                 engine, symbol, frame,
                 "Wild Swing " + exit_decision["reason"], exit_decision.get("side"),
+                position=position,
             ):
                 return [], []
             closed_ok = await engine.account.close_position(
@@ -3557,6 +3595,7 @@ async def _process_wild_swing_symbol(
         if _step4_close_pivot_veto(
             engine, symbol, frame,
             f"EMA_CROSS_FLIP_EXIT_{cur_side}_TO_{signal['side']}", cur_side,
+            position=cur_pos,
         ):
             return [], []
         closed_ok = await engine.account.close_position(
@@ -3994,6 +4033,7 @@ async def process_single_symbol_runner(engine, symbol, now_time, btc_1m_turn, da
             return [], []
         if _step4_close_pivot_veto(
             engine, symbol, frame, close_reason, position.get("side"),
+            position=position,
         ):
             return [], []
         # 即時重置持倉狀態機，原子清除部位與標記

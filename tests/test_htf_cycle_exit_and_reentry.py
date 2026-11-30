@@ -10,6 +10,7 @@ from core.gates.htf_trend_lock import (
     htf_direction,
     validate_htf_entry_trend,
 )
+from core.services.exits.htf_cycle_exit_gate import evaluate_htf_cycle_ended_exit
 from core.gates.unified_pipeline_gates import ExitGate
 from core.models.paper_account_tracker import PaperAccountTracker
 from core.models.trading_types import (
@@ -132,31 +133,70 @@ def _set_macro_location(df: pd.DataFrame, side: str) -> pd.DataFrame:
     return df
 
 
-def _set_core_short_entry(df: pd.DataFrame) -> pd.DataFrame:
-    row_index = df.index[-2]
-    values = {
-        "open": 100.7, "high": 100.72, "low": 100.42, "close": 100.5,
-        "kc_upper": 101.0, "kc_middle": 100.6, "kc_lower": 99.0,
-        "ma3": 100.55, "ma5": 100.65, "ma15": 100.7, "atr": 1.0,
-    }
-    for column, value in values.items():
-        df.at[row_index, column] = value
-    return df
+def _make_5m_true_peak_df() -> pd.DataFrame:
+    import time
+
+    last_open = int(time.time() // 300) * 300_000 - 300_000
+    bars = [
+        (99.5, 100.0, 99.0, 99.8),
+        (100.0, 102.0, 99.8, 101.0),
+        (100.8, 101.5, 100.2, 100.4),
+        (101.2, 101.4, 99.8, 100.0),
+    ]
+    rows = []
+    for index, (opened, high, low, close) in enumerate(bars):
+        rows.append({
+            "timestamp": last_open - (len(bars) - 1 - index) * 300_000,
+            "open": opened,
+            "high": high,
+            "low": low,
+            "close": close,
+            "kc_middle": 100.0,
+            "kc_upper": 101.0,
+            "kc_lower": 99.0,
+            "ma5": 100.0,
+            "ma15": 100.0,
+            "atr": 0.4,
+            "is_closed": True,
+        })
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = 300_000
+    return frame
 
 
-def test_htf_cycle_exits_only_after_all_five_lines_reverse():
+def _make_5m_true_valley_df() -> pd.DataFrame:
+    frame = _make_5m_true_peak_df()
+    original = frame.copy()
+    frame["open"] = 200.0 - original["open"]
+    frame["close"] = 200.0 - original["close"]
+    frame["high"] = 200.0 - original["low"]
+    frame["low"] = 200.0 - original["high"]
+    frame["kc_middle"] = 200.0 - original["kc_middle"]
+    frame["kc_upper"] = 200.0 - original["kc_lower"]
+    frame["kc_lower"] = 200.0 - original["kc_upper"]
+    frame["ma5"] = 200.0 - original["ma5"]
+    frame["ma15"] = 200.0 - original["ma15"]
+    return frame
+
+
+def test_htf_cycle_exit_waits_for_post_entry_5m_true_pivot():
     df = _make_1m_df()
+    position = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "symbol": "龙虾/USDT",
+        "open_timestamp_ms": 1_700_000_000_000,
+    }
 
-    # Still bullish -> no cycle-end exit for LONG
+    # An aligned HTF trend holds; a flat state alone is not an exit.
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("BULLISH"),
         "15m": _htf_snapshot("BULLISH"),
     }
     assert htf_direction(df) == "UPTREND"
     assert htf_cycle_ended_evidence(df, "LONG") is None
-    assert paper_exit_reason({"side": "LONG", "entry_price": 100.0}, df, 101.0) is None
+    assert paper_exit_reason(position, df, 101.0) is None
 
-    # State B: HTF turns FLAT (oscillation/invalidated) -> close position and wait in cash.
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("FLAT"),
         "15m": _htf_snapshot("FLAT"),
@@ -165,25 +205,73 @@ def test_htf_cycle_exits_only_after_all_five_lines_reverse():
     flat_ev = htf_cycle_ended_evidence(df, "LONG")
     assert flat_ev is not None
     assert flat_ev["htf_state"] == "STATE_B_FLAT_EXIT"
-    assert paper_exit_reason({"side": "LONG", "entry_price": 100.0}, df, 101.0) == "EXIT_BY_HTF_CYCLE_END"
+    assert paper_exit_reason(position, df, 101.0) is None
+    exit_ok, exit_reason, _ = evaluate_htf_cycle_ended_exit(position, df)
+    assert exit_ok is False
+    assert exit_reason == "HTF_CYCLE_ENDED_WAITING_5M_TRUE_PIVOT"
 
-    # A single closed 15m candle where all five lines turn down exits LONG.
+    # A five-line reversal without a 5m true peak still holds.
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("TURN_DOWN"),
         "15m": _htf_snapshot("TURN_DOWN"),
     }
     assert htf_cycle_ended_evidence(df, "LONG") is not None
-    assert paper_exit_reason({"side": "LONG", "entry_price": 100.0}, df, 101.0) == "EXIT_BY_HTF_CYCLE_END"
+    assert paper_exit_reason(position, df, 101.0) is None
 
-    # ExitGate.evaluate also immediately exits when HTF cycle ends
+    # A confirmed post-entry 5m peak may exit before the 15m trend has ended.
+    frame_5m = _make_5m_true_peak_df()
+    df.attrs["df_5m"] = frame_5m
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BULLISH"),
+        "15m": _htf_snapshot("BULLISH"),
+    }
+    exit_ok, exit_reason, pivot_details = evaluate_htf_cycle_ended_exit(
+        position, df, frame_5m=frame_5m,
+    )
+    assert exit_ok is True
+    assert exit_reason == "EXIT_BY_HTF_5M_TRUE_PEAK"
+    assert pivot_details["timeframe"] == "5m"
+    assert paper_exit_reason(position, df, 101.0) == "EXIT_BY_HTF_5M_TRUE_PEAK"
+
+    from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+    short_position = {
+        **position,
+        "side": "SHORT",
+        "open_timestamp_ms": position["open_timestamp_ms"],
+    }
+    valley_ok, valley_reason, valley_details = close_5m_pivot_authority(
+        _make_1m_df(),
+        "SHORT",
+        position=short_position,
+        frame_5m=_make_5m_true_valley_df(),
+    )
+    assert valley_ok is True
+    assert valley_reason == "EXIT_BY_HTF_5M_TRUE_VALLEY"
+    assert valley_details["timeframe"] == "5m"
+
+    post_pivot_position = {
+        **position,
+        "open_timestamp_ms": int(frame_5m.iloc[-1]["timestamp"]) + 300_000,
+    }
+    before_entry_ok, before_entry_reason, _ = close_5m_pivot_authority(
+        df, "LONG", position=post_pivot_position, frame_5m=frame_5m,
+    )
+    assert before_entry_ok is False
+    assert before_entry_reason == "NOT_TRUE_PIVOT_5M_BEFORE_POSITION_ENTRY"
+
     should_exit, reason, _ = ExitGate.evaluate(
-        pos={"side": "LONG", "entry_price": 100.0, "symbol": "龙虾/USDT"},
+        pos=position,
         market_data={"raw_df": df, "current_price": 101.0, "symbol": "龙虾/USDT"},
     )
     assert should_exit is True
-    assert reason == "EXIT_BY_HTF_CYCLE_END"
+    assert reason == "EXIT_BY_HTF_5M_TRUE_PEAK"
 
-    # SHORT position exits when 15m turns FLAT or BULLISH
+    # Keep the independent cycle classifier's directional behavior unchanged.
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("TURN_DOWN"),
+        "15m": _htf_snapshot("TURN_DOWN"),
+    }
     assert htf_cycle_ended_evidence(df, "SHORT") is None
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("BULLISH"),
@@ -246,8 +334,12 @@ def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate(
     assert reason_bad_location.startswith("BLOCKED_MACRO_CANDLE_STRUCTURE:")
 
 
-def test_step4_closes_on_five_line_reversal_and_waits_for_new_cycle(monkeypatch, tmp_path):
+def test_step4_waits_for_post_entry_5m_true_peak_before_closing(monkeypatch, tmp_path):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr(
+        "core.services.symbol_runner._heal_stale_step4_position",
+        lambda *_args, **_kwargs: False,
+    )
 
     df = _make_1m_df()
     df.attrs["htf_trend_summary"] = {
@@ -255,8 +347,7 @@ def test_step4_closes_on_five_line_reversal_and_waits_for_new_cycle(monkeypatch,
         "15m": _htf_snapshot("TURN_DOWN"),
     }
 
-    import time
-    entry_ts_ms = (time.time() - 120.0) * 1000.0
+    entry_ts_ms = 1_700_000_000_000
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
     sm.wave_trend_direction = "UPTREND"
     sm.wave_trade_count = 2
@@ -290,61 +381,23 @@ def test_step4_closes_on_five_line_reversal_and_waits_for_new_cycle(monkeypatch,
         ),
     )
 
-    # One closed macro bar with all five lines down closes LONG.
+    # A five-line reversal without a post-entry 5m pivot must hold.
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 101.4))
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+
+    df_5m_peak = _make_5m_true_peak_df()
+    df.attrs["df_5m"] = df_5m_peak
+    df.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("TURN_DOWN"),
+        "15m": _htf_snapshot("TURN_DOWN"),
+    }
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 101.4))
     assert sm.status == PositionStatus.NONE
     assert sm.current_position is None
 
-    # Same 1m candle cannot immediately reverse after the HTF exit.
-    df_bear = _set_core_short_entry(_make_1m_df(offset_bars=5))
-    df_bear.attrs["htf_trend_summary"] = {
-        "5m": _htf_snapshot("BEARISH"),
-        "15m": _htf_snapshot("BEARISH"),
-    }
-    monkeypatch.setattr(
-        "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
-        lambda self, strategy_input=None, **kw: TradeIntent(
-            intent_type=IntentType.OPEN_SHORT,
-            symbol="龙虾/USDT",
-            side=Side.SHORT,
-            price=100.5,
-            amount_usdt=100.0,
-            suggested_sl_price=103.0,
-            reason="HTF_REVERSAL_OPEN_SHORT",
-        ),
-    )
-    monkeypatch.setattr("core.services.paper_entry_guard.paper_entry_precondition", lambda *_a, **_kw: (True, "OK"))
-    monkeypatch.setattr("core.services.paper_entry_guard.paper_short_entry_problem", lambda *_a, **_kw: None)
-    monkeypatch.setattr("core.services.ma5_entry_slope.quote_adjusted_entry_mas", lambda *_a, **_kw: (101.1, 101.2, 101.3))
-    monkeypatch.setattr(
-        "core.services.paper_dual_trend_policy.paper_entry_problem",
-        lambda *_a, **_kw: None,
-    )
-    assert validate_htf_entry_trend(df_bear, "SHORT")[0] is True
 
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_bear, 100.5))
-    assert sm.status == PositionStatus.NONE
-    assert sm.wave_trend_direction == "DOWNTREND"
-
-    # The same close minute remains locked; a later minute may use the closed
-    # core-three-line signal without requiring a new five-line HTF cycle.
-    from core.services.trade_execution_guard import get_symbol_exec_guard
-    import time
-
-    guard = get_symbol_exec_guard(engine, "龙虾/USDT")
-    guard.last_close_ts = time.time() - 61.0
-    sm.last_closed_timestamp_ms = (time.time() - 180.0) * 1000.0
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_bear, 100.5))
-    assert sm.wave_trend_direction == "DOWNTREND"
-    assert sm.status == PositionStatus.OPEN
-    assert sm.current_position is not None
-    assert sm.current_position.side == Side.SHORT
-    assert sm.current_position.extra["entry_reason"].startswith(
-        "CORE_THREE_LINE_SHORT_CONFIRMED"
-    )
-
-
-def test_mtf_pipeline_closes_managed_position_on_five_line_reversal(monkeypatch):
+def test_mtf_pipeline_waits_for_5m_true_pivot_on_five_line_reversal(monkeypatch):
     symbol = "龙虾/USDT"
     df_1m = _make_1m_df()
     df_1m.attrs["htf_trend_summary"] = {
@@ -390,14 +443,49 @@ def test_mtf_pipeline_closes_managed_position_on_five_line_reversal(monkeypatch)
             position=position,
         )
     )
-    assert result["status"] == "EXIT_EXECUTED"
-    assert result["reason"] == "MTF_KC_STATE_MACHINE_DOWNTREND_REVERSAL_EXIT"
-    assert len(closed_calls) == 1
+    assert result["status"] == "HOLD"
+    assert len(closed_calls) == 0
+
+
+def test_execution_manager_blocks_ordinary_close_without_5m_pivot():
+    symbol = "BTC/USDT"
+    position = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "open_timestamp_ms": 1_700_000_000_000,
+    }
+    close_calls = []
+
+    async def fake_close_position(**kwargs):
+        close_calls.append(kwargs)
+        return True
+
+    account = SimpleNamespace(
+        positions={symbol: position},
+        position_meta={},
+        close_position=fake_close_position,
+    )
+    closed = asyncio.run(
+        ExecutionManager.close_position(
+            account,
+            symbol,
+            101.0,
+            "ORDINARY_STRATEGY_EXIT",
+            meta={"raw_df": _make_1m_df()},
+        )
+    )
+
+    assert closed is False
+    assert close_calls == []
 
 
 def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_path):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", False)
+    monkeypatch.setattr(
+        "core.services.symbol_runner._heal_stale_step4_position",
+        lambda *_args, **_kwargs: False,
+    )
 
     df = _make_1m_df()
     entry_bar_ms = int(df.iloc[-1]["timestamp"])
@@ -442,7 +530,7 @@ def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_
 
     # Quote is below the initial stop and HTF has reversed, but the live candle
     # is still the entry candle and its own move is not a black-swan event.
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 99.5))
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 99.75))
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position is not None
     assert sm.current_position.extra["position_id"] == "same-bar-position"
@@ -458,11 +546,11 @@ def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_
             intent_type=IntentType.CLOSE_ALL,
             symbol="龙虾/USDT",
             side=Side.LONG,
-            price=99.5,
+            price=99.75,
             reason="STOP_LOSS_INITIAL_PRICE",
         ),
     )
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙蝦/USDT", df, 99.5))
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙蝦/USDT", df, 99.75))
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position is not None
 
