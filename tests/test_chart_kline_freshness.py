@@ -199,6 +199,7 @@ def test_trade_markers_use_fill_time_not_signal_time_and_do_not_shift_missing_ba
     chart_api, monkeypatch, caplog,
 ):
     api = chart_api
+    monkeypatch.setattr(api, "PAPER_TRADING", False)
     frame = chart_frame()
     latest = int(frame.iloc[-1]["timestamp"])
     symbol = "1000PEPE/USDT"
@@ -222,6 +223,77 @@ def test_trade_markers_use_fill_time_not_signal_time_and_do_not_shift_missing_ba
     ]
     assert [m["timestamp"] for m in markers] == [latest + 1000, latest + 2000, latest + 3000]
     assert "CHART_TRADE_MARKER_INVALID" in caplog.text
+
+
+def test_closed_tracker_trade_drops_open_marker_but_keeps_live_open_marker(
+    chart_api, monkeypatch, tmp_path,
+):
+    from core.models.paper_account_tracker import PaperAccountTracker
+
+    api = chart_api
+    frame = chart_frame()
+    latest = int(frame.iloc[-1]["timestamp"])
+    symbol = "龙虾/USDT"
+    tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "paper_trades.jsonl"),
+        auto_resume=False,
+    )
+    monkeypatch.setattr(api.engine, "_paper_tracker", tracker, raising=False)
+    monkeypatch.setattr(api.engine.account, "positions", {})
+    monkeypatch.setattr(api.engine, "_step4_state_machines", {})
+    monkeypatch.setattr(api, "fetch_chart_klines", AsyncMock(return_value=frame))
+
+    closed_open_ts = latest - 10 * 60_000
+    closed_exit_ts = latest - 4 * 60_000
+    live_open_ts = latest - 2 * 60_000
+    with open(tracker.log_file_path, "w", encoding="utf-8") as ledger:
+        for record in (
+            {
+                "timestamp": closed_open_ts,
+                "symbol": symbol,
+                "side": "SHORT",
+                "entry_price": 100.0,
+                "record_type": "OPEN",
+                "position_id": "closed-short",
+                "extra": {},
+            },
+            {
+                "timestamp": closed_exit_ts,
+                "symbol": symbol,
+                "side": "SHORT",
+                "entry_price": 100.0,
+                "exit_price": 99.0,
+                "record_type": "CLOSE",
+                "position_id": "closed-short",
+                "extra": {
+                    "action": "CLOSE_ALL",
+                    "open_timestamp_ms": closed_open_ts,
+                },
+            },
+            {
+                "timestamp": live_open_ts,
+                "symbol": symbol,
+                "side": "SHORT",
+                "entry_price": 98.0,
+                "record_type": "OPEN",
+                "position_id": "still-open-short",
+                "extra": {},
+            },
+        ):
+            ledger.write(json.dumps(record) + "\n")
+
+    result = asyncio.run(api.get_klines(Response(), symbol, "1m", 200, True))
+    markers_by_time = {
+        candle["time"]: candle["trade_markers"]
+        for candle in result["data"]
+    }
+    closed_open_markers = markers_by_time[closed_open_ts // 1000]
+    close_markers = markers_by_time[closed_exit_ts // 1000]
+    live_open_markers = markers_by_time[live_open_ts // 1000]
+
+    assert not any(marker["action"] == "OPEN_SHORT" for marker in closed_open_markers)
+    assert any(marker["action"] == "CLOSE_SHORT" for marker in close_markers)
+    assert any(marker["action"] == "OPEN_SHORT" for marker in live_open_markers)
 
 
 def test_chart_renders_all_fill_labels_prices_and_redraws_after_history_refresh():

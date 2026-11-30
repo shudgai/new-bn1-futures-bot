@@ -1438,14 +1438,49 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
         target_path = resolve_log_file_path(log_file)
         if os.path.exists(target_path):
             try:
+                ledger_records = []
                 with open(target_path, "r", encoding="utf-8") as f:
-                    lines = [l.strip() for l in f if l.strip()]
-                unclosed_markers = []
-                for line in lines:
-                    try:
-                        data = json.loads(line)
-                        if str(data.get("symbol") or "") != symbol:
+                    for line in f:
+                        if not line.strip():
                             continue
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            logger.debug("[API] invalid paper trade marker record: %s", exc)
+                            continue
+                        if isinstance(record, dict):
+                            ledger_records.append(record)
+                ledger_records = [
+                    record for record in ledger_records
+                    if str(record.get("symbol") or "") == symbol
+                ]
+                closed_position_ids = set()
+                closed_open_timestamps = set()
+                for data in ledger_records:
+                    extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+                    reason = str(data.get("reason") or "")
+                    rec_type = str(data.get("record_type") or "").upper()
+                    is_open_record = rec_type == "OPEN" or reason.upper() in ("OPEN_LONG", "OPEN_SHORT")
+                    if is_open_record or str(extra.get("action") or "").upper() == "CLOSE_PARTIAL":
+                        continue
+                    position_id = str(data.get("position_uid") or data.get("position_id") or "")
+                    if position_id:
+                        closed_position_ids.add(position_id)
+                    try:
+                        raw_open_ts = float(
+                            data.get("open_timestamp_ms")
+                            or extra.get("open_timestamp_ms")
+                            or 0.0
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        raw_open_ts = 0.0
+                    if 0 < raw_open_ts < 1e12:
+                        raw_open_ts *= 1000.0
+                    if raw_open_ts > 0:
+                        closed_open_timestamps.add(int(raw_open_ts))
+
+                for data in ledger_records:
+                    try:
                         side = str(data.get("side") or "LONG").upper()
                         ts = float(data.get("timestamp") or 0.0)
                         extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
@@ -1454,43 +1489,28 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                         reason = str(data.get("reason") or "")
                         rec_type = str(data.get("record_type") or "").upper()
                         if rec_type == "OPEN" or reason.upper() in ("OPEN_LONG", "OPEN_SHORT"):
-                            if ts > 0 and entry_p > 0:
+                            position_id = str(data.get("position_uid") or data.get("position_id") or "")
+                            if (
+                                ts > 0
+                                and entry_p > 0
+                                and position_id not in closed_position_ids
+                                and int(ts) not in closed_open_timestamps
+                            ):
                                 marker_events.append({
                                     "action": f"OPEN_{side}",
                                     "price": entry_p,
                                     "timestamp": ts,
                                     "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
                                 })
-                                unclosed_markers.append(ts)
                             continue
-                        if unclosed_markers:
-                            unclosed_markers.pop(0)
-                        else:
-                            raw_open_ts = float(
-                                data.get("open_timestamp_ms")
-                                or extra.get("open_timestamp_ms")
-                                or 0.0
-                            )
-                            # 修正：open_timestamp_ms 有時由 audit_trail 以「秒」寫入
-                            # 若數值 < 1e12 (year ~2001)，視為秒，補轉毫秒
-                            if 0 < raw_open_ts < 1e12:
-                                open_ts = raw_open_ts * 1000.0
-                            else:
-                                open_ts = raw_open_ts
-                            # 若 extra 沒有 open_timestamp_ms，退而使用 CLOSE 本身的 timestamp
-                            # 作為 fallback，讓 OPEN 標記與 CLOSE 同棒顯示（總比消失好）
-                            if open_ts <= 0:
-                                open_ts = ts
-                            if open_ts > 0 and entry_p > 0:
-                                marker_events.append({
-                                    "action": f"OPEN_{side}",
-                                    "price": entry_p,
-                                    "timestamp": open_ts,
-                                    "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
-                                })
                         if ts > 0 and exit_p > 0:
+                            close_action = (
+                                f"PARTIAL_CLOSE_{side}"
+                                if str(extra.get("action") or "").upper() == "CLOSE_PARTIAL"
+                                else f"CLOSE_{side}"
+                            )
                             marker_events.append({
-                                "action": f"CLOSE_{side}",
+                                "action": close_action,
                                 "price": exit_p,
                                 "timestamp": ts,
                                 "reason": reason,
@@ -1541,14 +1561,27 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                     continue
                 act = str(trade.get("action") or "")
                 if act in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT", "PARTIAL_CLOSE_LONG", "PARTIAL_CLOSE_SHORT"):
-                    ts = float(trade.get("id") or 0.0)
-                    p = float(
-                        trade.get("avgPrice")
-                        or trade.get("avg_price")
-                        or trade.get("fill_price")
-                        or trade.get("price")
-                        or 0.0
-                    )
+                    try:
+                        ts = float(trade.get("id") or 0.0)
+                        p = float(
+                            trade.get("avgPrice")
+                            or trade.get("avg_price")
+                            or trade.get("fill_price")
+                            or trade.get("price")
+                            or 0.0
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        logger.warning(
+                            "CHART_TRADE_MARKER_INVALID symbol=%s action=%s",
+                            symbol, act,
+                        )
+                        continue
+                    if not math.isfinite(ts) or ts <= 0 or not math.isfinite(p) or p <= 0:
+                        logger.warning(
+                            "CHART_TRADE_MARKER_INVALID symbol=%s action=%s",
+                            symbol, act,
+                        )
+                        continue
                     if ts > 0 and p > 0:
                         marker_events.append({
                             "action": act,

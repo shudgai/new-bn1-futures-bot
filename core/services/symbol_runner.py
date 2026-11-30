@@ -19,6 +19,90 @@ from core.symbol_aliases import to_binance_usdm_symbol
 
 logger = logging.getLogger("uvicorn.error")
 
+# PaperAccountTracker persists prices to 6 decimals and quantities to 4.
+_STEP4_LEDGER_PRICE_ROUNDING_TOLERANCE = 0.5e-6
+_STEP4_LEDGER_QTY_ROUNDING_TOLERANCE = 0.5e-4
+
+
+def _sync_step4_account_after_close(
+    engine: Any,
+    tracker: Any,
+    symbol: str,
+    position_id: str,
+    side: str,
+    *,
+    persist: bool,
+) -> bool:
+    """Remove the confirmed closed Step 4 position from PaperAccount."""
+    from core.paper_account import PaperAccount
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    account = getattr(engine, "account", None)
+    if not isinstance(account, PaperAccount):
+        return False
+    if not position_id:
+        logger.error(
+            "STEP4_ACCOUNT_CLOSE_SYNC_BLOCKED symbol=%s reason=MISSING_POSITION_ID",
+            symbol,
+        )
+        return False
+
+    canon_symbol = to_canonical_display_symbol(symbol)
+    matching_keys = []
+    for key, position in list(getattr(account, "positions", {}).items()):
+        if not isinstance(position, dict):
+            continue
+        if to_canonical_display_symbol(str(position.get("symbol") or key)) != canon_symbol:
+            continue
+        account_position_id = str(
+            position.get("position_uid") or position.get("position_id") or ""
+        )
+        if account_position_id != position_id:
+            continue
+        matching_keys.append(key)
+
+    if not matching_keys:
+        return False
+
+    for key in matching_keys:
+        account.positions.pop(key, None)
+
+    position_meta = getattr(account, "position_meta", None)
+    if isinstance(position_meta, dict):
+        for key, meta in list(position_meta.items()):
+            if to_canonical_display_symbol(str(key)) != canon_symbol:
+                continue
+            meta_position_id = str(
+                (meta or {}).get("position_uid") or (meta or {}).get("position_id") or ""
+            ) if isinstance(meta, dict) else ""
+            if meta_position_id == position_id:
+                position_meta.pop(key, None)
+
+    remaining_margins = sum(
+        float(position.get("margin", 0.0) or 0.0)
+        for position in account.positions.values()
+        if isinstance(position, dict)
+    )
+    tracker_balance = float(getattr(tracker, "current_balance", account.balance))
+    account.balance = max(0.0, tracker_balance - remaining_margins)
+    account.available_balance = account.get_available_balance()
+    if hasattr(account, "realized_pnl"):
+        account.realized_pnl = tracker_balance - float(
+            getattr(tracker, "initial_balance", tracker_balance)
+        )
+    if isinstance(getattr(account, "last_closed_at", None), dict):
+        account.last_closed_at[symbol] = time.time()
+    if isinstance(getattr(account, "last_closed_side", None), dict):
+        account.last_closed_side[symbol] = side.upper()
+    if persist:
+        account.save_state()
+
+    logger.info(
+        "✅ [STEP4_ACCOUNT_CLOSE_SYNC] symbol=%s side=%s position_id=%s",
+        symbol, side.upper(), position_id or "-",
+    )
+    return True
+
 # 全域單一策略實例
 strict_strategy = StrictStateMachineStrategy()
 try:
@@ -26,6 +110,170 @@ try:
     log_position_exit_policy_startup()
 except Exception:
     pass
+
+
+def _heal_stale_step4_position(
+    state_machine: Any, tracker: Any, engine: Any, symbol: str, persist: bool,
+) -> bool:
+    """Self-heal a stale Step 4 SM OPEN position when all other ledgers agree absent.
+
+    Fail-Closed：只有當 Step 4 狀態機仍持有 active 持倉、但 PaperAccount 與
+    tracker 對該幣種皆無 open 紀錄（例如手動平倉後殘留、或平倉途中崩潰殘留）
+    時才修復，避免三方對帳永遠 halt 在 THREE_WAY_PRESENCE_MISMATCH。
+
+    若仍存在 open ledger 紀錄（舊版手動平倉殘留），則不修復，保留 reconcile
+    halt + manual review 路徑，避免誤關仍開放的倉位。
+    """
+    sm = state_machine
+    cur = getattr(sm, "current_position", None)
+    if cur is None:
+        return False
+    status_value = getattr(sm, "status", None)
+    status = str(getattr(status_value, "value", status_value) or "").upper()
+    if status not in ("OPEN", "CLOSING"):
+        return False
+
+    account = getattr(engine, "account", None)
+    positions = getattr(account, "positions", None) if account is not None else None
+    if not isinstance(positions, dict):
+        positions = {}
+    try:
+        from core.symbol_aliases import to_canonical_display_symbol
+        canon_symbol = to_canonical_display_symbol(symbol)
+    except Exception:
+        return False
+    for key, pos in positions.items():
+        if not isinstance(pos, dict):
+            continue
+        try:
+            pos_canon = to_canonical_display_symbol(str(pos.get("symbol") or key))
+        except Exception:
+            continue
+        if pos_canon == canon_symbol:
+            return False
+
+    if tracker is None:
+        return False
+    try:
+        open_records = tracker.get_open_position_records(symbol)
+        if not open_records:
+            open_records = [
+                record for record in tracker.get_open_position_records()
+                if to_canonical_display_symbol(
+                    str(getattr(record, "symbol", "") or "")
+                ) == canon_symbol
+            ]
+        if open_records:
+            # 仍有 open ledger 紀錄：不自動修復，維持 reconcile halt 語義（安全）。
+            return False
+    except Exception:
+        return False
+
+    extra = getattr(cur, "extra", None) or {}
+    position_id = str(extra.get("position_id") or extra.get("position_uid") or "")
+    closed_record = None
+    if position_id:
+        try:
+            closed_record = tracker.get_closed_position_record(position_id)
+        except Exception:
+            closed_record = None
+    if closed_record is not None:
+        sm.on_close_completed(
+            realized_pnl=float(getattr(closed_record, "realized_pnl", 0.0) or 0.0),
+            timestamp_ms=int(getattr(closed_record, "timestamp", 0) or 0) or None,
+            reason=str(getattr(closed_record, "reason", "") or "STALE_POSITION_HEAL"),
+            exit_price=float(getattr(closed_record, "exit_price", 0.0) or 0.0),
+        )
+    else:
+        sm.on_close_completed(realized_pnl=0.0, reason="STALE_POSITION_HEAL")
+    sm.position_uid = ""
+    sm.manual_review = False
+    sm.reconciliation_required = False
+    if persist:
+        try:
+            sm.save()
+        except Exception:
+            pass
+    logger.info(
+        "🧹 [STEP4_STALE_POSITION_HEAL] symbol=%s position_id=%s — 狀態機殘留持倉與"
+        "帳戶／帳務三方不一致（另兩方皆無持倉），已自我修復為平倉",
+        symbol, position_id or "-",
+    )
+    return True
+
+
+def _heal_stale_step4_account_position(
+    state_machine: Any,
+    tracker: Any,
+    engine: Any,
+    symbol: str,
+    persist: bool,
+) -> bool:
+    """Clear a stale PaperAccount position only when its matching close is confirmed."""
+    from core.models.trading_types import PositionStatus
+    from core.paper_account import PaperAccount
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    account = getattr(engine, "account", None)
+    if not isinstance(account, PaperAccount):
+        return False
+    if getattr(state_machine, "current_position", None) is not None:
+        return False
+    status = str(getattr(getattr(state_machine, "status", None), "value", "") or "").upper()
+    if status not in ("", PositionStatus.NONE.value):
+        return False
+    if tracker is None:
+        return False
+
+    canon_symbol = to_canonical_display_symbol(symbol)
+    try:
+        open_records = tracker.get_open_position_records(symbol)
+        if not open_records:
+            open_records = [
+                record for record in tracker.get_open_position_records()
+                if to_canonical_display_symbol(str(getattr(record, "symbol", "") or "")) == canon_symbol
+            ]
+    except Exception:
+        return False
+    if open_records:
+        return False
+
+    stale_positions = []
+    for key, position in getattr(account, "positions", {}).items():
+        if not isinstance(position, dict):
+            continue
+        if to_canonical_display_symbol(str(position.get("symbol") or key)) != canon_symbol:
+            continue
+        position_id = str(position.get("position_uid") or position.get("position_id") or "")
+        if not position_id:
+            return False
+        try:
+            close_record = tracker.get_closed_position_record(position_id)
+        except Exception:
+            close_record = None
+        if (
+            close_record is None
+            or str(getattr(close_record, "record_type", "") or "").upper() != "CLOSE"
+            or str(getattr(close_record, "side", "") or "").upper()
+            != str(position.get("side") or "").upper()
+        ):
+            return False
+        stale_positions.append((position_id, str(position.get("side") or "")))
+
+    if not stale_positions:
+        return False
+
+    healed = False
+    for position_id, side in stale_positions:
+        healed = _sync_step4_account_after_close(
+            engine, tracker, symbol, position_id, side, persist=persist,
+        ) or healed
+    if healed:
+        logger.warning(
+            "🧹 [STEP4_STALE_ACCOUNT_POSITION_HEAL] symbol=%s close ledger confirms flat",
+            symbol,
+        )
+    return healed
 
 
 def _reconcile_step4_ledger_state(
@@ -888,6 +1136,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         exec_store = engine._sqlite_exec_store = SQLiteExecutionStore()
 
     if is_paper_account:
+        # 2026-11-29 修正：對帳前先自我修復殘留 SM 持倉。SM 仍持有持倉但
+        # 帳戶與帳務皆無持倉時，對帳會永遠 halt 於 THREE_WAY_PRESENCE_MISMATCH，
+        # 先修復再讓 pipeline 繼續。
+        if _heal_stale_step4_position(sm, paper_tracker, engine, symbol, persist_enabled):
+            return
+        if _heal_stale_step4_account_position(sm, paper_tracker, engine, symbol, persist_enabled):
+            return
+    if is_paper_account:
         # 2026-11-29 修正：先執行三方對帳再判定 halt。
         # 舊版先看旗標就 return，對帳永遠不會跑 ➔ 殘留旗標自我延續、永久死鎖。
         # 現行語義：對帳是單一事實來源；三方一致時對帳會自動清除殘留旗標（self-heal），
@@ -1262,6 +1518,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 exec_guard.record_close(pos_now.side.value)
                 sm._last_exit_was_waterfall = True
                 sm._waterfall_bar_ms = current_bar_open_ms
+                _sync_step4_account_after_close(
+                    engine,
+                    paper_tracker,
+                    symbol,
+                    str((pos_now.extra or {}).get("position_uid") or (pos_now.extra or {}).get("position_id") or ""),
+                    pos_now.side.value,
+                    persist=persist_enabled,
+                )
                 activate_black_swan_cooldown(
                     sm, getattr(engine, "account", None), symbol,
                     cooldown_sec=int(bs_res.get("cooldown_sec", 300)),
@@ -1329,6 +1593,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     exec_guard.record_close(pos_now.side.value)
                     _tick_cooldown_bars = max(3, int(180 / 60))
                     sm.cooldown_remaining_bars = _tick_cooldown_bars
+                    _sync_step4_account_after_close(
+                        engine,
+                        paper_tracker,
+                        symbol,
+                        str((pos_now.extra or {}).get("position_uid") or (pos_now.extra or {}).get("position_id") or ""),
+                        pos_now.side.value,
+                        persist=persist_enabled,
+                    )
                     if persist_enabled:
                         sm.save()
                     logger.info(

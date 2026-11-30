@@ -138,6 +138,7 @@ def _make_engine(tmp_path, sm: PositionStateMachine) -> SimpleNamespace:
     account.balance = 1000.0
     account.available_balance = 1000.0
     account.positions = {}
+    account.position_meta = {}
     account._step4_entry_in_progress = set()
     account._step4_close_in_progress = set()
     account._paper_cross_entry_locks = {}
@@ -300,6 +301,7 @@ def test_wrong_direction_same_bar_tick_hard_stop(monkeypatch, tmp_path):
 
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
     current_bar_ms = int(df_1m.iloc[-1]["timestamp"])
+    position_id = "tick-hard-stop-position"
     sm.on_entry(
         side=Side.LONG,
         entry_price=100.0,
@@ -308,14 +310,60 @@ def test_wrong_direction_same_bar_tick_hard_stop(monkeypatch, tmp_path):
         margin=200.0,
         stop_loss_price=97.0,
         timestamp_ms=current_bar_ms + 1000,
-        extra={"entry_candle_open_time_ms": current_bar_ms},
+        extra={"entry_candle_open_time_ms": current_bar_ms, "position_id": position_id},
     )
     engine = _make_engine(tmp_path, sm)
+    engine.account.positions["龙虾/USDT"] = {
+        "symbol": "龙虾/USDT",
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 10.0,
+        "margin": 200.0,
+        "position_id": position_id,
+    }
+    engine.account.position_meta["龙虾/USDT"] = {"position_id": position_id}
 
     # 5x 槓桿下，價格跌 0.6% (100 -> 99.4) 即超過 -2.5% 淨 ROE
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 99.4))
     assert sm.status == PositionStatus.NONE
     assert sm.current_position is None
+    assert engine.account.positions == {}
+    assert engine.account.position_meta == {}
+    assert engine._paper_tracker.get_closed_position_record(position_id) is not None
+
+
+def test_stale_account_position_self_heals_from_confirmed_close_ledger(tmp_path):
+    from core.services.symbol_runner import _heal_stale_step4_account_position
+
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    engine = _make_engine(tmp_path, sm)
+    position_id = "confirmed-closed-short"
+    engine.account.positions["龙虾/USDT"] = {
+        "symbol": "龙虾/USDT",
+        "side": "SHORT",
+        "entry_price": 100.0,
+        "qty": 2.0,
+        "margin": 40.0,
+        "position_id": position_id,
+    }
+    engine.account.position_meta["龙虾/USDT"] = {"position_id": position_id}
+    engine._paper_tracker.on_realized_pnl(
+        symbol="龙虾/USDT",
+        side="SHORT",
+        entry_price=100.0,
+        exit_price=99.0,
+        qty=2.0,
+        realized_pnl=2.0,
+        reason="TICK_HARD_STOP_ROE",
+        extra={"action": "CLOSE_ALL"},
+        position_id=position_id,
+    )
+
+    assert _heal_stale_step4_account_position(
+        sm, engine._paper_tracker, engine, "龙虾/USDT", persist=False,
+    ) is True
+    assert engine.account.positions == {}
+    assert engine.account.position_meta == {}
 
 
 def test_htf_wrong_direction_stop_on_5m_break_or_chop():
