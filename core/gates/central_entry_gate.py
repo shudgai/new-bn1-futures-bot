@@ -265,14 +265,16 @@ class CentralEntryGate:
         peak_valley_verified = False
         pv_flip_verified = False
         if peak_valley_requested:
-            pv_frame = (
-                klines_or_snapshot if isinstance(klines_or_snapshot, pd.DataFrame)
-                else (
-                    klines_or_snapshot.get("raw_df") or klines_or_snapshot.get("frame")
-                    if isinstance(klines_or_snapshot, dict)
-                    else getattr(klines_or_snapshot, "raw_df", None)
-                )
-            )
+            if isinstance(klines_or_snapshot, pd.DataFrame):
+                pv_frame = klines_or_snapshot
+            elif isinstance(klines_or_snapshot, dict):
+                pv_frame = klines_or_snapshot.get("raw_df")
+                if pv_frame is None or (
+                    isinstance(pv_frame, pd.DataFrame) and pv_frame.empty
+                ):
+                    pv_frame = klines_or_snapshot.get("frame")
+            else:
+                pv_frame = getattr(klines_or_snapshot, "raw_df", None)
             if isinstance(pv_frame, pd.DataFrame) and len(pv_frame) >= 15:
                 from core.services.low_latency_entry import evaluate_peak_valley_inflection_entry
                 pv_res = evaluate_peak_valley_inflection_entry(
@@ -1759,7 +1761,11 @@ class CentralEntryGate:
                 metrics["ma15_prev"] = float(data.get("ma15_prev", prev_k.get("ma15", metrics["ma15_curr"])))
                 curr_w = metrics["kc_upper"] - metrics["kc_lower"]
                 metrics["min_prev_width"] = float(data.get("min_prev_width", curr_w * 0.95))
-                candles = data.get("candles") or []
+                candles = data.get("candles")
+                if candles is None:
+                    candles = []
+                elif isinstance(candles, pd.DataFrame):
+                    candles = candles.to_dict("records")
                 prior_widths = []
                 for candle in candles[-21:-1]:
                     try:

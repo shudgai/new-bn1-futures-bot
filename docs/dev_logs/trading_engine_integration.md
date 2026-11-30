@@ -69,3 +69,9 @@
 - **Target**: `prompts/qwen_trading_engine.md`
 - **Change**: Updated entries to use KC middle + MA5 + MA15 core alignment with MA3 and candle-color confirmation; added peak/valley turn exits and refreshed the response schema. Preserved the prior owner instruction: no per-position price hard stop, with only verified waterfall and independent account-level safety exceptions during the entry candle.
 - **Action & Verification**: Confirmed Paper Trading mode with no open positions, restarted `binance-8006.service`, and verified the API returned healthy with the entry-candle exit policy. No live orders were sent. This was a prompt/documentation update only; Python prompt-field propagation and strategy code were not changed or verified.
+
+### [2026-11-30 07:07 UTC+8] - DataFrame truthiness in symbol scan
+- **Target**: `core/engine.py`; `core/gates/central_entry_gate.py`; `core/paper_account.py`; `tests/test_central_entry_gate.py`.
+- **Change**: Format exceptions returned by `asyncio.gather` from the original exception traceback; replace DataFrame fallback `or` expressions with explicit `None`/empty checks; normalize snapshot `candles` DataFrames to records before iteration. Add regression coverage for DataFrame and empty-frame fallbacks.
+- **Verification**: Focused regression tests: 5 passed. `compileall` and `git diff --check` passed. A broader scan/entry test run had 30 failures and 38 passes, including dry-run and strategy-gate cases; a complete scan-to-open dry run is therefore not verified. No deployment, restart, or exchange order was performed.
+- **WAIT Gates**: LONG/SHORT, LOBSTER/CAP, live trigger, ATR, bridge, dedupe, consumption, persistence, restart, order safety, and arbitration are NOT_TESTED; doji classification is PASS for specification/static helper trace only. `TRADING_GATE = BLOCK`.

@@ -1620,7 +1620,11 @@ class PaperAccount:
         # 訊號確認根=iloc[-2]，故 atr[-3] 相對「盤中棒起點」的三根偏移），開倉時凍結為全系統唯一 ATR 尺度。
         # 資料無效/不足 3 根時 Fail-Closed：拒絕開倉（CHANNEL_SWING 為唯一自動入口）。
         if entry_mode == "CHANNEL_SWING":
-            _sig_frame = entry_context_clean.get("frame") or (entry_context or {}).get("entry_gate_frame")
+            _sig_frame = entry_context_clean.get("frame")
+            if _sig_frame is None or (
+                isinstance(_sig_frame, pd.DataFrame) and _sig_frame.empty
+            ):
+                _sig_frame = (entry_context or {}).get("entry_gate_frame")
             try:
                 if (_sig_frame is None or len(_sig_frame) < 3):
                     if (entry_context_clean.get("manual_entry") or entry_context_clean.get("source") == "MANUAL") and atr and math.isfinite(float(atr)) and float(atr) > 0:

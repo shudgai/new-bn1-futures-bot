@@ -142,6 +142,61 @@ def test_flat_kc_midline_blocks_confirmed_pivot_override(monkeypatch):
     assert res.reason == "VETO_KC_MIDLINE_FLAT"
 
 
+@pytest.mark.parametrize("empty_raw_frame", [False, True])
+@pytest.mark.parametrize("dataframe_candles", [False, True])
+def test_peak_valley_snapshot_selects_dataframe_without_truthiness(
+    monkeypatch, empty_raw_frame, dataframe_candles,
+):
+    import core.services.low_latency_entry as low_latency_entry
+    import core.services.low_latency_exit as low_latency_exit
+
+    df = _build_valid_long_frame()
+    current = df.iloc[-1].to_dict()
+    previous = df.iloc[-2].to_dict()
+    raw_frame = pd.DataFrame() if empty_raw_frame else df
+    evaluated_frames = []
+    monkeypatch.setattr(
+        low_latency_entry,
+        "evaluate_peak_valley_inflection_entry",
+        lambda frame, **_kwargs: (
+            evaluated_frames.append(frame)
+            or {"action": "NONE", "is_consolidation": False}
+        ),
+    )
+    monkeypatch.setattr(
+        low_latency_exit, "verify_pv_flip_entry_authority", lambda *_a, **_k: False,
+    )
+
+    snapshot = {
+        "raw_df": raw_frame,
+        "frame": df,
+        "curr_k": current,
+        "prev_k": previous,
+        "atr": current["atr"],
+        "kc_upper": current["kc_upper"],
+        "kc_lower": current["kc_lower"],
+        "kc_middle": current["kc_middle"],
+        "kc_middle_slope": current["kc_middle"] - previous["kc_middle"],
+        "ma5_curr": current["ma5"],
+        "ma5_prev": previous["ma5"],
+        "ma15_curr": current["ma15"],
+        "ma15_prev": previous["ma15"],
+        "is_peak_valley_inflection": True,
+        "candles": df if dataframe_candles else df.to_dict("records"),
+    }
+
+    CentralEntryGate.verify_and_authorize(
+        symbol="BTC/USDT",
+        side="LONG",
+        price=float(current["close"]),
+        klines_or_snapshot=snapshot,
+        source="PEAK_VALLEY_INFLECTION",
+    )
+
+    assert len(evaluated_frames) == 1
+    assert evaluated_frames[0] is df
+
+
 def test_authorized_intrabar_entry_still_runs_all_market_checks():
     df = _build_valid_long_frame()
     df.loc[df.index[-1], "is_closed"] = False

@@ -65,6 +65,7 @@ from core.guards.abnormal_guard import channel_adverse_exit_reason, channel_live
 import math
 import re
 import time
+import traceback
 import ccxt.async_support as ccxt
 import ccxt.pro as ccxtpro
 import pandas as pd
@@ -1642,7 +1643,11 @@ class TradingEngine:
                 frame = frames.get(symbol)
             if frame is None:
                 dfs = getattr(self, "data_frames", {})
-                frame = dfs.get(canonical_sym) or dfs.get(symbol)
+                frame = dfs.get(canonical_sym)
+                if frame is None or (
+                    isinstance(frame, pd.DataFrame) and frame.empty
+                ):
+                    frame = dfs.get(symbol)
             if frame is not None and isinstance(frame, pd.DataFrame) and len(frame) >= 2:
                 try:
                     from core.services.exits.abnormal_candle_exit import live_adverse_waterfall_evidence
@@ -4333,7 +4338,13 @@ class TradingEngine:
                     results = await asyncio.gather(*tasks, return_exceptions=True)
                     for res in results:
                         if isinstance(res, Exception):
-                            self.account.log(f"⚠️ 幣種掃描例外: {res}", "WARNING")
+                            stack = "".join(traceback.format_exception(
+                                type(res), res, res.__traceback__,
+                            )).rstrip()
+                            self.account.log(
+                                f"⚠️ 幣種掃描例外: {res}\n{stack}",
+                                "WARNING",
+                            )
                         else:
                             prog, cands = res
                             signal_progress.extend(prog)
