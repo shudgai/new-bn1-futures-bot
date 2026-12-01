@@ -1007,7 +1007,7 @@
                 ctx.abortController = controller;
                 const timeoutId = setTimeout(() => controller.abort(), 8000);
                 try {
-                    const res = await fetch(`/api/klines?symbol=${encodeURIComponent(symbol)}&timeframe=1m&limit=200&include_live=true&_=${Date.now()}`, {
+                    const res = await fetch(`/api/klines?symbol=${encodeURIComponent(symbol)}&timeframe=1m&limit=500&include_live=true&_=${Date.now()}`, {
                         cache: 'no-store', signal: controller.signal
                     });
                     if (!res.ok) throw new Error(`K 線服務暫時無法使用（HTTP ${res.status}）`);

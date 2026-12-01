@@ -225,7 +225,7 @@ def test_trade_markers_use_fill_time_not_signal_time_and_do_not_shift_missing_ba
     assert "CHART_TRADE_MARKER_INVALID" in caplog.text
 
 
-def test_closed_tracker_trade_drops_open_marker_but_keeps_live_open_marker(
+def test_closed_tracker_trade_keeps_open_and_close_markers(
     chart_api, monkeypatch, tmp_path,
 ):
     from core.models.paper_account_tracker import PaperAccountTracker
@@ -300,7 +300,7 @@ def test_closed_tracker_trade_drops_open_marker_but_keeps_live_open_marker(
     close_markers = markers_by_time[closed_exit_ts // 1000]
     live_open_markers = markers_by_time[live_open_ts // 1000]
 
-    assert not any(marker["action"] == "OPEN_SHORT" for marker in closed_open_markers)
+    assert any(marker["action"] == "OPEN_SHORT" for marker in closed_open_markers)
     assert any(marker["action"] == "CLOSE_SHORT" for marker in close_markers)
     assert any(marker["action"] == "OPEN_SHORT" for marker in live_open_markers)
 
@@ -351,13 +351,13 @@ def test_chart_renders_all_fill_labels_prices_and_redraws_after_history_refresh(
     harness = r"""
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-let config, calls = [], payload;
+let config, calls = [], payload, requestUrl;
 const sandbox = {
     Vue: {createApp(value) {config = value; return {mount() {}};}},
     localStorage: {getItem() {return null;}},
     AbortController, console: {warn() {}},
     setTimeout() {return 1;}, clearTimeout() {},
-    fetch: async () => ({ok:true, json:async () => payload}),
+    fetch: async (url) => {requestUrl = url; return {ok:true, json:async () => payload};},
 };
 vm.runInNewContext(SOURCE, sandbox);
 async function main() {
@@ -384,6 +384,7 @@ async function main() {
         {action:'PARTIAL_CLOSE_SHORT', price:'0.00475'},
     ], block_markers:[{side:'LONG'}]}]};
     await app.fetchChartData(symbol);
+    assert.equal(new URLSearchParams(requestUrl.split('?')[1]).get('limit'), '500');
     assert.equal(calls.length, 1);
     assert.equal(calls[0].length, 2);
     const below = calls[0].find(m => m.position === 'belowBar');

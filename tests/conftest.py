@@ -10,6 +10,7 @@
 """
 import hashlib
 import os
+import tempfile
 
 import pytest
 
@@ -22,9 +23,74 @@ _PROTECTED = (
 )
 PRODUCTION_TELEMETRY_FILE = os.path.join(REPO_ROOT, "logs", "profit_exit_telemetry.jsonl")
 PRODUCTION_WAIT_ENTRY_STATE_FILE = os.path.join(REPO_ROOT, "data", "wait_entry_state.json")
-_SENTINEL_PATHS = _PROTECTED + (PRODUCTION_TELEMETRY_FILE,)
+PRODUCTION_PAPER_ACCOUNT_FILE = os.path.join(REPO_ROOT, "data", "paper_account.json")
+PRODUCTION_PAPER_ACCOUNT_BACKUP = os.path.join(
+    REPO_ROOT, "data", "paper_account_backup_20261122_124157.json",
+)
+_SENTINEL_PATHS = _PROTECTED + (
+    PRODUCTION_TELEMETRY_FILE,
+    PRODUCTION_WAIT_ENTRY_STATE_FILE,
+    PRODUCTION_PAPER_ACCOUNT_FILE,
+    PRODUCTION_PAPER_ACCOUNT_BACKUP,
+)
 TELEMETRY_LOGGER_NAME = "ProfitExitTelemetry"
 _sentinel_before = {}
+_test_state_dir = tempfile.TemporaryDirectory(prefix="aidan-pytest-state-")
+_state_isolation_installed = False
+
+
+def pytest_configure(config):
+    """Redirect module-level account/WAIT singletons before test modules import them."""
+    global _state_isolation_installed
+    if _state_isolation_installed:
+        return
+
+    import core.paper_account as paper_account
+    from core.services.wait_entry_authority import WaitEntryAuthority
+
+    isolated_paper_state = os.path.join(_test_state_dir.name, "paper_account.json")
+    paper_account.STATE_FILE = isolated_paper_state
+    production_paper_real = os.path.realpath(PRODUCTION_PAPER_ACCOUNT_FILE)
+
+    def redirect_paper_state(method):
+        def guarded(self, *args, **kwargs):
+            if os.path.realpath(paper_account.STATE_FILE) == production_paper_real:
+                paper_account.STATE_FILE = isolated_paper_state
+            return method(self, *args, **kwargs)
+        return guarded
+
+    for method_name in ("load_state", "save_state", "reset_state"):
+        setattr(
+            paper_account.PaperAccount,
+            method_name,
+            redirect_paper_state(getattr(paper_account.PaperAccount, method_name)),
+        )
+
+    original_wait_init = WaitEntryAuthority.__init__
+    original_wait_save = WaitEntryAuthority._save
+    production_wait_real = os.path.realpath(PRODUCTION_WAIT_ENTRY_STATE_FILE)
+    isolated_wait_state = os.path.join(_test_state_dir.name, "wait_entry_state.json")
+
+    def isolated_wait_init(self, state_path=None):
+        if state_path is None:
+            state_path = isolated_wait_state
+        elif os.path.realpath(os.fspath(state_path)) == production_wait_real:
+            raise RuntimeError(
+                "[TEST_ISOLATION] WaitEntryAuthority resolved the production state "
+                "path; pass an isolated state_path in tests"
+            )
+        return original_wait_init(self, state_path=state_path)
+
+    def guarded_wait_save(self):
+        if os.path.realpath(self._path) == production_wait_real:
+            raise RuntimeError(
+                "[TEST_ISOLATION] WaitEntryAuthority attempted to write production state"
+            )
+        return original_wait_save(self)
+
+    WaitEntryAuthority.__init__ = isolated_wait_init
+    WaitEntryAuthority._save = guarded_wait_save
+    _state_isolation_installed = True
 
 
 def _fingerprint(path):
@@ -48,6 +114,7 @@ def pytest_sessionfinish(session, exitstatus):
     if changed:
         session.exitstatus = 1
         print(f"\n[TEST_ISOLATION] PRODUCTION STATE TOUCHED BY TESTS: {changed}")
+    _test_state_dir.cleanup()
 
 
 def _is_protected(path):

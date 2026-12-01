@@ -76,9 +76,37 @@
 - **Verification**: Focused regression tests: 5 passed. `compileall` and `git diff --check` passed. A broader scan/entry test run had 30 failures and 38 passes, including dry-run and strategy-gate cases; a complete scan-to-open dry run is therefore not verified. No deployment, restart, or exchange order was performed.
 - **WAIT Gates**: LONG/SHORT, LOBSTER/CAP, live trigger, ATR, bridge, dedupe, consumption, persistence, restart, order safety, and arbitration are NOT_TESTED; doji classification is PASS for specification/static helper trace only. `TRADING_GATE = BLOCK`.
 
+### [2026-12-01 06:07 UTC+8] - Restore historical entry markers on chart
+- **Target**: `services/api.py`; `tests/test_chart_kline_freshness.py`.
+- **Change**: Keep each valid Paper OPEN fill marker even after its position is closed, alongside the existing CLOSE marker. Add regression coverage for historical closed trades.
+- **Verification**: Chart tests in an isolated project copy: 13 passed. A test run in the working tree also passed 13 cases but the safety sentinel reported changes to `data/wait_entry_state.json` and `data/paper_account.json`; existing state was preserved and not restored. No service restart, deployment, or commit was performed.
+
+### [2026-12-01 06:09 UTC+8] - Apply Step 4 risk exits to live quote stream
+- **Target**: `core/services/symbol_runner.py`; `tests/test_step4_pipeline_hard_stop_and_exit.py`.
+- **Change**: Run the existing P0/P1/P2 tick-stop evaluator on Step 4 aggTrade/mark-price ticks even when the cached K-line frame is absent or stale; update the net-ROE peak on observed ticks and record the triggering quote timestamp. Keep thresholds unchanged and retain live-waterfall priority.
+- **Finding**: The Paper ledger has eight close records, seven with negative close PnL (opening fees are logged separately). The recorded P0 triggers are near the configured -2.5% ROE threshold; available records lack tick-by-tick timing, so they do not prove every close was late. The live Step 4 quote path did omit those tick-stop checks, allowing exits to wait for the slower pipeline.
+- **Verification**: Isolated `test_step4_pipeline_hard_stop_and_exit.py`: 11 passed. No service restart, deployment, or commit was performed.
+
+### [2026-12-01 00:57:39 UTC+8] - Modification Phase: Block Paper entries during consolidation
+- **Author**: shudgai999 / Copilot
+- **Target Files & Lines**: `core/services/symbol_runner.py` Step4 Paper entry authorization; `tests/test_htf_only_entry_and_exit.py`.
+- **Modification Description**: Apply the existing closed-candle Paper consolidation precondition to HTF-only and pivot-flip entries instead of allowing those routes to skip it. Added LONG/SHORT regression coverage for HTF-only entries in a consolidating market.
+- **Trigger Reason & Requirement**: User requested that the bot not open positions during consolidation.
+- **Verification & Test Status**: Isolated HTF-only and Paper entry suites: 12 passed. No deployment, service restart, or exchange order was performed.
+
 ### [2026-12-01 07:21 UTC+8] - Modification Phase: Earlier confirmed 5M pivot exits
 - **Author**: shudgai999 / Copilot
 - **Target Files & Lines**: `core/gates/true_pivot_gate.py`; `core/services/exits/htf_two_stage_exit.py`; `tests/test_htf_two_stage_exit_and_reentry.py`; `tests/test_htf_cycle_exit_and_reentry.py`.
 - **Modification Description**: Give a valid post-entry, CLOSED 5M three-point pivot exit authority before the later two-stage swing-break requirement. LONG requires a local confirmed peak and a bearish confirmation close below both the pivot body midpoint and MA5; SHORT mirrors this. Require consecutive 5M timestamps and valid OHLC. The dedicated pivot exit does not wait for 15M reversal.
 - **Trigger Reason & Requirement**: User reported late exits despite the 5M middle channel turning down and a three-point pivot forming.
 - **Verification & Test Status**: The affected HTF, execution, chart and WAIT suites passed (178 passed, 4 warnings) after correcting a Step4 5M fixture. An earlier expanded pivot run reported 47 passed and 4 failures; all four reproduce on the pre-fix committed baseline. A working-tree test run overlapped the active service and detected runtime state-file changes; the source of those changes was not established, and the files were preserved. With Owner approval to load the entire dirty worktree, the user service was restarted and the API reported Paper mode, running, with one position. Runtime logs repeatedly report `WATERFALL_EVIDENCE_INVALID` with a missing numeric value; emergency-exit readiness is not verified.
+
+### [2026-12-01 08:18 UTC+8] - Resolve PaperAccount runtime name
+- **Target**: `core/services/execution_manager.py`; `tests/test_unified_pipeline.py`.
+- **Change**: Import `PaperAccount` in the position pipeline before its runtime type check. Add a held-position regression test with a mocked close.
+- **Verification**: Focused isolated tests passed; the new regression reproduces `NameError` on the committed pre-fix source. No exchange order was placed. CAS showed an OPEN position while the Paper account, tracker and state machine showed flat; this requires manual reconciliation before deployment or restart. WAIT runtime gates remain unverified and `TRADING_GATE = BLOCK`.
+
+### [2026-12-01 08:25 UTC+8] - Extend chart history for older entry markers
+- **Target**: `web/index.html`; `tests/test_chart_kline_freshness.py`.
+- **Change**: Request 500 one-minute candles instead of 200, matching the API's existing maximum, so older trade markers remain within the chart's loaded range.
+- **Verification**: The isolated chart suite passed 13 tests. The running service returned the 05:00 Paper LONG entry with the larger range, and a browser check rendered it alongside historical markers. The HTML update was served without a restart; no trading state was changed. Markers older than the loaded 500 candles remain outside the chart.

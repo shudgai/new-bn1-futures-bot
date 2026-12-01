@@ -1,4 +1,5 @@
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -49,6 +50,131 @@ def _make_1m_df(count: int = 30, base: float = 100.0, end_open_sec: int = 1_700_
     df = pd.DataFrame(rows)
     df.attrs["timeframe_ms"] = 60_000
     return df
+
+
+def _make_live_tick_exit_engine(tmp_path, sm):
+    class FakeGateway:
+        def __init__(self):
+            self.intents = []
+
+        async def execute_intent(self, intent, position=None, current_price=None):
+            self.intents.append(intent)
+            return SimpleNamespace(success=True, message="FILLED")
+
+    gateway = FakeGateway()
+    engine = SimpleNamespace(
+        account=SimpleNamespace(positions={}, position_meta={}),
+        persist_state=False,
+        _step4_state_machines={"龙虾/USDT": sm},
+        _paper_tracker=PaperAccountTracker(
+            log_file_path=str(tmp_path / "paper_trades.jsonl"),
+            auto_resume=False,
+        ),
+        _step4_order_gateway=gateway,
+    )
+    return engine, gateway
+
+
+def test_step4_live_quote_hard_stop_does_not_depend_on_fresh_kline(tmp_path):
+    from core.services.symbol_runner import execute_step4_live_waterfall_exit
+
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=1.0,
+        leverage=5.0,
+        timestamp_ms=int(time.time() * 1000) - 60_000,
+        extra={"position_id": "step4-live-hard-stop"},
+    )
+    engine, gateway = _make_live_tick_exit_engine(tmp_path, sm)
+    quote_ms = int(time.time() * 1000)
+
+    closed = asyncio.run(
+        execute_step4_live_waterfall_exit(
+            engine, "龙虾/USDT", 99.4, quote_ms,
+        )
+    )
+
+    assert closed is True
+    assert [intent.reason for intent in gateway.intents] == ["TICK_HARD_STOP_ROE"]
+    assert sm.current_position is None
+    assert sm.last_closed_reason == "TICK_HARD_STOP_ROE"
+    close_record = engine._paper_tracker.trade_history[-1]
+    assert close_record.record_type == "CLOSE"
+    assert close_record.reason == "TICK_HARD_STOP_ROE"
+    assert close_record.extra["quote_timestamp_ms"] == quote_ms
+
+
+def test_step4_live_quote_updates_peak_and_executes_breakeven_stop(tmp_path):
+    from core.services.symbol_runner import execute_step4_live_waterfall_exit
+
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=1.0,
+        leverage=5.0,
+        timestamp_ms=int(time.time() * 1000) - 60_000,
+        extra={"position_id": "step4-live-breakeven"},
+    )
+    engine, gateway = _make_live_tick_exit_engine(tmp_path, sm)
+    now_ms = int(time.time() * 1000)
+
+    held = asyncio.run(
+        execute_step4_live_waterfall_exit(engine, "龙虾/USDT", 100.5, now_ms)
+    )
+    assert held is False
+    assert sm.current_position.extra["peak_net_roe"] >= 2.0
+
+    closed = asyncio.run(
+        execute_step4_live_waterfall_exit(engine, "龙虾/USDT", 100.0, now_ms + 1)
+    )
+
+    assert closed is True
+    assert [intent.reason for intent in gateway.intents] == ["TICK_BREAKEVEN_EXIT"]
+    assert sm.last_closed_reason == "TICK_BREAKEVEN_EXIT"
+
+
+def test_step4_live_waterfall_keeps_priority_over_tick_stop(tmp_path):
+    from core.services.symbol_runner import execute_step4_live_waterfall_exit
+
+    now_ms = int(time.time() * 1000)
+    bar_ms = now_ms // 60_000 * 60_000
+    frame = pd.DataFrame([
+        {
+            "timestamp": bar_ms - 60_000,
+            "open": 100.0, "high": 100.1, "low": 99.9, "close": 100.0,
+            "atr": 0.1, "kc_middle": 99.5, "kc_upper": 101.0, "kc_lower": 99.0,
+            "is_closed": True,
+        },
+        {
+            "timestamp": bar_ms,
+            "open": 100.0, "high": 100.1, "low": 99.0, "close": 99.0,
+            "atr": 0.1, "kc_middle": 99.5, "kc_upper": 101.0, "kc_lower": 99.0,
+            "is_closed": False,
+        },
+    ])
+    frame.attrs.update(timeframe_ms=60_000, snapshot_ms=now_ms)
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=1.0,
+        leverage=5.0,
+        timestamp_ms=bar_ms - 120_000,
+        extra={"position_id": "step4-live-waterfall"},
+    )
+    engine, gateway = _make_live_tick_exit_engine(tmp_path, sm)
+    engine._channel_exit_frames = {"龙虾/USDT": frame}
+
+    closed = asyncio.run(
+        execute_step4_live_waterfall_exit(engine, "龙虾/USDT", 98.5, now_ms)
+    )
+
+    assert closed is True
+    assert [intent.reason for intent in gateway.intents] == ["EXIT_BY_EXTREME_WATERFALL"]
+    assert engine._paper_tracker.trade_history[-1].extra["live_waterfall"] is True
 
 
 def test_hard_stops_disabled_no_sl_order_and_no_reconcile_sl(monkeypatch):

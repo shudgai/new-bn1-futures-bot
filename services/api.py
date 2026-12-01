@@ -1665,13 +1665,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                         reason = str(data.get("reason") or "")
                         rec_type = str(data.get("record_type") or "").upper()
                         if rec_type == "OPEN" or reason.upper() in ("OPEN_LONG", "OPEN_SHORT"):
-                            position_id = str(data.get("position_uid") or data.get("position_id") or "")
-                            if (
-                                ts > 0
-                                and entry_p > 0
-                                and position_id not in closed_position_ids
-                                and int(ts) not in closed_open_timestamps
-                            ):
+                            if ts > 0 and entry_p > 0:
                                 marker_events.append({
                                     "action": f"OPEN_{side}",
                                     "price": entry_p,

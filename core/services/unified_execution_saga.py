@@ -10,10 +10,12 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -26,6 +28,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_TRADING_DB_PATH = str(Path(__file__).resolve().parents[2] / "data" / "trading.db")
 
 SAGA_ACTIVE_STAGES = frozenset({
+    "CLOSE_CLAIMED",
     "FLIP_PREPARED",
     "CLOSE_SUBMITTED",
     "CLOSE_CONFIRMED",
@@ -59,6 +62,13 @@ def _canonical_symbol(symbol: str) -> str:
 
 class SQLiteCASConflictError(RuntimeError):
     """Raised when a SQLite CAS revision check fails due to concurrent update."""
+
+
+def close_transaction_client_order_id(transaction_id: str) -> str:
+    """Derive a restart-stable client ID from a durable close claim."""
+    if not isinstance(transaction_id, str) or not re.fullmatch(r"close-[0-9a-f]{64}", transaction_id):
+        raise ValueError("Invalid close transaction ID")
+    return f"c-{transaction_id[6:40]}"
 
 
 class SQLiteExecutionStore:
@@ -299,6 +309,65 @@ class SQLiteExecutionStore:
                 "SELECT * FROM execution_transactions WHERE transaction_id = ?",
                 (str(transaction_id),),
             ).fetchone()
+            return dict(row)
+
+    def claim_close_transaction(
+        self, *, symbol: str, position_uid: str, side: str, requested_qty: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Claim a full close once; the claim itself does not authorize submission."""
+        canon = _canonical_symbol(symbol)
+        uid = str(position_uid or "").strip()
+        direction = str(side or "").upper()
+        try:
+            qty = float(requested_qty)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid close claim quantity") from exc
+        if not canon or not uid or direction not in ("LONG", "SHORT") or not math.isfinite(qty) or qty <= 0:
+            raise ValueError("Invalid close claim identity or quantity")
+        digest = hashlib.sha256(
+            json.dumps([canon, uid], ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        transaction_id = f"close-{digest}"
+        now_ms = _now_ms()
+        placeholders = ",".join("?" for _ in SAGA_ACTIVE_STAGES)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = conn.execute(
+                "SELECT position_uid, side, status, manual_review, reconciliation_required "
+                "FROM execution_state_cas WHERE symbol = ?",
+                (canon,),
+            ).fetchone()
+            unresolved = conn.execute(
+                f"SELECT 1 FROM execution_transactions WHERE symbol = ? "
+                f"AND stage IN ({placeholders}) LIMIT 1",
+                [canon, *SAGA_ACTIVE_STAGES],
+            ).fetchone()
+            if (
+                state is None or state["position_uid"] != uid or state["side"] != direction
+                or state["status"] != "OPEN" or state["manual_review"]
+                or state["reconciliation_required"] or unresolved is not None
+            ):
+                conn.execute("ROLLBACK")
+                logger.warning("CLOSE_CLAIM_BLOCKED symbol=%s reason=STATE_OR_PENDING", canon)
+                return None
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO execution_transactions (
+                    transaction_id, symbol, position_uid, action, stage, orig_side,
+                    requested_qty, remaining_qty, revision, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, 'CLOSE', 'CLOSE_CLAIMED', ?, ?, ?, 1, ?, ?)
+                """,
+                (transaction_id, canon, uid, direction, qty, qty, now_ms, now_ms),
+            )
+            if cursor.rowcount != 1:
+                conn.execute("ROLLBACK")
+                logger.warning("CLOSE_CLAIM_BLOCKED symbol=%s reason=ALREADY_CLAIMED", canon)
+                return None
+            row = conn.execute(
+                "SELECT * FROM execution_transactions WHERE transaction_id = ?",
+                (transaction_id,),
+            ).fetchone()
+            conn.execute("COMMIT")
             return dict(row)
 
     def get_transaction(self, transaction_id: str) -> Optional[Dict[str, Any]]:
@@ -820,8 +889,7 @@ class UnifiedExecutionCoordinator:
 
         close_status = str(getattr(close_res, "status", "") or "").upper()
         if close_status in {
-            "UNKNOWN", "PARTIALLY_FILLED", "POSITION_REMAINS",
-            "PENDING", "NEW", "OPEN",
+            "UNKNOWN", "POSITION_REMAINS", "PENDING", "NEW", "OPEN",
         }:
             if self.store is not None and tx_rec is not None:
                 self.store.advance_transaction(
@@ -853,31 +921,60 @@ class UnifiedExecutionCoordinator:
                 reason=f"CLOSE_STATUS_{close_status}",
             )
 
-        if not getattr(close_res, "success", False):
-            # CLOSE FAILED -> restore original OPEN state, do NOT open opposite
-            from core.models.trading_types import PositionStatus
-            state_machine.status = PositionStatus.OPEN
-            pos.status = PositionStatus.OPEN
-            if isinstance(closing_lock, set):
-                closing_lock.discard(symbol)
+        raw_filled_qty = getattr(close_res, "filled_qty", None)
+        if raw_filled_qty is None:
+            raw_filled_qty = getattr(close_res, "qty", None)
+        try:
+            filled_close_qty = abs(float(raw_filled_qty))
+        except (TypeError, ValueError, OverflowError):
+            filled_close_qty = 0.0
+        fill_tolerance = max(1e-8, orig_qty * 1e-8)
+        partial_close = close_status == "PARTIALLY_FILLED"
+        fill_is_partial = (
+            math.isfinite(filled_close_qty)
+            and filled_close_qty > fill_tolerance
+            and filled_close_qty < orig_qty - fill_tolerance
+        )
+        fill_is_complete = (
+            math.isfinite(filled_close_qty)
+            and filled_close_qty >= orig_qty - fill_tolerance
+        )
+        if (partial_close and not fill_is_partial) or (
+            not partial_close
+            and getattr(close_res, "success", False)
+            and not fill_is_complete
+        ):
             if self.store is not None and tx_rec is not None:
                 self.store.advance_transaction(
                     flip_tx_id,
                     expected_revision=int(tx_rec["revision"]),
-                    stage="FAILED",
-                    result_meta={"close_message": getattr(close_res, "message", "")},
+                    stage="CLOSE_SUBMITTED_UNKNOWN",
+                    result_meta={
+                        "order_id": getattr(close_res, "order_id", ""),
+                        "status": close_status,
+                        "filled_qty": filled_close_qty,
+                    },
                 )
+                self.store.mark_manual_review(canon, "FLIP_CLOSE_FILL_UNCONFIRMED")
+            if account is not None:
+                account.manual_review = True
+                account.reconciliation_required = True
+            state_machine.manual_review = True
+            state_machine.reconciliation_required = True
+            if persist and hasattr(state_machine, "save"):
+                state_machine.save()
             return FlipSagaResult(
                 success=False,
-                stage="FAILED",
+                stage="MANUAL_REVIEW",
                 flip_transaction_id=flip_tx_id,
                 close_transaction_id=close_tx_id,
                 old_position_uid=old_uid,
                 confirmed_old_position_qty=orig_qty,
-                reason=f"CLOSE_FAILED:{getattr(close_res, 'message', '')}",
+                manual_review=True,
+                reason="CLOSE_FILL_UNCONFIRMED",
             )
 
-        filled_close_qty = abs(float(getattr(close_res, "qty", 0.0) or orig_qty))
+        filled_close_qty = min(filled_close_qty, orig_qty)
         close_exec_price = float(getattr(close_res, "price", 0.0) or current_price)
         remaining_old_qty = max(0.0, orig_qty - filled_close_qty)
 
@@ -929,11 +1026,44 @@ class UnifiedExecutionCoordinator:
                 self.store.advance_transaction(
                     flip_tx_id,
                     expected_revision=int(tx_rec["revision"]),
-                    stage="FAILED",
+                    stage="CLOSE_SUBMITTED_UNKNOWN",
                     filled_qty=filled_close_qty,
                     remaining_qty=remaining_old_qty,
                     avg_price=close_exec_price,
-                    result_meta={"reason": "PARTIAL_CLOSE_OLD_POSITION_NOT_ZERO"},
+                    result_meta={"reason": "PARTIAL_CLOSE_REQUIRES_RECONCILIATION"},
+                )
+                self.store.mark_manual_review(canon, "FLIP_PARTIAL_CLOSE_REQUIRES_RECONCILIATION")
+            if account is not None:
+                account.manual_review = True
+                account.reconciliation_required = True
+            state_machine.manual_review = True
+            state_machine.reconciliation_required = True
+            if persist and hasattr(state_machine, "save"):
+                state_machine.save()
+            return FlipSagaResult(
+                success=False,
+                stage="MANUAL_REVIEW",
+                flip_transaction_id=flip_tx_id,
+                close_transaction_id=close_tx_id,
+                old_position_uid=old_uid,
+                confirmed_old_position_qty=remaining_old_qty,
+                manual_review=True,
+                reason="PARTIAL_CLOSE_REQUIRES_RECONCILIATION",
+            )
+
+        if not getattr(close_res, "success", False):
+            # CLOSE FAILED -> restore original OPEN state, do NOT open opposite
+            from core.models.trading_types import PositionStatus
+            state_machine.status = PositionStatus.OPEN
+            pos.status = PositionStatus.OPEN
+            if isinstance(closing_lock, set):
+                closing_lock.discard(symbol)
+            if self.store is not None and tx_rec is not None:
+                self.store.advance_transaction(
+                    flip_tx_id,
+                    expected_revision=int(tx_rec["revision"]),
+                    stage="FAILED",
+                    result_meta={"close_message": getattr(close_res, "message", "")},
                 )
             return FlipSagaResult(
                 success=False,
@@ -941,8 +1071,8 @@ class UnifiedExecutionCoordinator:
                 flip_transaction_id=flip_tx_id,
                 close_transaction_id=close_tx_id,
                 old_position_uid=old_uid,
-                confirmed_old_position_qty=remaining_old_qty,
-                reason="PARTIAL_CLOSE_OLD_POSITION_NOT_ZERO",
+                confirmed_old_position_qty=orig_qty,
+                reason=f"CLOSE_FAILED:{getattr(close_res, 'message', '')}",
             )
 
         # Full CLOSE confirmed (confirmed_old_position_qty == 0)

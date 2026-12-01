@@ -204,13 +204,19 @@ def validate_htf_entry_trend(
     if side not in {"LONG", "SHORT"}:
         return False, "BLOCKED_HTF_INVALID_SIDE", {}
 
+    attrs = getattr(frame, "attrs", {})
+    if not isinstance(attrs, dict):
+        attrs = {}
+    resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
+    resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
+
     # ── 大週期三態 CHOP 一票否決 ──────────────────────────────────────────────
     # 若大週期處於震盪 / 糾結（CHOP）狀態，不論 side 為何，直接拒絕開倉。
     _regime_state = "UNKNOWN"
     try:
         from core.gates.htf_regime_gate import classify_htf_three_state
         _regime_state, _regime_reason, _ = classify_htf_three_state(
-            frame_15m, frame_5m, frame,
+            resolved_15m, resolved_5m, frame,
         )
         if _regime_state == "CHOP":
             return False, f"BLOCKED_HTF_REGIME_CHOP: {_regime_reason}", {}
@@ -218,17 +224,19 @@ def validate_htf_entry_trend(
         pass  # Fail-open：Gate 資料不足時繼續下方原有邏輯
     # ─────────────────────────────────────────────────────────────────────────
 
-    pairs = _resolve_pairs(frame, frame_5m, frame_15m)
+    pairs = _resolve_pairs(frame, resolved_5m, resolved_15m)
     if any(value is None for value in pairs.values()):
         return False, "BLOCKED_HTF_TREND_DATA_UNAVAILABLE", {
             "valid_frames": [key for key, value in pairs.items() if value is not None],
         }
     want_up = side == "LONG"
     primary_label = "5m"
-    overall_dir = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
+    overall_dir = htf_direction(
+        frame, frame_5m=resolved_5m, frame_15m=resolved_15m,
+    )
     expected_dir = "UPTREND" if want_up else "DOWNTREND"
     cycle_start = htf_cycle_start_evidence(
-        frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
+        frame, side, frame_5m=resolved_5m, frame_15m=resolved_15m,
     )
     regime_directional_fallback = False
     opposing = []

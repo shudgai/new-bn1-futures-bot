@@ -17,7 +17,7 @@ import pandas as pd
 import pytest
 
 from core.gates.htf_regime_gate import evaluate_htf_regime_entry_gate
-from core.gates.htf_trend_lock import evaluate_htf_only_entry, summarize_htf_frames
+from core.gates.htf_trend_lock import summarize_htf_frames
 from core.models.paper_account_tracker import PaperAccountTracker
 from core.models.trading_types import IntentType, PositionStateMachine, PositionStatus, Side, TradeIntent
 from core.paper_account import PaperAccount
@@ -197,96 +197,55 @@ def test_ltf_only_cannot_open_when_htf_chop_or_missing(monkeypatch, tmp_path):
     assert sm.current_position is None
 
 
-def test_htf_cycle_start_opens_even_when_1m_is_choppy(monkeypatch, tmp_path):
-    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
-    # 1m 策略回傳 NONE，且 1m K 線是震盪的
-    monkeypatch.setattr(
-        "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
-        lambda self, strategy_input=None, **kw: TradeIntent(IntentType.NONE, symbol="龙虾/USDT"),
-    )
-
-    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
-    engine = _make_engine(tmp_path, sm)
-
-    df_1m = _make_1m_df(chop_1m=True)
-    df_5m = _make_htf_df(300_000, "BULLISH")
-    df_15m = _make_htf_df(900_000, "BULLISH")
-    df_1m.attrs["df_5m"] = df_5m
-    df_1m.attrs["df_15m"] = df_15m
-    df_1m.attrs["htf_trend_summary"] = summarize_htf_frames(df_5m, df_15m)
-    quote = float(df_15m.iloc[-2]["close"])
-
-    # 先確認 evaluate_htf_only_entry 授權 LONG
-    side, reason, _ = evaluate_htf_only_entry(
-        df_1m, frame_5m=df_5m, frame_15m=df_15m, quote=quote, symbol="龙虾/USDT",
-    )
-    assert side == "LONG", f"Expected LONG, got {side} ({reason})"
-
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, quote))
-    assert sm.status == PositionStatus.OPEN
-    assert sm.current_position is not None
-    assert sm.current_position.side == Side.LONG
-    assert sm.current_position.extra.get("entry_reason", "").startswith("HTF_ONLY_LONG:")
-
-
-@pytest.mark.parametrize(
-    ("mode", "expected_side", "trigger_tag"),
-    [
-        ("BULLISH", "LONG", "HTF_REGIME_BULLISH_5M_ALIGNED"),
-        ("BEARISH", "SHORT", "HTF_REGIME_BEARISH_5M_ALIGNED"),
-    ],
-)
-def test_htf_regime_directional_fallback_opens_when_five_line_trend_is_early(
-    monkeypatch, tmp_path, mode, expected_side, trigger_tag,
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_htf_only_entry_is_blocked_when_1m_market_is_consolidating(
+    monkeypatch, tmp_path, side,
 ):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     monkeypatch.setattr(
         "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
         lambda self, strategy_input=None, **kw: TradeIntent(IntentType.NONE, symbol="龙虾/USDT"),
     )
+    monkeypatch.setattr(
+        "core.gates.htf_trend_lock.evaluate_htf_only_entry",
+        lambda *args, **kwargs: (side, "TEST_HTF_AUTHORITY", {}),
+    )
+    monkeypatch.setattr(
+        "core.gates.htf_regime_gate.evaluate_htf_regime_entry_gate",
+        lambda **kwargs: (True, "TEST_HTF_REGIME", {}),
+    )
+    monkeypatch.setattr(
+        "core.gates.htf_trend_lock.has_htf_trend_data",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        "core.services.post_exit_reentry_guard.evaluate_post_exit_5m_reentry_gate",
+        lambda **kwargs: (True, "NO_PRIOR_EXIT", {}),
+    )
 
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
     engine = _make_engine(tmp_path, sm)
     df_1m = _make_1m_df(chop_1m=True)
-    df_5m = _make_htf_df(300_000, mode)
-    df_15m = _make_htf_df(900_000, mode)
-    if expected_side == "SHORT":
-        live_index = df_1m.index[-1]
-        df_1m.at[live_index, "open"] = 101.0
-        df_1m.at[live_index, "high"] = 101.01
+    from core.services import paper_entry_guard
 
-    # The 15m regime is directional, while an early MA/KC turn leaves the
-    # five-line classifier mixed. The 5m midline and close still align.
-    turn = -0.01 if expected_side == "LONG" else 0.01
-    for frame, columns in (
-        (df_5m, ("ma5",)),
-        (df_15m, ("ma5", "kc_middle")),
-    ):
-        for column in columns:
-            frame.iloc[-2, frame.columns.get_loc(column)] = (
-                float(frame.iloc[-3][column]) + turn
-            )
+    original_precondition = paper_entry_guard.paper_entry_precondition
+    assert original_precondition(df_1m)[0] is False
+    precondition_results = []
 
-    df_1m.attrs["df_5m"] = df_5m
-    df_1m.attrs["df_15m"] = df_15m
-    df_1m.attrs["htf_trend_summary"] = summarize_htf_frames(df_5m, df_15m)
-    quote = float(df_15m.iloc[-2]["close"])
+    def record_precondition(frame):
+        result = original_precondition(frame)
+        precondition_results.append(result)
+        return result
 
-    side, reason, details = evaluate_htf_only_entry(
-        df_1m,
-        frame_5m=df_5m,
-        frame_15m=df_15m,
-        quote=quote,
-        symbol="龙虾/USDT",
+    monkeypatch.setattr(
+        paper_entry_guard, "paper_entry_precondition", record_precondition,
     )
-    assert side == expected_side, f"Expected HTF early-turn {expected_side}, got {side} ({reason})"
-    assert details["trigger_tag"] == trigger_tag
-    assert details["15m"]["regime_directional_fallback"] is True
 
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, quote))
-    assert sm.status == PositionStatus.OPEN
-    assert sm.current_position is not None
-    assert sm.current_position.side == Side(expected_side)
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 100.0))
+    assert len(precondition_results) == 1
+    assert precondition_results[0][0] is False
+    assert sm.status == PositionStatus.NONE
+    assert sm.current_position is None
 
 
 def test_htf_flat_holds_until_5m_true_peak_and_ltf_cannot_close(monkeypatch, tmp_path):

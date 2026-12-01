@@ -41,6 +41,9 @@ class MockExchange:
             "status": "closed",
             "params": params or {},
         }
+        if order_type.upper() == "MARKET" and getattr(self, "report_market_fill", True):
+            order["filled"] = amount
+            order["average"] = price or 100.0
         self.orders.append(order)
         return order
 
@@ -277,6 +280,33 @@ def test_order_gateway_emergency_close_bypasses_slippage_guard(monkeypatch):
     assert mock_ex.orders[0]["type"].upper() == "MARKET"
     assert mock_ex.orders[0]["params"]["reduceOnly"] is True
     assert mock_ex.orders[0]["params"]["reason"] == "EXIT_BY_EXTREME_WATERFALL"
+
+
+def test_order_gateway_closed_without_fill_evidence_is_unknown(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: True)
+    monkeypatch.setattr("core.gateway.order_gateway.CLOSE_ONLY_MODE", False)
+    mock_ex = MockExchange()
+    mock_ex.report_market_fill = False
+    gateway = OrderGateway(exchange=mock_ex)
+    position = PositionSnapshot(
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=1.0,
+    )
+    intent = TradeIntent(
+        intent_type=IntentType.CLOSE_ALL,
+        symbol="龙虾/USDT",
+        side=Side.LONG,
+        price=100.0,
+        reason="ORDINARY_EXIT",
+    )
+
+    result = asyncio.run(gateway.execute_intent(intent, position=position))
+
+    assert result.success is False
+    assert result.status == "UNKNOWN"
+    assert result.filled_qty == 0.0
 
 
 def test_order_gateway_partial_close_adjusts_stop_market(monkeypatch):

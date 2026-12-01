@@ -9,7 +9,7 @@ import json
 import os
 import uuid
 import pandas as pd
-from typing import Any, Optional, Dict
+from typing import Any, Optional, Dict, Tuple
 from core.services.strategies.strict_state_machine import StrictStateMachineStrategy, PositionState
 from core.gates.meme_shared_protection_gate import MemeSharedProtectionGate
 from core.config import TAKER_FEE_RATE
@@ -102,6 +102,55 @@ def _sync_step4_account_after_close(
         symbol, side.upper(), position_id or "-",
     )
     return True
+
+
+def _validated_step4_close_fill(result: Any, position: Any) -> Tuple[float, float]:
+    try:
+        quantity = float(result.filled_qty)
+        requested = float(result.requested_qty)
+        price = float(result.price)
+        position_qty = float(position.qty)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("CLOSE_FILL_DATA_MISSING") from exc
+    if (
+        not getattr(result, "success", False)
+        or str(getattr(result, "status", "")).upper() != "FILLED"
+        or not str(getattr(result, "order_id", "") or "")
+        or not all(math.isfinite(value) and value > 0 for value in (quantity, requested, price, position_qty))
+        or not math.isclose(quantity, requested, rel_tol=1e-8, abs_tol=1e-12)
+        or not math.isclose(quantity, position_qty, rel_tol=1e-8, abs_tol=1e-12)
+    ):
+        raise ValueError("CLOSE_FILL_DATA_UNCONFIRMED")
+    return quantity, price
+
+
+def _validated_step4_close_fee(result: Any, quantity: float, price: float) -> float:
+    if getattr(result, "is_dry_run", False):
+        fee = quantity * price * TAKER_FEE_RATE
+        if not math.isfinite(fee) or fee < 0:
+            raise ValueError("CLOSE_FEE_UNCONFIRMED")
+        return fee
+    response = getattr(result, "raw_response", None)
+    if not isinstance(response, dict):
+        raise ValueError("CLOSE_FEE_UNCONFIRMED")
+    fees = response.get("fees")
+    if not isinstance(fees, list) or not fees:
+        fees = [response.get("fee")]
+    total = 0.0
+    for fee in fees:
+        if not isinstance(fee, dict) or str(fee.get("currency") or "").upper() != "USDT":
+            raise ValueError("CLOSE_FEE_UNCONFIRMED")
+        try:
+            amount = float(fee["cost"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("CLOSE_FEE_UNCONFIRMED") from exc
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError("CLOSE_FEE_UNCONFIRMED")
+        total += amount
+    if not math.isfinite(total):
+        raise ValueError("CLOSE_FEE_UNCONFIRMED")
+    return total
+
 
 # 全域單一策略實例
 strict_strategy = StrictStateMachineStrategy()
@@ -488,7 +537,7 @@ def _ensure_step4_position_identity(
 async def execute_step4_live_waterfall_exit(
     engine: Any, symbol: str, quote: float, quote_ms: Optional[float] = None,
 ) -> bool:
-    """Close a Step 4 position from authoritative live-tick waterfall evidence."""
+    """Apply Step 4 hard stops and waterfall exits to each authoritative live tick."""
     from core.models.trading_types import (
         IntentType, PositionStatus, Side, TradeIntent,
     )
@@ -513,51 +562,74 @@ async def execute_step4_live_waterfall_exit(
         position is None
         or state_machine.status != PositionStatus.OPEN
         or not position.is_active
+        or not math.isfinite(quote)
+        or quote <= 0
     ):
         return False
 
     now_ms = float(quote_ms) if quote_ms is not None else time.time() * 1000.0
+    bar_ms = int(now_ms // 60_000) * 60_000
+    persist = bool(getattr(engine, "persist_state", True))
+    snapshot = position.to_dict()
+    tick_exit, tick_reason, tick_details = (False, "", {})
+    from core.services.exits.tick_hard_stop import evaluate_tick_hard_stop
+
+    tick_exit, tick_reason, tick_details = evaluate_tick_hard_stop(
+        snapshot,
+        float(quote),
+        leverage=float(getattr(position, "leverage", 5.0) or 5.0),
+    )
+    position_extra = position.extra if isinstance(position.extra, dict) else {}
+    position.extra = position_extra
+    current_net_roe = float(tick_details.get("current_net_roe", 0.0) or 0.0)
+    peak_net_roe = float(position_extra.get("peak_net_roe", 0.0) or 0.0)
+    if current_net_roe > peak_net_roe:
+        position_extra["peak_net_roe"] = current_net_roe
+        if persist:
+            state_machine.save()
+        snapshot = position.to_dict()
+        tick_exit, tick_reason, tick_details = evaluate_tick_hard_stop(
+            snapshot,
+            float(quote),
+            leverage=float(getattr(position, "leverage", 5.0) or 5.0),
+        )
+
     frames = getattr(engine, "_channel_exit_frames", {})
     frame = frames.get(canonical) if isinstance(frames, dict) else None
     if frame is None and isinstance(frames, dict):
         frame = frames.get(symbol)
     if frame is None and isinstance(frames, dict):
         frame = frames.get(state_key)
-    if not isinstance(frame, pd.DataFrame) or frame.empty:
-        return False
-    live_frame = frame.copy()
-    interval_ms = 60_000
-    bar_ms = int(now_ms // interval_ms) * interval_ms
-    last = live_frame.iloc[-1]
-    try:
-        last_stamp = float(last.get("timestamp") or 0.0)
-        opening = float(last.get("open"))
-        high = max(float(last.get("high")), float(quote))
-        low = min(float(last.get("low")), float(quote))
-        middle = float(last.get("kc_middle"))
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if last_stamp != bar_ms:
-        return False
-    index = live_frame.index[-1]
-    live_frame.at[index, "high"] = high
-    live_frame.at[index, "low"] = low
-    live_frame.at[index, "close"] = float(quote)
-    live_frame.at[index, "is_closed"] = False
-    if not math.isfinite(opening):
-        return False
+    evidence = None
+    if isinstance(frame, pd.DataFrame) and not frame.empty:
+        live_frame = frame.copy()
+        last = live_frame.iloc[-1]
+        try:
+            last_stamp = float(last.get("timestamp") or 0.0)
+            opening = float(last.get("open"))
+            high = max(float(last.get("high")), float(quote))
+            low = min(float(last.get("low")), float(quote))
+            middle = float(last.get("kc_middle"))
+        except (TypeError, ValueError, OverflowError):
+            last_stamp = 0.0
+            opening = high = low = middle = float("nan")
+        if last_stamp == bar_ms and math.isfinite(opening):
+            index = live_frame.index[-1]
+            live_frame.at[index, "high"] = high
+            live_frame.at[index, "low"] = low
+            live_frame.at[index, "close"] = float(quote)
+            live_frame.at[index, "is_closed"] = False
+            live_frame.attrs.update(getattr(frame, "attrs", {}) or {})
+            live_frame.attrs["timeframe_ms"] = 60_000
+            live_frame.attrs["snapshot_ms"] = now_ms
+            if math.isfinite(middle):
+                live_frame.attrs["live_kc_middle"] = middle
+                live_frame.attrs["live_kc_middle_bar_timestamp"] = float(bar_ms)
+            evidence = live_adverse_waterfall_evidence(
+                position.to_dict(), live_frame, quote, now_ms=now_ms,
+            )
 
-    live_frame.attrs.update(getattr(frame, "attrs", {}) or {})
-    live_frame.attrs["timeframe_ms"] = interval_ms
-    live_frame.attrs["snapshot_ms"] = now_ms
-    if math.isfinite(middle):
-        live_frame.attrs["live_kc_middle"] = middle
-        live_frame.attrs["live_kc_middle_bar_timestamp"] = float(bar_ms)
-    snapshot = position.to_dict()
-    evidence = live_adverse_waterfall_evidence(
-        snapshot, live_frame, quote, now_ms=now_ms,
-    )
-    if evidence is None:
+    if evidence is None and not tick_exit:
         return False
 
     account = getattr(engine, "account", None)
@@ -576,7 +648,6 @@ async def execute_step4_live_waterfall_exit(
         tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
     if account is not None:
         account._paper_tracker = tracker
-    persist = bool(getattr(engine, "persist_state", True))
     _ensure_step4_position_identity(state_machine, tracker, str(state_key), persist)
     position_id = str(
         (position.extra or {}).get("position_uid")
@@ -590,15 +661,77 @@ async def execute_step4_live_waterfall_exit(
         exchange = getattr(engine, "execution_exchange", None) or getattr(engine, "exchange", None)
         gateway = engine._step4_order_gateway = OrderGateway(exchange=exchange)
     side = position.side
+    close_reason = "EXIT_BY_EXTREME_WATERFALL" if evidence is not None else tick_reason
+    close_indicators = (
+        {"waterfall_evidence": evidence}
+        if evidence is not None else {"tick_hard_stop": tick_details}
+    )
     intent = TradeIntent(
         intent_type=IntentType.CLOSE_ALL,
         symbol=str(state_key),
         side=side,
         price=float(quote),
         close_ratio=1.0,
-        reason="EXIT_BY_EXTREME_WATERFALL",
-        indicators={"waterfall_evidence": evidence},
+        reason=close_reason,
+        indicators=close_indicators,
     )
+
+    from core.paper_account import PaperAccount
+    if isinstance(account, PaperAccount) and persist:
+        from core.config import PAPER_TRADING
+        from core.gateway.order_gateway import is_live_trading_allowed
+        from core.services.offline_close_coordinator import OfflineCloseCoordinator
+        from core.services.unified_execution_saga import SQLiteExecutionStore
+
+        if not PAPER_TRADING or is_live_trading_allowed():
+            logger.error("OFFLINE_STEP4_CLOSE_BLOCKED symbol=%s reason=NOT_PAPER_DRY_RUN", symbol)
+            return False
+        coordinator = getattr(engine, "_offline_close_coordinator", None)
+        store = getattr(engine, "_sqlite_exec_store", None)
+        try:
+            if store is None:
+                store = engine._sqlite_exec_store = SQLiteExecutionStore()
+            if coordinator is None:
+                coordinator = engine._offline_close_coordinator = OfflineCloseCoordinator(store)
+            if not isinstance(coordinator, OfflineCloseCoordinator):
+                raise TypeError("INVALID_OFFLINE_CLOSE_COORDINATOR")
+            if state_machine.position_uid and state_machine.position_uid != position_id:
+                raise ValueError("STEP4_POSITION_UID_MISMATCH")
+            state_machine.position_uid = position_id
+            close_in_progress.add(close_key)
+            result = await coordinator.close(
+                account=account, state_machine=state_machine, tracker=tracker,
+                intent=intent, persist=True,
+            )
+        except Exception:
+            account.manual_review = account.reconciliation_required = True
+            state_machine.manual_review = state_machine.reconciliation_required = True
+            logger.exception("OFFLINE_STEP4_CLOSE_OUTCOME_UNKNOWN symbol=%s", symbol)
+            raise
+        finally:
+            if not getattr(account, "reconciliation_required", False):
+                close_in_progress.discard(close_key)
+        if not result.completed:
+            logger.warning("OFFLINE_STEP4_CLOSE_BLOCKED symbol=%s reason=%s", symbol, result.reason)
+            return False
+        state_machine.last_exit_candle_ts = bar_ms
+        state_machine.last_exit_5m_bar_ms = bar_ms // 300_000 * 300_000
+        state_machine._last_exit_was_waterfall = evidence is not None
+        if evidence is not None:
+            state_machine._waterfall_bar_ms = bar_ms
+        try:
+            state_machine.save()
+        except Exception:
+            account.manual_review = account.reconciliation_required = True
+            state_machine.manual_review = state_machine.reconciliation_required = True
+            try:
+                store.mark_manual_review(str(state_key), "STEP4_EXIT_STATE_PERSIST_FAILED")
+            except Exception:
+                logger.exception("OFFLINE_STEP4_EXIT_REVIEW_PERSIST_FAILED symbol=%s", symbol)
+            logger.exception("OFFLINE_STEP4_EXIT_STATE_PERSIST_FAILED symbol=%s", symbol)
+        get_symbol_exec_guard(engine, str(state_key)).record_close(position.side.value)
+        logger.info("OFFLINE_STEP4_CLOSE_COMPLETED symbol=%s reason=%s", symbol, close_reason)
+        return True
 
     close_in_progress.add(close_key)
     state_machine.on_close_initiated()
@@ -633,11 +766,14 @@ async def execute_step4_live_waterfall_exit(
         exit_price=float(quote),
         qty=position.qty,
         realized_pnl=realized_pnl,
-        reason=intent.reason,
+        reason=close_reason,
         extra={
             "action": "CLOSE_ALL",
-            "live_waterfall": True,
+            "live_waterfall": evidence is not None,
             "waterfall_evidence": evidence,
+            "tick_hard_stop": tick_exit,
+            "tick_det": tick_details if tick_exit else None,
+            "quote_timestamp_ms": int(now_ms),
             "open_timestamp_ms": position.open_timestamp_ms,
         },
         close_fee=close_fee,
@@ -648,15 +784,20 @@ async def execute_step4_live_waterfall_exit(
     state_machine.on_close_completed(
         realized_pnl=realized_pnl,
         timestamp_ms=int(now_ms),
-        reason=intent.reason,
+        reason=close_reason,
         exit_price=float(quote),
     )
     state_machine.position_uid = ""
     state_machine.take_profit_reason = "NONE"
     state_machine.last_exit_candle_ts = bar_ms
     state_machine.last_exit_5m_bar_ms = bar_ms // 300_000 * 300_000
-    state_machine._last_exit_was_waterfall = True
-    state_machine._waterfall_bar_ms = bar_ms
+    state_machine._last_exit_was_waterfall = evidence is not None
+    if evidence is not None:
+        state_machine._waterfall_bar_ms = bar_ms
+    elif tick_exit:
+        state_machine.cooldown_remaining_bars = max(
+            3, int(180 / 60),
+        )
     get_symbol_exec_guard(engine, str(state_key)).record_close(side.value)
     account_synced = _sync_step4_account_after_close(
         engine, tracker, str(state_key), position_id, side.value, persist=persist,
@@ -670,12 +811,21 @@ async def execute_step4_live_waterfall_exit(
     if persist:
         state_machine.save()
     close_in_progress.discard(close_key)
-    logger.critical(
-        "STEP4_LIVE_WATERFALL_CLOSED symbol=%s side=%s price=%.8f body=%.8f "
-        "threshold=%.8f position_id=%s",
-        state_key, side.value, quote, evidence["body"],
-        evidence["threshold"], position_id or "-",
-    )
+    if evidence is not None:
+        logger.critical(
+            "STEP4_LIVE_WATERFALL_CLOSED symbol=%s side=%s price=%.8f body=%.8f "
+            "threshold=%.8f position_id=%s",
+            state_key, side.value, quote, evidence["body"],
+            evidence["threshold"], position_id or "-",
+        )
+    else:
+        logger.warning(
+            "STEP4_LIVE_TICK_STOP_CLOSED symbol=%s side=%s reason=%s "
+            "price=%.8f current_net_roe=%.4f position_id=%s",
+            state_key, side.value, close_reason, quote,
+            float(tick_details.get("current_net_roe", 0.0) or 0.0),
+            position_id or "-",
+        )
     return True
 
 
@@ -2512,21 +2662,23 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 )
                 return
 
-            # Step4 strategy exceptions (including breakout entries) must not
-            # authorize a paper entry while the shared closed-candle classifier
-            # still identifies consolidation.
-            if isinstance(getattr(engine, "account", None), PaperAccount) and not is_pivot_flip_intent:
+            # Every automatic Paper entry must pass the shared closed-candle
+            # consolidation check, including HTF-only and pivot-flip entries.
+            if isinstance(getattr(engine, "account", None), PaperAccount):
                 from core.services.paper_entry_guard import paper_entry_precondition
+
+                chop_allowed, chop_reason = paper_entry_precondition(frame)
+                if not chop_allowed:
+                    logger.info(
+                        "🛡️ [STEP4_PAPER_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
+                        symbol, intent.side.value if intent.side else "", chop_reason,
+                    )
+                    return
+
+            if isinstance(getattr(engine, "account", None), PaperAccount) and not is_pivot_flip_intent:
                 from core.services.paper_dual_trend_policy import paper_entry_problem
 
                 if not is_htf_only_entry:
-                    chop_allowed, chop_reason = paper_entry_precondition(frame)
-                    if not chop_allowed:
-                        logger.info(
-                            "🛡️ [STEP4_PAPER_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
-                            symbol, intent.side.value if intent.side else "", chop_reason,
-                        )
-                        return
                     trend_problem = paper_entry_problem(
                         frame,
                         intent.side,

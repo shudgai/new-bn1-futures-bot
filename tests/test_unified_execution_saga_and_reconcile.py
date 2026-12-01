@@ -168,7 +168,7 @@ def test_atomic_flip_saga_full_partial_unknown_and_open_failed(tmp_path):
         calls = 0
         async def execute_intent(self, intent, position=None, current_price=None):
             self.calls += 1
-            return SimpleNamespace(success=True, status="PARTIALLY_FILLED", qty=60.0, price=10.2, timestamp_ms=1_700_000_060_000, order_id="p1")
+            return SimpleNamespace(success=False, status="PARTIALLY_FILLED", qty=60.0, price=10.2, timestamp_ms=1_700_000_060_000, order_id="p1")
 
     pgw = _PartialGateway()
     res_p = asyncio.run(coordinator.execute_atomic_flip(
@@ -178,10 +178,17 @@ def test_atomic_flip_saga_full_partial_unknown_and_open_failed(tmp_path):
         candle_open_ms=1_700_000_060_000, persist=False,
     ))
     assert res_p.success is False
+    assert res_p.stage == "MANUAL_REVIEW"
+    assert res_p.manual_review is True
     assert res_p.confirmed_old_position_qty == pytest.approx(40.0)
     assert pgw.calls == 1  # Never called OPEN
     assert sm2.current_position.side == Side.LONG
     assert sm2.current_position.qty == pytest.approx(40.0)
+    assert sm2.manual_review is True
+    assert sm2.reconciliation_required is True
+    assert account2.positions["龙虾/USDT"]["qty"] == pytest.approx(40.0)
+    assert account2.manual_review is True
+    assert account2.reconciliation_required is True
 
     # 3. CLOSE UNKNOWN -> MANUAL_REVIEW, no opposite open
     account3, tracker3, sm3, ci3, oi3 = _setup(100.0)
