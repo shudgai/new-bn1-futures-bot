@@ -2525,6 +2525,8 @@ class ExecutionManager:
                 "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK",
                 "EXIT_BY_HTF_CYCLE_END",
             }
+            from core.paper_account import PaperAccount
+
             if (
                 isinstance(account, PaperAccount)
                 and gate_should_exit

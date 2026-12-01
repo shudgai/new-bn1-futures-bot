@@ -55,6 +55,46 @@ def _generate_sample_df(n=50, trend="UP"):
     return frame
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_paper_position_pipeline_resolves_account_type(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from core.paper_account import PaperAccount
+    from core.services.exits import trend_lock
+    from core.services import paper_dual_trend_policy
+
+    monkeypatch.setattr(PaperAccount, "load_state", lambda _self: None)
+    account = PaperAccount()
+    account.positions["CAP/USDT"] = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 1.0,
+        "leverage": 5,
+    }
+    monkeypatch.setattr(trend_lock, "update_trend_lock_state", lambda *_args: False)
+    monkeypatch.setattr(
+        ExecutionManager, "_process_mtf_kc_state_machine", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        paper_dual_trend_policy, "paper_staged_profit_lock", lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        ExitGate, "evaluate",
+        lambda **_kwargs: (True, "EXIT_BY_HTF_CYCLE_END", {}),
+    )
+    close = AsyncMock(return_value=True)
+    monkeypatch.setattr(ExecutionManager, "close_position", close)
+
+    result = await ExecutionManager.process_symbol_pipeline(
+        "CAP/USDT", account, klines_df=_generate_sample_df(), quote=125.0,
+    )
+
+    assert result["status"] == "EXIT_EXECUTED"
+    assert result["reason"] == "EXIT_BY_HTF_CYCLE_END"
+    close.assert_awaited_once()
+
+
 def test_data_pipeline_snapshot_calculation():
     """測試數據層能回傳純數值物件，不帶任何決策"""
     df = _generate_sample_df(30, trend="UP")
