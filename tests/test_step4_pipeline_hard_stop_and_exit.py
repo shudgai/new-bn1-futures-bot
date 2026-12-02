@@ -3,6 +3,7 @@ import time
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from core.gateway.order_gateway import OrderGateway
 from core.models.paper_account_tracker import PaperAccountTracker
@@ -136,7 +137,13 @@ def test_step4_live_quote_updates_peak_and_executes_breakeven_stop(tmp_path):
     assert sm.last_closed_reason == "TICK_BREAKEVEN_EXIT"
 
 
-def test_step4_live_waterfall_keeps_priority_over_tick_stop(tmp_path):
+@pytest.mark.parametrize(
+    ("missing_live_middle", "stale_frame_snapshot"),
+    [(False, False), (True, True)],
+)
+def test_step4_live_waterfall_keeps_priority_over_tick_stop(
+    tmp_path, missing_live_middle, stale_frame_snapshot,
+):
     from core.services.symbol_runner import execute_step4_live_waterfall_exit
 
     now_ms = int(time.time() * 1000)
@@ -155,7 +162,10 @@ def test_step4_live_waterfall_keeps_priority_over_tick_stop(tmp_path):
             "is_closed": False,
         },
     ])
-    frame.attrs.update(timeframe_ms=60_000, snapshot_ms=now_ms)
+    if missing_live_middle:
+        frame.at[1, "kc_middle"] = None
+    snapshot_ms = now_ms - 300_000 if stale_frame_snapshot else now_ms
+    frame.attrs.update(timeframe_ms=60_000, snapshot_ms=snapshot_ms)
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
     sm.on_entry(
         side=Side.LONG,

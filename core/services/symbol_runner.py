@@ -609,10 +609,22 @@ async def execute_step4_live_waterfall_exit(
             opening = float(last.get("open"))
             high = max(float(last.get("high")), float(quote))
             low = min(float(last.get("low")), float(quote))
-            middle = float(last.get("kc_middle"))
         except (TypeError, ValueError, OverflowError):
             last_stamp = 0.0
-            opening = high = low = middle = float("nan")
+            opening = high = low = float("nan")
+        try:
+            middle = float(last.get("kc_middle"))
+        except (TypeError, ValueError, OverflowError):
+            middle = float("nan")
+        if not math.isfinite(middle) or middle <= 0:
+            previous = live_frame.iloc[-2] if len(live_frame) >= 2 else None
+            if previous is not None and bool(previous.get("is_closed", False)):
+                try:
+                    previous_middle = float(previous.get("kc_middle"))
+                except (TypeError, ValueError, OverflowError):
+                    previous_middle = float("nan")
+                if math.isfinite(previous_middle) and previous_middle > 0:
+                    middle = previous_middle
         if last_stamp == bar_ms and math.isfinite(opening):
             index = live_frame.index[-1]
             live_frame.at[index, "high"] = high
