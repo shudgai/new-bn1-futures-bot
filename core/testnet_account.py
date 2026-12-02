@@ -4784,12 +4784,15 @@ class BinanceTestnetAccount:
             return False
         position = self.positions[symbol]
         meta = self.position_meta.get(symbol, {})
+        frames = getattr(self, "_channel_exit_frames", {})
+        entry_frame = frames.get(symbol) if isinstance(frames, dict) else None
         if not entry_candle_exit_allowed(
             position,
             current_price,
             time.time() * 1000.0,
             close_reason,
             is_manual=is_manual,
+            frame=entry_frame,
         ):
             loss_pct = adverse_price_loss_pct(position, current_price)
             self.log(

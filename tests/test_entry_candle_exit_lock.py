@@ -1,6 +1,9 @@
 import asyncio
 import time
 
+import pandas as pd
+import pytest
+
 from core.services.exits.entry_candle_exit_lock import (
     current_candle_open_ms,
     entry_candle_exit_allowed,
@@ -22,10 +25,42 @@ def test_entry_candle_lock_stays_until_the_next_minute():
     assert not is_entry_candle_exit_locked(position, entry_bar + 60_000)
 
 
-def test_entry_candle_allows_only_waterfall_and_account_safety_exits():
-    bar_open = 1_700_000_000_000
+def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
+    entry_bar = current_candle_open_ms(1_700_000_000_000)
     position = {
         "side": "SHORT",
+        "entry_price": 100.0,
+        "entry_kline_open_time": entry_bar,
+    }
+    frame = pd.DataFrame([{
+        "timestamp": entry_bar,
+        "is_closed": False,
+    }])
+    frame.attrs["timeframe_ms"] = 60_000
+
+    assert not entry_candle_exit_allowed(
+        position,
+        101.5,
+        entry_bar + 61_000,
+        "HARD_STOP_LOSS",
+        frame=frame,
+    )
+
+    frame.at[0, "is_closed"] = True
+    assert entry_candle_exit_allowed(
+        position,
+        101.5,
+        entry_bar + 61_000,
+        "HARD_STOP_LOSS",
+        frame=frame,
+    )
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_entry_candle_allows_only_waterfall_and_manual_exits(side):
+    bar_open = 1_700_000_000_000
+    position = {
+        "side": side,
         "entry_price": 100.0,
         "entry_kline_open_time": bar_open,
     }
@@ -40,10 +75,26 @@ def test_entry_candle_allows_only_waterfall_and_account_safety_exits():
         position, 90.0, bar_open + 10_000, "EXIT_BY_EXTREME_WATERFALL",
     )
     assert entry_candle_exit_allowed(
-        position, 90.0, bar_open + 10_000, "ACCOUNT_CIRCUIT_BREAKER",
+        position, 90.0, bar_open + 10_000, "EMERGENCY_DUMP_EXIT",
     )
     assert entry_candle_exit_allowed(
+        position, 90.0, bar_open + 10_000, "EMERGENCY_EXTREME_ADVERSE_BAR",
+    )
+    for reason in (
+        "ACCOUNT_CIRCUIT_BREAKER",
+        "ACCOUNT_HARD_STOP",
+        "CIRCUIT_BREAKER_HARD_SL",
+        "HARD_STOP_LOSS",
+        "ENTRY_CANDLE_STOP",
+    ):
+        assert not entry_candle_exit_allowed(
+            position, 101.5, bar_open + 10_000, reason,
+        )
+    assert entry_candle_exit_allowed(
         position, 101.5, bar_open + 10_000, "手動平倉", is_manual=True,
+    )
+    assert entry_candle_exit_allowed(
+        position, 101.5, bar_open + 60_000, "ACCOUNT_CIRCUIT_BREAKER",
     )
 
 
@@ -109,8 +160,16 @@ def test_testnet_account_close_boundary_blocks_strategy_exit_in_entry_bar(monkey
 
     monkeypatch.setattr(config, "TRADING_ENABLED", True)
     monkeypatch.setattr(config, "DRY_RUN", False)
-    now_ms = time.time() * 1000
-    entry_bar = current_candle_open_ms(now_ms)
+    entry_bar = current_candle_open_ms(time.time() * 1000)
+    frame = pd.DataFrame([{
+        "timestamp": entry_bar,
+        "is_closed": False,
+    }])
+    frame.attrs["timeframe_ms"] = 60_000
+    monkeypatch.setattr(
+        "core.testnet_account.time.time",
+        lambda: (entry_bar + 61_000) / 1000,
+    )
     account = object.__new__(BinanceTestnetAccount)
     account.positions = {
         "LOBSTER/USDT": {
@@ -122,6 +181,7 @@ def test_testnet_account_close_boundary_blocks_strategy_exit_in_entry_bar(monkey
     }
     account.position_meta = {}
     account.closing_lock = set()
+    account._channel_exit_frames = {"LOBSTER/USDT": frame}
     account.log = lambda *_args, **_kwargs: None
 
     closed = asyncio.run(account.close_position(
@@ -130,6 +190,43 @@ def test_testnet_account_close_boundary_blocks_strategy_exit_in_entry_bar(monkey
         "FIVE_LINES_BULLISH_EXIT",
         is_manual=True,
     ))
+
+    assert not closed
+    assert "LOBSTER/USDT" in account.positions
+
+
+@pytest.mark.parametrize("reason", ["ACCOUNT_CIRCUIT_BREAKER", "HARD_STOP_LOSS"])
+def test_paper_account_close_blocks_hard_stop_in_entry_bar(monkeypatch, reason):
+    from core.paper_account import PaperAccount
+
+    entry_bar = current_candle_open_ms(time.time() * 1000)
+    frame = pd.DataFrame([{
+        "timestamp": entry_bar,
+        "is_closed": False,
+    }])
+    frame.attrs["timeframe_ms"] = 60_000
+    monkeypatch.setattr(
+        "core.paper_account.time.time",
+        lambda: (entry_bar + 61_000) / 1000,
+    )
+    account = object.__new__(PaperAccount)
+    account.positions = {
+        "LOBSTER/USDT": {
+            "side": "SHORT",
+            "entry_price": 100.0,
+            "qty": 1.0,
+            "open_timestamp": (entry_bar + 5_000) / 1000,
+        },
+    }
+    account.position_meta = {}
+    account.closing_lock = set()
+    account._step4_close_in_progress = set()
+    account._channel_exit_frames = {"LOBSTER/USDT": frame}
+    account.log = lambda *_args, **_kwargs: None
+
+    closed = asyncio.run(
+        account.close_position("LOBSTER/USDT", 101.0, reason),
+    )
 
     assert not closed
     assert "LOBSTER/USDT" in account.positions

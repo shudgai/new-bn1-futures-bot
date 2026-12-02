@@ -1,4 +1,5 @@
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -112,6 +113,31 @@ def _htf_snapshot(direction: str) -> dict:
         result[f"prev_{alias}"] = values[2]
         result[alias] = values[3]
     return result
+
+
+def _make_flat_htf_frame(timeframe_ms: int) -> pd.DataFrame:
+    base_timestamp = int(time.time() * 1000 // timeframe_ms) * timeframe_ms
+    rows = []
+    for index in range(4):
+        close = 100.0
+        rows.append({
+            "timestamp": base_timestamp - (3 - index) * timeframe_ms,
+            "open": close,
+            "high": close + 1.0,
+            "low": close - 1.0,
+            "close": close,
+            "kc_upper": close + 1.0,
+            "kc_middle": close,
+            "kc_lower": close - 1.0,
+            "ma5": close,
+            "ma15": close,
+            "ema40": close,
+            "atr": 1.0,
+            "is_closed": True,
+        })
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = timeframe_ms
+    return frame
 
 
 def _set_macro_location(df: pd.DataFrame, side: str) -> pd.DataFrame:
@@ -416,11 +442,14 @@ def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate(
         "5m": _htf_snapshot("FLAT"),
         "15m": _htf_snapshot("FLAT"),
     }
+    df.attrs["df_5m"] = _make_flat_htf_frame(300_000)
+    df.attrs["df_15m"] = _make_flat_htf_frame(900_000)
     ok_long, reason_long, _ = validate_htf_entry_trend(df, "LONG")
     ok_short, reason_short, _ = validate_htf_entry_trend(df, "SHORT")
     assert ok_long is False
     assert ok_short is False
-    assert reason_long == "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN"
+    assert reason_long.startswith("BLOCKED_HTF_REGIME_CHOP:")
+    assert reason_short.startswith("BLOCKED_HTF_REGIME_CHOP:")
     assert paper_entry_problem(df, "LONG", quote=101.4).startswith("BLOCKED_CORE_THREE_LINE_")
     assert paper_entry_problem(df, "SHORT", quote=101.4).startswith("BLOCKED_CORE_THREE_LINE_")
 

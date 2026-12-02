@@ -2284,12 +2284,15 @@ class PaperAccount:
         meta = self.position_meta.get(symbol, {})
         from core.services.exits.entry_candle_exit_lock import entry_candle_exit_allowed
 
+        frames = getattr(self, "_channel_exit_frames", {})
+        entry_frame = frames.get(symbol) if isinstance(frames, dict) else None
         if not entry_candle_exit_allowed(
             position,
             current_price,
             time.time() * 1000.0,
             close_reason,
             is_manual=is_manual,
+            frame=entry_frame,
         ):
             self.log(
                 f"ENTRY_CANDLE_EXIT_LOCK symbol={symbol} "

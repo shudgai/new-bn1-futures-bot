@@ -57,6 +57,24 @@ def current_candle_open_ms(timestamp_ms: Any) -> int | None:
     return int(stamp // ENTRY_CANDLE_TIMEFRAME_MS * ENTRY_CANDLE_TIMEFRAME_MS)
 
 
+def _frame_current_candle_open_ms(frame: Any) -> int | None:
+    try:
+        timeframe_ms = float(getattr(frame, "attrs", {}).get("timeframe_ms", 0))
+        if not math.isfinite(timeframe_ms) or timeframe_ms != ENTRY_CANDLE_TIMEFRAME_MS:
+            return None
+        if frame is None or frame.empty or "timestamp" not in frame:
+            return None
+        row = frame.iloc[-1]
+        bar_open = current_candle_open_ms(row.get("timestamp"))
+        if bar_open is None:
+            return None
+        if bool(row.get("is_closed", False)):
+            bar_open += ENTRY_CANDLE_TIMEFRAME_MS
+        return bar_open
+    except (AttributeError, TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
 def entry_candle_open_ms(position: Mapping[str, Any]) -> int | None:
     stored = _timestamp_ms(position.get("entry_kline_open_time"))
     if stored is not None:
@@ -70,10 +88,13 @@ def entry_candle_open_ms(position: Mapping[str, Any]) -> int | None:
 
 
 def is_entry_candle_exit_locked(
-    position: Mapping[str, Any], timestamp_ms: Any,
+    position: Mapping[str, Any], timestamp_ms: Any, *, frame: Any = None,
 ) -> bool:
     entry_bar = entry_candle_open_ms(position)
     current_bar = current_candle_open_ms(timestamp_ms)
+    frame_bar = _frame_current_candle_open_ms(frame)
+    if frame_bar is not None:
+        current_bar = frame_bar
     return entry_bar is not None and current_bar is not None and current_bar <= entry_bar
 
 
@@ -106,15 +127,16 @@ def entry_candle_exit_allowed(
     close_reason: str,
     *,
     is_manual: bool = False,
+    frame: Any = None,
 ) -> bool:
-    if not is_entry_candle_exit_locked(position, timestamp_ms):
+    if not is_entry_candle_exit_locked(position, timestamp_ms, frame=frame):
         return True
     if is_manual and str(close_reason or "").strip() == "手動平倉":
         return True
     reason = str(close_reason or "").upper()
     return any(token in reason for token in (
-        "WATERFALL", "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP",
-        "ACCOUNT_CIRCUIT_BREAKER", "ACCOUNT_HARD_STOP", "LIQUIDATION",
+        "WATERFALL", "EMERGENCY_DUMP_EXIT", "EMERGENCY_EXTREME_ADVERSE_BAR",
+        "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP",
     ))
 
 
