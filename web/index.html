@@ -316,6 +316,15 @@
         <div class="container">
             <!-- LEFT CONTENT -->
             <div>
+                <div class="card">
+                    <div class="card-title">R3 獨立紙交易：三幣圖表與持倉（唯讀）</div>
+                    <p style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+                        此區為獨立 R3 模擬帳本，不是下方舊版交易帳戶。
+                        <a :href="r3DashboardUrl" target="_blank" rel="noopener noreferrer">開啟完整看板</a>
+                    </p>
+                    <iframe :src="r3DashboardUrl" title="R3 三幣紙交易唯讀看板"
+                        style="display:block; width:100%; height:900px; border:0; border-radius:8px;"></iframe>
+                </div>
                 <!-- COIN STRIP (ALPHABETICAL ORDER) -->
                 <div class="coin-grid">
                     <div v-for="coin in sortedTickers" :key="coin.sym" class="coin-card" @click="openChartModal(coin.sym)">
@@ -678,6 +687,14 @@
                 return {
                     
                 chartFullscreen: false,
+                r3DashboardUrl: (() => {
+                    const url = new URL(window.location.href);
+                    url.port = '8008';
+                    url.pathname = '/';
+                    url.search = '';
+                    url.hash = '';
+                    return url.toString();
+                })(),
                 chartModalHeight: localStorage.getItem('chartModalHeight') ? parseInt(localStorage.getItem('chartModalHeight')) : null,
                 chartModal: {
                     show: false,
