@@ -104,12 +104,14 @@ def classify_htf_three_state(
 
     # ── EMA40（黑線）不可用 → 降級用 KC 中軌判斷 ──
     if ema40_now <= 0:
-        # 無 EMA40：只依 KC 中軌斜率 + 收盤判斷
+        # 無 EMA40：用已收線 KC 中軌方向與收盤所在側確認趨勢。
+        # 不再額外要求 MA15 必須位於 KC 中軌同側；MA15/KC 的交叉
+        # 會讓清楚的 KC 趨勢被錯判為 CHOP，造成方向候選無法通過 HTF Gate。
         kc_mid_pre = _safe_float(prev.get("kc_middle"))
         kc_slope = kc_mid - kc_mid_pre if kc_mid_pre > 0 else 0.0
-        if kc_slope > 0 and close > kc_mid and ema15_now > kc_mid:
+        if kc_slope > 0 and close > kc_mid:
             return "BULLISH", "EMA40_MISSING_KC_SLOPE_UP:BULLISH", details
-        if kc_slope < 0 and close < kc_mid and ema15_now < kc_mid:
+        if kc_slope < 0 and close < kc_mid:
             return "BEARISH", "EMA40_MISSING_KC_SLOPE_DOWN:BEARISH", details
         return "CHOP", "EMA40_MISSING_KC_FLAT:CHOP", details
 

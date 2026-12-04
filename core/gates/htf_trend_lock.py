@@ -220,6 +220,16 @@ def validate_htf_entry_trend(
         )
         if _regime_state == "CHOP":
             return False, f"BLOCKED_HTF_REGIME_CHOP: {_regime_reason}", {}
+        expected_regime = "BULLISH" if side == "LONG" else "BEARISH"
+        if _regime_state in {"BULLISH", "BEARISH"} and _regime_state != expected_regime:
+            return False, (
+                f"BLOCKED_HTF_REGIME_DIRECTION_MISMATCH:"
+                f"state={_regime_state}:side={side}:{_regime_reason}"
+            ), {
+                "htf_regime": _regime_state,
+                "expected_regime": expected_regime,
+                "side": side,
+            }
     except Exception:
         pass  # Fail-open：Gate 資料不足時繼續下方原有邏輯
     # ─────────────────────────────────────────────────────────────────────────
