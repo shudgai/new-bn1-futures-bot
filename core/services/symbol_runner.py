@@ -57,6 +57,54 @@ def _lobster_same_bar_exit_lock(symbol: str, state_machine: Any, bar_open_ms: An
     return last_exit == current_bar
 
 
+def _lobster_confirmed_opposite_htf_reversal(
+    symbol: str, state_machine: Any, frame: Any, side: Any, bar_open_ms: Any,
+) -> bool:
+    """Allow a fresh opposite entry to bypass ordinary post-close cooldowns.
+
+    The 1m candle lock remains mandatory. The bypass is Lobster-only and needs
+    a newly confirmed opposite 15m EMA20 + 5m KC regime, plus a fresh 1m intent.
+    Circuit breakers and consecutive-loss limits are never bypassed.
+    """
+    from core.symbol_aliases import is_lobster_symbol
+    if not is_lobster_symbol(symbol) or side is None or bar_open_ms is None:
+        return False
+    status = str(getattr(getattr(state_machine, "status", None), "value", "") or "").upper()
+    if status == "CIRCUIT_BREAKER":
+        return False
+    try:
+        losses = int(getattr(state_machine, "consecutive_losses", 0) or 0)
+        max_losses = int(getattr(state_machine, "max_consecutive_losses", 2) or 2)
+        last_exit_bar = int(getattr(state_machine, "last_exit_candle_ts", 0) or 0)
+        current_bar = int(bar_open_ms)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if losses >= max_losses or current_bar <= 0 or last_exit_bar <= 0:
+        return False
+    if last_exit_bar < 1_000_000_000_000:
+        last_exit_bar *= 1000
+    if current_bar <= last_exit_bar:
+        return False
+
+    last_side = str(getattr(getattr(state_machine, "last_closed_side", None), "value",
+                            getattr(state_machine, "last_closed_side", None)) or "").upper()
+    target_side = str(getattr(side, "value", side) or "").upper()
+    if last_side not in ("LONG", "SHORT") or target_side not in ("LONG", "SHORT") or target_side == last_side:
+        return False
+
+    attrs = getattr(frame, "attrs", {})
+    if not isinstance(attrs, dict):
+        return False
+    try:
+        from core.gates.htf_regime_gate import classify_htf_three_state
+        regime, _, _ = classify_htf_three_state(
+            attrs.get("df_15m"), attrs.get("df_5m"), frame, symbol=symbol,
+        )
+    except Exception:
+        return False
+    return regime == ("BULLISH" if target_side == "LONG" else "BEARISH")
+
+
 def _sync_step4_account_after_close(
     engine: Any,
     tracker: Any,
@@ -2597,6 +2645,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 return
 
         is_pivot_flip_intent = intent.reason.startswith("TRUE_PIVOT_FLIP_")
+        lobster_htf_reversal_bypass = _lobster_confirmed_opposite_htf_reversal(
+            symbol, sm, frame, intent.side, current_bar_open_ms,
+        )
         if paper_core_three_line_entry:
             direction_valid = True
         else:
@@ -2816,15 +2867,33 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     from core.services.post_exit_reentry_guard import evaluate_post_exit_5m_reentry_gate
                     _attrs_pe = getattr(frame, "attrs", {}) or {}
                     _sig_bar_ms = (getattr(intent, "extra", None) or {}).get("closed_bar_timestamp")
-                    _pe_ok, _pe_reason, _pe_det = evaluate_post_exit_5m_reentry_gate(
-                        state_machine=sm,
-                        target_side=intent.side.value if intent.side else "",
-                        frame_1m=frame,
-                        frame_5m=_attrs_pe.get("df_5m"),
-                        frame_15m=_attrs_pe.get("df_15m"),
-                        current_1m_bar_ms=current_bar_open_ms,
-                        signal_bar_ms=_sig_bar_ms,
-                    )
+                    _signal_after_exit = False
+                    try:
+                        _sig_ms = int(float(_sig_bar_ms)) if _sig_bar_ms is not None else 0
+                        _exit_ms = int(getattr(sm, "last_exit_candle_ts", 0) or 0)
+                        if 0 < _sig_ms < 1_000_000_000_000:
+                            _sig_ms *= 1000
+                        if 0 < _exit_ms < 1_000_000_000_000:
+                            _exit_ms *= 1000
+                        _signal_after_exit = _sig_ms > 0 and _exit_ms > 0 and _sig_ms > _exit_ms
+                    except (TypeError, ValueError, OverflowError):
+                        _signal_after_exit = False
+                    if lobster_htf_reversal_bypass and _signal_after_exit:
+                        logger.info(
+                            "LOBSTER_POST_EXIT_5M_WAIT_BYPASSED symbol=%s side=%s reason=FRESH_1M_SIGNAL_AND_CONFIRMED_OPPOSITE_HTF",
+                            symbol, intent.side.value if intent.side else "",
+                        )
+                        _pe_ok, _pe_reason, _pe_det = True, "CONFIRMED_OPPOSITE_HTF_REVERSAL", {}
+                    else:
+                        _pe_ok, _pe_reason, _pe_det = evaluate_post_exit_5m_reentry_gate(
+                            state_machine=sm,
+                            target_side=intent.side.value if intent.side else "",
+                            frame_1m=frame,
+                            frame_5m=_attrs_pe.get("df_5m"),
+                            frame_15m=_attrs_pe.get("df_15m"),
+                            current_1m_bar_ms=current_bar_open_ms,
+                            signal_bar_ms=_sig_bar_ms,
+                        )
                     if not _pe_ok:
                         logger.info(
                             "🛡️ [POST_EXIT_5M_REENTRY_BLOCKED] symbol=%s side=%s reason=%s det=%s",
@@ -2922,12 +2991,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     intent.reason = f"REENTRY_{intent.side.value}:{intent.reason}"
 
             # 鐵律 1: 波段次數上限鎖 (一般開倉最多 2 次；PROFIT_LOCK Re-Entry 改由 re_entry_count_in_wave <= 2 管制；FLIP 反手不阻擋)
-            if getattr(sm, "wave_trade_count", 0) >= 2 and not (is_profit_lock_reentry or is_pivot_flip_intent):
+            if getattr(sm, "wave_trade_count", 0) >= 2 and not (
+                is_profit_lock_reentry or is_pivot_flip_intent or lobster_htf_reversal_bypass
+            ):
                 logger.info("🛡️ [LOCK] symbol=%s 本波段已滿2單 (count=%d)，等待大週期轉向", symbol, sm.wave_trade_count)
                 return
 
             # 鐵律 2: 上一筆止損平倉後進入有限冷卻與 HTF 確認解鎖機制（Phase 4）
-            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
+            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS" and not lobster_htf_reversal_bypass:
                 from core.services.exits.htf_only_exit import evaluate_sl_lock_unlock
                 sl_unlocked, sl_unlock_reason = evaluate_sl_lock_unlock(
                     sm, frame, now_ms=now_ms, persist=persist_enabled,
@@ -2938,6 +3009,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, sl_unlock_reason,
                     )
                     return
+            elif lobster_htf_reversal_bypass and getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
+                sm.last_exit_reason = ""
+                if persist_enabled:
+                    sm.save()
+                logger.info(
+                    "LOBSTER_SL_LOCK_RELEASED_BY_CONFIRMED_HTF_REVERSAL symbol=%s from=%s to=%s",
+                    symbol, getattr(sm, "last_closed_side", ""), intent.side.value,
+                )
 
             is_reversal_exit_reason = (
                 last_closed_reason_str == "EXIT_BY_HTF_CYCLE_END"
@@ -2948,6 +3027,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 and (
                     (is_reversal_exit_reason and last_closed_side != intent.side.value)
                     or is_profit_lock_reentry
+                    or lobster_htf_reversal_bypass
                 )
                 and passed_at_least_one_bar
             )
@@ -2998,7 +3078,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             if sm.cooldown_remaining_bars > 0 and not (
                 same_bar_pivot_flip
                 and intent.side != getattr(sm, "last_closed_side", None)
-            ):
+            ) and not lobster_htf_reversal_bypass:
                 logger.info(
                     "⏳ [STATE_COOLDOWN_ACTIVE (Remaining: %d K-lines)] symbol=%s side=%s — 平倉後降溫冷卻中，拒絕開倉",
                     sm.cooldown_remaining_bars, symbol,
@@ -3009,6 +3089,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 sm.cooldown_remaining_bars = 0
                 sm.status = PositionStatus.NONE
                 allowed, block_reason = True, "AUTHORIZED_TRUE_PIVOT_OPPOSITE_FLIP"
+            elif lobster_htf_reversal_bypass:
+                sm.cooldown_remaining_bars = 0
+                sm.status = PositionStatus.NONE
+                allowed, block_reason = True, "AUTHORIZED_LOBSTER_CONFIRMED_HTF_REVERSAL"
             else:
                 allowed, block_reason = sm.can_open(intent.side)
             if not allowed:
@@ -3031,6 +3115,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 intent.side.value if intent.side else "",
                 current_pos_amt,
                 allow_opposite_waterfall_reversal=was_waterfall,
+                allow_opposite_confirmed_reversal=lobster_htf_reversal_bypass,
             )
             if guard_ok and was_waterfall:
                 sm._last_exit_was_waterfall = False
@@ -3069,7 +3154,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.side.value if intent.side else "",
                     )
                     return
-                if not (same_bar_pivot_flip or is_new_core_cycle_after_exit):
+                if not (same_bar_pivot_flip or is_new_core_cycle_after_exit or lobster_htf_reversal_bypass):
                     allowed_at_submit, submit_block_reason = sm.can_open(intent.side)
                     if not allowed_at_submit:
                         logger.info(

@@ -22,6 +22,7 @@ class TradeExecutionGuard:
         side: str,
         current_pos_amt: float,
         allow_opposite_waterfall_reversal: bool = False,
+        allow_opposite_confirmed_reversal: bool = False,
     ) -> tuple[bool, str]:
         """開倉前嚴格檢查：已有持倉、剛開倉、或平倉冷卻期內，一律阻擋"""
         now = time.time()
@@ -38,8 +39,14 @@ class TradeExecutionGuard:
                 and self.last_closed_side in ("LONG", "SHORT")
                 and norm_side != self.last_closed_side
             )
+            opposite_confirmed_reversal_bypass = (
+                allow_opposite_confirmed_reversal
+                and norm_side in ("LONG", "SHORT")
+                and self.last_closed_side in ("LONG", "SHORT")
+                and norm_side != self.last_closed_side
+            )
             if (
-                not opposite_waterfall_bypass
+                not (opposite_waterfall_bypass or opposite_confirmed_reversal_bypass)
                 and self.last_close_ts > 0
                 and (now - self.last_close_ts < self.cooldown_seconds)
             ):
