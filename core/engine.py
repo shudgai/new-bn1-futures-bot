@@ -2571,7 +2571,7 @@ class TradingEngine:
         fee_safe_available = (
             available / (1.0 + leverage * TAKER_FEE_RATE)
         ) * 0.95
-        return min(wallet * 0.5, fee_safe_available)
+        return min(wallet * 0.98, fee_safe_available)
 
     def _wait_quote_snapshot(self, symbol):
         aliases = [symbol]

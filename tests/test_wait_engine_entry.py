@@ -335,7 +335,13 @@ def test_wait_entry_uses_shared_submit_lock_and_half_wallet_limit(tmp_path):
     assert result is True, engine.account.logs
     assert engine.account.calls
     submitted = engine.account.calls[0]
-    assert submitted["amount_usdt"] <= 100.0
+    from core.config import TAKER_FEE_RATE
+    expected_amount = min(
+        200.0 * 0.98,
+        (180.0 / (1.0 + 5.0 * TAKER_FEE_RATE)) * 0.95,
+    )
+    assert submitted["amount_usdt"] == pytest.approx(expected_amount)
+    assert submitted["amount_usdt"] <= 200.0 * 0.98
     assert submitted["entry_context"]["source"] == "WAIT_1M"
     assert submitted["entry_context"]["entry_authority"] == "WAIT"
     assert submitted["entry_context"]["is_manual"] is False
@@ -606,6 +612,12 @@ def test_kc2bar_engine_entry_uses_durable_claim_and_shared_capital_limit(tmp_pat
 
     assert result is True, engine.account.logs
     submitted = engine.account.calls[0]
-    assert submitted["amount_usdt"] <= 100.0
+    from core.config import TAKER_FEE_RATE
+    expected_amount = min(
+        200.0 * 0.98,
+        (180.0 / (1.0 + 5.0 * TAKER_FEE_RATE)) * 0.95,
+    )
+    assert submitted["amount_usdt"] == pytest.approx(expected_amount)
+    assert submitted["amount_usdt"] <= 200.0 * 0.98
     assert submitted["entry_context"]["source"] == "KC2BAR_1M"
     assert submitted["entry_context"]["entry_authority"] == "KC2BAR"

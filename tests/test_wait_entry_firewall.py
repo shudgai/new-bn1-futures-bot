@@ -98,6 +98,13 @@ def _wait_account(tmp_path, symbol="CAP/USDT", side="LONG"):
     ])
     frame.attrs["entry_finality_verified"] = True
     frame.attrs["timeframe_ms"] = 60_000
+    htf_up = {"prev_mid": 100.0, "mid": 100.1}
+    htf_down = {"prev_mid": 100.1, "mid": 100.0}
+    aligned_htf = htf_up if side == "LONG" else htf_down
+    frame.attrs["htf_trend_summary"] = {
+        "5m": dict(aligned_htf),
+        "15m": dict(aligned_htf),
+    }
     account = SimpleNamespace(
         positions={},
         closing_lock=set(),
@@ -231,7 +238,7 @@ def test_final_wait_firewall_revalidates_claimed_live_trigger(
 @pytest.mark.parametrize(
     "mutation", ["down_slope", "below_middle", "kc_down"],
 )
-def test_wait_firewall_ignores_strategy_only_ma_and_kc_gates(
+def test_wait_firewall_rejects_opposing_1m_ma_or_kc_direction(
     tmp_path, monkeypatch, mutation,
 ):
     from core import config
@@ -243,7 +250,7 @@ def test_wait_firewall_ignores_strategy_only_ma_and_kc_gates(
         frame.loc[frame.index[-3], "ma15"] = 102.0
         frame.loc[frame.index[-2], "ma5"] = 100.5
     elif mutation == "below_middle":
-        frame.loc[frame.index[-1], "kc_middle"] = 102.0
+        frame.loc[frame.index[-2], "kc_middle"] = 102.0
     else:
         closed_kc_index = frame.index[-2]
         previous_closed_kc_index = frame.index[-3]
@@ -252,25 +259,25 @@ def test_wait_firewall_ignores_strategy_only_ma_and_kc_gates(
         )
         frame.loc[closed_kc_index, "channel_state"] = "KC向下"
 
-    result = asyncio.run(validate_account_entry(
-        account,
-        "CAP/USDT",
-        "LONG",
-        {
-            "entry_mode": "CHANNEL_SWING",
-            "entry_authority": "WAIT",
-            "source": "WAIT_1M",
-            "wait_trigger": candidate,
-            "wait_trigger_id": candidate["trigger_id"],
-            "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
-            "entry_authority_claim_id": candidate["trigger_id"],
-            "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
-            "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
-                candidate["trigger_id"],
-            ),
-        },
-    ))
-    assert result["type"] == "WAIT_LIVE_BIG_TRIGGER"
+    with pytest.raises(ValueError, match="WAIT_1M_DIRECTION_OPPOSES_LONG"):
+        asyncio.run(validate_account_entry(
+            account,
+            "CAP/USDT",
+            "LONG",
+            {
+                "entry_mode": "CHANNEL_SWING",
+                "entry_authority": "WAIT",
+                "source": "WAIT_1M",
+                "wait_trigger": candidate,
+                "wait_trigger_id": candidate["trigger_id"],
+                "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "entry_authority_claim_id": candidate["trigger_id"],
+                "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
+                    candidate["trigger_id"],
+                ),
+            },
+        ))
 
 
 def test_final_wait_continuation_does_not_require_a_fresh_ma_cross(
@@ -306,7 +313,7 @@ def test_final_wait_continuation_does_not_require_a_fresh_ma_cross(
     assert result["side"] == "LONG"
 
 
-def test_wait_firewall_ignores_strategy_only_ma_direction(
+def test_wait_firewall_rejects_opposing_ma5_direction(
     tmp_path, monkeypatch,
 ):
     from core import config
@@ -315,28 +322,92 @@ def test_wait_firewall_ignores_strategy_only_ma_direction(
     account, candidate, frame = _wait_account(tmp_path, side="SHORT")
     frame.loc[frame.index[-2], "ma5"] = 101.5
 
-    result = asyncio.run(validate_account_entry(
-        account,
-        "CAP/USDT",
-        "SHORT",
-        {
-            "entry_mode": "CHANNEL_SWING",
-            "entry_authority": "WAIT",
-            "source": "WAIT_1M",
-            "wait_trigger": candidate,
-            "wait_trigger_id": candidate["trigger_id"],
-            "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
-            "entry_authority_claim_id": candidate["trigger_id"],
-            "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
-            "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
-                candidate["trigger_id"],
-            ),
-        },
-    ))
-    assert result["type"] == "WAIT_LIVE_BIG_TRIGGER"
+    with pytest.raises(ValueError, match="WAIT_1M_DIRECTION_OPPOSES_SHORT"):
+        asyncio.run(validate_account_entry(
+            account,
+            "CAP/USDT",
+            "SHORT",
+            {
+                "entry_mode": "CHANNEL_SWING",
+                "entry_authority": "WAIT",
+                "source": "WAIT_1M",
+                "wait_trigger": candidate,
+                "wait_trigger_id": candidate["trigger_id"],
+                "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "entry_authority_claim_id": candidate["trigger_id"],
+                "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
+                    candidate["trigger_id"],
+                ),
+            },
+        ))
 
 
-def test_wait_firewall_does_not_apply_macro_structure_gate(tmp_path, monkeypatch):
+def test_wait_firewall_rejects_short_when_1m_kc_midline_is_rising(
+    tmp_path, monkeypatch,
+):
+    from core import config
+
+    monkeypatch.setattr(config, "ENTRY_DISABLED_SYMBOLS", ())
+    account, candidate, frame = _wait_account(tmp_path, side="SHORT")
+    frame.loc[frame.index[-2], "kc_middle"] = (
+        frame.loc[frame.index[-3], "kc_middle"] + 0.1
+    )
+    with pytest.raises(ValueError, match="WAIT_1M_DIRECTION_OPPOSES_SHORT"):
+        asyncio.run(validate_account_entry(
+            account,
+            "CAP/USDT",
+            "SHORT",
+            {
+                "entry_mode": "CHANNEL_SWING",
+                "entry_authority": "WAIT",
+                "source": "WAIT_1M",
+                "wait_trigger": candidate,
+                "wait_trigger_id": candidate["trigger_id"],
+                "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "entry_authority_claim_id": candidate["trigger_id"],
+                "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
+                    candidate["trigger_id"],
+                ),
+            },
+        ))
+
+
+@pytest.mark.parametrize("timeframe", ["5m", "15m"])
+def test_wait_firewall_rejects_opposing_macro_midline(
+    tmp_path, monkeypatch, timeframe,
+):
+    from core import config
+
+    monkeypatch.setattr(config, "ENTRY_DISABLED_SYMBOLS", ())
+    account, candidate, frame = _wait_account(tmp_path, side="SHORT")
+    frame.attrs["htf_trend_summary"][timeframe] = {
+        "prev_mid": 100.0,
+        "mid": 100.1,
+    }
+    with pytest.raises(ValueError, match=f"WAIT_HTF_{timeframe.upper()}_KC_DIRECTION_OPPOSES_ENTRY"):
+        asyncio.run(validate_account_entry(
+            account,
+            "CAP/USDT",
+            "SHORT",
+            {
+                "entry_mode": "CHANNEL_SWING",
+                "entry_authority": "WAIT",
+                "source": "WAIT_1M",
+                "wait_trigger": candidate,
+                "wait_trigger_id": candidate["trigger_id"],
+                "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "entry_authority_claim_id": candidate["trigger_id"],
+                "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
+                    candidate["trigger_id"],
+                ),
+            },
+        ))
+
+
+def test_wait_firewall_applies_macro_structure_gate(tmp_path, monkeypatch):
     from core import config
     from core.gates.macro_candle_structure_gate import MacroCandleStructureGate
 
@@ -350,27 +421,26 @@ def test_wait_firewall_does_not_apply_macro_structure_gate(tmp_path, monkeypatch
 
     monkeypatch.setattr(MacroCandleStructureGate, "can_open", veto)
 
-    result = asyncio.run(validate_account_entry(
-        account,
-        "CAP/USDT",
-        "LONG",
-        {
-            "entry_mode": "CHANNEL_SWING",
-            "entry_authority": "WAIT",
-            "source": "WAIT_1M",
-            "wait_trigger": candidate,
-            "wait_trigger_id": candidate["trigger_id"],
-            "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
-            "entry_authority_claim_id": candidate["trigger_id"],
-            "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
-            "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
-                candidate["trigger_id"],
-            ),
-        },
-    ))
-
-    assert result["type"] == "WAIT_LIVE_BIG_TRIGGER"
-    assert calls == []
+    with pytest.raises(ValueError, match="MACRO_CANDLE_STRUCTURE_GATE: TEST_MACRO_VETO"):
+        asyncio.run(validate_account_entry(
+            account,
+            "CAP/USDT",
+            "LONG",
+            {
+                "entry_mode": "CHANNEL_SWING",
+                "entry_authority": "WAIT",
+                "source": "WAIT_1M",
+                "wait_trigger": candidate,
+                "wait_trigger_id": candidate["trigger_id"],
+                "wait_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "entry_authority_claim_id": candidate["trigger_id"],
+                "entry_client_order_id": "WAIT" + candidate["trigger_id"][:32],
+                "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(
+                    candidate["trigger_id"],
+                ),
+            },
+        ))
+    assert calls
 
 
 def test_final_wait_firewall_rejects_stale_live_quote(tmp_path, monkeypatch):

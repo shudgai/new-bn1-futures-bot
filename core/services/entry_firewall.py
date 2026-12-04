@@ -844,6 +844,7 @@ def require_macro_candle_structure(
     structure_confirmation=None,
     structure_confirmed=False,
     channel_expanding=False,
+    ignore_directional_entry_kc_location=False,
     strict=False,
 ):
     from core.gates.macro_candle_structure_gate import MacroCandleStructureGate
@@ -874,6 +875,7 @@ def require_macro_candle_structure(
             structure_confirmation=structure_confirmation,
             structure_confirmed=structure_confirmed,
             channel_expanding=channel_expanding,
+            ignore_directional_entry_kc_location=ignore_directional_entry_kc_location,
         )
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError(
@@ -1521,7 +1523,71 @@ async def validate_account_entry(account, symbol, side, context):
         latest_atr = finite_bar_id(closed.iloc[-1]["atr"])
         if latest_atr is None or latest_atr <= 0:
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_ATR_INVALID")
-        # WAIT is an independent authority; do not apply KC/MA strategy gates.
+        # WAIT proves a fresh trigger, but it does not override directional
+        # structure. Recheck both macro KC slopes and the closed 1m KC/MA5
+        # direction at final submission; missing evidence fails closed.
+        attrs = getattr(fresh_frame, "attrs", {})
+        attrs = attrs if isinstance(attrs, dict) else {}
+        frame_5m = attrs.get("df_5m")
+        frame_15m = attrs.get("df_15m")
+        if frame_5m is None:
+            frame_5m = (getattr(account, "_macro_trend_frame_5m", {}) or {}).get(symbol)
+        if frame_15m is None:
+            frame_15m = (getattr(account, "_macro_trend_frame_15m", {}) or {}).get(symbol)
+        from core.gates.htf_trend_lock import _resolve_pairs
+
+        htf_pairs = _resolve_pairs(fresh_frame, frame_5m, frame_15m)
+        for timeframe in ("5m", "15m"):
+            pair = htf_pairs.get(timeframe)
+            try:
+                mid_delta = float(pair["mid"]) - float(pair["prev_mid"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                raise ValueError(
+                    f"[FORBIDDEN_ENTRY] WAIT_HTF_{timeframe.upper()}_KC_DIRECTION_UNAVAILABLE"
+                )
+            if not math.isfinite(mid_delta) or (
+                (side == "LONG" and mid_delta <= 0)
+                or (side == "SHORT" and mid_delta >= 0)
+            ):
+                raise ValueError(
+                    f"[FORBIDDEN_ENTRY] WAIT_HTF_{timeframe.upper()}_KC_DIRECTION_OPPOSES_ENTRY"
+                )
+
+        try:
+            previous_closed, current_closed = closed.iloc[-2], closed.iloc[-1]
+            previous_mid = float(previous_closed["kc_middle"])
+            current_mid = float(current_closed["kc_middle"])
+            previous_ma5 = float(previous_closed["ma5"])
+            current_ma5 = float(current_closed["ma5"])
+        except (KeyError, TypeError, ValueError, OverflowError, IndexError) as exc:
+            raise ValueError(
+                "[FORBIDDEN_ENTRY] WAIT_1M_KC_MA_DIRECTION_UNAVAILABLE"
+            ) from exc
+        direction_values = (previous_mid, current_mid, previous_ma5, current_ma5)
+        if not all(math.isfinite(value) and value > 0 for value in direction_values):
+            raise ValueError("[FORBIDDEN_ENTRY] WAIT_1M_KC_MA_DIRECTION_INVALID")
+        if side == "SHORT" and not (
+            current_mid < previous_mid and current_ma5 < previous_ma5
+            and quote < current_mid
+        ):
+            raise ValueError("[FORBIDDEN_ENTRY] WAIT_1M_DIRECTION_OPPOSES_SHORT")
+        if side == "LONG" and not (
+            current_mid > previous_mid and current_ma5 > previous_ma5
+            and quote > current_mid
+        ):
+            raise ValueError("[FORBIDDEN_ENTRY] WAIT_1M_DIRECTION_OPPOSES_LONG")
+
+        require_macro_candle_structure(
+            fresh_frame,
+            side,
+            quote,
+            symbol,
+            entry_pattern="CONTINUATION",
+            structure_confirmation="MTF_KC_DIRECTIONAL_ENTRY",
+            structure_confirmed=True,
+            ignore_directional_entry_kc_location=True,
+            strict=True,
+        )
         logger.info(
             "WAIT_ENTRY_FIREWALL_PASS symbol=%s side=%s trigger=%s",
             symbol, side, trigger_id,
