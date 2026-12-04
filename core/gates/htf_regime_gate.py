@@ -31,6 +31,9 @@ MIN_ROOM_TO_RAIL_FEE_MULTIPLIER: float = 3.0   # 至少大於雙邊手續費 3 �
 TAKER_FEE_RATE: float = 0.0004                   # 單邊 0.04%
 DOUBLE_FEE_PCT: float = TAKER_FEE_RATE * 2        # 雙邊 0.08%
 MIN_ROOM_PCT: float = DOUBLE_FEE_PCT * MIN_ROOM_TO_RAIL_FEE_MULTIPLIER  # ≈ 0.24%
+LOBSTER_MIN_ROOM_PCT: float = DOUBLE_FEE_PCT  # 0.08%, fee-aware relaxed in-channel room
+LOBSTER_MAX_OUTER_EXTENSION_ATR: float = 3.0
+LOBSTER_MAX_MA5_DISTANCE_ATR: float = 1.0
 # ────────────────────────────────────────────────────────────────────────────
 
 
@@ -431,24 +434,67 @@ def evaluate_htf_regime_entry_gate(
         if kc_upper > 0 and kc_lower > 0:
             channel_width = kc_upper - kc_lower
             if channel_width > 0:
+                min_room_pct = LOBSTER_MIN_ROOM_PCT if lobster else MIN_ROOM_PCT
+                lobster_breakout_ok = False
+                breakout_extension = 0.0
+                ma5_distance = 0.0
+                if lobster and side in ("LONG", "SHORT"):
+                    try:
+                        from core.services.candle_data import closed_entry_candles
+                        closed_1m = closed_entry_candles(df_1m)
+                        if len(closed_1m) >= 2:
+                            ma5_prev = _finite_row_value(closed_1m.iloc[-2], ("ma5", "MA5"))
+                            ma5_curr = _finite_row_value(closed_1m.iloc[-1], ("ma5", "MA5"))
+                            atr_1m = _finite_row_value(closed_1m.iloc[-1], ("atr", "ATR"))
+                            if (ma5_prev is not None and ma5_curr is not None
+                                    and atr_1m is not None and atr_1m > 0):
+                                if side == "LONG" and current_price > kc_upper:
+                                    breakout_extension = current_price - kc_upper
+                                    ma5_distance = current_price - ma5_curr
+                                    lobster_breakout_ok = (
+                                        ma5_curr > ma5_prev
+                                        and current_price > ma5_curr
+                                        and breakout_extension <= LOBSTER_MAX_OUTER_EXTENSION_ATR * atr_1m
+                                        and ma5_distance <= LOBSTER_MAX_MA5_DISTANCE_ATR * atr_1m
+                                    )
+                                elif side == "SHORT" and current_price < kc_lower:
+                                    breakout_extension = kc_lower - current_price
+                                    ma5_distance = ma5_curr - current_price
+                                    lobster_breakout_ok = (
+                                        ma5_curr < ma5_prev
+                                        and current_price < ma5_curr
+                                        and breakout_extension <= LOBSTER_MAX_OUTER_EXTENSION_ATR * atr_1m
+                                        and ma5_distance <= LOBSTER_MAX_MA5_DISTANCE_ATR * atr_1m
+                                    )
+                    except Exception:
+                        lobster_breakout_ok = False
                 if side == "LONG":
-                    room_to_upper = (kc_upper - current_price) / channel_width
                     room_pct = (kc_upper - current_price) / max(current_price, 1e-9)
-                    if room_pct < MIN_ROOM_PCT:
+                    if room_pct < min_room_pct and not lobster_breakout_ok:
                         reason = (
-                            f"[禁開: 天花板追多] 距 KC 上軌 {room_pct:.3%} < 最低要求 {MIN_ROOM_PCT:.3%}"
+                            f"[禁開: 天花板追多] 距 KC 上軌 {room_pct:.3%} < 最低要求 {min_room_pct:.3%}"
                         )
                         logger.info("🚫 HTF_REGIME_GATE CEILING_BLOCK side=LONG room=%.4f%%", room_pct * 100)
                         return False, reason, details
+                    if lobster_breakout_ok:
+                        logger.info(
+                            "LOBSTER_CHASE_RELAXED side=LONG extension_atr=%.3f ma5_distance_atr=%.3f",
+                            breakout_extension / atr_1m, ma5_distance / atr_1m,
+                        )
 
                 if side == "SHORT":
                     room_pct = (current_price - kc_lower) / max(current_price, 1e-9)
-                    if room_pct < MIN_ROOM_PCT:
+                    if room_pct < min_room_pct and not lobster_breakout_ok:
                         reason = (
-                            f"[禁開: 地板追空] 距 KC 下軌 {room_pct:.3%} < 最低要求 {MIN_ROOM_PCT:.3%}"
+                            f"[禁開: 地板追空] 距 KC 下軌 {room_pct:.3%} < 最低要求 {min_room_pct:.3%}"
                         )
                         logger.info("🚫 HTF_REGIME_GATE FLOOR_BLOCK side=SHORT room=%.4f%%", room_pct * 100)
                         return False, reason, details
+                    if lobster_breakout_ok:
+                        logger.info(
+                            "LOBSTER_CHASE_RELAXED side=SHORT extension_atr=%.3f ma5_distance_atr=%.3f",
+                            breakout_extension / atr_1m, ma5_distance / atr_1m,
+                        )
 
     # ── 通過所有檢查 ──
     reason = f"[大週期 Gate 通過] state={state} side={side}"
