@@ -158,6 +158,13 @@ def evaluate_trend_lock_exit(
     side = str((position or {}).get("side") or "").upper()
     if side not in ("LONG", "SHORT") or not isinstance(position, dict):
         return None
+    attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+    macro_frame = attrs.get("df_5m") if isinstance(attrs, dict) else None
+    if macro_frame is None and getattr(frame, "attrs", {}).get("timeframe_ms") == 300_000:
+        macro_frame = frame
+    if not hasattr(macro_frame, "attrs") or macro_frame.attrs.get("timeframe_ms") != 300_000:
+        return None
+    frame = macro_frame
     bars = _entry_bars(position, frame)
     if len(bars) < 2 or not _closed_snapshot_fresh(frame, bars):
         return None

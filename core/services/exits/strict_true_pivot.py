@@ -179,71 +179,55 @@ def profitable_true_pivot_exit(
     *,
     quote: Optional[float] = None,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """Confirm a post-entry, profitable three-bar reversal, or retry its ticket."""
+    """Confirm a post-entry profitable three-bar reversal on completed 5m bars."""
     if quote is not None and not profit_pivot_net_positive(position, quote):
         return None
-    if not pivot_min_profit_reached(position, frame, quote):
+
+    # Exit decisions after entry use the macro timeframe. The primary frame is
+    # usually 1m; it may provide an explicitly attached 5m frame, or itself be
+    # a 5m frame. Missing timeframe evidence fails closed.
+    attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+    pivot_frame = attrs.get("df_5m") if isinstance(attrs, dict) else None
+    if pivot_frame is None and isinstance(frame, pd.DataFrame):
+        pivot_frame = frame
+    if not isinstance(pivot_frame, pd.DataFrame):
         return None
-    structure_allowed, _, structure_details = evaluate_position_exit(
-        position, frame, require_kc_middle_break=False,
-    )
-    if not structure_allowed:
-        return None
-    pending = pending_confirmed_pivot_exit(position, metadata, key=PROFIT_PIVOT_PENDING_KEY)
-    if pending is not None and pending[1].get("exit_policy") == PROFIT_PIVOT_EXIT_POLICY:
-        try:
-            details = pending[1]
-            gain, roe, atr = (
-                float(details[key]) for key in ("peak_gain", "peak_roe", "reference_atr")
-            )
-            close, midpoint, ma5 = (
-                float(details[key])
-                for key in ("confirmation_close", "pivot_body_midpoint", "confirmation_ma5")
-            )
-            valid = (
-                all(math.isfinite(value) for value in (gain, roe, atr, close, midpoint, ma5))
-                and atr > 0 and min(close, midpoint, ma5) > 0
-                and (gain >= 0.5 * atr or math.isclose(gain, 0.5 * atr, rel_tol=1e-12)
-                     or roe >= 0.05 or math.isclose(roe, 0.05, rel_tol=1e-12))
-                and (close < min(midpoint, ma5) if str(position.get("side")).upper() == "LONG"
-                     else close > max(midpoint, ma5))
-            )
-            if valid:
-                return pending[0], {**pending[1], "holding_structure": structure_details}
-            logging.getLogger(__name__).error("Rejected inconsistent profit-pivot pending evidence")
+    try:
+        if int(pivot_frame.attrs.get("timeframe_ms", 0)) != 300_000:
             return None
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            logging.getLogger(__name__).error("Rejected invalid profit-pivot pending evidence: %s", exc)
-            return None
-    elif pending is not None:
-        logging.getLogger(__name__).error("Rejected missing profit-pivot pending policy")
+    except (TypeError, ValueError, OverflowError):
         return None
-    if quote is not None and not profit_pivot_net_positive(position, quote):
-        return None
-    if not pivot_min_profit_reached(position, frame, quote):
+    if not pivot_min_profit_reached(position, pivot_frame, quote):
         return None
     identity = _position_identity(position)
-    if identity is None or not isinstance(frame, pd.DataFrame):
+    if identity is None:
         return None
     from core.services.exits.trend_lock import _closed_snapshot_fresh
 
-    closed = closed_entry_candles(frame)
-    if len(closed) < 3 or not _closed_snapshot_fresh(frame, closed):
+    closed = closed_entry_candles(pivot_frame)
+    if len(closed) < 3 or not _closed_snapshot_fresh(pivot_frame, closed):
         return None
     required = ("timestamp", "open", "high", "low", "close", "ma5", "atr")
     if not set(required).issubset(closed.columns):
         return None
     try:
-        interval = float(frame.attrs.get("timeframe_ms", 60_000))
-        if not math.isfinite(interval) or interval <= 0:
+        interval = 300_000.0
+        raw_timestamps = [float(row["timestamp"]) for _, row in closed.iloc[-3:].iterrows()]
+        timestamp_scale = 1_000.0 if (
+            len(raw_timestamps) >= 2
+            and math.isclose(raw_timestamps[-1] - raw_timestamps[-2], 300.0, abs_tol=1.0)
+        ) else 1.0
+        if any(not math.isfinite(value) or value <= 0 for value in raw_timestamps):
             return None
-        snapshot_ms = float(frame.attrs["snapshot_ms"])
+        snapshot_ms = float(pivot_frame.attrs["snapshot_ms"])
         if not 0 <= time.time() * 1000.0 - snapshot_ms <= max(180_000.0, 2 * interval):
             return None
         bars = [
             {key: float(row[key]) for key in required}
             for _, row in closed.iloc[-3:].iterrows()
         ]
+        for bar in bars:
+            bar["timestamp"] *= timestamp_scale
         if any(not math.isfinite(value) or value <= 0 for row in bars for value in row.values()):
             return None
         if any(
@@ -268,8 +252,8 @@ def profitable_true_pivot_exit(
         # 🚨【同向 K 盤中即時鎖：波段還沒結束，嚴禁在順向 K 線中平倉】
         # 若當前傳入即時最新報價 quote，且當前盤中即時走成同向 K（空單 quote <= live_open；多單 quote >= live_open），
         # 判定為波段主趨勢仍在加速延續，波段尚未結束，一票否決平倉！
-        if quote is not None and isinstance(frame, pd.DataFrame) and len(frame) > 0:
-            last_raw = frame.iloc[-1]
+        if quote is not None and len(pivot_frame) > 0:
+            last_raw = pivot_frame.iloc[-1]
             try:
                 live_open = float(last_raw.get("open") or 0.0)
                 if live_open > 0:
@@ -304,7 +288,8 @@ def profitable_true_pivot_exit(
             gain = entry - min(row["low"] for row in bars)
         if not valid:
             return None
-        held = closed.loc[closed["timestamp"].astype(float) >= first_held_bar]
+        held_stamps_ms = pd.to_numeric(closed["timestamp"], errors="coerce") * timestamp_scale
+        held = closed.loc[held_stamps_ms >= first_held_bar]
         extremes = [float(value) for value in held["high" if side == "LONG" else "low"]]
         if any(not math.isfinite(value) or value <= 0 for value in extremes):
             return None
@@ -322,6 +307,7 @@ def profitable_true_pivot_exit(
             return None
         return _CONFIRMED_PIVOT_REASONS[side], {
             "exit_policy": PROFIT_PIVOT_EXIT_POLICY,
+            "timeframe": "5m",
             "pivot_bar_id": pivot["timestamp"],
             "confirm_bar_id": confirm["timestamp"],
             "pivot_high": pivot["high"],
@@ -332,7 +318,7 @@ def profitable_true_pivot_exit(
             "reference_atr": confirm["atr"],
             "peak_gain": gain,
             "peak_roe": peak_roe,
-            "holding_structure": structure_details,
+            "holding_structure": {"timeframe": "5m"},
         }
     except (TypeError, ValueError, OverflowError):
         return None
@@ -519,21 +505,35 @@ def confirmed_true_pivot_exit(
     position: Dict[str, Any],
     frame: Optional[pd.DataFrame],
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """Return an exit when a three-bar completed true peak or trough confirms."""
+    """Return an exit only when a three-bar completed 5m pivot confirms."""
     if not isinstance(position, dict) or frame is None or frame.empty:
         return None
     try:
+        attrs = getattr(frame, "attrs", {})
+        candidate = attrs.get("df_5m") if isinstance(attrs, dict) else None
+        if candidate is None:
+            candidate = frame
+        if not isinstance(candidate, pd.DataFrame):
+            return None
+        if int(candidate.attrs.get("timeframe_ms", 0)) != 300_000:
+            return None
+        frame = candidate
         side = str(position.get("side", "")).upper()
         if side not in ("LONG", "SHORT"):
             return None
 
         closed = closed_entry_candles(frame)
-        if len(closed) < 15:
+        if len(closed) < 15 or not _closed_snapshot_fresh(frame, closed):
             return None
         bars = closed.iloc[-3:]
 
-        timeframe_ms = float(frame.attrs.get("timeframe_ms", 60_000) or 60_000)
+        timeframe_ms = 300_000.0
         timestamps = [float(value) for value in bars["timestamp"]]
+        timestamp_scale = 1_000.0 if (
+            len(timestamps) >= 2
+            and math.isclose(timestamps[-1] - timestamps[-2], 300.0, abs_tol=1.0)
+        ) else 1.0
+        timestamps = [value * timestamp_scale for value in timestamps]
         if (
             not math.isfinite(timeframe_ms)
             or timeframe_ms <= 0
@@ -592,6 +592,7 @@ def confirmed_true_pivot_exit(
                 return None
 
             return "EXIT_BY_CONFIRMED_TRUE_PEAK_PIVOT", {
+                "timeframe": "5m",
                 "pivot_bar_id": pivot_ms,
                 "confirm_bar_id": confirmation_ms,
                 "pivot_high": pivot_high,
@@ -606,6 +607,7 @@ def confirmed_true_pivot_exit(
             return None
 
         return "EXIT_BY_CONFIRMED_TRUE_VALLEY_PIVOT", {
+            "timeframe": "5m",
             "pivot_bar_id": pivot_ms,
             "confirm_bar_id": confirmation_ms,
             "pivot_low": pivot_low,
