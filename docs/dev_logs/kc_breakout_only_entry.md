@@ -24,3 +24,10 @@
 - **Modification Description**: After Owner clarified that paper trading may connect, restarted only the existing user-level `binance-8006.service`. It runs from the repository working directory. Therefore the running process loads the repository's current on-disk files, including pre-existing modified files outside the six-file strategy commit; those changes were preserved and not added to this commit.
 - **Trigger Reason & Requirement**: Owner explicitly requested deployment/restart and clarified that paper-trading connection is allowed.
 - **Verification & Test Status**: systemd reported `ActiveState=active`, `SubState=running`, `MainPID=3033093`, `NRestarts=0`, start time `2026-12-04 15:16:51 UTC`. No order was sent and no `.env` or service unit setting was changed. The strategy commit remains local; no push was requested.
+
+### [2026-12-04 23:27:52 UTC+8] - Modification Phase: Owner-Requested 8006 Restart Confirmation
+- **Author**: Codex (workspace identity: shudgai999)
+- **Target Files & Lines**: `binance-8006.service` runtime only; no strategy source changes
+- **Modification Description**: Repeated the requested restart of only the 8006 paper-trading service. No additional strategy source changes were pending, so the earlier strategy commit remains the code submission; only this operational record is newly committed.
+- **Trigger Reason & Requirement**: Owner requested “重啟，提交” after confirming the active monitored symbol is Lobster.
+- **Verification & Test Status**: systemd reported `ActiveState=active`, `SubState=running`, `MainPID=3049626`, `NRestarts=0`, start time `2026-12-04 15:27:39 UTC`. Existing unrelated workspace modifications remain unstaged and uncommitted. No order, other service, or environment setting was touched.
