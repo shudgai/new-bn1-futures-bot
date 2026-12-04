@@ -3207,8 +3207,35 @@ class TradingEngine:
         mode_name: str, meta_dict: dict = None, entry_mode: str = "CHANNEL_SWING",
     ) -> bool:
         """5M+15M 雙週期共振開倉授權直通執行通道 (Force Direct Order Execution)"""
-        from core.config import TRADING_ENABLED, DRY_RUN
-        if not TRADING_ENABLED:
+        from core.config import (
+            DRY_RUN,
+            ENTRY_SUBMISSION_ENABLED,
+            PAPER_TRADING,
+            TRADING_ENABLED,
+        )
+        entry_metadata = meta_dict if isinstance(meta_dict, dict) else {}
+        is_wait_authority = entry_metadata.get("entry_authority") == "WAIT"
+        paper_wait_enabled = bool(
+            is_wait_authority
+            and PAPER_TRADING
+            and ENTRY_SUBMISSION_ENABLED
+            and isinstance(self.account, PaperAccount)
+            and (TRADING_ENABLED or DRY_RUN)
+        )
+        testnet_wait_enabled = bool(
+            is_wait_authority
+            and TRADING_ENABLED
+            and ENTRY_SUBMISSION_ENABLED
+            and isinstance(self.account, BinanceTestnetAccount)
+            and not self.account._is_live_mainnet()
+        )
+        if is_wait_authority and not (paper_wait_enabled or testnet_wait_enabled):
+            self.account.log(
+                f"WAIT_ENTRY_BLOCKED_NON_LIVE_ACCOUNT_REQUIRED symbol={symbol}",
+                "WARNING",
+            )
+            return False
+        if not TRADING_ENABLED and not paper_wait_enabled:
             self.account.log(f"🔭 [OBSERVE_DUAL_TF_ENTRY] 觀測訊號（阻斷實體下單）: {symbol} {side} mode={mode_name} price={price} (TRADING_DISABLED)", "INFO")
             return False
         import time, math
@@ -3222,8 +3249,6 @@ class TradingEngine:
         entry_mode = str(entry_mode or "CHANNEL_SWING").upper()
         if entry_mode not in ("CHANNEL_SWING", "WILD_SWING"):
             raise ValueError(f"Unsupported direct-entry mode: {entry_mode}")
-        entry_metadata = meta_dict if isinstance(meta_dict, dict) else {}
-        is_wait_authority = entry_metadata.get("entry_authority") == "WAIT"
         is_kc2bar_authority = entry_metadata.get("entry_authority") == "KC2BAR"
         is_authority_entry = is_wait_authority or is_kc2bar_authority
         wait_trigger = entry_metadata.get("wait_trigger")
@@ -3666,6 +3691,8 @@ class TradingEngine:
             except Exception as exc:
                 self.account.log(f"🛑 [OPEN_POSITION_EXCEPTION] {symbol} {side} 開倉失敗: {exc}", "CRITICAL")
                 print(f"🛑 [OPEN_POSITION_EXCEPTION] {symbol} {side} 開倉失敗: {exc}", flush=True)
+                if is_authority_entry:
+                    raise RuntimeError("ENTRY_SUBMISSION_OUTCOME_UNKNOWN") from exc
                 opened = False
         if opened:
             fill_log = f"🎉 [DUAL_TF_ORDER_FILLED_SUCCESS] Symbol: {symbol} | Side: {side} | Price: {price} | Margin: {amount:.2f}U"
@@ -3908,9 +3935,7 @@ class TradingEngine:
         if wallet <= 0.0:
             wallet = available
 
-        from core.config import MAX_SLOTS
-        slot_count = max(1, int(MAX_SLOTS))
-        target_capital = (wallet / float(slot_count)) * 0.98
+        target_capital = (wallet / 2.0) * 0.98
         return max(0.0, min(target_capital, available))
 
     _continuous_entry_price_is_safe = staticmethod(continuous_entry_price_is_safe)

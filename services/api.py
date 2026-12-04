@@ -40,13 +40,14 @@ def numpy_safe(obj):
     return obj
 from core.config import (
     CHANNEL_WATERFALL_BODY_ATR,
-    PORT, PAPER_TRADING, USE_DEMO_TRADING, ENTRY_SUBMISSION_ENABLED, DEFAULT_SYMBOLS, LEVERAGE, SIGNAL_LEVERAGE_CAPS, TRADE_AMOUNT_USDT,
+    PORT, PAPER_TRADING, USE_DEMO_TRADING, ENTRY_SUBMISSION_ENABLED, DEFAULT_SYMBOLS, LEVERAGE, SIGNAL_LEVERAGE_CAPS,
+    DRY_RUN, TRADING_ENABLED,
     TAKER_FEE_RATE, SLIPPAGE_PCT, MAX_SLOTS, CONTINUOUS_PIVOT_ONLY, PIVOT_LONG_ONLY,
-    CONTINUOUS_SINGLE_SLOT_MARGIN_FRACTION, get_effective_slot_count,
+    get_effective_slot_count,
 )
 from core.engine import engine
 from core.symbol_aliases import is_lobster_symbol, to_binance_usdm_symbol
-from core.paper_account import get_taipei_now_str
+from core.paper_account import PaperAccount, get_taipei_now_str
 from core.trade_history_analysis import TradeHistoryAnalyzer
 from services.ma3_pivot_analysis import analyze_ma3_pivots
 from core.services.market_data_service import fetch_klines as fetch_chart_klines
@@ -387,14 +388,9 @@ def visible_tickers():
 
 
 def configured_trade_amount() -> float:
-    """Return the target size of one slot, independent of current occupancy."""
+    """Return half the wallet as each fixed symbol's margin allocation."""
     wallet_balance = engine.account.get_wallet_balance()
-    available_balance = engine.account.get_available_balance()
-    effective_slots = get_effective_slot_count(wallet_balance)
-    if effective_slots <= 1:
-        return min(TRADE_AMOUNT_USDT, available_balance * CONTINUOUS_SINGLE_SLOT_MARGIN_FRACTION)
-    fraction = 1.0 / effective_slots
-    return min(TRADE_AMOUNT_USDT, wallet_balance * fraction)
+    return max(0.0, float(wallet_balance)) * 0.5
 
 
 def _position_pnl(position: dict, current_price: float) -> tuple[float, float]:
@@ -1196,10 +1192,17 @@ async def get_status(response: Response):
         "meme_long_v2_policy": "龍蝦、CAP、1000PEPE做多新增TRIGGER_1145_EARLY_BREAKOUT：已收線綠K實體至少0.50前棒ATR、開盤不高於KC中軌或MA15、收盤與報價均高於兩線、MA5上升且高於MA15；可豁免1m KC滯後斜率，但大週期空頭仍禁止。TRIGGER_1148_SQUEEZE_BREAKOUT需收綠實體至少0.70前棒ATR、收盤在上軌外且MA5上升並高於MA15，收盤與最新報價取較極端者距上軌最多1.5前棒ATR；未另加量能或縮口判準。兩入口都保留1前棒ATR MA15乖離、8棒交叉震盪、兩根完整平倉後冷卻及帳戶安全。原0903金叉型態在KC非反向時保留優先，快取與送單必須重驗同一觸發；1145/1148不是指定時間或成交保證。空單、平倉與WAIT不變。",
         "meme_early_entry_policy": "龍蝦、CAP、1000PEPE新增MEME_GATE_ENTRY單根已收線1m入口：多單0.40前棒ATR早期起漲（MA5向上且可等於MA15，不要求新金叉）、0.8前棒ATR爆發、回踩中軌後MA5新金叉或MA15實體突破；空單維持0.7前棒ATR早期破位、MA5新死叉中軌／MA15或下軌跌破且MA15下降。早期起漲與大實體只要求收盤與報價在中軌／MA15新側，不要求開盤穿越；僅豁免縮口與走平，不豁免明確反向KC、大方向、乖離或震盪。所有自動入口包括外軌峰谷與重開都受大週期反向禁入、MA5斜率與MA15排列、1前棒ATR乖離、空單0.8ATR下軌延伸、8棒交叉至少3次禁入及成功平倉後兩根完整1m冷卻限制；0.8ATR爆發多單上軌延伸最多1.2ATR，0.40ATR早期起漲仍為0.5ATR。保留原兩根入口及帳戶安全，不保證特定分鐘成交。",
         "meme_holding_policy": "龍蝦、CAP、1000PEPE多空普通出口須完整持有至少5根已收線1m棒；不論KC斜率，收盤未嚴格破中軌0.50ATR緩衝都續抱。平倉還須MA5位於MA15反向側、反色收線、新的進場後真峰谷及預估扣費滑點後淨利大於0。兩根中軌破位與2.5ATR／1.5ATR鎖利均不能繞過上述必要條件。策略災難僅保留當根原始開盤至最新報價的反向實體至少1.5前棒已收線ATR且報價穿過KC中軌，允許盤中及進場當根避險；單純反側外軌、雙異常與普通數值硬止損不獨立平倉，真正手動與帳戶安全保留。市場熔斷不能只憑理由標籤觸發。",
-        "strategy": "妖幣MA5主漏斗、0.50ATR防插針續抱與正淨利真峰谷出口；外軌峰谷反轉不能豁免大方向、黑名單或冷卻，沒有無條件反手。持倉出口與待平送單都重驗當前結構及淨利。跳價仍可能造成成交虧損；不保證絕對最高／最低點或獲利。WAIT未因本輪規格啟用或驗證。",
+        "strategy": "妖幣MA5主漏斗、0.50ATR防插針續抱與正淨利真峰谷出口；外軌峰谷反轉不能豁免大方向、黑名單或冷卻，沒有無條件反手。WAIT僅在Paper模式接通SMALL／BRIDGE／LIVE-BIG入口，仍須通過帳戶安全與送單重驗；實盤WAIT送單禁止。",
         "environment": effective_runtime_environment(),
         "paper_trading": PAPER_TRADING,
         "entry_submission_enabled": ENTRY_SUBMISSION_ENABLED,
+        "wait_entry_enabled": bool(
+            PAPER_TRADING
+            and ENTRY_SUBMISSION_ENABLED
+            and (TRADING_ENABLED or DRY_RUN)
+            and isinstance(engine.account, PaperAccount)
+            and getattr(engine, "wait_entry_authority", None) is not None
+        ),
         "reset_account_supported": callable(getattr(engine.account, "reset_state", None)),
         "available_balance": available_bal,
         "step4_paper_balance": round(tracker.current_balance, 2),
@@ -1355,15 +1358,33 @@ async def run_ai_trade_analysis():
         "analysis": analyzer.status(),
     }
 
+@app.post("/api/restart")
 @app.post("/api/toggle")
 async def toggle_bot():
     async with _bot_control_lock:
         if os.path.exists(BOT_PAUSED_FILE):
             os.remove(BOT_PAUSED_FILE)
-        if engine.is_running:
-            await engine.stop()
-        await engine.start()
-    return {"is_running": engine.is_running}
+        try:
+            # A completed task can leave is_running=True. Always tear down the
+            # old task set before creating a fresh one so restart is reliable.
+            if engine.is_running or getattr(engine, "task", None) is not None:
+                await engine.stop()
+            await engine.start()
+            await asyncio.sleep(0)
+            main_task = getattr(engine, "task", None)
+            if not engine.is_running:
+                raise RuntimeError("啟動程序未建立主交易任務")
+            if main_task is not None and main_task.done():
+                error = main_task.exception()
+                raise RuntimeError(f"主交易任務啟動後立即結束：{error or '未知原因'}")
+        except Exception as exc:
+            try:
+                await engine.stop()
+            except Exception as stop_exc:
+                logger.error("Failed to clean up partial bot startup: %s", stop_exc)
+            engine.account.log(f"❌ [手動啟動] 交易機器人啟動失敗：{exc}", "CRITICAL")
+            raise HTTPException(status_code=503, detail=f"交易機器人啟動失敗：{exc}") from exc
+    return {"is_running": True}
 
 @app.post("/api/manual_order")
 async def manual_order(req: ManualOrderRequest, request: Request, x_api_key: str = Header(None)):
@@ -1509,6 +1530,18 @@ async def manual_close(req: ManualCloseRequest):
 
 @app.post("/api/reset_account")
 async def reset_account():
+    async with _bot_control_lock:
+        was_running = bool(getattr(engine, "is_running", False))
+        if was_running:
+            await engine.stop()
+        try:
+            return _reset_account_state()
+        finally:
+            if was_running:
+                await engine.start()
+
+
+def _reset_account_state():
     """清空帳戶所有狀態（損益、交易記錄、持倉、圖表打點），重新從初始餘額開始。"""
     reset_state = getattr(engine.account, "reset_state", None)
     if callable(reset_state):

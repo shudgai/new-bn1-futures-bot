@@ -120,6 +120,52 @@ def test_doji_precedes_small_setup_and_invalid_ohlc_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "symbol,side,setup_close",
+    [
+        ("LOBSTER/USDT", "LONG", 99.6),
+        ("LOBSTER/USDT", "SHORT", 100.4),
+        ("CAP/USDT", "LONG", 99.6),
+        ("CAP/USDT", "SHORT", 100.4),
+    ],
+)
+def test_position_holding_suspends_and_discards_preposition_wait(
+    tmp_path, symbol, side, setup_close,
+):
+    authority = WaitEntryAuthority(tmp_path / f"{symbol}_{side}.json")
+    baseline = _candle(60_000)
+    setup = _candle(120_000, 100.0, setup_close)
+    live = _candle(180_000, is_closed=False)
+    _observe(
+        authority, symbol, [baseline],
+        _candle(120_000, is_closed=False), 100.0,
+    )
+    _observe(authority, symbol, [baseline, setup], live, 100.0)
+
+    holding = _observe(
+        authority, symbol, [baseline, setup], live, 100.0,
+        position_open=True,
+    )
+    assert holding["status"] == "WAIT_POSITION_OPEN"
+
+    symbol_key = WaitEntryAuthority.canonical_symbol(symbol)
+    holding_state = json.loads(
+        (tmp_path / f"{symbol}_{side}.json").read_text(),
+    )["symbols"][symbol_key]
+    assert holding_state["position_active"] is True
+    assert holding_state["active_side"] is None
+
+    flat = _observe(
+        authority, symbol, [baseline, setup], live, 100.0,
+        position_open=False,
+    )
+    assert flat["status"] == "WAIT_REBUILD_AFTER_FLAT"
+    flat_state = json.loads(
+        (tmp_path / f"{symbol}_{side}.json").read_text(),
+    )["symbols"][symbol_key]
+    assert flat_state["active_side"] is None
+
+
+@pytest.mark.parametrize(
     "symbol",
     ["LOBSTER/USDT", "CAP/USDT"],
 )
@@ -261,6 +307,43 @@ def test_doji_and_opposite_big_keep_existing_wait_without_refresh(tmp_path):
     assert result["status"] == "WAIT_LIVE_TRIGGER"
     assert state_after_big["active_side"] == "LONG"
     assert state_after_big["setup_bar_id"] == 120_000
+
+
+@pytest.mark.parametrize(
+    "side,setup_open,setup_close,big_open,big_close",
+    [
+        ("LONG", 100.0, 99.6, 100.0, 101.0),
+        ("SHORT", 100.0, 100.4, 101.0, 100.0),
+    ],
+)
+def test_same_direction_big_doji_keeps_wait_without_missed_trigger(
+    tmp_path, side, setup_open, setup_close, big_open, big_close,
+):
+    authority = WaitEntryAuthority(tmp_path / f"{side}.json")
+    baseline = _candle(60_000)
+    setup = _candle(120_000, setup_open, setup_close)
+    _observe(
+        authority, "CAP/USDT", [baseline],
+        _candle(120_000, is_closed=False), 100.0,
+    )
+    _observe(
+        authority, "CAP/USDT", [baseline, setup],
+        _candle(180_000, is_closed=False), 100.0,
+    )
+
+    big_doji = _candle(
+        180_000, big_open, big_close, atr=2.0, span=12.0,
+    )
+    result = _observe(
+        authority, "CAP/USDT", [baseline, setup, big_doji],
+        _candle(240_000, is_closed=False), 100.0,
+    )
+
+    state = json.loads((tmp_path / f"{side}.json").read_text())["symbols"]["CAP/USDT"]
+    assert result["status"] == "WAIT_LIVE_TRIGGER"
+    assert state["active_side"] == side
+    assert state["setup_bar_id"] == 120_000
+    assert state["diagnostic"] != "MISSED_LIVE_TRIGGER"
 
 
 def test_completed_big_trigger_without_live_observation_is_not_backfilled(tmp_path):

@@ -54,7 +54,11 @@ def _make_df(
             "atr": atr,
         },
     ]
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    # These synthetic rows represent completed HTF candles. Production data must
+    # carry an equivalent trusted closed-candle marker before regime evaluation.
+    frame.attrs["is_closed_only"] = True
+    return frame
 
 
 # ──────────────────────────────────────────────────────────────────────────────

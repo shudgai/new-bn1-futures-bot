@@ -659,6 +659,12 @@ class PaperAccount:
                         symbol, side, price, amount_usdt, sl, tp, reason, atr,
                         leverage, signal_score, entry_context, apply_slippage,
                     )
+                except asyncio.CancelledError:
+                    self.log(
+                        f"PAPER_ENTRY_OUTCOME_UNKNOWN {symbol} reason=TASK_CANCELLED",
+                        "WARNING",
+                    )
+                    raise
                 except Exception:
                     # Preserve the reservation after an unknown submission outcome.
                     raise
@@ -1282,7 +1288,14 @@ class PaperAccount:
             KC_DUAL_TREND_LOCATION,
         ):
             from core.services.entry_firewall import validate_account_entry
-            entry_decision = await validate_account_entry(self, symbol, side, entry_context)
+            try:
+                entry_decision = await validate_account_entry(self, symbol, side, entry_context)
+            except ValueError as exc:
+                if not str(exc).startswith("[FORBIDDEN_ENTRY]"):
+                    raise
+                self.open_reject_reasons[symbol] = str(exc)
+                self.log(f"PAPER_ENTRY_REJECTED_BEFORE_SUBMIT {symbol} reason={exc}", "WARNING")
+                return False
             if (
                 entry_context.get("entry_authority") in {"WAIT", "KC2BAR"}
                 or entry_context.get("entry_method_authority") == MTF_KC_STATE_MACHINE

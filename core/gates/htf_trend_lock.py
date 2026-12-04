@@ -316,6 +316,11 @@ def validate_htf_entry_trend(
             entry_pattern="CONTINUATION",
             structure_confirmation=MTF_KC_DIRECTIONAL_ENTRY,
             structure_confirmed=True,
+            # This candidate has already passed the closed 5m/15m direction
+            # checks above. The legacy 0.35/0.65 KC-location veto labels most
+            # normal trend pullbacks as late-chase entries, so use the dedicated
+            # MTF exception while retaining MA15-bias and candle-exhaustion vetoes.
+            ignore_directional_entry_kc_location=True,
         )
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return False, "BLOCKED_MACRO_CANDLE_DATA_INVALID", details

@@ -21,6 +21,8 @@ from core.services.entry_contract import is_entry_doji
 TIMEFRAME_MS = 60_000
 SMALL_BODY_MAX = 0.25
 BIG_BODY_MIN = 0.50
+
+
 @dataclass
 class WaitSymbolState:
     last_closed_bar_id: Optional[int] = None
@@ -294,7 +296,7 @@ class WaitEntryAuthority:
 
     @staticmethod
     def _small_direction(candle: Mapping[str, float], reference_atr: float) -> Optional[str]:
-        if is_entry_doji(SimpleNamespace(**candle)):
+        if WaitEntryAuthority._is_doji(candle):
             return None
         body = abs(candle["close"] - candle["open"])
         if body > SMALL_BODY_MAX * reference_atr:
@@ -304,6 +306,10 @@ class WaitEntryAuthority:
         if candle["close"] > candle["open"]:
             return "GREEN"
         return None
+
+    @staticmethod
+    def _is_doji(candle: Mapping[str, float]) -> bool:
+        return is_entry_doji(SimpleNamespace(**candle))
 
     @staticmethod
     def _trigger_id(symbol: str, side: str, live_bar_id: int, setup_bar_id: int) -> str:
@@ -437,7 +443,12 @@ class WaitEntryAuthority:
                     self._save()
                     return {"status": state.diagnostic}
 
-                color = self._small_direction(completed, preceding["atr"])
+                is_doji = self._is_doji(completed)
+                color = (
+                    None
+                    if is_doji
+                    else self._small_direction(completed, preceding["atr"])
+                )
                 body = abs(completed["close"] - completed["open"])
                 directional_big = body >= BIG_BODY_MIN * preceding["atr"]
                 missed_live_trigger = False
@@ -461,7 +472,8 @@ class WaitEntryAuthority:
                         state.setup_atr = preceding["atr"]
                         transition = "SETUP_REFRESHED"
                     elif (
-                        directional_big
+                        not is_doji
+                        and directional_big
                         and completed["close"] > completed["open"]
                     ):
                         state.diagnostic = "MISSED_LIVE_TRIGGER"
@@ -475,7 +487,8 @@ class WaitEntryAuthority:
                         state.setup_atr = preceding["atr"]
                         transition = "SETUP_REFRESHED"
                     elif (
-                        directional_big
+                        not is_doji
+                        and directional_big
                         and completed["close"] < completed["open"]
                     ):
                         state.diagnostic = "MISSED_LIVE_TRIGGER"

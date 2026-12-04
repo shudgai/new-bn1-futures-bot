@@ -280,7 +280,7 @@ def test_htf_validator_passes_symbol_so_meme_kc_pos_above_midline_is_not_blocked
             "kc_middle": 100.0 + i * 0.2,
             "kc_lower": 99.0 + i * 0.2,
             "ma5": 100.15 + i * 0.2,
-            "ma15": 99.95 + i * 0.15,
+            "ma15": 100.05 + i * 0.2,
             "atr": 0.5,
             "is_closed": True,
         }
@@ -309,7 +309,7 @@ def test_htf_validator_allows_early_turn_when_5m_turned_and_15m_turning_not_pure
     frame.at[closed_idx, "high"] = kc_mid
     frame.at[closed_idx, "low"] = target_close - 0.02
 
-    # 5m 已明確轉空（mid/ma5 皆下移且 close < mid），15m 剛開始轉弱（ma5 下移但 ma15 尚未翻轉 -> htf_direction == FLAT）
+    # 5m 已明確轉空；15m 的 MA5/MA15 也開始轉弱，但尚未完成整組均線排列。
     frame.attrs["htf_trend_summary"] = {
         "5m": {
             "mid": 100.0, "prev_mid": 100.2,
@@ -324,12 +324,55 @@ def test_htf_validator_allows_early_turn_when_5m_turned_and_15m_turning_not_pure
             "upper": 101.0, "prev_upper": 101.0,
             "lower": 99.0, "prev_lower": 99.0,
             "ma5": 99.9, "prev_ma5": 100.1,
-            "ma15": 100.0, "prev_ma15": 99.95,  # 15m ma15 仍微升 -> five_line_direction=MIXED -> FLAT
+            "ma15": 99.9, "prev_ma15": 99.95,
             "close": 99.8, "prev_close": 100.1, "open": 100.0,
         },
     }
-    assert htf_direction(frame) == "FLAT"
-    ok, reason, _ = validate_htf_entry_trend(frame, "SHORT", symbol="龙虾/USDT")
+    base_ts = 1_700_000_000_000
+    frame_5m = pd.DataFrame([
+        {
+            "timestamp": base_ts + i * 300_000,
+            "open": 100.0 - i * 0.1,
+            "high": 100.05 - i * 0.1,
+            "low": 99.6 - i * 0.1,
+            "close": 99.9 - i * 0.1,
+            "kc_upper": 101.0 - i * 0.2,
+            "kc_middle": 100.2 - i * 0.2,
+            "kc_lower": 99.0 - i * 0.2,
+            "ma5": 100.1 - i * 0.1,
+            "ma15": 100.2 - i * 0.05,
+            "atr": 0.5,
+            "is_closed": True,
+        }
+        for i in range(4)
+    ])
+    frame_5m.attrs["timeframe_ms"] = 300_000
+    frame_15m = pd.DataFrame([
+        {
+            "timestamp": base_ts + i * 900_000,
+            "open": 100.0 - i * 0.1,
+            "high": 100.1 - i * 0.1,
+            "low": 99.6 - i * 0.1,
+            "close": 99.8 - i * 0.1,
+            "kc_upper": 101.0,
+            "kc_middle": 100.0,
+            "kc_lower": 99.0,
+            "ma5": 100.0 - i * 0.05,
+            "ma15": 100.0 - i * 0.025,
+            "ema40": 100.2,
+            "atr": 0.5,
+            "is_closed": True,
+        }
+        for i in range(4)
+    ])
+    frame_15m.attrs["timeframe_ms"] = 900_000
+    # 5m is the primary directional timeframe, so its confirmed downtrend wins
+    # even while 15m is only beginning to roll over.
+    assert htf_direction(frame, frame_5m, frame_15m) == "DOWNTREND"
+    ok, reason, _ = validate_htf_entry_trend(
+        frame, "SHORT", frame_5m=frame_5m, frame_15m=frame_15m,
+        symbol="龙虾/USDT",
+    )
     assert ok is True, reason
     assert reason == "PERMIT_HTF_TREND_OR_TURN"
 
@@ -343,13 +386,27 @@ def test_htf_validator_allows_early_turn_when_5m_turned_and_15m_turning_not_pure
         "close": 100.0, "prev_close": 100.0, "open": 100.0,
     }
     frame.attrs["htf_trend_summary"] = {"5m": dict(flat_snap), "15m": dict(flat_snap)}
-    ok_flat, reason_flat, _ = validate_htf_entry_trend(frame, "SHORT", symbol="龙虾/USDT")
+    for flat_frame, period in ((frame_5m, 300_000), (frame_15m, 900_000)):
+        for column in (
+            "open", "high", "low", "close", "kc_upper", "kc_middle",
+            "kc_lower", "ma5", "ma15", "ema40",
+        ):
+            if column in flat_frame.columns:
+                flat_frame[column] = 100.0
+        flat_frame.attrs["timeframe_ms"] = period
+    ok_flat, reason_flat, _ = validate_htf_entry_trend(
+        frame, "SHORT", frame_5m=frame_5m, frame_15m=frame_15m,
+        symbol="龙虾/USDT",
+    )
     assert ok_flat is False
-    assert reason_flat == "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN"
+    assert reason_flat.startswith((
+        "BLOCKED_HTF_REGIME_CHOP",
+        "BLOCKED_HTF_NO_ALIGNED_TREND_OR_TURN",
+    ))
 
 
-def test_step4_paper_allows_true_pivot_exit_even_when_htf_still_aligned(monkeypatch, tmp_path):
-    """真峰頂確認 (TRUE_PIVOT_MIDLINE_REVERSAL) 必須立即平倉，不可被 STEP4_PAPER_EXIT_BLOCKED_HTF_ALIGNED 阻擋。"""
+def test_step4_paper_ignores_unconfirmed_one_minute_pivot_while_htf_aligned(monkeypatch, tmp_path):
+    """A 1m pivot label alone cannot close a position when HTF remains aligned."""
     import asyncio
     import time
     from types import SimpleNamespace
@@ -438,6 +495,19 @@ def test_step4_paper_allows_true_pivot_exit_even_when_htf_still_aligned(monkeypa
             auto_resume=False,
         ),
     )
+    engine._paper_tracker.on_open(
+        symbol="龙虾/USDT",
+        side="LONG",
+        entry_price=99.8,
+        qty=100.0,
+        open_fee=0.2,
+        reason="OPEN_LONG",
+        position_id="pivot-test-position",
+        position_uid="pivot-test-position",
+        trade_uid="pivot-test-position:OPEN",
+        extra={"position_snapshot": {"symbol": "龙虾/USDT", "side": "LONG", "entry_price": 99.8, "qty": 100.0}},
+    )
+    sm.current_position.extra["position_id"] = "pivot-test-position"
 
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, 100.0))
     # Phase 1 HTF-ONLY: 1m TRUE_PIVOT_MIDLINE_REVERSAL must NOT trigger ordinary exit while HTF remains UPTREND

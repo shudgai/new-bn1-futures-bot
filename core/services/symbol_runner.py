@@ -1169,6 +1169,7 @@ def _observe_wait_entry(engine, symbol, frame, quote, position_open):
 
 async def _run_wait_authorities(
     engine, symbol, frame, quote, daily_halt, exit_only, position_was_open,
+    *, include_kc2bar=True,
 ):
     authority = getattr(engine, "wait_entry_authority", None)
     if authority is None:
@@ -1220,7 +1221,8 @@ async def _run_wait_authorities(
     candidates = []
     if wait_candidate is not None:
         candidates.append({**wait_candidate, "authority": "WAIT"})
-    candidates.extend(_kc2bar_candidates(entry_frame, symbol, current_quote))
+    if include_kc2bar:
+        candidates.extend(_kc2bar_candidates(entry_frame, symbol, current_quote))
     candidates = [
         item for item in candidates
         if not authority.is_arbitration_blocked(str(item.get("trigger_id") or ""))
@@ -1271,8 +1273,19 @@ async def _reconcile_wait_claims(engine, symbol):
     if callable(reconciler):
         await reconciler(authority, symbol)
         return
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    canonical = to_canonical_display_symbol(symbol)
+    for attribute in ("_paper_entry_in_progress", "_step4_entry_in_progress",
+                      "pending_limit_orders"):
+        entries = getattr(account, attribute, ())
+        if any(to_canonical_display_symbol(str(key)) == canonical for key in entries):
+            return
     for claim in claims:
         position = account.positions.get(symbol)
+        if position is None:
+            # Absence from the account alone does not prove a submitted order failed.
+            continue
         position_claim_id = (
             position.get("entry_authority_claim_id")
             or position.get("wait_trigger_id")
@@ -1373,6 +1386,21 @@ async def _submit_claimed_authority(
         "entry_client_order_id": client_order_id,
         "position_uuid": authority.position_uuid_for_trigger(trigger_id),
     }
+
+    def mark_unknown():
+        position = engine.account.positions.get(symbol)
+        matches_claim = bool(
+            position
+            and position.get("entry_authority_claim_id") == trigger_id
+            and position.get("position_uuid") == authority.position_uuid_for_trigger(trigger_id)
+        )
+        authority.resolve(
+            trigger_id,
+            filled_qty=float(position.get("qty") or 0.0) if matches_claim else 0.0,
+            position_present=matches_claim,
+            outcome="UNKNOWN",
+        )
+
     try:
         opened = await engine.execute_dual_tf_entry(
             symbol=symbol,
@@ -1387,6 +1415,13 @@ async def _submit_claimed_authority(
             meta_dict=entry_metadata,
             entry_mode="CHANNEL_SWING",
         )
+    except asyncio.CancelledError:
+        mark_unknown()
+        logger.warning(
+            "%s_ENTRY_SUBMISSION_CANCELLED_UNKNOWN symbol=%s side=%s trigger=%s",
+            authority_kind, symbol, candidate.get("side"), trigger_id,
+        )
+        raise
     except Exception as exc:
         if isinstance(exc, ValueError) and str(exc).startswith(
             "[FORBIDDEN_ENTRY]",
@@ -1406,14 +1441,7 @@ async def _submit_claimed_authority(
                 exc,
             )
             return False
-        position = engine.account.positions.get(symbol)
-        quantity = float(position.get("qty") or 0.0) if position else 0.0
-        authority.resolve(
-            trigger_id,
-            filled_qty=quantity,
-            position_present=bool(position),
-            outcome="UNKNOWN",
-        )
+        mark_unknown()
         logger.exception(
             "%s_ENTRY_SUBMISSION_UNKNOWN symbol=%s side=%s trigger=%s",
             authority_kind, symbol, candidate.get("side"), trigger_id,
@@ -1763,7 +1791,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
     from core.config import get_leverage
     entry_leverage = float(get_leverage(symbol) or 5)
-    dynamic_notional = paper_tracker.calculate_order_notional(leverage=entry_leverage)
+    # Two fixed symbols share the wallet equally. This value is margin allocation;
+    # the tracker converts it to leveraged order notional and reserves fee buffer.
+    dynamic_notional = paper_tracker.calculate_order_notional(
+        leverage=entry_leverage,
+        order_fraction=0.5,
+    )
 
     # 3a. 統一持倉來源：若 Step4 狀態機為空手，但 PaperAccount/交易所帳本仍有未平倉位，
     # 立即同步為 sm.current_position 並進入持倉出場/反手評估，避免 status=NONE 卻被跨帳本鎖死。
@@ -3658,8 +3691,23 @@ async def _process_wild_swing_symbol(
         frame_5m=frame_5m,
     )
 
-    # 純大週期模式：停用 1m WAIT / KC2BAR 小週期開倉通道，只由 Step4 HTF-Only 管線開平倉
     wait_entry_submitted = False
+    from core.config import ENTRY_SUBMISSION_ENABLED, PAPER_TRADING
+    if (
+        PAPER_TRADING
+        and ENTRY_SUBMISSION_ENABLED
+        and isinstance(getattr(engine, "account", None), PaperAccount)
+    ):
+        wait_entry_submitted = await _run_wait_authorities(
+            engine,
+            symbol,
+            frame,
+            quote,
+            daily_halt,
+            exit_only,
+            position_before,
+            include_kc2bar=False,
+        )
     if wait_entry_submitted:
         return [], []
 

@@ -1110,7 +1110,8 @@ def get_position_multiplier(score: int) -> float:
 # 單槽模式只監控當輪最強的一多一空，避免大名單中的次級訊號搶先進場。
 # 全市場掃描範圍不變，只縮小最終監控牌面。
 SYMBOL_ROTATION_COUNT = int(os.getenv("SYMBOL_ROTATION_COUNT", "15"))
-SYMBOL_ROTATION_ENABLED = os.getenv("SYMBOL_ROTATION_ENABLED", "true").lower() == "true"
+# This deployment is intentionally fixed to SLOT_1_SYMBOL and SLOT_2_SYMBOL.
+SYMBOL_ROTATION_ENABLED = False
 ENABLE_SYMBOL_ROTATION = os.getenv("ENABLE_SYMBOL_ROTATION", "true").lower() == "true"
 SYMBOL_ROTATION_INTERVAL_SEC = int(os.getenv("SYMBOL_ROTATION_INTERVAL_SEC", "300"))
 # UNHEALTHY_SYMBOL_CHECK_INTERVAL_SEC：完整輪替（含AI+全池K線）最壞情況要

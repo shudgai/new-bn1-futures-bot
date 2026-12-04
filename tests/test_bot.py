@@ -1045,8 +1045,6 @@ def test_effective_slots_remain_at_configured_cap_as_balance_changes():
 
 
 def test_two_slots_reopen_independently_and_compound_realized_balance(monkeypatch):
-    monkeypatch.setattr("core.engine.get_effective_slot_count", lambda _balance: 2)
-
     class SlotAccount:
         pending_limit_orders = {}
 
@@ -1063,18 +1061,18 @@ def test_two_slots_reopen_independently_and_compound_realized_balance(monkeypatc
 
     engine = object.__new__(TradingEngine)
     engine.account = SlotAccount()
-    assert engine._continuous_entry_amount() == pytest.approx(60.0)
+    assert engine._continuous_entry_amount() == pytest.approx(58.8)
 
     # First slot closed; second remains. Reopening uses free balance, but
     # never consumes the second slot's reserved margin.
     engine.account.positions["SOL/USDT"] = {"margin": 60.0}
     engine.account.available = 60.0
-    assert engine._continuous_entry_amount() == pytest.approx(60.0)
+    assert engine._continuous_entry_amount() == pytest.approx(58.8)
 
     # Realized profit compounds the next entry amount.
     engine.account.wallet = 130.0
     engine.account.available = 70.0
-    assert engine._continuous_entry_amount() == pytest.approx(65.0)
+    assert engine._continuous_entry_amount() == pytest.approx(63.7)
 
     engine.account.positions["PEPE/USDT"] = {"margin": 60.0}
     engine.account.available = 10.0
@@ -1083,7 +1081,7 @@ def test_two_slots_reopen_independently_and_compound_realized_balance(monkeypatc
     engine.account.positions.clear()
     engine.account.available = 4000.0
     engine.account.wallet = 4000.0
-    assert engine._continuous_entry_amount() == pytest.approx(1000.0)
+    assert engine._continuous_entry_amount() == pytest.approx(1960.0)
 
 
 def test_pausing_trading_keeps_market_data_task_alive():
@@ -1219,11 +1217,18 @@ async def test_bot_supervisor_rebuilds_dead_main_task(monkeypatch, tmp_path):
     assert fake_engine.events == ["stop", "start"]
 
 
-def test_configured_trade_amount_uses_50_usdt_per_slot():
-    # TRADE_AMOUNT_USDT / MAX_SLOTS 這兩個值本身會隨實測調整，不斷言死
-    # 具體金額；只驗證設定有正確載入（都是正數）。
-    assert engine_module.TRADE_AMOUNT_USDT > 0
-    assert engine_module.MAX_SLOTS > 0
+def test_configured_trade_amount_is_half_wallet_without_legacy_cap(monkeypatch):
+    import services.api as api
+    from types import SimpleNamespace
+    from core.config import SLOT_1_SYMBOL, SLOT_2_SYMBOL, SYMBOL_ROTATION_ENABLED
+
+    fake_engine = SimpleNamespace(
+        account=SimpleNamespace(get_wallet_balance=lambda: 800.0),
+    )
+    monkeypatch.setattr(api, "engine", fake_engine)
+    assert api.configured_trade_amount() == pytest.approx(400.0)
+    assert DEFAULT_SYMBOLS == [SLOT_1_SYMBOL, SLOT_2_SYMBOL]
+    assert SYMBOL_ROTATION_ENABLED is False
 
 
 def test_entry_depth_is_score_tiered_for_current_maker_and_pullbacks():

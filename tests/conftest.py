@@ -9,7 +9,9 @@
    any difference fails the session.
 """
 import hashlib
+import ipaddress
 import os
+import socket
 import tempfile
 
 import pytest
@@ -22,6 +24,7 @@ _PROTECTED = (
     PRODUCTION_TESTNET_STATE_FILE + ".staged",
 )
 PRODUCTION_TELEMETRY_FILE = os.path.join(REPO_ROOT, "logs", "profit_exit_telemetry.jsonl")
+PRODUCTION_PAPER_TRADE_LOG_FILE = os.path.join(REPO_ROOT, "logs", "paper_trades.jsonl")
 PRODUCTION_WAIT_ENTRY_STATE_FILE = os.path.join(REPO_ROOT, "data", "wait_entry_state.json")
 PRODUCTION_PAPER_ACCOUNT_FILE = os.path.join(REPO_ROOT, "data", "paper_account.json")
 PRODUCTION_PAPER_ACCOUNT_BACKUP = os.path.join(
@@ -29,6 +32,7 @@ PRODUCTION_PAPER_ACCOUNT_BACKUP = os.path.join(
 )
 _SENTINEL_PATHS = _PROTECTED + (
     PRODUCTION_TELEMETRY_FILE,
+    PRODUCTION_PAPER_TRADE_LOG_FILE,
     PRODUCTION_WAIT_ENTRY_STATE_FILE,
     PRODUCTION_PAPER_ACCOUNT_FILE,
     PRODUCTION_PAPER_ACCOUNT_BACKUP,
@@ -39,6 +43,33 @@ _test_state_dir = tempfile.TemporaryDirectory(prefix="aidan-pytest-state-")
 _state_isolation_installed = False
 
 
+def _is_within(path, root):
+    try:
+        return os.path.commonpath(
+            (os.path.realpath(os.fspath(path)), os.path.realpath(os.fspath(root))),
+        ) == os.path.realpath(os.fspath(root))
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def _is_local_endpoint(address):
+    if not isinstance(address, (tuple, list)) or not address:
+        return False
+    host = address[0]
+    if host is None:
+        return True
+    if isinstance(host, bytes):
+        host = host.decode("ascii", errors="ignore")
+    if not isinstance(host, str):
+        return False
+    if host.lower().rstrip(".") == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
 def pytest_configure(config):
     """Redirect module-level account/WAIT singletons before test modules import them."""
     global _state_isolation_installed
@@ -46,6 +77,10 @@ def pytest_configure(config):
         return
 
     import core.paper_account as paper_account
+    from core.models.paper_account_tracker import (
+        PaperAccountTracker,
+        resolve_log_file_path,
+    )
     from core.services.wait_entry_authority import WaitEntryAuthority
 
     isolated_paper_state = os.path.join(_test_state_dir.name, "paper_account.json")
@@ -65,6 +100,33 @@ def pytest_configure(config):
             method_name,
             redirect_paper_state(getattr(paper_account.PaperAccount, method_name)),
         )
+
+    original_tracker_init = PaperAccountTracker.__init__
+    isolated_paper_ledger = os.path.join(_test_state_dir.name, "paper_trades.jsonl")
+
+    def isolated_tracker_init(
+        self,
+        initial_balance=None,
+        order_fraction=None,
+        min_order_usdt=5.0,
+        max_order_usdt=None,
+        log_file_path="logs/paper_trades.jsonl",
+        auto_resume=False,
+    ):
+        resolved_path = resolve_log_file_path(log_file_path)
+        if not _is_within(resolved_path, tempfile.gettempdir()):
+            resolved_path = isolated_paper_ledger
+        return original_tracker_init(
+            self,
+            initial_balance=initial_balance,
+            order_fraction=order_fraction,
+            min_order_usdt=min_order_usdt,
+            max_order_usdt=max_order_usdt,
+            log_file_path=resolved_path,
+            auto_resume=auto_resume,
+        )
+
+    PaperAccountTracker.__init__ = isolated_tracker_init
 
     original_wait_init = WaitEntryAuthority.__init__
     original_wait_save = WaitEntryAuthority._save
@@ -113,7 +175,7 @@ def pytest_sessionfinish(session, exitstatus):
     changed = [p for p in _SENTINEL_PATHS if _fingerprint(p) != _sentinel_before.get(p)]
     if changed:
         session.exitstatus = 1
-        print(f"\n[TEST_ISOLATION] PRODUCTION STATE TOUCHED BY TESTS: {changed}")
+        print(f"\n[TEST_ISOLATION] PRODUCTION STATE CHANGED DURING TEST SESSION: {changed}")
     _test_state_dir.cleanup()
 
 
@@ -184,6 +246,78 @@ def _isolate_wait_entry_state(monkeypatch, tmp_path):
         return original_init(self, state_path=state_path)
 
     monkeypatch.setattr(WaitEntryAuthority, "__init__", guarded_init)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paper_account_tracker_ledger(monkeypatch, tmp_path):
+    """Keep PaperAccountTracker defaults and explicit repo paths inside this test's tmp_path."""
+    from core.models.paper_account_tracker import (
+        PaperAccountTracker,
+        resolve_log_file_path,
+    )
+
+    original_init = PaperAccountTracker.__init__
+    test_ledger = tmp_path / "paper_trades.jsonl"
+
+    def isolated_init(
+        self,
+        initial_balance=None,
+        order_fraction=None,
+        min_order_usdt=5.0,
+        max_order_usdt=None,
+        log_file_path="logs/paper_trades.jsonl",
+        auto_resume=False,
+    ):
+        resolved_path = resolve_log_file_path(log_file_path)
+        if not _is_within(resolved_path, tempfile.gettempdir()):
+            resolved_path = str(test_ledger)
+        return original_init(
+            self,
+            initial_balance=initial_balance,
+            order_fraction=order_fraction,
+            min_order_usdt=min_order_usdt,
+            max_order_usdt=max_order_usdt,
+            log_file_path=resolved_path,
+            auto_resume=auto_resume,
+        )
+
+    monkeypatch.setattr(PaperAccountTracker, "__init__", isolated_init)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _offline_network_guard(monkeypatch):
+    """Allow loopback-only sockets during offline tests."""
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+    original_create_connection = socket.create_connection
+    original_getaddrinfo = socket.getaddrinfo
+
+    def guarded_connect(sock, address):
+        if sock.family != socket.AF_UNIX and not _is_local_endpoint(address):
+            raise RuntimeError("[TEST_NETWORK_ISOLATION] external socket connection blocked")
+        return original_connect(sock, address)
+
+    def guarded_connect_ex(sock, address):
+        if sock.family != socket.AF_UNIX and not _is_local_endpoint(address):
+            raise RuntimeError("[TEST_NETWORK_ISOLATION] external socket connection blocked")
+        return original_connect_ex(sock, address)
+
+    def guarded_create_connection(address, *args, **kwargs):
+        if not _is_local_endpoint(address):
+            raise RuntimeError("[TEST_NETWORK_ISOLATION] external socket connection blocked")
+        return original_create_connection(address, *args, **kwargs)
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        if host is not None and not _is_local_endpoint((host,)):
+            raise RuntimeError("[TEST_NETWORK_ISOLATION] external DNS lookup blocked")
+        return original_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
+    monkeypatch.setattr(socket, "create_connection", guarded_create_connection)
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
     yield
 
 

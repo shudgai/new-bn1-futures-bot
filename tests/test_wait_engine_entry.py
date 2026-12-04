@@ -7,7 +7,9 @@ import pandas as pd
 import pytest
 
 from core.engine import TradingEngine
+from core.paper_account import PaperAccount
 from core.services.symbol_runner import _run_wait_authorities
+from core.testnet_account import BinanceTestnetAccount
 from core.services.wait_entry_authority import WaitEntryAuthority
 
 
@@ -17,6 +19,7 @@ def enable_wait_test_submissions(monkeypatch):
 
     monkeypatch.setattr(config, "TRADING_ENABLED", True)
     monkeypatch.setattr(config, "DRY_RUN", False)
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
     monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
     monkeypatch.setattr(config, "CLOSE_ONLY_MODE", False)
 
@@ -49,12 +52,113 @@ class _Account:
 
 def _engine(authority):
     engine = TradingEngine.__new__(TradingEngine)
-    engine.account = _Account()
+    account = object.__new__(PaperAccount)
+    account.positions = {}
+    account.pending_limit_orders = {}
+    account.closing_lock = set()
+    account.calls = []
+    account.logs = []
+    account.get_wallet_balance = lambda: 200.0
+    account.get_available_balance = lambda: 180.0
+    account.log = lambda message, level: account.logs.append((message, level))
+
+    async def open_position(**kwargs):
+        account.calls.append(kwargs)
+        account.positions[kwargs["symbol"]] = {
+            "side": kwargs["side"],
+            "qty": 1.0,
+        }
+        return True
+
+    account.open_position = open_position
+    engine.account = account
     engine.wait_entry_authority = authority
     engine.symbol_rotation = SimpleNamespace(
         get_dynamic_leverage=lambda _symbol, _score: 5,
     )
     return engine
+
+
+def test_wait_entry_can_pass_trading_disabled_only_for_paper_account(
+    tmp_path, monkeypatch,
+):
+    from core import config
+
+    monkeypatch.setattr(config, "TRADING_ENABLED", False)
+    monkeypatch.setattr(config, "DRY_RUN", True)
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
+    monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
+    engine = _engine(WaitEntryAuthority(tmp_path / "wait.json"))
+
+    result = asyncio.run(engine.execute_dual_tf_entry(
+        symbol="NOT_ALLOWED/USDT",
+        frame=pd.DataFrame(),
+        price=100.0,
+        side="LONG",
+        mode_name="WAIT_LIVE_BIG_TRIGGER",
+        meta_dict={"entry_authority": "WAIT"},
+        entry_mode="CHANNEL_SWING",
+    ))
+
+    assert result is False
+    assert any("ENTRY_SYMBOL_BLOCK" in message for message, _ in engine.account.logs)
+
+
+def test_wait_entry_is_rejected_when_paper_mode_is_disabled(tmp_path, monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(config, "DRY_RUN", False)
+    monkeypatch.setattr(config, "PAPER_TRADING", False)
+    monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
+    engine = _engine(WaitEntryAuthority(tmp_path / "wait.json"))
+
+    result = asyncio.run(engine.execute_dual_tf_entry(
+        symbol="LOBSTER/USDT",
+        frame=pd.DataFrame(),
+        price=100.0,
+        side="LONG",
+        mode_name="WAIT_LIVE_BIG_TRIGGER",
+        meta_dict={"entry_authority": "WAIT"},
+        entry_mode="CHANNEL_SWING",
+    ))
+
+    assert result is False
+    assert engine.account.logs[-1][0].startswith(
+        "WAIT_ENTRY_BLOCKED_NON_LIVE_ACCOUNT_REQUIRED",
+    )
+
+
+def test_wait_entry_is_rejected_for_live_mainnet_account(tmp_path, monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(config, "DRY_RUN", False)
+    monkeypatch.setattr(config, "PAPER_TRADING", False)
+    monkeypatch.setattr(config, "USE_DEMO_TRADING", False)
+    monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
+    engine = _engine(WaitEntryAuthority(tmp_path / "wait.json"))
+    live_account = object.__new__(BinanceTestnetAccount)
+    live_account.logs = []
+    live_account.log = lambda message, level: live_account.logs.append(
+        (message, level),
+    )
+    engine.account = live_account
+
+    result = asyncio.run(engine.execute_dual_tf_entry(
+        symbol="LOBSTER/USDT",
+        frame=pd.DataFrame(),
+        price=100.0,
+        side="LONG",
+        mode_name="WAIT_LIVE_BIG_TRIGGER",
+        meta_dict={"entry_authority": "WAIT"},
+        entry_mode="CHANNEL_SWING",
+    ))
+
+    assert result is False
+    assert engine.account.logs[-1][0].startswith(
+        "WAIT_ENTRY_BLOCKED_NON_LIVE_ACCOUNT_REQUIRED",
+    )
 
 
 def _valid_market_frame(side):
@@ -122,6 +226,88 @@ def _claimed_trigger(authority, symbol="CAP/USDT", side="LONG"):
     assert authority.bind_order_identity(candidate["trigger_id"], client_order_id)
     candidate["client_order_id"] = client_order_id
     return candidate
+
+
+@pytest.mark.parametrize("failure", ["error", "cancel"])
+@pytest.mark.parametrize("symbol", ["龙虾/USDT", "CAP/USDT"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_uncertain_wait_submission_stays_quarantined(tmp_path, failure, symbol, side):
+    from core.services.symbol_runner import _reconcile_wait_claims, _submit_claimed_authority
+
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    engine = _engine(authority)
+    trigger = _claimed_trigger(authority, symbol=symbol, side=side)
+    trigger_id = trigger["trigger_id"]
+    trigger["quote"] = 101.0 if side == "LONG" else 99.0
+    if failure == "error":
+        async def unknown(**kwargs):
+            raise RuntimeError("unknown account outcome")
+        engine.account.open_position = unknown
+    else:
+        async def cancelled(**kwargs):
+            raise asyncio.CancelledError()
+        engine.execute_dual_tf_entry = cancelled
+
+    async def submit_and_reconcile():
+        with pytest.raises(RuntimeError if failure == "error" else asyncio.CancelledError):
+            await _submit_claimed_authority(
+                engine, symbol, _valid_market_frame(side), trigger,
+                authority_kind="WAIT", client_order_id=trigger["client_order_id"],
+                metadata={
+                    "wait_trigger": trigger,
+                    "wait_trigger_id": trigger_id,
+                    "wait_client_order_id": trigger["client_order_id"],
+                },
+            )
+        assert authority._data["claims"][trigger_id]["status"] == "UNKNOWN"
+        await _reconcile_wait_claims(engine, symbol)
+        assert authority._data["claims"][trigger_id]["status"] == "UNKNOWN"
+        restored = WaitEntryAuthority(tmp_path / "wait.json")
+        assert restored._data["claims"][trigger_id]["status"] == "UNKNOWN"
+
+    asyncio.run(submit_and_reconcile())
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_unknown_submission_requires_matching_position_and_reconciled_order(tmp_path, matched):
+    from core.services.symbol_runner import _reconcile_wait_claims, _submit_claimed_authority
+
+    symbol = "CAP/USDT"
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    engine = _engine(authority)
+    trigger = _claimed_trigger(authority, symbol=symbol)
+    trigger["quote"] = 101.0
+    trigger_id = trigger["trigger_id"]
+
+    async def unknown(**kwargs):
+        engine.account.positions[symbol] = {
+            "side": "LONG", "qty": 1.0,
+            "entry_authority_claim_id": trigger_id if matched else "other",
+            "position_uuid": authority.position_uuid_for_trigger(trigger_id),
+        }
+        engine.account._paper_entry_in_progress = {symbol}
+        raise RuntimeError("outcome unknown")
+
+    engine.account.open_position = unknown
+
+    async def submit_and_reconcile():
+        with pytest.raises(RuntimeError, match="OUTCOME_UNKNOWN"):
+            await _submit_claimed_authority(
+                engine, symbol, _valid_market_frame("LONG"), trigger,
+                authority_kind="WAIT", client_order_id=trigger["client_order_id"],
+                metadata={
+                    "wait_trigger": trigger,
+                    "wait_trigger_id": trigger_id,
+                    "wait_client_order_id": trigger["client_order_id"],
+                },
+            )
+        claim = authority._data["claims"][trigger_id]
+        assert claim["status"] == "UNKNOWN"
+        assert claim["filled_qty"] == (1.0 if matched else 0.0)
+        await _reconcile_wait_claims(engine, symbol)
+        assert claim["status"] == "UNKNOWN"
+
+    asyncio.run(submit_and_reconcile())
 
 
 def test_wait_entry_uses_shared_submit_lock_and_half_wallet_limit(tmp_path):

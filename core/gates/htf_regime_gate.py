@@ -65,6 +65,18 @@ def classify_htf_three_state(
     if frame is None or len(frame) < 2:
         return "UNKNOWN", "HTF_DATA_UNAVAILABLE", {}
 
+    # keep_live=True feeds include the forming 5m/15m candle. Regime state must
+    # use the same confirmed bars as the directional entry and exit gates;
+    # otherwise one partial candle can label a healthy macro trend as CHOP.
+    try:
+        from core.services.candle_data import closed_entry_candles
+
+        frame = closed_entry_candles(frame)
+    except Exception:
+        return "UNKNOWN", "HTF_CLOSED_DATA_UNAVAILABLE", {}
+    if frame is None or len(frame) < 2:
+        return "UNKNOWN", "HTF_CLOSED_DATA_UNAVAILABLE", {}
+
     curr = frame.iloc[-1]
     prev = frame.iloc[-2]
 

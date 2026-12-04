@@ -18,6 +18,25 @@ def test_paper_account_tracker_initialization():
     assert tracker.losing_trades == 0
 
 
+def test_tracker_default_and_production_ledger_paths_are_isolated(tmp_path):
+    default_tracker = PaperAccountTracker()
+    explicit_tracker = PaperAccountTracker(
+        log_file_path=os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "logs",
+            "paper_trades.jsonl",
+        ),
+    )
+    expected_root = os.path.realpath(tmp_path)
+
+    assert os.path.commonpath(
+        (os.path.realpath(default_tracker.log_file_path), expected_root),
+    ) == expected_root
+    assert os.path.commonpath(
+        (os.path.realpath(explicit_tracker.log_file_path), expected_root),
+    ) == expected_root
+
+
 def test_dynamic_order_notional_sizing():
     tracker = PaperAccountTracker(initial_balance=150.0, order_fraction=0.10, min_order_usdt=5.0, max_order_usdt=20.0)
 
@@ -41,6 +60,14 @@ def test_dynamic_order_notional_sizing():
     notional_5x = full_tracker.calculate_order_notional(leverage=5.0)
     assert 730.0 <= notional_5x <= 736.0
     assert 146.0 <= (notional_5x / 5.0) <= 147.2
+
+    # Fixed two-symbol deployment allocates half the wallet as margin per coin.
+    half_tracker = PaperAccountTracker(initial_balance=150.0, max_order_usdt=10000.0)
+    half_notional_5x = half_tracker.calculate_order_notional(
+        leverage=5.0,
+        order_fraction=0.5,
+    )
+    assert 74.0 <= (half_notional_5x / 5.0) <= 75.0
 
 
 def test_trade_settlement_and_drawdown_tracking():

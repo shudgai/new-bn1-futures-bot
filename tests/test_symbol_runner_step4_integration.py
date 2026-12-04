@@ -1,8 +1,10 @@
 """Unit tests for Step 4 symbol_runner dry-run integration."""
 
 import asyncio
+import time
 import pandas as pd
 import pytest
+from core.gates.htf_trend_lock import summarize_htf_frames
 from core.models.trading_types import PositionStatus, Side
 from core.services.symbol_runner import _run_step4_dry_run_pipeline
 
@@ -15,9 +17,39 @@ class FakeEngine:
         self.persist_state = False
 
 
+def _make_bullish_htf_frame(tf_ms: int, as_of_ms: int) -> pd.DataFrame:
+    current_open = as_of_ms // tf_ms * tf_ms
+    rows = []
+    for i in range(20):
+        kc_middle = 98.5 + i * 0.08
+        close = kc_middle - 1.2
+        ma15 = close - 0.1
+        rows.append({
+            "timestamp": current_open - (20 - i) * tf_ms,
+            "open": close - 0.15,
+            "high": close + 0.05,
+            "low": close - 0.20,
+            "close": close,
+            "volume": 5000.0,
+            "ma5": ma15 + 0.1,
+            "ma15": ma15,
+            "ema40": ma15 - 1.0,
+            "kc_middle": kc_middle,
+            "kc_upper": kc_middle + 2.0,
+            "kc_lower": kc_middle - 2.0,
+            "atr": 0.4,
+            "is_closed": True,
+        })
+    frame = pd.DataFrame(rows)
+    frame.attrs["timeframe_ms"] = tf_ms
+    return frame
+
+
 def _make_bullish_frame(n: int = 50) -> pd.DataFrame:
     rows = []
     base_price = 100.0
+    end_open_sec = int(time.time() // 60) * 60
+    start_sec = end_open_sec - (n - 1) * 60
     for i in range(n):
         if i < n - 3:
             c = base_price + (i % 3) * 0.05
@@ -31,21 +63,45 @@ def _make_bullish_frame(n: int = 50) -> pd.DataFrame:
             h = c + 0.02
             l = o - 0.02
         rows.append({
-            "timestamp": 1700000000000 + i * 60000,
+            "timestamp": (start_sec + i * 60) * 1000,
             "open": o,
             "high": h,
             "low": l,
             "close": c,
             "volume": 1000.0,
-            "is_closed": True,
+            "is_closed": i < n - 1,
         })
     df = pd.DataFrame(rows)
-    # Step4 evaluates closed candles for the signal and requires a distinct
-    # forming candle for live-quote MA revalidation at submission time.
-    df.loc[df.index[-1], "is_closed"] = False
+    live_open = float(df.iloc[-1]["open"])
+    df.loc[df.index[-1], "close"] = live_open - 0.01
+    df.loc[df.index[-1], "high"] = live_open + 0.02
+    df.loc[df.index[-1], "low"] = live_open - 0.02
+    df["ma3"] = df["close"].rolling(3, min_periods=1).mean()
+    df["ma5"] = df["close"].rolling(5, min_periods=1).mean()
+    df["ma15"] = df["close"].rolling(15, min_periods=1).mean()
+    df["kc_middle"] = df["close"] - 0.08
+    df["kc_upper"] = df["kc_middle"] + 0.50
+    df["kc_lower"] = df["kc_middle"] - 0.50
+    df["atr"] = 0.05
     df.attrs["entry_finality_verified"] = True
     df.attrs["timeframe_ms"] = 60000
+    as_of_ms = int(df.iloc[-1]["timestamp"])
+    df_5m = _make_bullish_htf_frame(300_000, as_of_ms)
+    df_15m = _make_bullish_htf_frame(900_000, as_of_ms)
+    df.attrs["df_5m"] = df_5m
+    df.attrs["df_15m"] = df_15m
+    df.attrs["htf_trend_summary"] = summarize_htf_frames(df_5m, df_15m)
     return df
+
+
+def test_fixture_has_completed_higher_timeframes_before_live_bar():
+    frame = _make_bullish_frame()
+    live_timestamp = int(frame.iloc[-1]["timestamp"])
+    for label, tf_ms in (("5m", 300_000), ("15m", 900_000)):
+        higher = frame.attrs[f"df_{label}"]
+        assert frame.attrs["htf_trend_summary"][label] is not None
+        assert higher["is_closed"].all()
+        assert int(higher.iloc[-1]["timestamp"]) + tf_ms <= live_timestamp
 
 
 def test_step4_pipeline_open_dry_run(monkeypatch):
@@ -67,8 +123,7 @@ def test_step4_pipeline_open_dry_run(monkeypatch):
     assert sm.current_position is not None
     assert sm.current_position.side == Side.LONG
     assert sm.current_position.entry_price == quote
-    assert sm.current_position.extra.get("stop_loss_order_id") is not None
-    assert sm.current_position.extra["stop_loss_order_id"].startswith("dry_run_")
+    assert sm.current_position.extra.get("stop_loss_order_id") is None
 
 
 def test_concurrent_step4_open_intents_create_only_one_position(monkeypatch):
@@ -95,7 +150,7 @@ def test_concurrent_step4_open_intents_create_only_one_position(monkeypatch):
     assert engine._step4_state_machines[symbol].is_active
 
 
-def test_step5_pipeline_stop_market_lifecycle(monkeypatch):
+def test_step5_pipeline_does_not_create_hard_stop(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
 
     engine = FakeEngine()
@@ -103,18 +158,16 @@ def test_step5_pipeline_stop_market_lifecycle(monkeypatch):
     frame = _make_bullish_frame(50)
     quote = float(frame.iloc[-1]["close"])
 
-    # 1. Open long
+    # 1. Open long without a native stop order.
     asyncio.run(_run_step4_dry_run_pipeline(engine, symbol, frame, quote))
     gateway = engine._step4_order_gateway
     sm = engine._step4_state_machines[symbol]
 
     sl_order_id = gateway.get_active_stop_loss(symbol)
-    assert sl_order_id is not None
-    assert sl_order_id.startswith("dry_run_")
-    assert sm.current_position.extra["stop_loss_order_id"] == sl_order_id
+    assert sl_order_id is None
+    assert sm.current_position.extra.get("stop_loss_order_id") is None
 
-    # 2. Cancel on close all
-    asyncio.run(gateway.cancel_active_stop_loss(symbol))
+    # No hard stop exists to cancel on close.
     assert gateway.get_active_stop_loss(symbol) is None
 
 

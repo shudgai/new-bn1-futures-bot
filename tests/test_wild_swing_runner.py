@@ -4,6 +4,7 @@ import json
 import pandas as pd
 import pytest
 
+from core.paper_account import PaperAccount
 from core.services.symbol_runner import (
     _process_wild_swing_symbol,
     process_single_symbol_runner,
@@ -80,6 +81,57 @@ class FakeEngine:
         self.entries.append(kwargs)
         self.account.positions[kwargs["symbol"]] = {"side": kwargs["side"]}
         return True
+
+
+def test_paper_runner_invokes_wait_without_enabling_kc2bar(monkeypatch):
+    from core import config
+    from core.services import symbol_runner
+    from core.services.execution_manager import ExecutionManager
+
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
+    monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
+    engine = FakeEngine()
+    engine.account = object.__new__(PaperAccount)
+    engine.account.positions = {}
+    engine.account.closing_lock = set()
+    engine.account.pending_limit_orders = {}
+    engine.account.trades = []
+    frame = _frame("SHORT")
+    frame["atr"] = 2.0
+    frame["timestamp"] = [(index + 1) * 60_000 for index in range(len(frame))]
+    frame["is_closed"] = True
+    frame.attrs.update({
+        "timeframe_ms": 60_000,
+        "entry_finality_verified": True,
+    })
+    wait_calls = []
+
+    async def process_pipeline(**_kwargs):
+        return None
+
+    async def run_wait(*args, **kwargs):
+        wait_calls.append((args, kwargs))
+        return True
+
+    async def fail_if_step4_runs(*_args, **_kwargs):
+        pytest.fail("WAIT submission should finish before Step 4")
+
+    monkeypatch.setattr(
+        ExecutionManager, "process_symbol_pipeline", process_pipeline,
+    )
+    monkeypatch.setattr(symbol_runner, "_run_wait_authorities", run_wait)
+    monkeypatch.setattr(
+        symbol_runner, "_run_step4_dry_run_pipeline", fail_if_step4_runs,
+    )
+
+    result = asyncio.run(_process_wild_swing_symbol(
+        engine, "LOBSTER/USDT", frame, 99.0, False, False,
+    ))
+
+    assert result == ([], [])
+    assert len(wait_calls) == 1
+    assert wait_calls[0][0][1] == "LOBSTER/USDT"
+    assert wait_calls[0][1]["include_kc2bar"] is False
 
 
 def test_runner_ignores_old_vision_lock_and_does_not_call_qwen(monkeypatch):

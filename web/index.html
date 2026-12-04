@@ -164,6 +164,7 @@
             .ai-analysis-card { display: none !important; }
             /* 手機版專屬買賣快捷列 */
             .mobile-manual-trade-bar { display: flex !important; }
+            .desktop-manual-amount { display: none !important; }
         }
 
         .up { color: var(--up); font-weight: 700; }
@@ -438,6 +439,9 @@
                                             </span>
                                         </span>
                                     </div>
+                                    <div style="margin-top: 5px; font-size: 11px; color: var(--text); white-space: normal;">
+                                        {{ getProfitLockCondition(pos) }}
+                                    </div>
                                 </td>
                                 <td><span style="font-size:12px; color:var(--text); max-width:150px; display:inline-block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" :title="pos.reason">{{ pos.reason || '-' }}</span></td>
                                 <td :style="pos.trigger && pos.trigger.strong ? {background:'rgba(239,68,68,0.15)', borderRadius:'4px'} : {}" :title="pos.trigger && pos.trigger.strong ? '均線＋前低/前高同時觸發，訊號較強' : ''">
@@ -522,6 +526,10 @@
                     <p style="font-size:13px; font-weight:700; color:var(--text); margin-bottom:8px;">
                         帳戶總餘額：{{ Number.isFinite(Number(bot.balance)) && bot.balance != null ? Number(bot.balance).toFixed(2) : '-' }} USDT
                     </p>
+                    <label class="desktop-manual-amount" style="display:flex; align-items:center; gap:8px; margin:8px 0; font-size:12px; font-weight:700;">
+                        每筆保證金 (USDT)
+                        <input v-model.number="manualOrder.amount" type="number" min="5" step="5" inputmode="decimal" style="width:110px; padding:8px; border:1px solid var(--border); border-radius:8px;">
+                    </label>
                     <div v-for="symbol in displaySymbols" :key="'manual-' + symbol" style="margin-top:10px;">
                         <div style="font-size:12px; font-weight:800; margin-bottom:5px;">{{ formatSymbol(symbol) }}</div>
                         <div style="display:flex; gap:8px;">
@@ -533,6 +541,10 @@
 
                 <!-- 手機版專屬快捷買賣列（桌面隱藏，<=860px 才顯示）-->
                 <div v-if="bot.symbols && bot.symbols.length > 0" class="mobile-manual-trade-bar" style="gap:10px; margin-bottom:4px; flex-direction:column;">
+                    <label style="display:flex; align-items:center; gap:8px; width:100%; font-size:12px; font-weight:700;">
+                        每筆保證金 (USDT)
+                        <input v-model.number="manualOrder.amount" type="number" min="5" step="5" inputmode="decimal" style="width:110px; padding:9px; border:1px solid var(--border); border-radius:8px;">
+                    </label>
                     <div v-for="symbol in displaySymbols" :key="'mobile-manual-' + symbol" style="width:100%;">
                         <div style="font-size:13px; font-weight:900; margin-bottom:5px;">{{ formatSymbol(symbol) }}</div>
                         <div style="display:flex; gap:10px;">
@@ -855,9 +867,10 @@
             openChartModal(symbol) {
                 this.destroyCharts();
                 const available = Array.isArray(this.bot.symbols) ? this.bot.symbols : [];
-                const symbols = [symbol, ...available.filter(item => item !== symbol)]
-                    .filter(Boolean)
-                    .slice(0, 2);
+                const isMobile = window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
+                const symbols = isMobile
+                    ? [symbol]
+                    : [symbol, ...available.filter(item => item !== symbol)].filter(Boolean).slice(0, 2);
                 this.chartModal.symbol = symbol;
                 this.chartModal.symbols = symbols;
                 this.chartModal.states = Object.fromEntries(
@@ -1198,7 +1211,7 @@
                         const lockedAmt = parseFloat(pos.locked_profit_usdt || grossLock.locked_gross_pnl || 0);
                         const lockedRoi = parseFloat(pos.locked_roi_pct || grossLock.locked_roi_pct || 0);
                         let bePrice = 0;
-                        if (lockedRoi > 0 && lockedAmt > 0 && entryPrice > 0) {
+                        if (grossLock.armed === true && lockedRoi > 0 && lockedAmt > 0 && entryPrice > 0) {
                             const accBal = parseFloat(grossLock.account_balance || 150.0);
                             const posQty = parseFloat(pos.qty || 1000.0);
                             if (posQty > 0) {
@@ -1637,18 +1650,21 @@
                 },
                 getLockedProfitDisplay(pos) {
                     if (!pos) {
-                        return '0.00 USDT (待啟動 | 門檻 +5.00%)';
+                        return '狀態未確認';
                     }
+                    const gross = pos.gross_profit_lock_state;
+                    if (gross && gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '狀態不一致，待確認';
                     if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const state = pos.staged_profit_lock_state || {};
                     if (state.display_label) return state.display_label;
                     const amt = this.getLockedProfitAmount(pos) || 0;
                     if (amt > 0) return `+${amt.toFixed(2)} USDT 🛡️已保本`;
-                    return '0.00 USDT (待啟動 | 門檻 +5.00%)';
+                    return '狀態未確認';
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';
                     const gross = pos.gross_profit_lock_state || {};
+                    if (gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '鎖利狀態與計算數值不一致，無法確認實際出場條件';
                     if (gross.armed) {
                         return `最高毛利 ${Number(gross.peak_gross_roi_pct || 0).toFixed(2)}%；鎖利線 ${Number(gross.locked_roi_pct || 0).toFixed(2)}% / ${Number(gross.locked_gross_pnl || 0).toFixed(2)} USDT；步長 ${Number(gross.step_size_pct || 0).toFixed(2)}%；回踩 ${Number(gross.breath_space_pct || 0).toFixed(2)}%`;
                     }
@@ -1661,7 +1677,12 @@
                     return '';
                 },
                 getProfitLockCondition(pos) {
-                    return '';
+                    const state = pos && pos.gross_profit_lock_state;
+                    const keys = ['start_threshold_pct', 'fee_buffer_pct', 'step_size_pct', 'breath_space_pct'];
+                    if (!state || keys.some(key => state[key] == null || !Number.isFinite(Number(state[key])) || Number(state[key]) <= 0)) {
+                        return '鎖利條件：資料不足，無法確認。';
+                    }
+                    return `API 階梯計算參考（毛利／基準餘額）：峰值 +${Number(state.start_threshold_pct).toFixed(2)}%，初始線 +${Number(state.fee_buffer_pct).toFixed(2)}%；每 +${Number(state.step_size_pct).toFixed(2)}% 一階，回吐 ${Number(state.breath_space_pct).toFixed(2)} 個百分點。實際生效及出場條件尚待核實。`;
                 },
                 async fetchStatus() {
                     const pricesVersionAtStart = this._pricesVersion;
@@ -1764,9 +1785,9 @@
                         console.error('Failed to fetch live prices', e);
                     }
                 },
-                async authorizedFetch(url, options = {}) {
+                async authorizedFetch(url, options = {}, timeoutMs = 20000) {
                     const controller = new AbortController();
-                    const timeout = setTimeout(() => controller.abort(), 20000);
+                    const timeout = setTimeout(() => controller.abort(), timeoutMs);
                     try {
                         const res = await fetch(url, {
                             ...options,
@@ -1800,7 +1821,7 @@
                     if (this.isTogglingBot) return;
                     this.isTogglingBot = true;
                     try {
-                        const res = await this.authorizedFetch('/api/toggle', { method: 'POST' });
+                        const res = await this.authorizedFetch('/api/restart', { method: 'POST' }, 120000);
                         if (!res) return;
                         await this.fetchStatus();
                     } finally {
@@ -1822,6 +1843,11 @@
                 },
                 async placeOrder(symbol, side) {
                     if (this.isPlacingOrder) return;
+                    const amount = Number(this.manualOrder.amount);
+                    if (!Number.isFinite(amount) || amount < 5) {
+                        window.alert('請輸入至少 5 USDT 的單筆保證金。');
+                        return;
+                    }
                     this.isPlacingOrder = true;
                     try {
                         const res = await this.authorizedFetch('/api/manual_order', {
@@ -1830,7 +1856,7 @@
                             body: JSON.stringify({
                                 symbol: symbol,
                                 side: side,
-                                amount: 0
+                                amount
                             })
                         });
                         if (!res) return;

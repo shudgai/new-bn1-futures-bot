@@ -116,6 +116,78 @@ async def _async_frame(frame):
     return frame
 
 
+@pytest.mark.parametrize("symbol", ["龙虾/USDT", "CAP/USDT"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_unverified_wait_frame_releases_paper_entry_reservation(tmp_path, monkeypatch, symbol, side):
+    from core import config
+    from core.paper_account import PaperAccount
+
+    monkeypatch.setattr("core.paper_account.STATE_FILE", str(tmp_path / "account.json"))
+    monkeypatch.setattr(config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(config, "DRY_RUN", True)
+    monkeypatch.setattr(config, "ENTRY_SUBMISSION_ENABLED", True)
+    monkeypatch.setattr(config, "CLOSE_ONLY_MODE", False)
+    monkeypatch.setattr(config, "ENTRY_DISABLED_SYMBOLS", ())
+    prepared, trigger, frame = _wait_account(tmp_path, symbol, side)
+    invalid_frame = frame.copy()
+    invalid_frame.attrs["entry_finality_verified"] = False
+    account = PaperAccount()
+    account.wait_entry_authority = prepared.wait_entry_authority
+    account.wait_quote_provider = prepared.wait_quote_provider
+    account.entry_frame_provider = lambda _symbol: _async_frame(invalid_frame)
+
+    async def allow_math(*args, **kwargs):
+        return True, "TEST_AUTHORIZED"
+
+    monkeypatch.setattr("core.services.math_execution_gate.validate_entry_at_execution", allow_math)
+    trigger_id = trigger["trigger_id"]
+    client_id = "WAIT" + trigger_id[:32]
+    context = {
+        "entry_mode": "CHANNEL_SWING",
+        "entry_authority": "WAIT",
+        "source": "WAIT_1M",
+        "entry_gate_frame": frame,
+        "frame": frame,
+        "wait_trigger": trigger,
+        "wait_trigger_id": trigger_id,
+        "wait_client_order_id": client_id,
+        "entry_authority_claim_id": trigger_id,
+        "entry_client_order_id": client_id,
+        "position_uuid": account.wait_entry_authority.position_uuid_for_trigger(trigger_id),
+    }
+
+    opened = asyncio.run(account.open_position(
+        symbol, side, 101 if side == "LONG" else 99, 10, 0, 0,
+        "WAIT_LIVE_BIG_TRIGGER", atr=2, leverage=5, entry_context=context,
+    ))
+    assert opened is False
+    assert account.open_reject_reasons[symbol] == "[FORBIDDEN_ENTRY] WAIT_UNVERIFIED_MARKET_DATA"
+    assert symbol not in account._paper_entry_in_progress
+    assert not account.positions
+    from core.services.paper_entry_guard import paper_cross_ledger_entry_problem
+    assert paper_cross_ledger_entry_problem(account, symbol) is None
+
+
+@pytest.mark.parametrize("failure", ["error", "cancel"])
+def test_unknown_paper_entry_keeps_reservation(tmp_path, monkeypatch, failure):
+    from core.paper_account import PaperAccount
+    from core.services.paper_entry_guard import paper_cross_ledger_entry_problem
+
+    monkeypatch.setattr("core.paper_account.STATE_FILE", str(tmp_path / "account.json"))
+    account = PaperAccount()
+    symbol = "龙虾/USDT"
+
+    async def unknown(*args, **kwargs):
+        if failure == "cancel":
+            raise asyncio.CancelledError()
+        raise RuntimeError("outcome unknown")
+
+    monkeypatch.setattr(account, "_open_position_unlocked", unknown)
+    with pytest.raises(RuntimeError if failure == "error" else asyncio.CancelledError):
+        asyncio.run(account.open_position(symbol, "SHORT", 99, 10, 0, 0, "test"))
+    assert paper_cross_ledger_entry_problem(account, symbol) == "BLOCKED_PAPER_ENTRY_IN_PROGRESS"
+
+
 @pytest.mark.parametrize(
     ("symbol", "side"),
     [
