@@ -4,6 +4,7 @@ These tests use synthetic, trusted closed candles and pure state helpers only.
 They do not instantiate accounts, read account ledgers, or call exchange APIs.
 """
 from types import SimpleNamespace
+import time
 
 import pandas as pd
 
@@ -170,11 +171,27 @@ def test_lobster_entry_gate_only_allows_the_confirmed_regime_side():
         close5=11.0, kc5_prev=10.0, kc5=10.5,
     )
     frame15, frame5 = bullish
+    quote = 11.2
+    quote_ts = time.time()
+    bar_ts = int(quote_ts * 1000 // 60_000) * 60_000 - 60_000
+    frame1 = pd.DataFrame([
+        {"timestamp": bar_ts - 60_000, "open": 11.0, "high": 11.1,
+         "low": 10.9, "close": 11.0, "ma5": 10.9,
+         "kc_upper": 11.0, "kc_lower": 9.0, "atr": 0.2,
+         "is_closed": True},
+        {"timestamp": bar_ts, "open": 11.0, "high": 11.1,
+         "low": 10.9, "close": 11.0, "ma5": 11.0,
+         "kc_upper": 11.0, "kc_lower": 9.0, "atr": 0.2,
+         "is_closed": True},
+    ])
+    frame1.attrs.update(timeframe_ms=60_000, snapshot_ms=quote_ts * 1000)
     allowed, _, _ = evaluate_htf_regime_entry_gate(
-        "LONG", frame15, frame5, symbol="龙虾/USDT",
+        "LONG", frame15, frame5, frame1, quote, "龙虾/USDT",
+        current_price_timestamp=quote_ts,
     )
     blocked, reason, _ = evaluate_htf_regime_entry_gate(
-        "SHORT", frame15, frame5, symbol="龙虾/USDT",
+        "SHORT", frame15, frame5, frame1, quote, "龙虾/USDT",
+        current_price_timestamp=quote_ts,
     )
     assert allowed
     assert not blocked

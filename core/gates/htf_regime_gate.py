@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("uvicorn.error")
@@ -32,8 +33,9 @@ TAKER_FEE_RATE: float = 0.0004                   # 單邊 0.04%
 DOUBLE_FEE_PCT: float = TAKER_FEE_RATE * 2        # 雙邊 0.08%
 MIN_ROOM_PCT: float = DOUBLE_FEE_PCT * MIN_ROOM_TO_RAIL_FEE_MULTIPLIER  # ≈ 0.24%
 LOBSTER_MIN_ROOM_PCT: float = DOUBLE_FEE_PCT  # 0.08%, fee-aware relaxed in-channel room
-LOBSTER_MAX_OUTER_EXTENSION_ATR: float = 3.0
+LOBSTER_MAX_OUTER_EXTENSION_ATR: float = 2.5
 LOBSTER_MAX_MA5_DISTANCE_ATR: float = 1.0
+TARGET_MEME_MIN_ROOM_PCT: float = LOBSTER_MIN_ROOM_PCT
 # ────────────────────────────────────────────────────────────────────────────
 
 
@@ -55,6 +57,100 @@ def _finite_row_value(row: Any, names: Tuple[str, ...]) -> Optional[float]:
         if math.isfinite(value):
             return value
     return None
+
+
+def _target_meme_closed_1m_inputs(
+    frame: Any,
+    side: str,
+    current_price: Any,
+    quote_timestamp: Any,
+) -> Tuple[Optional[Dict[str, float]], str]:
+    """Validate fresh quote and aligned indicators on the latest closed 1m bar."""
+    try:
+        price = float(current_price)
+    except (TypeError, ValueError, OverflowError):
+        return None, "LOBSTER_PEPE_INVALID_QUOTE"
+    if not math.isfinite(price) or price <= 0:
+        return None, "LOBSTER_PEPE_INVALID_QUOTE"
+    try:
+        quote_ts = float(quote_timestamp)
+        if quote_ts > 1e11:
+            quote_ts /= 1000.0
+        quote_age = time.time() - quote_ts
+    except (TypeError, ValueError, OverflowError):
+        return None, "LOBSTER_PEPE_QUOTE_TIMESTAMP_UNAVAILABLE"
+    if not math.isfinite(quote_age) or not 0 <= quote_age <= 5.0:
+        return None, "LOBSTER_PEPE_STALE_QUOTE"
+
+    attrs = getattr(frame, "attrs", {})
+    try:
+        interval = float(attrs.get("timeframe_ms"))
+        snapshot_ms = float(attrs.get("snapshot_ms"))
+        snapshot_age_ms = time.time() * 1000.0 - snapshot_ms
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None, "LOBSTER_PEPE_1M_INDICATORS_STALE"
+    if (
+        interval != 60_000
+        or not math.isfinite(snapshot_ms)
+        or not 0 <= snapshot_age_ms <= 180_000
+    ):
+        return None, "LOBSTER_PEPE_1M_INDICATORS_STALE"
+
+    try:
+        from core.services.candle_data import closed_entry_candles
+        closed = closed_entry_candles(frame)
+    except Exception:
+        return None, "LOBSTER_PEPE_1M_INDICATORS_UNAVAILABLE"
+    if len(closed) < 2:
+        return None, "LOBSTER_PEPE_1M_INDICATORS_UNAVAILABLE"
+    previous, current = closed.iloc[-2], closed.iloc[-1]
+    required = {
+        "kc_upper": _finite_row_value(current, ("kc_upper",)),
+        "kc_lower": _finite_row_value(current, ("kc_lower",)),
+        "atr": _finite_row_value(current, ("atr", "ATR")),
+        "ma5": _finite_row_value(current, ("ma5", "MA5")),
+        "ma5_prev": _finite_row_value(previous, ("ma5", "MA5")),
+        "timestamp": _finite_row_value(current, ("timestamp",)),
+        "previous_timestamp": _finite_row_value(previous, ("timestamp",)),
+    }
+    if any(value is None for value in required.values()):
+        return None, "LOBSTER_PEPE_1M_INDICATORS_UNAVAILABLE"
+    values = {key: float(value) for key, value in required.items()}
+    if (
+        values["kc_upper"] <= values["kc_lower"]
+        or values["atr"] <= 0
+        or values["ma5"] <= 0
+        or values["ma5_prev"] <= 0
+    ):
+        return None, "LOBSTER_PEPE_1M_INDICATORS_INVALID"
+    if values["timestamp"] - values["previous_timestamp"] != 60_000:
+        return None, "LOBSTER_PEPE_1M_INDICATORS_TIMESTAMP_MISMATCH"
+    latest_closed_ms = values["timestamp"] + interval
+    if latest_closed_ms > snapshot_ms or snapshot_ms - latest_closed_ms > 120_000:
+        return None, "LOBSTER_PEPE_1M_INDICATORS_STALE"
+
+    ma5_delta = values["ma5"] - values["ma5_prev"]
+    if (side == "LONG" and ma5_delta <= 0) or (side == "SHORT" and ma5_delta >= 0):
+        return None, "LOBSTER_PEPE_MA5_OPPOSITE_DIRECTION"
+    if (side == "LONG" and price <= values["ma5"]) or (
+        side == "SHORT" and price >= values["ma5"]
+    ):
+        return None, "LOBSTER_PEPE_MA5_PRICE_SIDE_MISMATCH"
+    ma5_distance_atr = abs(price - values["ma5"]) / values["atr"]
+    if not math.isfinite(ma5_distance_atr) or ma5_distance_atr > LOBSTER_MAX_MA5_DISTANCE_ATR:
+        return None, "LOBSTER_PEPE_MA5_DISTANCE_EXCEEDED"
+
+    rail = values["kc_upper"] if side == "LONG" else values["kc_lower"]
+    extension_atr = max(0.0, (price - rail) / values["atr"] if side == "LONG"
+                        else (rail - price) / values["atr"])
+    if not math.isfinite(extension_atr):
+        return None, "LOBSTER_PEPE_1M_INDICATORS_INVALID"
+    values.update({
+        "price": price,
+        "extension_atr": extension_atr,
+        "ma5_distance_atr": ma5_distance_atr,
+    })
+    return values, ""
 
 
 def _lobster_htf_regime(
@@ -347,6 +443,7 @@ def evaluate_htf_regime_entry_gate(
     df_1m: Any = None,
     current_price: float = 0.0,
     symbol: Any = None,
+    current_price_timestamp: Any = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """開倉前的大週期三態 Gate 審查。
 
@@ -369,11 +466,16 @@ def evaluate_htf_regime_entry_gate(
     details["htf_state"] = state
     details["htf_state_reason"] = state_reason
     try:
-        from core.symbol_aliases import is_lobster_symbol
+        from core.symbol_aliases import is_lobster_symbol, normalize_symbol
         lobster = is_lobster_symbol(symbol)
+        target_meme = lobster or normalize_symbol(symbol) in {
+            "1000PEPE/USDT", "1000PEPE/USDT:USDT", "1000PEPEUSDT",
+        }
     except ImportError:
         lobster = False
+        target_meme = False
 
+    target_meme_inputs: Optional[Dict[str, float]] = None
     # ── CHOP → 禁止所有開倉 ──
     if state in {"CHOP", "NEUTRAL"}:
         prefix = "大週期中性等待" if state == "NEUTRAL" else "大週期震盪/糾結"
@@ -425,6 +527,47 @@ def evaluate_htf_regime_entry_gate(
         logger.info("🚫 HTF_REGIME_GATE VETO side=LONG on BEARISH state")
         return False, reason, details
 
+    if target_meme:
+        target_meme_inputs, input_reason = _target_meme_closed_1m_inputs(
+            df_1m, side, current_price, current_price_timestamp,
+        )
+        if target_meme_inputs is None:
+            details["block_reason"] = input_reason
+            logger.info(
+                "MEME_KC_EXTENSION_BLOCK symbol=%s side=%s reason=%s",
+                symbol, side, input_reason,
+            )
+            return False, input_reason, details
+        details.update({
+            "1m_closed_timestamp": target_meme_inputs["timestamp"],
+            "1m_kc_upper": target_meme_inputs["kc_upper"],
+            "1m_kc_lower": target_meme_inputs["kc_lower"],
+            "1m_atr": target_meme_inputs["atr"],
+            "1m_ma5": target_meme_inputs["ma5"],
+            "1m_ma5_distance_atr": target_meme_inputs["ma5_distance_atr"],
+            "kc_extension_atr": target_meme_inputs["extension_atr"],
+            "kc_extension_tier": (
+                "NORMAL" if target_meme_inputs["extension_atr"] <= 2.0
+                else "WARNING" if target_meme_inputs["extension_atr"] <= LOBSTER_MAX_OUTER_EXTENSION_ATR
+                else "BLOCKED"
+            ),
+        })
+        if target_meme_inputs["extension_atr"] > LOBSTER_MAX_OUTER_EXTENSION_ATR:
+            reason = "LOBSTER_PEPE_KC_EXTENSION_BLOCKED"
+            details["block_reason"] = reason
+            logger.info(
+                "MEME_KC_EXTENSION_BLOCK symbol=%s side=%s extension_atr=%.6f max_atr=%.2f",
+                symbol, side, target_meme_inputs["extension_atr"],
+                LOBSTER_MAX_OUTER_EXTENSION_ATR,
+            )
+            return False, reason, details
+        if target_meme_inputs["extension_atr"] > 2.0:
+            logger.warning(
+                "MEME_KC_EXTENSION_WARNING symbol=%s side=%s extension_atr=%.6f max_atr=%.2f",
+                symbol, side, target_meme_inputs["extension_atr"],
+                LOBSTER_MAX_OUTER_EXTENSION_ATR,
+            )
+
     # ── 位置過濾：禁止在天花板追多 / 地板追空 ──
     if current_price > 0:
         kc_upper = details.get("kc_upper", 0.0)
@@ -434,40 +577,19 @@ def evaluate_htf_regime_entry_gate(
         if kc_upper > 0 and kc_lower > 0:
             channel_width = kc_upper - kc_lower
             if channel_width > 0:
-                min_room_pct = LOBSTER_MIN_ROOM_PCT if lobster else MIN_ROOM_PCT
-                lobster_breakout_ok = False
-                breakout_extension = 0.0
-                ma5_distance = 0.0
-                if lobster and side in ("LONG", "SHORT"):
-                    try:
-                        from core.services.candle_data import closed_entry_candles
-                        closed_1m = closed_entry_candles(df_1m)
-                        if len(closed_1m) >= 2:
-                            ma5_prev = _finite_row_value(closed_1m.iloc[-2], ("ma5", "MA5"))
-                            ma5_curr = _finite_row_value(closed_1m.iloc[-1], ("ma5", "MA5"))
-                            atr_1m = _finite_row_value(closed_1m.iloc[-1], ("atr", "ATR"))
-                            if (ma5_prev is not None and ma5_curr is not None
-                                    and atr_1m is not None and atr_1m > 0):
-                                if side == "LONG" and current_price > kc_upper:
-                                    breakout_extension = current_price - kc_upper
-                                    ma5_distance = current_price - ma5_curr
-                                    lobster_breakout_ok = (
-                                        ma5_curr > ma5_prev
-                                        and current_price > ma5_curr
-                                        and breakout_extension <= LOBSTER_MAX_OUTER_EXTENSION_ATR * atr_1m
-                                        and ma5_distance <= LOBSTER_MAX_MA5_DISTANCE_ATR * atr_1m
-                                    )
-                                elif side == "SHORT" and current_price < kc_lower:
-                                    breakout_extension = kc_lower - current_price
-                                    ma5_distance = ma5_curr - current_price
-                                    lobster_breakout_ok = (
-                                        ma5_curr < ma5_prev
-                                        and current_price < ma5_curr
-                                        and breakout_extension <= LOBSTER_MAX_OUTER_EXTENSION_ATR * atr_1m
-                                        and ma5_distance <= LOBSTER_MAX_MA5_DISTANCE_ATR * atr_1m
-                                    )
-                    except Exception:
-                        lobster_breakout_ok = False
+                min_room_pct = TARGET_MEME_MIN_ROOM_PCT if target_meme else MIN_ROOM_PCT
+                lobster_breakout_ok = bool(
+                    target_meme_inputs is not None
+                    and target_meme_inputs["extension_atr"] > 0
+                )
+                breakout_extension = (
+                    target_meme_inputs["extension_atr"] * target_meme_inputs["atr"]
+                    if lobster_breakout_ok and target_meme_inputs is not None else 0.0
+                )
+                ma5_distance = (
+                    target_meme_inputs["ma5_distance_atr"] * target_meme_inputs["atr"]
+                    if target_meme_inputs is not None else 0.0
+                )
                 if side == "LONG":
                     room_pct = (kc_upper - current_price) / max(current_price, 1e-9)
                     if room_pct < min_room_pct and not lobster_breakout_ok:
@@ -479,7 +601,8 @@ def evaluate_htf_regime_entry_gate(
                     if lobster_breakout_ok:
                         logger.info(
                             "LOBSTER_CHASE_RELAXED side=LONG extension_atr=%.3f ma5_distance_atr=%.3f",
-                            breakout_extension / atr_1m, ma5_distance / atr_1m,
+                            target_meme_inputs["extension_atr"] if target_meme_inputs else 0.0,
+                            target_meme_inputs["ma5_distance_atr"] if target_meme_inputs else 0.0,
                         )
 
                 if side == "SHORT":
@@ -493,7 +616,8 @@ def evaluate_htf_regime_entry_gate(
                     if lobster_breakout_ok:
                         logger.info(
                             "LOBSTER_CHASE_RELAXED side=SHORT extension_atr=%.3f ma5_distance_atr=%.3f",
-                            breakout_extension / atr_1m, ma5_distance / atr_1m,
+                            target_meme_inputs["extension_atr"] if target_meme_inputs else 0.0,
+                            target_meme_inputs["ma5_distance_atr"] if target_meme_inputs else 0.0,
                         )
 
     # ── 通過所有檢查 ──

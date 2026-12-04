@@ -545,6 +545,7 @@ def evaluate_htf_only_entry(
     frame_5m: Any = None,
     frame_15m: Any = None,
     quote: float = 0.0,
+    quote_timestamp: Any = None,
     symbol: Any = None,
 ) -> tuple[Optional[str], str, Dict[str, Any]]:
     """純大週期 (5m/15m) 開倉評估：只有在偵測到大週期趨勢啟動或明確方向時才授權開倉。
@@ -638,6 +639,7 @@ def evaluate_htf_only_entry(
             df_1m=frame,
             current_price=float(quote or 0.0),
             symbol=symbol,
+            current_price_timestamp=quote_timestamp,
         )
         if not rg_ok:
             return None, rg_reason, rg_det

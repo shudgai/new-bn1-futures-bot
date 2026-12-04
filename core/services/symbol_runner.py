@@ -2235,6 +2235,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     paper_core_signal = None
     is_pivot_flip_signal = False
     is_htf_only_entry = False
+    _entry_quote_timestamp = None
 
     if position_before is None:
         # ── [HTF-ONLY ENTRY] 全面停用 1m/3m 小週期開倉（含 1m strategy / 1m三線 / 1m破位 / 1m反轉 / 3m雙向引擎）──
@@ -2242,11 +2243,25 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         from core.gates.htf_trend_lock import evaluate_htf_only_entry
 
         _attrs_entry = getattr(frame, "attrs", {}) or {}
+        _entry_quote_timestamps = getattr(engine, "_channel_entry_quote_times", {})
+        _entry_quote_timestamp = (
+            _entry_quote_timestamps.get(symbol)
+            if isinstance(_entry_quote_timestamps, dict) else None
+        )
+        if _entry_quote_timestamp is None and isinstance(_entry_quote_timestamps, dict):
+            try:
+                from core.symbol_aliases import to_binance_usdm_symbol
+                _entry_quote_timestamp = _entry_quote_timestamps.get(
+                    to_binance_usdm_symbol(symbol),
+                )
+            except Exception:
+                _entry_quote_timestamp = None
         _htf_side, _htf_entry_reason, _htf_entry_det = evaluate_htf_only_entry(
             frame,
             frame_5m=_attrs_entry.get("df_5m"),
             frame_15m=_attrs_entry.get("df_15m"),
             quote=float(quote),
+            quote_timestamp=_entry_quote_timestamp,
             symbol=symbol,
         )
         if _htf_side in ("LONG", "SHORT"):
@@ -2308,6 +2323,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 df_1m=frame,
                 current_price=float(quote),
                 symbol=symbol,
+                current_price_timestamp=_entry_quote_timestamp,
             )
             if not _rg_ok:
                 logger.info(
