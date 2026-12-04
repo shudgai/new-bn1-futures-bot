@@ -209,6 +209,11 @@ def validate_htf_entry_trend(
         attrs = {}
     resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
     resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
+    try:
+        from core.symbol_aliases import is_lobster_symbol
+        lobster = is_lobster_symbol(symbol or attrs.get("symbol"))
+    except ImportError:
+        lobster = False
 
     # ── 大週期三態 CHOP 一票否決 ──────────────────────────────────────────────
     # 若大週期處於震盪 / 糾結（CHOP）狀態，不論 side 為何，直接拒絕開倉。
@@ -216,10 +221,11 @@ def validate_htf_entry_trend(
     try:
         from core.gates.htf_regime_gate import classify_htf_three_state
         _regime_state, _regime_reason, _ = classify_htf_three_state(
-            resolved_15m, resolved_5m, frame,
+            resolved_15m, resolved_5m, frame, symbol=symbol,
         )
-        if _regime_state == "CHOP":
-            return False, f"BLOCKED_HTF_REGIME_CHOP: {_regime_reason}", {}
+        if _regime_state == "CHOP" or (lobster and _regime_state in {"NEUTRAL", "UNKNOWN"}):
+            reason_code = "NEUTRAL" if _regime_state == "NEUTRAL" else "CHOP"
+            return False, f"BLOCKED_HTF_REGIME_{reason_code}: {_regime_reason}", {}
         expected_regime = "BULLISH" if side == "LONG" else "BEARISH"
         if _regime_state in {"BULLISH", "BEARISH"} and _regime_state != expected_regime:
             return False, (
@@ -230,7 +236,9 @@ def validate_htf_entry_trend(
                 "expected_regime": expected_regime,
                 "side": side,
             }
-    except Exception:
+    except Exception as exc:
+        if lobster:
+            return False, f"BLOCKED_HTF_REGIME_DATA_INVALID:{type(exc).__name__}", {}
         pass  # Fail-open：Gate 資料不足時繼續下方原有邏輯
     # ─────────────────────────────────────────────────────────────────────────
 
@@ -245,6 +253,18 @@ def validate_htf_entry_trend(
         frame, frame_5m=resolved_5m, frame_15m=resolved_15m,
     )
     expected_dir = "UPTREND" if want_up else "DOWNTREND"
+    try:
+        from core.symbol_aliases import is_lobster_symbol
+        lobster = is_lobster_symbol(symbol or attrs.get("symbol"))
+    except ImportError:
+        lobster = False
+    if lobster:
+        # The symbol-specific regime already confirms closed 15m EMA20 plus
+        # closed 5m KC direction. Do not let the legacy five-line/EMA40
+        # aggregate veto that aligned KC regime.
+        overall_dir = expected_dir if _regime_state == (
+            "BULLISH" if want_up else "BEARISH"
+        ) else "FLAT"
     cycle_start = htf_cycle_start_evidence(
         frame, side, frame_5m=resolved_5m, frame_15m=resolved_15m,
     )
@@ -254,7 +274,7 @@ def validate_htf_entry_trend(
     for label, data in pairs.items():
         up = data["mid"] > data["prev_mid"] and data["ma5"] > data["ma15"]
         down = data["mid"] < data["prev_mid"] and data["ma5"] < data["ma15"]
-        opposes = down if want_up else up
+        opposes = (down if want_up else up) if not lobster else False
         (opposing if opposes else []).append(label)
         five_dir = _five_line_direction(data)
         details[label] = {
@@ -552,9 +572,16 @@ def evaluate_htf_only_entry(
             evaluate_htf_regime_entry_gate,
         )
         regime_state, regime_reason, _ = classify_htf_three_state(
-            resolved_15m, resolved_5m, frame,
+            resolved_15m, resolved_5m, frame, symbol=symbol,
         )
-        if regime_state in ("CHOP", "UNKNOWN"):
+        try:
+            from core.symbol_aliases import is_lobster_symbol
+            lobster = is_lobster_symbol(symbol)
+        except ImportError:
+            lobster = False
+        if regime_state in ("CHOP", "UNKNOWN") or (
+            lobster and regime_state == "NEUTRAL"
+        ):
             return None, f"BLOCKED_HTF_REGIME_{regime_state}:{regime_reason}", {
                 "htf_direction": overall_dir,
                 "regime_state": regime_state,
@@ -564,7 +591,10 @@ def evaluate_htf_only_entry(
 
     cand_side: Optional[str] = None
     trigger_tag = ""
-    if overall_dir == "UPTREND":
+    if lobster and regime_state in {"BULLISH", "BEARISH"}:
+        cand_side = "LONG" if regime_state == "BULLISH" else "SHORT"
+        trigger_tag = f"HTF_REGIME_{regime_state}_5M_ALIGNED"
+    elif overall_dir == "UPTREND":
         cand_side = "LONG"
         trigger_tag = "HTF_UPTREND"
     elif overall_dir == "DOWNTREND":
@@ -607,6 +637,7 @@ def evaluate_htf_only_entry(
             df_5m=resolved_5m,
             df_1m=frame,
             current_price=float(quote or 0.0),
+            symbol=symbol,
         )
         if not rg_ok:
             return None, rg_reason, rg_det

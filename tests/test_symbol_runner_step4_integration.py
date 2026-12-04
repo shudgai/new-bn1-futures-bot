@@ -5,7 +5,7 @@ import time
 import pandas as pd
 import pytest
 from core.gates.htf_trend_lock import summarize_htf_frames
-from core.models.trading_types import PositionStatus, Side
+from core.models.trading_types import IntentType, PositionStatus, Side, TradeIntent
 from core.services.symbol_runner import _run_step4_dry_run_pipeline
 
 
@@ -17,12 +17,26 @@ class FakeEngine:
         self.persist_state = False
 
 
+def _patch_confirmed_long_trigger(monkeypatch):
+    monkeypatch.setattr(
+        "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
+        lambda self, strategy_input=None, **kw: TradeIntent(
+            IntentType.OPEN_LONG,
+            symbol="龙虾/USDT",
+            side=Side.LONG,
+            price=100.0,
+            amount_usdt=100.0,
+            reason="1m confirmed long trigger",
+        ),
+    )
+
+
 def _make_bullish_htf_frame(tf_ms: int, as_of_ms: int) -> pd.DataFrame:
     current_open = as_of_ms // tf_ms * tf_ms
     rows = []
     for i in range(20):
         kc_middle = 98.5 + i * 0.08
-        close = kc_middle - 1.2
+        close = kc_middle + 0.2
         ma15 = close - 0.1
         rows.append({
             "timestamp": current_open - (20 - i) * tf_ms,
@@ -33,6 +47,7 @@ def _make_bullish_htf_frame(tf_ms: int, as_of_ms: int) -> pd.DataFrame:
             "volume": 5000.0,
             "ma5": ma15 + 0.1,
             "ma15": ma15,
+            "ema20": kc_middle,
             "ema40": ma15 - 1.0,
             "kc_middle": kc_middle,
             "kc_upper": kc_middle + 2.0,
@@ -107,6 +122,7 @@ def test_fixture_has_completed_higher_timeframes_before_live_bar():
 def test_step4_pipeline_open_dry_run(monkeypatch):
     # Ensure DRY_RUN is active
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    _patch_confirmed_long_trigger(monkeypatch)
 
     engine = FakeEngine()
     frame = _make_bullish_frame(50)
@@ -126,8 +142,29 @@ def test_step4_pipeline_open_dry_run(monkeypatch):
     assert sm.current_position.extra.get("stop_loss_order_id") is None
 
 
+def test_htf_candidate_does_not_override_a_held_one_minute_strategy(monkeypatch):
+    monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr(
+        "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
+        lambda self, strategy_input=None, **kw: TradeIntent(
+            IntentType.NONE,
+            symbol="龙虾/USDT",
+            reason="1m MA5/KC/MA15 momentum is not confirmed",
+        ),
+    )
+    engine = FakeEngine()
+    frame = _make_bullish_frame(50)
+    quote = float(frame.iloc[-1]["close"])
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, quote))
+
+    sm = engine._step4_state_machines["龙虾/USDT"]
+    assert sm.status == PositionStatus.NONE
+    assert sm.current_position is None
+
+
 def test_concurrent_step4_open_intents_create_only_one_position(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    _patch_confirmed_long_trigger(monkeypatch)
 
     engine = FakeEngine()
     frame = _make_bullish_frame(50)
@@ -152,6 +189,7 @@ def test_concurrent_step4_open_intents_create_only_one_position(monkeypatch):
 
 def test_step5_pipeline_does_not_create_hard_stop(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    _patch_confirmed_long_trigger(monkeypatch)
 
     engine = FakeEngine()
     symbol = "龙虾/USDT"
@@ -174,6 +212,7 @@ def test_step5_pipeline_does_not_create_hard_stop(monkeypatch):
 def test_step4_pipeline_funding_rate_not_blocking_entry(monkeypatch):
     """Verify that funding rate overheat does NOT block entry under streamlined rules."""
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    _patch_confirmed_long_trigger(monkeypatch)
 
     engine = FakeEngine()
     # High funding rate
@@ -193,6 +232,7 @@ def test_step4_pipeline_funding_rate_not_blocking_entry(monkeypatch):
 
 def test_step4_pipeline_advances_bar_with_zero_cooldown(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    _patch_confirmed_long_trigger(monkeypatch)
 
     engine = FakeEngine()
     symbol = "龙虾/USDT"

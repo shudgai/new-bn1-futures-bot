@@ -42,10 +42,156 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _finite_row_value(row: Any, names: Tuple[str, ...]) -> Optional[float]:
+    """Read one scalar field without truth-testing pandas objects or NaN values."""
+    for name in names:
+        try:
+            value = float(row.get(name))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value):
+            return value
+    return None
+
+
+def _lobster_htf_regime(
+    df_15m: Any, df_5m: Any, df_1m: Any,
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Lobster-only EMA20/KC regime based exclusively on confirmed 15m/5m bars."""
+    attrs = getattr(df_1m, "attrs", {})
+    if not isinstance(attrs, dict):
+        attrs = {}
+    frame_15m = df_15m if df_15m is not None else attrs.get("df_15m")
+    frame_5m = df_5m if df_5m is not None else attrs.get("df_5m")
+    try:
+        from core.services.candle_data import closed_entry_candles
+        closed_15m = closed_entry_candles(frame_15m)
+        closed_5m = closed_entry_candles(frame_5m)
+    except Exception:
+        return "UNKNOWN", "LOBSTER_HTF_CLOSED_DATA_UNAVAILABLE", {}
+    if len(closed_15m) < 2 or len(closed_5m) < 2:
+        return "UNKNOWN", "LOBSTER_HTF_CLOSED_DATA_UNAVAILABLE", {}
+
+    previous_15m, current_15m = closed_15m.iloc[-2], closed_15m.iloc[-1]
+    previous_5m, current_5m = closed_5m.iloc[-2], closed_5m.iloc[-1]
+    close_15m = _finite_row_value(current_15m, ("close",))
+    open_15m = _finite_row_value(current_15m, ("open",))
+    high_15m = _finite_row_value(current_15m, ("high",))
+    low_15m = _finite_row_value(current_15m, ("low",))
+    ema20_now = _finite_row_value(current_15m, ("ema20", "ema_20"))
+    ema20_prev = _finite_row_value(previous_15m, ("ema20", "ema_20"))
+    kc15_now = _finite_row_value(current_15m, ("kc_middle", "ema_20", "ema20"))
+    kc15_prev = _finite_row_value(previous_15m, ("kc_middle", "ema_20", "ema20"))
+    kc5_now = _finite_row_value(current_5m, ("kc_middle", "ema_20", "ema20"))
+    kc5_prev = _finite_row_value(previous_5m, ("kc_middle", "ema_20", "ema20"))
+    close_5m = _finite_row_value(current_5m, ("close",))
+    upper = _finite_row_value(current_15m, ("kc_upper",))
+    lower = _finite_row_value(current_15m, ("kc_lower",))
+    atr = _finite_row_value(current_15m, ("atr",))
+    ema20_slope = (
+        ema20_now - ema20_prev
+        if ema20_now is not None and ema20_prev is not None else None
+    )
+    if ema20_slope is not None and not math.isfinite(ema20_slope):
+        ema20_slope = None
+
+    details: Dict[str, Any] = {
+        "15m_closed_close": close_15m,
+        "15m_closed_open": open_15m,
+        "15m_closed_high": high_15m,
+        "15m_closed_low": low_15m,
+        "15m_ema20": ema20_now,
+        "15m_ema20_prev": ema20_prev,
+        "15m_ema20_slope": ema20_slope,
+        "5m_kc_middle": kc5_now,
+        "5m_kc_middle_prev": kc5_prev,
+        "5m_gate_dir": "UNKNOWN",
+        "kc_middle": kc15_now if kc15_now is not None else 0.0,
+        "kc_upper": upper if upper is not None else 0.0,
+        "kc_lower": lower if lower is not None else 0.0,
+        "atr": atr if atr is not None else 0.0,
+    }
+
+    if (close_5m is not None and close_5m > 0
+            and kc5_now is not None and kc5_now > 0
+            and kc5_prev is not None and kc5_prev > 0
+            and kc5_now > kc5_prev and close_5m > kc5_now):
+        details["5m_gate_dir"] = "BULLISH"
+    elif (close_5m is not None and close_5m > 0
+            and kc5_now is not None and kc5_now > 0
+            and kc5_prev is not None and kc5_prev > 0
+            and kc5_now < kc5_prev and close_5m < kc5_now):
+        details["5m_gate_dir"] = "BEARISH"
+    else:
+        details["5m_gate_dir"] = "NEUTRAL"
+
+    ema20_valid = (
+        close_15m is not None and close_15m > 0
+        and ema20_now is not None and ema20_prev is not None and ema20_slope is not None
+        and ema20_now > 0 and ema20_prev > 0
+    )
+    if ema20_valid:
+        slope = ema20_slope
+        wick_only_cross = (
+            open_15m is not None and high_15m is not None and low_15m is not None
+            and (
+                (close_15m < ema20_now and open_15m < ema20_now and high_15m > ema20_now)
+                or (close_15m > ema20_now and open_15m > ema20_now and low_15m < ema20_now)
+            )
+        )
+        if wick_only_cross:
+            state, reason = "NEUTRAL", "LOBSTER_EMA20_WICK_ONLY_CROSS"
+        elif close_15m > ema20_now and slope >= 0 and details["5m_gate_dir"] == "BULLISH":
+            state, reason = "BULLISH", "LOBSTER_EMA20_CLOSED_UP_AND_5M_BULLISH"
+        elif close_15m < ema20_now and slope <= 0 and details["5m_gate_dir"] == "BEARISH":
+            state, reason = "BEARISH", "LOBSTER_EMA20_CLOSED_DOWN_AND_5M_BEARISH"
+        else:
+            state, reason = "NEUTRAL", "LOBSTER_EMA20_OR_5M_DIRECTION_NOT_ALIGNED"
+    else:
+        # Cold-start fallback: closed KC middle slope plus close-side, still
+        # requiring the independent 5m KC direction to agree.
+        kc_wick_only_cross = (
+            close_15m is not None and open_15m is not None
+            and high_15m is not None and low_15m is not None
+            and kc15_now is not None
+            and (
+                (close_15m < kc15_now and open_15m < kc15_now and high_15m > kc15_now)
+                or (close_15m > kc15_now and open_15m > kc15_now and low_15m < kc15_now)
+            )
+        )
+        if kc_wick_only_cross:
+            state, reason = "NEUTRAL", "LOBSTER_KC_FALLBACK_WICK_ONLY_CROSS"
+        elif (close_15m is not None and close_15m > 0
+                and kc15_now is not None and kc15_now > 0
+                and kc15_prev is not None and kc15_prev > 0
+                and kc15_now > kc15_prev and close_15m > kc15_now
+                and details["5m_gate_dir"] == "BULLISH"):
+            state, reason = "BULLISH", "LOBSTER_EMA20_MISSING_KC_FALLBACK_BULLISH"
+        elif (close_15m is not None and close_15m > 0
+                and kc15_now is not None and kc15_now > 0
+                and kc15_prev is not None and kc15_prev > 0
+                and kc15_now < kc15_prev and close_15m < kc15_now
+                and details["5m_gate_dir"] == "BEARISH"):
+            state, reason = "BEARISH", "LOBSTER_EMA20_MISSING_KC_FALLBACK_BEARISH"
+        else:
+            state, reason = "NEUTRAL", "LOBSTER_EMA20_MISSING_KC_FALLBACK_UNCONFIRMED"
+
+    logger.info(
+        "HTF_REGIME symbol=龙虾/USDT 15m_closed_close=%s 15m_EMA20=%s "
+        "15m_EMA20_slope=%s 5m_gate_dir=%s HTF_REGIME=%s BLOCK_REASON=%s",
+        details["15m_closed_close"], details["15m_ema20"],
+        details["15m_ema20_slope"], details["5m_gate_dir"], state,
+        "NONE" if state in {"BULLISH", "BEARISH"} else reason,
+    )
+    return state, reason, details
+
+
 def classify_htf_three_state(
     df_15m: Any = None,
     df_5m: Any = None,
     df_1m: Any = None,
+    *,
+    symbol: Any = None,
 ) -> Tuple[str, str, Dict[str, Any]]:
     """依據 15m 大週期判斷市場三態。
 
@@ -60,6 +206,17 @@ def classify_htf_three_state(
         reason: 人類可讀的日誌原因
         details: 指標快照 dict
     """
+    resolved_symbol = symbol
+    if resolved_symbol is None:
+        attrs = getattr(df_1m, "attrs", {})
+        resolved_symbol = attrs.get("symbol") if isinstance(attrs, dict) else None
+    try:
+        from core.symbol_aliases import is_lobster_symbol
+        if is_lobster_symbol(resolved_symbol):
+            return _lobster_htf_regime(df_15m, df_5m, df_1m)
+    except ImportError:
+        pass
+
     # ── 嘗試取得 15m 資料 ──
     frame = _resolve_htf_frame(df_15m, df_5m, df_1m)
     if frame is None or len(frame) < 2:
@@ -186,6 +343,7 @@ def evaluate_htf_regime_entry_gate(
     df_5m: Any = None,
     df_1m: Any = None,
     current_price: float = 0.0,
+    symbol: Any = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """開倉前的大週期三態 Gate 審查。
 
@@ -202,13 +360,30 @@ def evaluate_htf_regime_entry_gate(
     if side not in ("LONG", "SHORT"):
         return False, "HTF_REGIME_GATE_INVALID_SIDE", {}
 
-    state, state_reason, details = classify_htf_three_state(df_15m, df_5m, df_1m)
+    state, state_reason, details = classify_htf_three_state(
+        df_15m, df_5m, df_1m, symbol=symbol,
+    )
     details["htf_state"] = state
     details["htf_state_reason"] = state_reason
+    try:
+        from core.symbol_aliases import is_lobster_symbol
+        lobster = is_lobster_symbol(symbol)
+    except ImportError:
+        lobster = False
 
     # ── CHOP → 禁止所有開倉 ──
-    if state == "CHOP":
-        reason = f"[禁開: 大週期震盪/糾結] {state_reason}"
+    if state in {"CHOP", "NEUTRAL"}:
+        prefix = "大週期中性等待" if state == "NEUTRAL" else "大週期震盪/糾結"
+        reason = f"[禁開: {prefix}] {state_reason}"
+        if lobster:
+            logger.info(
+                "HTF_REGIME_BLOCK symbol=龙虾/USDT side=%s 15m_closed_close=%s "
+                "15m_EMA20=%s 15m_EMA20_slope=%s 5m_gate_dir=%s "
+                "HTF_REGIME=%s BLOCK_REASON=%s",
+                side, details.get("15m_closed_close"), details.get("15m_ema20"),
+                details.get("15m_ema20_slope"), details.get("5m_gate_dir"),
+                state, reason,
+            )
         logger.info("🚫 HTF_REGIME_GATE VETO side=%s reason=%s", side, reason)
         return False, reason, details
 
@@ -221,11 +396,29 @@ def evaluate_htf_regime_entry_gate(
     # ── 順勢鐵律：BULLISH 禁開空，BEARISH 禁開多 ──
     if state == "BULLISH" and side == "SHORT":
         reason = f"[禁開: 大週期多頭趨勢，禁止開空] {state_reason}"
+        if lobster:
+            logger.info(
+                "HTF_REGIME_BLOCK symbol=龙虾/USDT side=%s 15m_closed_close=%s "
+                "15m_EMA20=%s 15m_EMA20_slope=%s 5m_gate_dir=%s "
+                "HTF_REGIME=%s BLOCK_REASON=%s",
+                side, details.get("15m_closed_close"), details.get("15m_ema20"),
+                details.get("15m_ema20_slope"), details.get("5m_gate_dir"),
+                state, reason,
+            )
         logger.info("🚫 HTF_REGIME_GATE VETO side=SHORT on BULLISH state")
         return False, reason, details
 
     if state == "BEARISH" and side == "LONG":
         reason = f"[禁開: 大週期空頭趨勢，禁止開多] {state_reason}"
+        if lobster:
+            logger.info(
+                "HTF_REGIME_BLOCK symbol=龙虾/USDT side=%s 15m_closed_close=%s "
+                "15m_EMA20=%s 15m_EMA20_slope=%s 5m_gate_dir=%s "
+                "HTF_REGIME=%s BLOCK_REASON=%s",
+                side, details.get("15m_closed_close"), details.get("15m_ema20"),
+                details.get("15m_ema20_slope"), details.get("5m_gate_dir"),
+                state, reason,
+            )
         logger.info("🚫 HTF_REGIME_GATE VETO side=LONG on BEARISH state")
         return False, reason, details
 
@@ -268,6 +461,8 @@ def is_htf_holding_lock_active(
     df_15m: Any = None,
     df_5m: Any = None,
     df_1m: Any = None,
+    *,
+    symbol: Any = None,
 ) -> Tuple[bool, str]:
     """持倉期間：判斷大週期趨勢是否仍與持倉方向一致，決定是否屏蔽小週期平倉訊號。
 
@@ -277,7 +472,9 @@ def is_htf_holding_lock_active(
         False → 大週期已轉向或走平，允許觸發平倉
     """
     side = str(position_side or "").upper()
-    state, reason, _ = classify_htf_three_state(df_15m, df_5m, df_1m)
+    state, reason, _ = classify_htf_three_state(
+        df_15m, df_5m, df_1m, symbol=symbol,
+    )
 
     if state == "UNKNOWN":
         return False, "HTF_HOLDING_LOCK_UNKNOWN_DATA"

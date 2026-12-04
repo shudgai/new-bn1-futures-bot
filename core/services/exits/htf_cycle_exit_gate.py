@@ -118,6 +118,7 @@ def evaluate_htf_wrong_direction_stop(
 
         regime_state, regime_reason, _ = classify_htf_three_state(
             resolved_15m, resolved_5m, frame,
+            symbol=(position or {}).get("symbol"),
         )
         is_opposite = (
             (side == "LONG" and regime_state == "BEARISH")

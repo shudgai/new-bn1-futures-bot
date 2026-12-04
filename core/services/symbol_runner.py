@@ -24,6 +24,39 @@ _STEP4_LEDGER_PRICE_ROUNDING_TOLERANCE = 0.5e-6
 _STEP4_LEDGER_QTY_ROUNDING_TOLERANCE = 0.5e-4
 
 
+def _clear_lobster_entry_progress(engine: Any, symbol: str) -> None:
+    """Clear stale in-progress reservations after a confirmed close or rejected entry."""
+    from core.symbol_aliases import is_lobster_symbol, to_canonical_display_symbol
+    if not is_lobster_symbol(symbol):
+        return
+    canonical = to_canonical_display_symbol(symbol)
+    account = getattr(engine, "account", None)
+    for owner in (engine, account):
+        if owner is None:
+            continue
+        for name in ("_paper_entry_in_progress", "_step4_entry_in_progress"):
+            flags = getattr(owner, name, None)
+            if isinstance(flags, set):
+                flags.discard(canonical)
+
+
+def _lobster_same_bar_exit_lock(symbol: str, state_machine: Any, bar_open_ms: Any) -> bool:
+    """Return true only when Lobster is still on the exact 1m candle that closed."""
+    from core.symbol_aliases import is_lobster_symbol
+    if not is_lobster_symbol(symbol) or bar_open_ms is None:
+        return False
+    try:
+        last_exit = int(getattr(state_machine, "last_exit_candle_ts", 0) or 0)
+        current_bar = int(bar_open_ms)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if last_exit <= 0 or current_bar <= 0:
+        return False
+    if last_exit < 1_000_000_000_000:
+        last_exit *= 1000
+    return last_exit == current_bar
+
+
 def _sync_step4_account_after_close(
     engine: Any,
     tracker: Any,
@@ -1780,6 +1813,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             "EXIT_BY_CONFIRMED_SWING_REVERSAL",
         ))
     )
+    from core.symbol_aliases import is_lobster_symbol
+    if is_lobster_symbol(symbol):
+        # Lobster never bypasses the same-1m-bar lock or configured cooldown
+        # for a pivot flip. last_exit_candle_ts stores that candle's open time.
+        same_bar_pivot_flip = False
+        if _lobster_same_bar_exit_lock(symbol, sm, current_bar_open_ms):
+            logger.info(
+                "STEP4_POST_EXIT_SAME_BAR_BLOCK symbol=%s reason=LOBSTER_SAME_1M_BAR_LOCK",
+                symbol,
+            )
+            return
     if (last_closed_ts > 0
             and last_closed_ts // 60_000 == int(time.time() * 1000) // 60_000
             and not same_bar_pivot_flip):
@@ -2159,23 +2203,43 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
         if _htf_side in ("LONG", "SHORT"):
             cand_side_enum = Side(_htf_side)
-            indicators = dict(getattr(intent, "indicators", {}) or {})
-            indicators["htf_only_entry"] = _htf_entry_det
-            intent = TradeIntent(
-                intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
-                symbol=symbol,
-                side=cand_side_enum,
-                price=quote,
-                amount_usdt=dynamic_notional,
-                indicators=indicators,
-                reason=f"HTF_ONLY_{_htf_side}:{_htf_entry_reason}",
-                extra={
-                    "entry_type": "HTF_ONLY_ENTRY",
-                    "entry_authority": "HTF_ONLY",
-                    "htf_only": True,
-                },
-            )
-            paper_core_three_line_entry = True
+            from core.symbol_aliases import is_lobster_symbol
+            ltf_side = getattr(getattr(intent, "side", None), "value", None)
+            if is_lobster_symbol(symbol) and not (
+                intent.is_open and ltf_side == _htf_side
+            ):
+                logger.info(
+                    "HTF_LTF_TRIGGER_VETO symbol=%s htf_side=%s "
+                    "ltf_intent=%s ltf_side=%s reason=ONE_MINUTE_TRIGGER_NOT_CONFIRMED",
+                    symbol, _htf_side, intent.intent_type.value, ltf_side or "NONE",
+                )
+                intent = TradeIntent(
+                    IntentType.NONE,
+                    symbol=symbol,
+                    reason="BLOCKED_LOBSTER_1M_ENTRY_TRIGGER",
+                    indicators={
+                        "htf_candidate": _htf_side,
+                        "htf_only_entry": _htf_entry_det,
+                    },
+                )
+            else:
+                indicators = dict(getattr(intent, "indicators", {}) or {})
+                indicators["htf_only_entry"] = _htf_entry_det
+                intent = TradeIntent(
+                    intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
+                    symbol=symbol,
+                    side=cand_side_enum,
+                    price=quote,
+                    amount_usdt=dynamic_notional,
+                    indicators=indicators,
+                    reason=f"HTF_ONLY_{_htf_side}:{_htf_entry_reason}",
+                    extra={
+                        "entry_type": "HTF_ONLY_ENTRY",
+                        "entry_authority": "HTF_ONLY",
+                        "htf_only": True,
+                    },
+                )
+                paper_core_three_line_entry = True
             is_htf_only_entry = True
         else:
             intent = TradeIntent(
@@ -2195,6 +2259,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 df_5m=attrs_htf_rg.get("df_5m"),
                 df_1m=frame,
                 current_price=float(quote),
+                symbol=symbol,
             )
             if not _rg_ok:
                 logger.info(
@@ -2402,12 +2467,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     attrs_htf_r.get("df_15m"),
                     attrs_htf_r.get("df_5m"),
                     frame,
+                    symbol=symbol,
                 )
+                from core.symbol_aliases import is_lobster_symbol
                 if (
                     (position_before.side == Side.LONG and _rg_state_now == "BEARISH")
                     or (position_before.side == Side.SHORT and _rg_state_now == "BULLISH")
+                    or (_rg_state_now == "NEUTRAL" and is_lobster_symbol(symbol))
                 ):
-                    authorized_exit = "EXIT_BY_HTF_REGIME_REVERSAL"
+                    authorized_exit = (
+                        "EXIT_BY_HTF_REGIME_NEUTRAL_REVIEW"
+                        if _rg_state_now == "NEUTRAL"
+                        else "EXIT_BY_HTF_REGIME_REVERSAL"
+                    )
             except Exception as _rg_exit_err:
                 logger.debug("HTF_REGIME_EXIT_ERR symbol=%s err=%s", symbol, _rg_exit_err)
 
@@ -3031,6 +3103,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         persist_enabled,
                     )
                 elif isinstance(getattr(engine, "account", None), PaperAccount) and not result.success:
+                    _clear_lobster_entry_progress(engine, symbol)
                     engine.account._step4_entry_in_progress.discard(canonical_symbol)
                 if result.success:
                     exec_guard.record_open()
@@ -3489,11 +3562,13 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
                     # 徹底同步並清除 engine.account 上的部位，防止下一個 tick 被當作幽靈部位再次復活
                     if hasattr(engine, "account") and engine.account is not None:
+                        from core.symbol_aliases import is_lobster_symbol, to_canonical_display_symbol
+                        canon_sym = to_canonical_display_symbol(symbol)
+                        if is_lobster_symbol(symbol):
+                            _clear_lobster_entry_progress(engine, symbol)
                         acct_positions = getattr(engine.account, "positions", None)
                         if isinstance(acct_positions, dict):
                             acct_positions.pop(symbol, None)
-                            from core.symbol_aliases import to_canonical_display_symbol
-                            canon_sym = to_canonical_display_symbol(symbol)
                             for k in list(acct_positions.keys()):
                                 if to_canonical_display_symbol(k) == canon_sym:
                                     acct_positions.pop(k, None)
