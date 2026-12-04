@@ -547,6 +547,33 @@ def reconcile_three_way_startup(
     if sm_status == "CLOSING" and not has_acct and not has_tracker:
         reasons.append("STATE_MACHINE_STUCK_IN_CLOSING")
 
+    # CAS is the submit/close lock's durable position identity.  An empty CAS row
+    # is recoverable when the three position ledgers agree; a conflicting active
+    # CAS identity is not, because overwriting it could authorize the wrong close.
+    cas_status = str(cas_state.get("status") or "NONE").upper()
+    cas_uid = str(cas_state.get("position_uid") or "")
+    cas_side = str(cas_state.get("side") or "").upper()
+    if cas_status == "CLOSING":
+        reasons.append("CAS_CLOSE_IN_PROGRESS")
+    elif cas_status == "OPEN" and (
+        not has_acct or not has_sm or not has_tracker
+        or cas_uid != sm_uid or cas_side != sm_side
+    ):
+        reasons.append(
+            f"CAS_POSITION_MISMATCH(status={cas_status},uid={cas_uid},side={cas_side})"
+        )
+    elif cas_status == "CLOSED" and (
+        has_acct or has_sm or has_tracker or cas_uid or cas_side
+    ):
+        # CLOSED is a legacy terminal flat marker written by the offline paper
+        # close path. It is safe to normalize only when all three ledgers and
+        # the CAS identity are flat; otherwise keep the fail-closed halt.
+        reasons.append("CAS_CLOSED_WITH_POSITION_OR_IDENTITY")
+    elif cas_status not in ("OPEN", "CLOSING", "CLOSED", "NONE"):
+        reasons.append(f"CAS_UNKNOWN_STATUS:{cas_status}")
+    elif cas_status == "NONE" and (cas_uid or cas_side):
+        reasons.append(f"CAS_STALE_POSITION_IDENTITY(uid={cas_uid},side={cas_side})")
+
     needs_review = len(reasons) > 0
     if needs_review:
         report_reasons = list(reasons)
@@ -576,6 +603,39 @@ def reconcile_three_way_startup(
                 pass
         report_reasons_out = report_reasons
     else:
+        # Publish the already-verified 3-way position into the CAS row used by
+        # close claims. This repairs legacy rows left at NONE after a restart
+        # without guessing: presence/identity must already agree across all
+        # three ledgers above.
+        desired_cas = {
+            "position_uid": sm_uid if has_sm else "",
+            "side": sm_side if has_sm else "",
+            "status": "OPEN" if has_sm else "NONE",
+            "manual_review": 0,
+            "reconciliation_required": 0,
+            "manual_review_reason": "",
+        }
+        if any(cas_state.get(key) != value for key, value in desired_cas.items()):
+            try:
+                cas_state = store.update_cas_state(
+                    canon,
+                    expected_revision=int(cas_state.get("revision", 0)),
+                    **desired_cas,
+                ) if store is not None else cas_state
+            except SQLiteCASConflictError:
+                conflict_reason = "CAS_RECONCILIATION_CONFLICT"
+                logger.critical("🛑 [RECONCILIATION_REQUIRED] symbol=%s reason=%s", canon, conflict_reason)
+                return ReconciliationReport(
+                    symbol=canon,
+                    reconciled=False,
+                    reconciliation_required=True,
+                    manual_review=True,
+                    reasons=[conflict_reason],
+                    paper_account_state={"has_position": has_acct, "side": acct_side, "qty": acct_qty, "uid": acct_uid},
+                    state_machine_state={"has_position": has_sm, "status": sm_status, "side": sm_side, "qty": sm_qty, "uid": sm_uid},
+                    tracker_state={"open_count": len(tracker_open), "open_uids": [getattr(r, "position_id", "") for r in tracker_open]},
+                    unresolved_transactions=unresolved_txs,
+                )
         # 2026-11-29 修正：三方一致且無未結交易時，自動清除過期殘留旗標。
         # 只有仍有實際 mismatch、UNKNOWN 交易或關閉鎖時才維持人工覆核。
         if stale_flags:
@@ -593,11 +653,6 @@ def reconcile_three_way_startup(
                             state_machine.save()
                         except Exception:
                             pass
-                if store is not None:
-                    try:
-                        store.clear_manual_review(canon)
-                    except SQLiteCASConflictError:
-                        pass
                 save_state = getattr(account, "save_state", None) if account is not None else None
                 if callable(save_state):
                     try:

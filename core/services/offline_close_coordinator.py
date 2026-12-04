@@ -139,7 +139,7 @@ class OfflineCloseCoordinator:
             ):
                 raise RuntimeError("OFFLINE_CLOSE_STATE_CHANGED_DURING_SETTLEMENT")
             self.store.update_cas_state(
-                intent.symbol, expected_revision=cas["revision"], status="CLOSED",
+                intent.symbol, expected_revision=cas["revision"], status="NONE",
                 position_uid="", side="", last_exit_reason=intent.reason,
             )
             self.store.advance_transaction(
