@@ -47,6 +47,11 @@ def evaluate_htf_cycle_ended_exit(
     htf_block = htf_cycle_exit_block_reason(
         position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
     )
+    if htf_block == "VETO_EXIT_HTF_DATA_UNAVAILABLE":
+        return False, "HTF_EXIT_DATA_UNAVAILABLE", {
+            "held_side": side,
+            "gate": htf_block,
+        }
     if htf_block is not None:
         return False, f"HTF_CYCLE_ACTIVE_{htf_block}", {
             "held_side": side,

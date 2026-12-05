@@ -980,29 +980,9 @@ async def execute_step4_live_waterfall_exit(
         frame = frames.get(symbol)
     if frame is None and isinstance(frames, dict):
         frame = frames.get(state_key)
-    try:
-        tick_net_roe = float(tick_details.get("current_net_roe"))
-    except (TypeError, ValueError, OverflowError):
-        tick_net_roe = float("nan")
-    if tick_exit and (not math.isfinite(tick_net_roe) or tick_net_roe < 0.0):
-        try:
-            from core.services.exits.htf_cycle_exit_gate import evaluate_htf_cycle_ended_exit
-
-            tick_htf_exit_ok, tick_htf_reason, _ = evaluate_htf_cycle_ended_exit(
-                snapshot,
-                frame,
-                frame_5m=(getattr(frame, "attrs", {}) or {}).get("df_5m"),
-                frame_15m=(getattr(frame, "attrs", {}) or {}).get("df_15m"),
-            )
-        except Exception as tick_htf_error:
-            tick_htf_exit_ok = False
-            tick_htf_reason = f"HTF_EXIT_CHECK_ERROR:{type(tick_htf_error).__name__}"
-        if not tick_htf_exit_ok:
-            logger.info(
-                "STEP4_TICK_STOP_DEFERRED_HTF_ACTIVE symbol=%s side=%s reason=%s gate=%s",
-                symbol, position.side.value, tick_reason, tick_htf_reason,
-            )
-            tick_exit = False
+    # Tick hard stops are independent safety exits. Do not defer them while
+    # waiting for an ordinary HTF cycle-end/pivot signal; missing HTF data
+    # must never turn a triggered hard stop into a hold.
     evidence = None
     if isinstance(frame, pd.DataFrame) and not frame.empty:
         live_frame = frame.copy()
@@ -2462,29 +2442,6 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 float(quote),
                 leverage=int(getattr(pos_now, "leverage", entry_leverage) or entry_leverage),
             )
-            try:
-                _tick_net_roe = float(_tick_det.get("current_net_roe"))
-            except (TypeError, ValueError, OverflowError):
-                _tick_net_roe = float("nan")
-            if _tick_exit and (not math.isfinite(_tick_net_roe) or _tick_net_roe < 0.0):
-                try:
-                    from core.services.exits.htf_cycle_exit_gate import evaluate_htf_cycle_ended_exit
-
-                    _tick_htf_exit_ok, _tick_htf_reason, _ = evaluate_htf_cycle_ended_exit(
-                        pos_now.to_dict(),
-                        frame,
-                        frame_5m=(getattr(frame, "attrs", {}) or {}).get("df_5m"),
-                        frame_15m=(getattr(frame, "attrs", {}) or {}).get("df_15m"),
-                    )
-                except Exception as _tick_htf_err:
-                    _tick_htf_exit_ok = False
-                    _tick_htf_reason = f"HTF_EXIT_CHECK_ERROR:{type(_tick_htf_err).__name__}"
-                if not _tick_htf_exit_ok:
-                    logger.info(
-                        "STEP4_TICK_STOP_DEFERRED_HTF_ACTIVE symbol=%s side=%s reason=%s gate=%s",
-                        symbol, pos_now.side.value, _tick_reason, _tick_htf_reason,
-                    )
-                    _tick_exit = False
             if _tick_exit:
                 logger.warning(
                     "🛑 [TICK_HARD_STOP_TRIGGERED] symbol=%s side=%s reason=%s quote=%.6f det=%s",
@@ -4207,14 +4164,6 @@ async def _process_wild_swing_symbol(
     if symbol not in strategy.states:
         strategy.reset_symbol(symbol, latest_closed_bar_id)
 
-    if not hasattr(engine, "_channel_exit_frames"):
-        engine._channel_exit_frames = {}
-    engine._channel_exit_frames[symbol] = frame.copy()
-    if hasattr(engine, "account"):
-        if not hasattr(engine.account, "_channel_exit_frames"):
-            engine.account._channel_exit_frames = {}
-        engine.account._channel_exit_frames[symbol] = frame.copy()
-
     # ══════════════════════════════════════════════════════════════════════
     # 【三層流水線唯一通道】：數據層 -> 裁決層 (ExitGate/EntryGate) -> 執行層 (ExecutionManager)
     # 同步獲取 15M 大週期 K 棒 (frame_15m)，提供宏觀大趨勢判定，徹底杜絕單看 1M 雜訊開錯邊！
@@ -4256,6 +4205,18 @@ async def _process_wild_swing_symbol(
         if not isinstance(cache, dict):
             cache = engine.account._macro_trend_frame_5m = {}
         cache[symbol] = frame_5m.copy()
+
+    # Cache the 1m exit frame only after the confirmed 5m/15m snapshots have
+    # been attached. Tick and execution callbacks read this cached copy; saving
+    # it earlier silently dropped the HTF attrs and made valid HTF data appear
+    # unavailable to exit gates.
+    if not hasattr(engine, "_channel_exit_frames"):
+        engine._channel_exit_frames = {}
+    engine._channel_exit_frames[symbol] = frame.copy()
+    if hasattr(engine, "account"):
+        if not hasattr(engine.account, "_channel_exit_frames"):
+            engine.account._channel_exit_frames = {}
+        engine.account._channel_exit_frames[symbol] = frame.copy()
 
     from core.paper_account import PaperAccount
     if isinstance(getattr(engine, "account", None), PaperAccount):
