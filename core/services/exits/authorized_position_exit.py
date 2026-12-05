@@ -682,7 +682,6 @@ class UltimateExitGatekeeper:
                 "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
                 "PRIORITY_EXIT_P1_SINGLE_BAR_KC_MID_MA15_REVERSAL",
                 "PRIORITY_EXIT_P2_ENTRY_HARD_STOP",
-                "PRIORITY_EXIT_P2_OPPOSITE_HTF_KC_BAND",
             }
             if normalized_reason not in allowed_priority_reasons:
                 return False

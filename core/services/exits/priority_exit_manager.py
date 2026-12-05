@@ -825,28 +825,6 @@ def evaluate_priority_exit(
                     "stop_price": stop,
                 },
             }
-    if htf.get("valid"):
-        band = _number(htf, "kc_lower" if side == "LONG" else "kc_upper")
-        band_hit = (
-            band is not None and (price < band if side == "LONG" else price > band)
-        )
-        if band_hit and (
-            not lobster_midline_policy
-            or _kc_midline_direction_reversed(position, frame_1m)
-        ):
-            return {
-                "priority": 2,
-                "reason": "PRIORITY_EXIT_P2_OPPOSITE_HTF_KC_BAND",
-                "state_changed": state_changed,
-                "evidence": {
-                    "trigger": "OPPOSITE_HTF_KC_BAND",
-                    "side": side,
-                    "quote": price,
-                    "band": band,
-                    "bar_timestamp": htf.get("bar_timestamp"),
-                },
-            }
-
     if in_consolidation:
         return {
             "priority": None,
@@ -1191,6 +1169,30 @@ async def evaluate_and_execute_exit(
     if decision.get("state_changed") or lock_state_changed:
         _persist_account_state(account, symbol, "PRIORITY_EXIT_TRACKER")
     reason = decision.get("reason")
+    allowed_exit_reasons = {
+        # Account/disaster protection and profit locking are independent of
+        # ordinary trend exits. The only ordinary priority exit is confirmed
+        # multi-timeframe reversal; 1m pivots, MA turns, and band stops cannot
+        # close an otherwise healthy open position.
+        "PRIORITY_EXIT_P0_PROFIT_LOCK",
+        "PRIORITY_EXIT_P0_CIRCUIT_BREAKER",
+        "PRIORITY_EXIT_P0_EXTREME_ADVERSE_BODY",
+        "PRIORITY_EXIT_P1_MTF_KC_REVERSAL",
+    }
+    if reason and reason not in allowed_exit_reasons:
+        logger.info(
+            "PRIORITY_EXIT_BLOCKED_BY_HTF_ONLY_POLICY symbol=%s side=%s "
+            "candidate_reason=%s",
+            symbol, position.get("side"), reason,
+        )
+        return {
+            "status": "HOLD",
+            "symbol": symbol,
+            "reason": "BLOCKED_SINGLE_POSITION_EXIT_POLICY",
+            "candidate_reason": str(reason),
+            "priority": None,
+            "success": False,
+        }
     if not reason:
         return {
             "status": "HOLD",

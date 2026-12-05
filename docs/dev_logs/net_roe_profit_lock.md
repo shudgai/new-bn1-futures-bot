@@ -21,3 +21,10 @@ Focused verification covers all four tier boundaries, long/short symmetry, fee/s
 - **Modification Description**: Removed the tick-level single-position ROE and structure-break close authority, removed the duplicate Step4 tick-stop close path, and removed the losing-position/5M-structure `HTF_WRONG_DIRECTION_SL` override. Preserved account-level breakers, verified extreme-waterfall exits, explicit confirmed HTF reversal/structure exits, and net-ROE profit-lock evaluation. Startup policy diagnostics now state single-position stops are disabled and account hard stops remain enabled.
 - **Trigger Reason & Requirement**: User requested that individual position hard stops not close a trade; exits should occur only on an HTF turn, profit lock, account-level stop, or major waterfall.
 - **Verification & Test Status**: Isolated focused exit run passed 18 tests; focused tick-stop/waterfall run passed 7 tests. `python3 -m compileall` and `git diff --check` passed. Live service deployment/restart not yet verified at log time.
+
+### [2026-12-05 12:46:00 UTC+8] - Modification Phase: Close remaining priority band-stop bypass
+- **Author**: shudgai999 / Codex
+- **Target Files & Lines**: `core/services/exits/priority_exit_manager.py`, `core/services/exits/authorized_position_exit.py`, `tests/test_priority_exit_manager.py`
+- **Modification Description**: Removed the P2 opposite HTF KC band position-stop candidate and restricted priority-manager closes to account/disaster exits, net-profit locks, and confirmed MTF reversals. This covers the separate `ExecutionManager` exit route that bypassed Step4's per-position stop policy.
+- **Trigger Reason & Requirement**: Runtime logs showed a long position closed by `PRIORITY_EXIT_P2_OPPOSITE_HTF_KC_BAND` while 15m was bearish, 5m was bullish, and the combined HTF regime was neutral. The user requires holding ordinary counter-moves until HTF reversal or net-profit lock.
+- **Verification & Test Status**: Targeted policy, P0 emergency, and live waterfall tests passed (6 tests). `python3 -m compileall` and `git diff --check` passed. Deployment/restart pending.

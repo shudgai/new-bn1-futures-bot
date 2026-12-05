@@ -297,7 +297,7 @@ def test_priority_two_hard_stop_remains_active_when_ltf_reversal_is_unconfirmed(
     assert result["evidence"]["trigger"] == "ENTRY_ATR_HARD_STOP"
 
 
-def test_priority_two_applies_entry_atr_stop_and_macro_outer_band(monkeypatch):
+def test_priority_two_entry_atr_stop_is_config_gated_and_band_stop_is_disabled(monkeypatch):
     monkeypatch.setattr(
         "core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True,
     )
@@ -321,8 +321,41 @@ def test_priority_two_applies_entry_atr_stop_and_macro_outer_band(monkeypatch):
         {},
         now=now,
     )
-    assert band_result["priority"] == 2
-    assert band_result["evidence"]["trigger"] == "OPPOSITE_HTF_KC_BAND"
+    assert band_result["priority"] is None
+    assert band_result["reason"] is None
+
+
+def test_execution_policy_blocks_position_band_stop_without_htf_reversal():
+    now = time.time()
+    position = _position("LONG", entry=100.0, atr=10.0)
+    account = type("Account", (), {
+        "positions": {"X/USDT": position},
+        "position_meta": {"X/USDT": {}},
+        "entry_filter_last": {},
+        "save_state": lambda self, **_kwargs: None,
+    })()
+    closed = []
+
+    async def close_position(*args, **kwargs):
+        closed.append((args, kwargs))
+        return True
+
+    result = asyncio.run(evaluate_and_execute_exit(
+        account,
+        "X/USDT",
+        position,
+        None,
+        _htf(now, lower=90.0),
+        89.0,
+        close_position,
+        now=now,
+    ))
+
+    assert result["status"] == "HOLD"
+    assert result["priority"] is None
+    assert result["reason"] == "HOLD_CONSOLIDATION_NO_PIVOT_EXIT"
+    assert closed == []
+    assert "priority_exit_authorization" not in account.position_meta["X/USDT"]
 
 
 def test_priority_three_does_not_close_on_atr_pullback():
