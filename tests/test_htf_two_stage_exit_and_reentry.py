@@ -579,12 +579,12 @@ class TestSectionC_ExecutionSafety:
         allowed, _ = sm.can_open(Side.LONG)
         assert allowed is False
 
-    def test_c08_emergency_tick_hard_stop_and_profit_lock_still_intact(self):
+    def test_c08_position_tick_hard_stop_disabled_and_profit_lock_remains_separate(self):
         from core.services.exits.tick_hard_stop import evaluate_tick_hard_stop
-        # P0 硬止損 -2.5% 依然有效
+        # 單筆 ROE/結構硬止損不授權平倉；帳戶熔斷與大瀑布由獨立 Gate 處理。
         hit, reason, _ = evaluate_tick_hard_stop(
             {"side": "SHORT", "entry_price": 100.0, "leverage": 5, "peak_net_roe": 0.0},
             101.0,  # 5x 下浮虧約 -5% <= -2.5%
         )
-        assert hit is True
-        assert "P0" in reason or "HARD_STOP" in reason or "ROE" in reason
+        assert hit is False
+        assert reason == "POSITION_HARD_STOP_DISABLED"

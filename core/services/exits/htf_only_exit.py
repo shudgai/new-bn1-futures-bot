@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 logger = logging.getLogger("uvicorn.error")
 
 POSITION_EXIT_POLICY_CONFIG: Dict[str, Any] = {
-    "policy": "5M_AND_15M_CLOSED_KC_MID_MA5_MA15_REVERSAL",
+    "policy": "HTF_REVERSAL_OR_NET_ROE_PROFIT_LOCK",
     "ordinary_kc_reversal": "5M_AND_15M_CLOSED_KC_MID_MA5_MA15_REVERSAL",
     "exit_decision_timeframe": "5M,15M",
     "exit_confirmation": "COMPLETED_CANDLES_ONLY",
@@ -28,6 +28,8 @@ POSITION_EXIT_POLICY_CONFIG: Dict[str, Any] = {
     "min_completed_held_bars": 5,
     "htf_lock": "FAIL_CLOSED_ON_MISSING_DATA",
     "disaster_exits": "ENABLED",
+    "single_position_hard_stops": "DISABLED",
+    "account_hard_stops": "ENABLED",
     "net_roe_profit_lock": "ENABLED",
     "profit_lock_start_net_roe": 5,
     "profit_lock_initial_floor_net_roe": 2,
@@ -44,6 +46,7 @@ def log_position_exit_policy_startup() -> None:
         "POSITION_EXIT_POLICY=%s exit_decision_timeframe=%s exit_confirmation=%s "
         "ordinary_exit_1m_enabled=%s meme_holding_timeframe=%s "
         "min_completed_held_bars_timeframe=%s htf_lock=%s disaster_exits=%s "
+        "single_position_hard_stops=%s account_hard_stops=%s "
         "net_roe_profit_lock=%s profit_lock_start_net_roe=%s "
         "profit_lock_initial_floor_net_roe=%s profit_lock_trailing_start_peak_net_roe=%s "
         "profit_lock_trailing_drawdown_percentage_points=%s "
@@ -56,6 +59,8 @@ def log_position_exit_policy_startup() -> None:
         cfg["min_completed_held_bars_timeframe"],
         cfg["htf_lock"],
         cfg["disaster_exits"],
+        cfg["single_position_hard_stops"],
+        cfg["account_hard_stops"],
         cfg["net_roe_profit_lock"],
         cfg["profit_lock_start_net_roe"],
         cfg["profit_lock_initial_floor_net_roe"],

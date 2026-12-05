@@ -5,7 +5,7 @@ import pandas as pd
 from core.interfaces.exit_interface import IExitStrategy
 
 POSITION_HARD_STOPS_ENABLED = False
-NEW_POSITION_LOSS_POLICY = "INITIAL_ATR_HARD_STOP_V1"
+NEW_POSITION_LOSS_POLICY = "ACCOUNT_CIRCUIT_BREAKER_OR_EXTREME_WATERFALL_ONLY"
 
 
 def price_atr_stop_disabled(

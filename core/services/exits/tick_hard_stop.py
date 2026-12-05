@@ -1,12 +1,7 @@
-"""Tick-level hard stop & breakeven protection — 毫秒級即時止損模組。
+"""Legacy tick-stop diagnostics.
 
-每次收到 WebSocket tick (即時報價) 後呼叫，不等 K 線收盤。
-
-觸發條件（依優先級）：
-1. P0 ROE 硬止損：淨 ROE（含雙邊手續費）< -2.5% → 立即市價平倉
-2. P1 結構破位止損：即時價格跌破多單 stop_structure_price×(1-0.001)
-                   或漲破空單 stop_structure_price×(1+0.001) → 市價平倉
-3. 階梯鎖利：交由 net-ROE 5m close gate 判定，不在 tick 級提前平倉
+Single-position hard stops are disabled by policy. Account-level circuit
+breakers and verified extreme-waterfall exits are handled by their own gates.
 """
 from __future__ import annotations
 
@@ -16,9 +11,10 @@ from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("uvicorn.error")
 
-# ── 可調參數 ────────────────────────────────────────────────────────────────
-HARD_STOP_NET_ROE_PCT: float = -2.5          # P0 硬止損 ROE 閾值（%，負值）
-STRUCTURE_BREAK_BUFFER: float = 0.001        # P1 結構破位緩衝（0.1%）
+# Retained for reading legacy position metadata only; neither value authorizes
+# a close while single-position stops are disabled.
+HARD_STOP_NET_ROE_PCT: float = -2.5
+STRUCTURE_BREAK_BUFFER: float = 0.001
 TAKER_FEE_RATE: float = 0.0004              # 單邊手續費率（0.04%）
 DOUBLE_FEE_RATE: float = TAKER_FEE_RATE * 2  # 雙邊手續費率
 # ────────────────────────────────────────────────────────────────────────────
@@ -51,7 +47,7 @@ def evaluate_tick_hard_stop(
     stop_structure_price: Optional[float] = None,
     peak_net_roe: Optional[float] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """即時報價到來時評估是否需要硬止損或保本平倉。
+    """Return diagnostics without authorizing a single-position stop close.
 
     Args:
         position: 當前持倉 dict，含 'side', 'entry_price', 'leverage', 'stop_structure_price', 'peak_net_roe'。
@@ -92,53 +88,11 @@ def evaluate_tick_hard_stop(
 
     current_net_roe = _compute_net_roe(side, entry_price, current_quote, lev)
 
-    # ── P0：ROE 硬止損 ────────────────────────────────────────────────────
-    if current_net_roe <= HARD_STOP_NET_ROE_PCT:
-        reason = "TICK_HARD_STOP_ROE"
-        logger.warning(
-            "🛑 [TICK_HARD_STOP] P0 ROE硬止損 side=%s entry=%.6f quote=%.6f "
-            "net_roe=%.2f%% <= %.2f%% → 立即市價平倉",
-            side, entry_price, current_quote, current_net_roe, HARD_STOP_NET_ROE_PCT,
-        )
-        return True, reason, {
-            "trigger": "P0_HARD_STOP_ROE",
-            "side": side,
-            "entry_price": entry_price,
-            "current_quote": current_quote,
-            "current_net_roe": current_net_roe,
-            "threshold_net_roe": HARD_STOP_NET_ROE_PCT,
-        }
-
-    # ── P1：結構破位止損 ──────────────────────────────────────────────────
-    if struct_price > 0:
-        if side == "LONG":
-            break_level = struct_price * (1.0 - STRUCTURE_BREAK_BUFFER)
-            structure_broken = current_quote < break_level
-        else:
-            break_level = struct_price * (1.0 + STRUCTURE_BREAK_BUFFER)
-            structure_broken = current_quote > break_level
-
-        if structure_broken:
-            reason = "TICK_HARD_STOP_STRUCTURE_BREAK"
-            logger.warning(
-                "🛑 [TICK_STRUCTURE_BREAK] P1 結構破位止損 side=%s entry=%.6f "
-                "stop_structure=%.6f break_level=%.6f quote=%.6f → 市價平倉",
-                side, entry_price, struct_price, break_level, current_quote,
-            )
-            return True, reason, {
-                "trigger": "P1_STRUCTURE_BREAK",
-                "side": side,
-                "entry_price": entry_price,
-                "stop_structure_price": struct_price,
-                "break_level": break_level,
-                "current_quote": current_quote,
-                "current_net_roe": current_net_roe,
-            }
-
-    return False, "TICK_STOP_HOLD", {
+    return False, "POSITION_HARD_STOP_DISABLED", {
         "side": side,
         "current_net_roe": current_net_roe,
         "peak_net_roe": pk_roe,
+        "stop_structure_price_ignored": struct_price or None,
     }
 
 

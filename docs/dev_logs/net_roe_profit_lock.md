@@ -4,7 +4,7 @@ The latest user authorization sets the first activation at 5%, keeps each stage 
 
 Track the highest observed Net ROE% from live quotes only. At a peak of +5%, arm a +3.5% floor; at +9%, floor +7.5%; at +13%, floor +11.5%; and at each later four-point stage, move the floor up by four points (for example, +17% peak gives a +15.5% floor). Close at or below the active floor. Peak, floor, arming, and close-retry state are persisted under the position identity. Missing/nonpositive margin cannot arm the lock. No historical OHLC peak is reconstructed.
 
-Existing hard and separately authorized emergency exits remain active. The existing KC outer-band and shadow-support/resistance holds still veto soft exits, including giveback, while their hold conditions apply.
+Account-level hard stops and separately authorized emergency exits remain active. Single-position hard stops are disabled. The existing KC outer-band and shadow-support/resistance holds still veto soft exits, including giveback, while their hold conditions apply.
 
 Focused verification covers all four tier boundaries, long/short symmetry, fee/slippage matching the UI formula, stale quotes, missing margin, persisted arming, pending retry, and the Channel Swing realtime close whitelist.
 
@@ -14,3 +14,10 @@ Focused verification covers all four tier boundaries, long/short symmetry, fee/s
 - **Modification Description**: Align assertions with the deployed live-quote lock (5% activation, peak minus 3 percentage points), immediate independent tick hard stop, and final HTF veto while both macro cycles still support the position. Add long/short live-quote lock coverage without candle data.
 - **Trigger Reason & Requirement**: User requested repair of the four red-eye test failures.
 - **Verification & Test Status**: Focused isolated run passed 23 tests. The broader run had flagged runtime-state file changes while service 8006 was active; broader integration tests were not repeated against those live state files.
+
+### [2026-12-05 12:00:00 UTC+8] - Modification Phase: Disable single-position hard stops
+- **Author**: shudgai999 / Codex
+- **Target Files & Lines**: `core/services/exits/tick_hard_stop.py`, `core/services/exits/hard_stop_service.py`, `core/services/exits/htf_only_exit.py`, `core/services/symbol_runner.py`, and focused exit tests
+- **Modification Description**: Removed the tick-level single-position ROE and structure-break close authority, removed the duplicate Step4 tick-stop close path, and removed the losing-position/5M-structure `HTF_WRONG_DIRECTION_SL` override. Preserved account-level breakers, verified extreme-waterfall exits, explicit confirmed HTF reversal/structure exits, and net-ROE profit-lock evaluation. Startup policy diagnostics now state single-position stops are disabled and account hard stops remain enabled.
+- **Trigger Reason & Requirement**: User requested that individual position hard stops not close a trade; exits should occur only on an HTF turn, profit lock, account-level stop, or major waterfall.
+- **Verification & Test Status**: Isolated focused exit run passed 18 tests; focused tick-stop/waterfall run passed 7 tests. `python3 -m compileall` and `git diff --check` passed. Live service deployment/restart not yet verified at log time.

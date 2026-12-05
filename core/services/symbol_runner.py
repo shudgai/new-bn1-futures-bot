@@ -950,39 +950,27 @@ async def execute_step4_live_waterfall_exit(
     now_ms = float(quote_ms) if quote_ms is not None else time.time() * 1000.0
     bar_ms = int(now_ms // 60_000) * 60_000
     persist = bool(getattr(engine, "persist_state", True))
-    snapshot = position.to_dict()
-    tick_exit, tick_reason, tick_details = (False, "", {})
-    from core.services.exits.tick_hard_stop import evaluate_tick_hard_stop
-
-    tick_exit, tick_reason, tick_details = evaluate_tick_hard_stop(
-        snapshot,
-        float(quote),
-        leverage=float(getattr(position, "leverage", 5.0) or 5.0),
-    )
+    from core.services.exits.tick_hard_stop import _compute_net_roe
     position_extra = position.extra if isinstance(position.extra, dict) else {}
     position.extra = position_extra
-    current_net_roe = float(tick_details.get("current_net_roe", 0.0) or 0.0)
-    peak_net_roe = float(position_extra.get("peak_net_roe", 0.0) or 0.0)
-    if current_net_roe > peak_net_roe:
+    current_net_roe = _compute_net_roe(
+        position.side.value,
+        float(position.entry_price),
+        float(quote),
+        float(getattr(position, "leverage", 5.0) or 5.0),
+    )
+    if current_net_roe > float(position_extra.get("peak_net_roe", 0.0) or 0.0):
         position_extra["peak_net_roe"] = current_net_roe
         if persist:
             state_machine.save()
-        snapshot = position.to_dict()
-        tick_exit, tick_reason, tick_details = evaluate_tick_hard_stop(
-            snapshot,
-            float(quote),
-            leverage=float(getattr(position, "leverage", 5.0) or 5.0),
-        )
-
     frames = getattr(engine, "_channel_exit_frames", {})
     frame = frames.get(canonical) if isinstance(frames, dict) else None
     if frame is None and isinstance(frames, dict):
         frame = frames.get(symbol)
     if frame is None and isinstance(frames, dict):
         frame = frames.get(state_key)
-    # Tick hard stops are independent safety exits. Do not defer them while
-    # waiting for an ordinary HTF cycle-end/pivot signal; missing HTF data
-    # must never turn a triggered hard stop into a hold.
+    # Per-position loss/structure stops are disabled. Only verified abnormal
+    # candle evidence may close this position on the live-tick path.
     evidence = None
     if isinstance(frame, pd.DataFrame) and not frame.empty:
         live_frame = frame.copy()
@@ -1024,7 +1012,7 @@ async def execute_step4_live_waterfall_exit(
                 position.to_dict(), live_frame, quote, now_ms=now_ms,
             )
 
-    if evidence is None and not tick_exit:
+    if evidence is None:
         return False
 
     account = getattr(engine, "account", None)
@@ -1056,11 +1044,8 @@ async def execute_step4_live_waterfall_exit(
         exchange = getattr(engine, "execution_exchange", None) or getattr(engine, "exchange", None)
         gateway = engine._step4_order_gateway = OrderGateway(exchange=exchange)
     side = position.side
-    close_reason = "EXIT_BY_EXTREME_WATERFALL" if evidence is not None else tick_reason
-    close_indicators = (
-        {"waterfall_evidence": evidence}
-        if evidence is not None else {"tick_hard_stop": tick_details}
-    )
+    close_reason = "EXIT_BY_EXTREME_WATERFALL"
+    close_indicators = {"waterfall_evidence": evidence}
     intent = TradeIntent(
         intent_type=IntentType.CLOSE_ALL,
         symbol=str(state_key),
@@ -1166,8 +1151,6 @@ async def execute_step4_live_waterfall_exit(
             "action": "CLOSE_ALL",
             "live_waterfall": evidence is not None,
             "waterfall_evidence": evidence,
-            "tick_hard_stop": tick_exit,
-            "tick_det": tick_details if tick_exit else None,
             "quote_timestamp_ms": int(now_ms),
             "open_timestamp_ms": position.open_timestamp_ms,
         },
@@ -2435,92 +2418,6 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     pos_now.status = PositionStatus.OPEN
             return
 
-        # ── [TICK_HARD_STOP] P0/P1/P2 毫秒級即時止損（優先於 same_entry_bar 與一切 K 線週期判斷）──
-        try:
-            from core.services.exits.tick_hard_stop import evaluate_tick_hard_stop
-            _tick_exit, _tick_reason, _tick_det = evaluate_tick_hard_stop(
-                pos_now.to_dict(),
-                float(quote),
-                leverage=int(getattr(pos_now, "leverage", entry_leverage) or entry_leverage),
-            )
-            if _tick_exit:
-                logger.warning(
-                    "🛑 [TICK_HARD_STOP_TRIGGERED] symbol=%s side=%s reason=%s quote=%.6f det=%s",
-                    symbol, pos_now.side.value, _tick_reason, quote, _tick_det,
-                )
-                _tick_intent = TradeIntent(
-                    intent_type=IntentType.CLOSE_ALL,
-                    symbol=symbol,
-                    side=pos_now.side,
-                    price=float(quote),
-                    reason=_tick_reason,
-                )
-                sm.on_close_initiated()
-                _tick_exec = await gateway.execute_intent(
-                    _tick_intent, position=pos_now, current_price=float(quote)
-                )
-                if _tick_exec.success:
-                    _tick_diff = (
-                        (float(quote) - pos_now.entry_price)
-                        if pos_now.side.value == "LONG"
-                        else (pos_now.entry_price - float(quote))
-                    )
-                    _tick_pnl = _tick_diff * pos_now.qty
-                    paper_tracker.on_realized_pnl(
-                        symbol=symbol,
-                        side=pos_now.side.value,
-                        entry_price=pos_now.entry_price,
-                        exit_price=float(quote),
-                        qty=pos_now.qty,
-                        realized_pnl=_tick_pnl,
-                        reason=_tick_reason,
-                        extra={
-                            "action": "CLOSE_ALL",
-                            "tick_hard_stop": True,
-                            "tick_det": _tick_det,
-                            "open_timestamp_ms": pos_now.open_timestamp_ms,
-                        },
-                        close_fee=pos_now.qty * float(quote) * TAKER_FEE_RATE,
-                        position_id=(pos_now.extra or {}).get("position_id"),
-                        trade_uid=(
-                            f"{pos_now.extra['position_id']}:CLOSE"
-                            if (pos_now.extra or {}).get("position_id") else None
-                        ),
-                    )
-                    sm.on_close_completed(realized_pnl=_tick_pnl, reason=_tick_reason)
-                    exec_guard.record_close(pos_now.side.value)
-                    _tick_cooldown_bars = max(3, int(180 / 60))
-                    sm.cooldown_remaining_bars = _tick_cooldown_bars
-                    _sync_step4_account_after_close(
-                        engine,
-                        paper_tracker,
-                        symbol,
-                        str((pos_now.extra or {}).get("position_uid") or (pos_now.extra or {}).get("position_id") or ""),
-                        pos_now.side.value,
-                        persist=persist_enabled,
-                    )
-                    if persist_enabled:
-                        sm.save()
-                    logger.info(
-                        "✅ [TICK_HARD_STOP_CLOSED] symbol=%s side=%s pnl=%.6f cooldown_bars=%d",
-                        symbol, pos_now.side.value, _tick_pnl, _tick_cooldown_bars,
-                    )
-                else:
-                    if _order_result_requires_reconciliation(_tick_exec):
-                        _mark_execution_reconciliation_required(
-                            sm, getattr(engine, "account", None), symbol, _tick_exec,
-                            persist_enabled,
-                        )
-                    else:
-                        sm.status = PositionStatus.OPEN
-                        pos_now.status = PositionStatus.OPEN
-                    logger.error(
-                        "❌ [TICK_HARD_STOP_EXEC_FAIL] symbol=%s reason=%s", symbol, _tick_reason
-                    )
-                return
-        except Exception as _tick_err:
-            logger.debug("TICK_HARD_STOP_ERR symbol=%s err=%s", symbol, _tick_err)
-
         if same_entry_bar:
             same_bar_profit_lock = _update_step4_net_lock(
                 sm, pos_now, frame, float(quote), persist_enabled,
@@ -2857,24 +2754,6 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             or (htf_two_stage_reason if htf_two_stage_ok else None)
             or (htf_exit_reason if htf_exit_ok else None)
         )
-
-        # ── [HTF_WRONG_DIRECTION_SL] 大週期開錯方向及時停損（虧損下轉 CHOP/反向 或 5M 破位）──
-        if not authorized_exit:
-            try:
-                from core.services.exits.htf_cycle_exit_gate import evaluate_htf_wrong_direction_stop
-                attrs_wd = getattr(frame, "attrs", {}) or {}
-                _wd_ok, _wd_reason, _ = evaluate_htf_wrong_direction_stop(
-                    position_before.to_dict(),
-                    frame,
-                    float(quote),
-                    leverage=int(getattr(position_before, "leverage", entry_leverage) or entry_leverage),
-                    frame_5m=attrs_wd.get("df_5m"),
-                    frame_15m=attrs_wd.get("df_15m"),
-                )
-                if _wd_ok:
-                    authorized_exit = _wd_reason
-            except Exception as _wd_err:
-                logger.debug("HTF_WRONG_DIR_SL_ERR symbol=%s err=%s", symbol, _wd_err)
 
         # ── [HTF_REGIME_EXIT] 大週期三態明確反轉 → 平倉 ──
         if not authorized_exit:

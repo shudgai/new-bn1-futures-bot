@@ -75,7 +75,7 @@ def _allow_dry_run(monkeypatch):
     )
 
 
-def test_persistent_step4_paper_close_uses_idempotent_offline_coordinator(tmp_path, monkeypatch):
+def test_persistent_step4_ignores_legacy_position_tick_stop(tmp_path, monkeypatch):
     _allow_dry_run(monkeypatch)
     engine, state_machine, account, tracker, store, old_gateway = _make_paper_close_engine(tmp_path)
     now_ms = int(time.time() * 1000)
@@ -84,37 +84,20 @@ def test_persistent_step4_paper_close_uses_idempotent_offline_coordinator(tmp_pa
         execute_step4_live_waterfall_exit(engine, "龙虾/USDT", 99.0, now_ms)
     )
 
-    assert closed is True
-    assert state_machine.current_position is None
-    assert state_machine.last_exit_candle_ts == now_ms // 60_000 * 60_000
-    assert not account.positions
-    assert tracker.get_closed_position_record("paper-step4-close") is not None
-    assert store.get_cas_state("龙虾/USDT")["status"] == "CLOSED"
-    transaction = store.get_unresolved_transactions("龙虾/USDT")
-    assert not transaction
-    restored_state = PositionStateMachine.load_from_file(
-        state_machine._state_filepath, symbol="龙虾/USDT",
-    )
-    assert restored_state.status == PositionStatus.NONE
-    assert restored_state.last_exit_candle_ts == now_ms // 60_000 * 60_000
-    assert store.claim_close_transaction(
-        symbol="龙虾/USDT", position_uid="paper-step4-close",
-        side="LONG", requested_qty=1.0,
-    ) is None
+    assert closed is False
+    assert state_machine.current_position is not None
+    assert state_machine.status == PositionStatus.OPEN
+    assert account.positions
+    assert tracker.get_closed_position_record("paper-step4-close") is None
+    assert store.get_cas_state("龙虾/USDT")["status"] == "OPEN"
+    assert not store.get_unresolved_transactions("龙虾/USDT")
     old_gateway.execute_intent.assert_not_awaited()
-    account.save_state.assert_called_once()
+    account.save_state.assert_not_called()
 
 
-def test_persistent_step4_close_timeout_is_quarantined_without_retry(tmp_path, monkeypatch):
+def test_persistent_step4_legacy_tick_stop_does_not_submit_close(tmp_path, monkeypatch):
     _allow_dry_run(monkeypatch)
     engine, state_machine, account, tracker, store, _ = _make_paper_close_engine(tmp_path)
-    coordinator = OfflineCloseCoordinator(store)
-
-    async def lost_response(*args, **kwargs):
-        raise TimeoutError("simulated lost response")
-
-    monkeypatch.setattr(coordinator.gateway, "execute_intent", lost_response)
-    engine._offline_close_coordinator = coordinator
     now_ms = int(time.time() * 1000)
 
     closed = asyncio.run(
@@ -123,14 +106,9 @@ def test_persistent_step4_close_timeout_is_quarantined_without_retry(tmp_path, m
 
     assert closed is False
     assert state_machine.current_position is not None
-    assert state_machine.status.value == "CLOSING"
-    assert account.reconciliation_required and state_machine.reconciliation_required
+    assert state_machine.status == PositionStatus.OPEN
+    assert not account.reconciliation_required and not state_machine.reconciliation_required
     assert account.positions
     assert tracker.get_closed_position_record("paper-step4-close") is None
-    assert store.get_cas_state("龙虾/USDT")["manual_review"] == 1
-    unresolved = store.get_unresolved_transactions("龙虾/USDT")
-    assert len(unresolved) == 1 and unresolved[0]["stage"] == "CLOSE_SUBMITTED_UNKNOWN"
-    assert store.claim_close_transaction(
-        symbol="龙虾/USDT", position_uid="paper-step4-close",
-        side="LONG", requested_qty=1.0,
-    ) is None
+    assert store.get_cas_state("龙虾/USDT")["manual_review"] == 0
+    assert store.get_unresolved_transactions("龙虾/USDT") == []

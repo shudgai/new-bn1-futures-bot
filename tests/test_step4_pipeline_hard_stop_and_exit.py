@@ -76,7 +76,7 @@ def _make_live_tick_exit_engine(tmp_path, sm):
     return engine, gateway
 
 
-def test_step4_live_quote_hard_stop_closes_without_waiting_for_htf_cycle_end(tmp_path):
+def test_step4_live_quote_position_loss_does_not_close_without_waterfall(tmp_path):
     from core.services.symbol_runner import execute_step4_live_waterfall_exit
 
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
@@ -97,15 +97,11 @@ def test_step4_live_quote_hard_stop_closes_without_waiting_for_htf_cycle_end(tmp
         )
     )
 
-    assert closed is True
-    assert len(gateway.intents) == 1
-    assert gateway.intents[0].reason == "TICK_HARD_STOP_ROE"
-    assert sm.current_position is None
-    assert sm.status == PositionStatus.NONE
-    assert len(engine._paper_tracker.trade_history) == 2
-    close_record = engine._paper_tracker.trade_history[-1]
-    assert close_record.record_type == "CLOSE"
-    assert close_record.reason == "TICK_HARD_STOP_ROE"
+    assert closed is False
+    assert gateway.intents == []
+    assert sm.current_position is not None
+    assert sm.status == PositionStatus.OPEN
+    assert engine._paper_tracker.trade_history == []
 
 
 def test_step4_live_quote_updates_peak_but_net_loss_exit_waits_for_htf(tmp_path):
