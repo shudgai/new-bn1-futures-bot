@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi import Depends, FastAPI, HTTPException, Header, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -51,6 +51,7 @@ from core.paper_account import PaperAccount, get_taipei_now_str
 from core.trade_history_analysis import TradeHistoryAnalyzer
 from services.ma3_pivot_analysis import analyze_ma3_pivots
 from core.services.market_data_service import fetch_klines as fetch_chart_klines
+from core.services.dashboard_control_auth import require_dashboard_control_origin
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 logger = logging.getLogger(__name__)
@@ -1337,7 +1338,9 @@ async def get_ma3_pivot_analysis(
 
 
 @app.post("/api/ai-trade-analysis")
-async def run_ai_trade_analysis():
+async def run_ai_trade_analysis(
+    _same_origin: None = Depends(require_dashboard_control_origin),
+):
     """要求自建 AI 立即重新分析已平倉交易；僅產生建議，不影響交易設定。"""
     analyzer = engine.symbol_rotation.trade_analysis
     analyzer.analysis["history_digest"] = ""
@@ -1360,7 +1363,9 @@ async def run_ai_trade_analysis():
 
 @app.post("/api/restart")
 @app.post("/api/toggle")
-async def toggle_bot():
+async def toggle_bot(
+    _same_origin: None = Depends(require_dashboard_control_origin),
+):
     async with _bot_control_lock:
         if os.path.exists(BOT_PAUSED_FILE):
             os.remove(BOT_PAUSED_FILE)
@@ -1474,7 +1479,10 @@ async def export_trades(date: str = None):
     )
 
 @app.post("/api/manual_close")
-async def manual_close(req: ManualCloseRequest):
+async def manual_close(
+    req: ManualCloseRequest,
+    _same_origin: None = Depends(require_dashboard_control_origin),
+):
     symbol = req.symbol.strip()
     if not symbol:
         raise HTTPException(status_code=422, detail="缺少幣種")
@@ -1529,7 +1537,9 @@ async def manual_close(req: ManualCloseRequest):
 
 
 @app.post("/api/reset_account")
-async def reset_account():
+async def reset_account(
+    _same_origin: None = Depends(require_dashboard_control_origin),
+):
     async with _bot_control_lock:
         was_running = bool(getattr(engine, "is_running", False))
         if was_running:
