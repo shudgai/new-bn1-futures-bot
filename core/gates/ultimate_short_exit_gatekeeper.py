@@ -924,7 +924,7 @@ class UltimateShortExitGatekeeper:
 
         # 🚨【使用者最高指示：K線若不是大瀑布、異常K，就要讓他走完，不要一開始就平倉；變回同向K線就可以不平倉（多空都要改）】
         # 若當前未收線 live K 棒已形成，且即時最新價/K 棒已變回順向同向 K（做空變回紅 K 陰線 quote <= live_open；做多變回綠 K 陽線 quote >= live_open），
-        # 且非反向巨型瀑布（> 1.5 ATR 貫穿中軌）或異常K，100% 一票否決平倉 (VETO_HOLD)，讓部位走完、避免在反彈回踩變回同向時被提前洗下車！
+        # 且非反向巨型瀑布（> 2.0 ATR 貫穿中軌）或異常K，100% 一票否決平倉 (VETO_HOLD)，讓部位走完、避免在反彈回踩變回同向時被提前洗下車！
         if frame is not None and isinstance(frame, pd.DataFrame) and len(frame) >= 1:
             last_raw_candle = frame.iloc[-1]
             last_is_closed = last_raw_candle.get("is_closed")

@@ -1044,7 +1044,7 @@ class ExitGate:
                 "hard_stop_policy": "3_ATR_OR_2_PERCENT",
             }
 
-        # 極端反向瀑布依 1.5 ATR 且貫穿 KC 中軌判定，優先於一般持倉防洗條件。
+        # 極端反向瀑布依 2.0 ATR 且貫穿 KC 中軌判定，優先於一般持倉防洗條件。
         from core.gates.holding_protection_gate import is_same_bar_as_entry
         is_same_bar = is_same_bar_as_entry(pos, raw_df)
         from core.services.exits.authorized_position_exit import meme_strategy_disaster_disabled
@@ -1060,23 +1060,23 @@ class ExitGate:
             ma5_val = float(c_curr.get("ma5", 0.0))
             if side == "LONG":
                 is_heavy_selling_dump = bool(
-                    (c_open_v - c_close_v >= 1.5 * atr_val)
+                    (c_open_v - c_close_v >= 2.0 * atr_val)
                     and ((c_open_v >= kc_mid and c_close_v < kc_mid) or (ma5_val > 0 and c_close_v < ma5_val))
                 )
                 if is_heavy_selling_dump:
                     return True, "EXIT_BY_EXTREME_WATERFALL", {
                         **meta,
-                        "cause": f"高位大賣壓極端瀑布第一時間避險: 單根大陰棒實體={c_open_v-c_close_v:.6f}，達 1.5 ATR 且跌破防守線，立即市價平多！",
+                        "cause": f"高位大賣壓極端瀑布第一時間避險: 單根大陰棒實體={c_open_v-c_close_v:.6f}，達 2.0 ATR 且跌破防守線，立即市價平多！",
                     }
             elif side == "SHORT":
                 is_heavy_buying_surge = bool(
-                    (c_close_v - c_open_v >= 1.5 * atr_val)
+                    (c_close_v - c_open_v >= 2.0 * atr_val)
                     and ((c_open_v <= kc_mid and c_close_v > kc_mid) or (ma5_val > 0 and c_close_v > ma5_val))
                 )
                 if is_heavy_buying_surge:
                     return True, "EXIT_BY_EXTREME_WATERFALL", {
                         **meta,
-                        "cause": f"低位大買盤垂直軋空第一時間避險: 單根大陽棒實體={c_close_v-c_open_v:.6f}，達 1.5 ATR 且突破防守線，立即市價平空！",
+                        "cause": f"低位大買盤垂直軋空第一時間避險: 單根大陽棒實體={c_close_v-c_open_v:.6f}，達 2.0 ATR 且突破防守線，立即市價平空！",
                     }
 
         # ══════════════════════════════════════════════════════════════════

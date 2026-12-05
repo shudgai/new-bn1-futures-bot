@@ -1633,7 +1633,7 @@ class TradingEngine:
                 if closed:
                     return True
 
-        # 1. 毫秒級極端反向大瀑布（實體 >= 1.5 ATR 且貫穿中軌）立即市價避險離場
+        # 1. 毫秒級極端反向大瀑布（實體 >= 2.0 ATR 且貫穿中軌）立即市價避險離場
         # 受 ENABLE_INSTANT_TICK_WATERFALL_EXIT 控制（預設停用），防止秒級插針毛刺誤判平倉。
         from core.config import ENABLE_INSTANT_TICK_WATERFALL_EXIT
         instant_waterfall_enabled = getattr(self, "enable_instant_tick_waterfall", None)
@@ -2974,6 +2974,16 @@ class TradingEngine:
                         elapsed_seconds=decision['_pipeline_grace_elapsed'],
                         adverse_slippage_atr=decision['_pipeline_grace_adverse_atr'],
                     )
+            from core.services.entry_contract import entry_candle_color_problem
+            candle_color_problem = entry_candle_color_problem(
+                snapshot['frame'], price, side,
+            )
+            if candle_color_problem:
+                log_entry_gate(
+                    self, symbol, side, 'EXECUTION', candle_color_problem, bar,
+                )
+                return False
+
             direction_problem = (
                 None if pipeline_ttl_grace or decision['type'] in (
                     'CLIMAX_REVERSAL_FLIP', 'KC_REALTIME_RAIL_BREACH_SHORT',

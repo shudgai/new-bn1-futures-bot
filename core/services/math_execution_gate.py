@@ -671,14 +671,14 @@ def validate_exit_math(
                 return False, "BLOCKED_EXIT_ABNORMAL_CANDLE_DATA_INVALID", details
             body = opening - quote if side == "LONG" else quote - opening
             crossed = quote < middle if side == "LONG" else quote > middle
-            live_waterfall = (body >= 1.5 * atr and crossed)
+            live_waterfall = (body >= 2.0 * atr and crossed)
 
             prev_open = _number(previous.get("open"))
             prev_close = _number(previous.get("close"))
             prev_mid = _number(previous.get("kc_middle")) or middle
             prev_body = (prev_open - prev_close) if side == "LONG" else (prev_close - prev_open) if (prev_open is not None and prev_close is not None) else None
             prev_crossed = (prev_open >= prev_mid and prev_close < prev_mid) if side == "LONG" else (prev_open <= prev_mid and prev_close > prev_mid) if (prev_open is not None and prev_close is not None and prev_mid is not None) else False
-            prev_waterfall = bool(prev_body is not None and prev_body >= 1.5 * atr and prev_crossed)
+            prev_waterfall = bool(prev_body is not None and prev_body >= 2.0 * atr and prev_crossed)
 
             if not live_waterfall and not prev_waterfall:
                 return False, "BLOCKED_EXIT_ABNORMAL_CANDLE_NOT_CONFIRMED", details

@@ -1175,10 +1175,10 @@ def check_exit_conditions(
             if current_position == PositionState.LONG
             else max(current_price, close) > middle
         )
-        if adverse_body >= max(1.5, waterfall_atr_mult) * atr_val and crossed_middle:
+        if adverse_body >= max(2.0, waterfall_atr_mult) * atr_val and crossed_middle:
             return {
                 "action": "EMERGENCY_CLOSE",
-                "reason": f"大瀑布/異常反向 K 實體={adverse_body:.4f}，貫穿 KC 中軌且達 {max(1.5, waterfall_atr_mult):.1f} ATR，緊急平倉",
+                "reason": f"大瀑布/異常反向 K 實體={adverse_body:.4f}，貫穿 KC 中軌且達 {max(2.0, waterfall_atr_mult):.1f} ATR，緊急平倉",
                 "atr": atr_val,
                 "entry_price": entry_price,
                 "current_price": current_price,
@@ -1756,7 +1756,7 @@ def evaluate_exit_logic(
             }
 
         # 或單根巨幅大陰線直接貫穿雙線並跌破 KC 下軌
-        single_huge_waterfall = is_red_0 and ((o0 - c0) >= 1.5 * atr_val) and (c0 < kc_lower) and (o0 >= kc_mid)
+        single_huge_waterfall = is_red_0 and ((o0 - c0) >= 2.0 * atr_val) and (c0 < kc_lower) and (o0 >= kc_mid)
         condition_2_break = (both_red and both_below_dual) or single_huge_waterfall
 
         # 3. 【均線死叉破前低】
@@ -1906,13 +1906,13 @@ def evaluate_exit_with_trend_lock(
         else max(c0 - o0, 0.0)
     )
     if (
-        atr > 0 and adverse_body >= 1.5 * atr
+        atr > 0 and adverse_body >= 2.0 * atr
         and ((current_position == PositionState.LONG and o0 >= kc_mid and c0 < kc_mid)
              or (current_position == PositionState.SHORT and o0 <= kc_mid and c0 > kc_mid))
     ):
         return {
             "action": "EMERGENCY_CLOSE",
-            "reason": f"大瀑布/異常反向 K 實體={adverse_body:.4f} 達 1.5 ATR 並貫穿 KC 中軌，緊急平倉",
+            "reason": f"大瀑布/異常反向 K 實體={adverse_body:.4f} 達 2.0 ATR 並貫穿 KC 中軌，緊急平倉",
         }
 
     # =========================================================

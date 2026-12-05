@@ -14,7 +14,9 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
     """Authorize an intrabar adverse body using the preceding closed ATR.
 
     This is an immediate disaster exit: it has no entry grace period and does
-    not wait for the current 1m candle to close.
+    not wait for the current 1m candle to close. The 5m/15m trend must be
+    confirmed opposite the position before this strategy exit is allowed;
+    account hard stops remain independent.
     """
     logger = logging.getLogger(__name__)
     try:
@@ -25,6 +27,28 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
         side = str(position.get("side") or "").upper()
         if side not in ("LONG", "SHORT"):
             raise ValueError("invalid position side")
+        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+
+        htf_block = htf_cycle_exit_block_reason(position, frame)
+        from core.gates.htf_trend_lock import htf_frame_direction
+
+        opposite_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
+        direction_5m = htf_frame_direction(frame, "5m")
+        direction_15m = htf_frame_direction(frame, "15m")
+        macro_reversed = (
+            direction_5m == opposite_direction
+            and direction_15m == opposite_direction
+        )
+        if htf_block == "VETO_EXIT_HTF_CYCLE_UNCHANGED" or (
+            htf_block is None and not macro_reversed
+        ):
+            logger.info(
+                "WATERFALL_EXIT_VETO_HTF_NOT_REVERSED symbol=%s side=%s "
+                "gate=%s direction_5m=%s direction_15m=%s",
+                position.get("symbol"), side, htf_block or "NONE",
+                direction_5m, direction_15m,
+            )
+            return None
         now = time.time() * 1000 if now_ms is None else float(now_ms)
         snapshot = float(frame.attrs["snapshot_ms"])
         interval = float(frame.attrs["timeframe_ms"])
@@ -91,9 +115,10 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
         sign = 1 if side == "LONG" else -1
         body = sign * (opening - price)
         # 低波動盤整時 1m ATR 可能縮至 0.08% (1-2 ticks)，必須套用最小波動地板
-        # (預設 0.4% ATR 地板 => 1.5 * ATR >= 0.6% 實體)，避免 2 tick 跳動誤觸大瀑布平倉。
+        # (預設 0.4% ATR 地板)，避免低波動盤整的小跳動誤觸大瀑布平倉。
+        from core.config import CHANNEL_WATERFALL_BODY_ATR
         effective_atr = max(atr, opening * 0.004)
-        threshold = 1.5 * effective_atr
+        threshold = CHANNEL_WATERFALL_BODY_ATR * effective_atr
         if body < threshold and not math.isclose(body, threshold, rel_tol=1e-12, abs_tol=0):
             return None
         # 🚨 大瀑布核心鐵律（嚴格遵循 AGENTS.md 與防洗盤協議）：
@@ -107,6 +132,7 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
             "side": side, "body": body, "atr": atr, "threshold": threshold,
             "kc_middle": middle, "quote": price, "candle_open": opening,
             "bar_timestamp": stamp, "reference_bar_timestamp": prior_stamp,
+            "htf_cycle_gate": htf_block or "HTF_CYCLE_ENDED_OR_UNAVAILABLE",
         }
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
         symbol = position.get("symbol") if isinstance(position, dict) else None

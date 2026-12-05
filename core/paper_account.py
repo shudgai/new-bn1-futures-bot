@@ -1499,40 +1499,12 @@ class PaperAccount:
             )
             return False
 
-        mtf_colorless_entry = (
-            entry_context.get("entry_method_authority") == "MTF_KC_STATE_MACHINE"
-            and isinstance(entry_context.get("mtf_final_evaluation"), dict)
-            and entry_context["mtf_final_evaluation"].get("reason")
-            in {
-                "MTF_KC_BREAKOUT_ENTRY",
-                "MTF_KC_MIDLINE_HOLD_ENTRY",
-                "MTF_KC_IMMEDIATE_REVERSE_ENTRY",
-            }
-        )
-        if (
-            not mtf_colorless_entry
-            and entry_context.get("manual_entry") is not True
-            and _guard_frame is not None
-            and isinstance(_guard_frame, pd.DataFrame)
-            and len(_guard_frame) > 0
-        ):
-            try:
-                _latest_bar = _guard_frame.iloc[-1]
-                _current_open = float(_latest_bar.get("open", 0.0))
-                _ticker_price = float(price)
-                if _current_open > 0 and math.isfinite(_ticker_price):
-                    if side.upper() == "LONG" and _ticker_price <= _current_open:
-                        msg = f"[防呆攔截] 準備開多但當前非綠K (現價 <= 開盤價)，取消下單"
-                        print(f"🛑 {msg} (現價={_ticker_price:.6f} <= 開盤價={_current_open:.6f})", flush=True)
-                        self.log(f"🛑 {msg} ({symbol})", "CRITICAL")
-                        return False
-                    elif side.upper() == "SHORT" and _ticker_price >= _current_open:
-                        msg = f"[防呆攔截] 準備開空但當前非紅K (現價 >= 開盤價)，取消下單"
-                        print(f"🛑 {msg} (現價={_ticker_price:.6f} >= 開盤價={_current_open:.6f})", flush=True)
-                        self.log(f"🛑 {msg} ({symbol})", "CRITICAL")
-                        return False
-            except Exception as _guard_exc:
-                pass
+        from core.services.entry_contract import entry_candle_color_problem
+        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper())
+        if color_problem:
+            self.open_reject_reasons[symbol] = color_problem
+            self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
+            return False
 
         try:
             frozen_atr = float(atr or 0.0)
@@ -1945,24 +1917,12 @@ class PaperAccount:
         if _guard_frame is None:
             _guard_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
 
-        if _guard_frame is not None and isinstance(_guard_frame, pd.DataFrame) and len(_guard_frame) > 0:
-            try:
-                _latest_bar = _guard_frame.iloc[-1]
-                _current_open = float(_latest_bar.get("open", 0.0))
-                _ticker_price = float(price)
-                if _current_open > 0 and math.isfinite(_ticker_price):
-                    if side.upper() == "LONG" and _ticker_price <= _current_open:
-                        msg = f"[防呆攔截] 準備開多但當前非綠K (現價 <= 開盤價)，取消下單"
-                        print(f"🛑 {msg} (現價={_ticker_price:.6f} <= 開盤價={_current_open:.6f})", flush=True)
-                        self.log(f"🛑 {msg} ({symbol})", "CRITICAL")
-                        return False
-                    elif side.upper() == "SHORT" and _ticker_price >= _current_open:
-                        msg = f"[防呆攔截] 準備開空但當前非紅K (現價 >= 開盤價)，取消下單"
-                        print(f"🛑 {msg} (現價={_ticker_price:.6f} >= 開盤價={_current_open:.6f})", flush=True)
-                        self.log(f"🛑 {msg} ({symbol})", "CRITICAL")
-                        return False
-            except Exception as _guard_exc:
-                pass
+        from core.services.entry_contract import entry_candle_color_problem
+        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper())
+        if color_problem:
+            self.open_reject_reasons[symbol] = color_problem
+            self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
+            return False
 
         leverage = leverage or (
             get_signal_leverage(symbol, signal_score)

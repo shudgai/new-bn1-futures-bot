@@ -1181,6 +1181,30 @@ def continuation_direction_problem(side, opening, close, ma5, previous_ma5):
         return 'BLOCKED_BY_INVALID_CONTINUATION_DATA'
 
 
+def entry_candle_color_problem(frame, quote, side):
+    """Require the active entry candle to agree with the order direction."""
+    try:
+        if side not in ('LONG', 'SHORT') or frame is None or frame.empty:
+            return 'BLOCKED_BY_INVALID_CANDLE_COLOR_DATA'
+        bar = frame.iloc[-1]
+        opening = float(bar['open'])
+        if 'is_closed' in frame.columns and bool(bar['is_closed']):
+            close = float(bar['close'])
+        else:
+            close = float(quote)
+        if not all(math.isfinite(value) and value > 0 for value in (opening, close)):
+            return 'BLOCKED_BY_INVALID_CANDLE_COLOR_DATA'
+        if close == opening:
+            return 'BLOCKED_LONG_ON_DOJI_CANDLE' if side == 'LONG' else 'BLOCKED_SHORT_ON_DOJI_CANDLE'
+        if side == 'LONG' and close < opening:
+            return 'BLOCKED_LONG_ON_BEARISH_CANDLE'
+        if side == 'SHORT' and close > opening:
+            return 'BLOCKED_SHORT_ON_BULLISH_CANDLE'
+        return None
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return 'BLOCKED_BY_INVALID_CANDLE_COLOR_DATA'
+
+
 def continuation_kc_problem(frame, side):
     """Require closed-candle KC confirmation; LONG also needs a rising KC edge."""
     try:
@@ -1235,6 +1259,9 @@ def entry_direction_problem(frame, quote, side):
     try:
         if side not in ('LONG', 'SHORT') or frame is None or frame.empty:
             return 'BLOCKED_BY_INVALID_CONTINUATION_DATA'
+        candle_problem = entry_candle_color_problem(frame, quote, side)
+        if candle_problem:
+            return candle_problem
         live = frame.iloc[-1]
         is_forming = 'is_closed' in frame.columns and not bool(live['is_closed'])
         if is_forming:

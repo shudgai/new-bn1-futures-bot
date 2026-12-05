@@ -8,7 +8,7 @@ from core.services.exits.peak_trailing_exit import ABNORMAL_BODY_ATR, ABNORMAL_R
 try:
     from core import config
     # A fallback if it exists, though peak_trailing uses ABNORMAL_BODY_ATR
-    WATERFALL_BODY_ATR = getattr(config, 'CHANNEL_WATERFALL_BODY_ATR', 1.5)
+    WATERFALL_BODY_ATR = getattr(config, 'CHANNEL_WATERFALL_BODY_ATR', 2.0)
 except Exception:
     WATERFALL_BODY_ATR = 1.5
 

@@ -1578,7 +1578,7 @@ class HoldingProtectionExitGate:
                 adverse_body = max(curr_open - quote, curr_open - curr_close)
                 # 第一時間避險搶先出場：貫穿中軌或跌破 MA5 防守線
                 crossed = (quote < kc_middle) or (curr_close < kc_middle) or (ma5_val > 0 and quote < ma5_val)
-                if adverse_body >= 1.5 * atr and kc_middle > 0 and crossed:
+                if adverse_body >= 2.0 * atr and kc_middle > 0 and crossed:
                     return 'EXIT_BY_EXTREME_WATERFALL', {
                         'adverse_body': adverse_body, 'atr': atr,
                         'kc_middle': kc_middle,
@@ -1589,7 +1589,7 @@ class HoldingProtectionExitGate:
                 adverse_body = max(quote - curr_open, curr_close - curr_open)
                 # 第一時間避險搶先出場：貫穿中軌或突破 MA5 防守線
                 crossed = (quote > kc_middle) or (curr_close > kc_middle) or (ma5_val > 0 and quote > ma5_val)
-                if adverse_body >= 1.5 * atr and kc_middle > 0 and crossed:
+                if adverse_body >= 2.0 * atr and kc_middle > 0 and crossed:
                     return 'EXIT_BY_EXTREME_WATERFALL', {
                         'adverse_body': adverse_body, 'atr': atr,
                         'kc_middle': kc_middle,
@@ -2412,7 +2412,7 @@ class HoldingProtectionExitGate:
                 live_ok = (
                     all(math.isfinite(value) for value in (atr, opening, middle, current_quote, adverse_body))
                     and atr > 0 and opening > 0 and middle > 0
-                    and adverse_body >= 1.5 * atr and crossed_middle
+                    and adverse_body >= 2.0 * atr and crossed_middle
                 )
                 prev_open = float(previous.get('open', 0.0))
                 prev_close = float(previous.get('close', 0.0))
@@ -2422,7 +2422,7 @@ class HoldingProtectionExitGate:
                 prev_ok = (
                     all(math.isfinite(value) for value in (prev_open, prev_close, prev_mid, prev_adverse))
                     and atr > 0 and prev_open > 0 and prev_mid > 0
-                    and prev_adverse >= 1.5 * atr and prev_crossed
+                    and prev_adverse >= 2.0 * atr and prev_crossed
                 )
                 if not live_ok and not prev_ok:
                     return _reject(wait_for_close=not candle_closed)

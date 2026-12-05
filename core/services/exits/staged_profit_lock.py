@@ -20,9 +20,11 @@ TIER2_RETAIN_RATIO = 0.85
 EXIT_REASON_TIER1 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER1"
 EXIT_REASON_TIER2 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER2"
 EXIT_REASON_SCHEME1 = "EXIT_BY_SCHEME1_PROFIT_LOCK_MA3_MA15"
-NET_ROI_LOCK_START_PCT = 5.0
-NET_ROI_TRAIL_GIVEBACK_PCT = 3.0
-NET_ROI_LOCK_RULE = "NET_ROE_PEAK_MINUS_3PP_FROM_5PP_V1"
+NET_ROI_LOCK_START_PCT = 10.0
+NET_ROI_TIER2_START_PCT = 20.0
+NET_ROI_TIER1_FLOOR_PCT = 4.0
+NET_ROI_TIER2_FLOOR_PCT = 12.0
+NET_ROI_LOCK_RULE = "NET_ROE_STAGED_FLOORS_10_TO_4_20_TO_12_V2"
 
 
 def check_exit_conditions(
@@ -256,22 +258,19 @@ def update_net_roi_profit_lock_state(
             float(state.get("peak_net_roi") or 0.0),
             current_roi,
         )
-        for boundary in (NET_ROI_LOCK_START_PCT, 10.0):
+        for boundary in (NET_ROI_LOCK_START_PCT, NET_ROI_TIER2_START_PCT):
             if math.isclose(peak_roi, boundary, rel_tol=0.0, abs_tol=1e-9):
                 peak_roi = boundary
                 break
-        if state.get("rule") != NET_ROI_LOCK_RULE:
+        same_rule = state.get("rule") == NET_ROI_LOCK_RULE
+        if not same_rule:
             # Do not carry an account-balance gross-ROI floor into the
             # position-margin net-ROE policy: they have different units.
             state = {}
-        previous_floor = max(
-            float(position.get("net_roi_locked_floor") or 0.0),
-            float(extra.get("net_roi_locked_floor") or 0.0),
-            float(state.get("locked_roi_floor") or 0.0),
-        )
+        previous_floor = float(state.get("locked_roi_floor") or 0.0) if same_rule else 0.0
         candidate_floor = 0.0
         if peak_roi >= NET_ROI_LOCK_START_PCT:
-            candidate_floor = peak_roi - NET_ROI_TRAIL_GIVEBACK_PCT
+            candidate_floor = NET_ROI_TIER2_FLOOR_PCT if peak_roi >= NET_ROI_TIER2_START_PCT else NET_ROI_TIER1_FLOOR_PCT
         locked_floor = max(previous_floor, candidate_floor)
         state.update(
             rule=NET_ROI_LOCK_RULE,
