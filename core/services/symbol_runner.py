@@ -2523,43 +2523,37 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
         if _htf_side in ("LONG", "SHORT"):
             cand_side_enum = Side(_htf_side)
-            from core.symbol_aliases import is_lobster_symbol
-            ltf_side = getattr(getattr(intent, "side", None), "value", None)
-            if is_lobster_symbol(symbol) and not (
-                intent.is_open and ltf_side == _htf_side
-            ):
-                logger.info(
-                    "HTF_LTF_TRIGGER_VETO symbol=%s htf_side=%s "
-                    "ltf_intent=%s ltf_side=%s reason=ONE_MINUTE_TRIGGER_NOT_CONFIRMED",
-                    symbol, _htf_side, intent.intent_type.value, ltf_side or "NONE",
-                )
-                intent = TradeIntent(
-                    IntentType.NONE,
-                    symbol=symbol,
-                    reason="BLOCKED_LOBSTER_1M_ENTRY_TRIGGER",
-                    indicators={
-                        "htf_candidate": _htf_side,
-                        "htf_only_entry": _htf_entry_det,
-                    },
-                )
-            else:
-                indicators = dict(getattr(intent, "indicators", {}) or {})
-                indicators["htf_only_entry"] = _htf_entry_det
-                intent = TradeIntent(
-                    intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
-                    symbol=symbol,
-                    side=cand_side_enum,
-                    price=quote,
-                    amount_usdt=dynamic_notional,
-                    indicators=indicators,
-                    reason=f"HTF_ONLY_{_htf_side}:{_htf_entry_reason}",
-                    extra={
-                        "entry_type": "HTF_ONLY_ENTRY",
-                        "entry_authority": "HTF_ONLY",
-                        "htf_only": True,
-                    },
-                )
-                paper_core_three_line_entry = True
+            indicators = dict(getattr(intent, "indicators", {}) or {})
+            indicators["htf_only_entry"] = _htf_entry_det
+            indicators["ltf_observation"] = {
+                "intent": getattr(getattr(intent, "intent_type", None), "value", "NONE"),
+                "side": getattr(getattr(intent, "side", None), "value", None),
+                "reason": str(getattr(intent, "reason", "") or ""),
+            }
+            logger.info(
+                "HTF_ONLY_ENTRY_AUTHORIZED symbol=%s side=%s "
+                "ltf_intent=%s ltf_side=%s reason=%s",
+                symbol,
+                _htf_side,
+                indicators["ltf_observation"]["intent"],
+                indicators["ltf_observation"]["side"] or "NONE",
+                _htf_entry_reason,
+            )
+            intent = TradeIntent(
+                intent_type=(IntentType.OPEN_LONG if cand_side_enum == Side.LONG else IntentType.OPEN_SHORT),
+                symbol=symbol,
+                side=cand_side_enum,
+                price=quote,
+                amount_usdt=dynamic_notional,
+                indicators=indicators,
+                reason=f"HTF_ONLY_{_htf_side}:{_htf_entry_reason}",
+                extra={
+                    "entry_type": "HTF_ONLY_ENTRY",
+                    "entry_authority": "HTF_ONLY",
+                    "htf_only": True,
+                },
+            )
+            paper_core_three_line_entry = True
             is_htf_only_entry = True
         else:
             intent = TradeIntent(

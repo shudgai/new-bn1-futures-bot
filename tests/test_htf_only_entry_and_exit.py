@@ -242,8 +242,9 @@ def test_htf_only_entry_is_blocked_when_1m_market_is_consolidating(
     )
 
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 100.0))
-    # HTF authorization cannot replace the required, matching 1m entry trigger.
-    assert precondition_results == []
+    # HTF authority may create a candidate without a matching 1m trigger, but
+    # the independent closed-bar consolidation gate must still reject it.
+    assert precondition_results == [(False, "BLOCKED_CORE_THREE_LINE_KC_MIDLINE_FLAT")]
     assert sm.status == PositionStatus.NONE
     assert sm.current_position is None
 
