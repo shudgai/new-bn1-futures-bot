@@ -408,5 +408,7 @@ def test_htf_wrong_direction_stop_on_5m_break_or_chop():
     ok_loss, reason_loss, _ = evaluate_htf_wrong_direction_stop(
         pos, df_1m, current_quote=99.95, leverage=5.0, frame_5m=df_5m_bear, frame_15m=df_15m_bull,
     )
-    assert ok_loss is True
-    assert reason_loss == "EXIT_BY_HTF_WRONG_DIRECTION_SL"
+    # A bullish closed 15m cycle still supports the long, so a 5m-only break
+    # cannot authorize the ordinary HTF direction exit.
+    assert ok_loss is False
+    assert reason_loss == "HTF_WRONG_DIR_CYCLE_ACTIVE"

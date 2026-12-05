@@ -15,6 +15,9 @@ class FakeEngine:
         self.open_interest_changes = {}
         self.execution_exchange = None
         self.persist_state = False
+        self._channel_entry_quote_times = {
+            "龙虾/USDT": int(time.time() * 1000),
+        }
 
 
 def _patch_confirmed_long_trigger(monkeypatch):
@@ -97,9 +100,11 @@ def _make_bullish_frame(n: int = 50) -> pd.DataFrame:
     df["kc_middle"] = df["close"] - 0.08
     df["kc_upper"] = df["kc_middle"] + 0.50
     df["kc_lower"] = df["kc_middle"] - 0.50
-    df["atr"] = 0.05
+    # Keep the entry quote within the authorized 1 ATR MA5 distance.
+    df["atr"] = 0.15
     df.attrs["entry_finality_verified"] = True
     df.attrs["timeframe_ms"] = 60000
+    df.attrs["snapshot_ms"] = time.time() * 1000
     as_of_ms = int(df.iloc[-1]["timestamp"])
     df_5m = _make_bullish_htf_frame(300_000, as_of_ms)
     df_15m = _make_bullish_htf_frame(900_000, as_of_ms)

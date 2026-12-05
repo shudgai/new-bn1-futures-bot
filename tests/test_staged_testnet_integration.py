@@ -369,7 +369,9 @@ def test_manual_reduce_and_close_share_staged_ledger(setup_account):
         account, ex = setup_account()
         runtime = await account.enable_staged_risk(SYMBOL, POLICY, ["1"])
         ex.price = 102
-        assert await account.partial_close_position(SYMBOL, 102, "manual partial", 0.2)
+        assert await account.partial_close_position(
+            SYMBOL, 102, "manual partial", 0.2, is_manual=True,
+        )
         assert runtime.engine.position.qty == 8
         assert not runtime.engine.position.partial_tp_sent
         assert not account.trades
@@ -404,10 +406,14 @@ def test_nonterminal_market_ack_blocks_additional_reduction(setup_account):
                 result["status"] = "PARTIALLY_FILLED"
             return result
         runtime.engine.transport.place_order = delayed_status
-        assert not await account.partial_close_position(SYMBOL, 100, "partial", 0.2)
+        assert not await account.partial_close_position(
+            SYMBOL, 100, "partial", 0.2, is_manual=True,
+        )
         assert runtime.engine.position.status == "RECONCILE"
         posts = sum(method == "POST" for _, method, _ in ex.calls)
-        assert not await account.partial_close_position(SYMBOL, 100, "partial", 0.2)
+        assert not await account.partial_close_position(
+            SYMBOL, 100, "partial", 0.2, is_manual=True,
+        )
         assert sum(method == "POST" for _, method, _ in ex.calls) == posts
         await runtime.engine.reconcile()
         assert runtime.engine.position.status == "OPEN"

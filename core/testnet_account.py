@@ -4458,6 +4458,25 @@ class BinanceTestnetAccount:
         fraction: float = 0.5,
         is_manual: bool = False,
     ) -> bool:
+        position = self.positions.get(symbol)
+        meta = self.position_meta.get(symbol, {})
+        if position is not None and staged_enabled(position, meta):
+            runtime = self.staged_risk_runtimes.get(symbol)
+            if runtime is None or not is_manual:
+                return False
+            try:
+                fraction = float(fraction)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not math.isfinite(fraction) or not 0 < fraction < 1:
+                return False
+            if symbol in self.closing_lock:
+                return False
+            self.closing_lock.add(symbol)
+            try:
+                return await runtime.engine.request_reduce(fraction)
+            finally:
+                self.closing_lock.discard(symbol)
         if not is_manual:
             self.log(
                 f"POSITION_PARTIAL_EXIT_BLOCK symbol={symbol} reason={close_reason} "
@@ -4809,6 +4828,18 @@ class BinanceTestnetAccount:
                 "CRITICAL",
             )
             return False
+        if staged_enabled(position, meta) and is_manual and not is_limit:
+            runtime = self.staged_risk_runtimes.get(symbol)
+            if runtime is None:
+                return False
+            self.closing_lock.add(symbol)
+            try:
+                closed = await runtime.engine.request_close(close_reason)
+            finally:
+                self.closing_lock.discard(symbol)
+            if closed:
+                await self.refresh(force=True)
+            return closed
         from core.services.math_execution_gate import (
             is_emergency_exit, validate_exit_at_execution,
         )

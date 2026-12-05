@@ -1548,6 +1548,18 @@ def validate_exit_at_execution(
     if str(close_reason or "").strip() == "手動平倉":
         return True, "MANUAL_EXIT_APPROVED", {"exit_type": "MANUAL"}
 
+    from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
+    normalized_close_reason = str(close_reason or "").strip().upper()
+    position_hard_stop = normalized_close_reason in {
+        "CIRCUIT_BREAKER_HARD_SL", "HARD_STOP_LOSS",
+        "EXIT_INITIAL_ATR_HARD_STOP", "EXIT_BY_INITIAL_HARD_STOP",
+    }
+    if not is_urgent_safety_exit_reason(close_reason) and not position_hard_stop:
+        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+        htf_block = htf_cycle_exit_block_reason(position, frame)
+        if htf_block is not None:
+            return False, htf_block, {"exit_type": "BLOCKED", "gate": htf_block}
+
     opened = position.get("open_timestamp") or position.get("entry_timestamp")
     if opened is None:
         opened = metadata.get("open_timestamp") or metadata.get("entry_timestamp")

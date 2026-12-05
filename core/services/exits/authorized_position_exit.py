@@ -165,6 +165,41 @@ def swing_exit_authorization(
     return False, "VETO_HOLD_UNTIL_SWING_END_OR_DISASTER"
 
 
+def htf_cycle_exit_block_reason(
+    position: Mapping[str, Any], frame: Any, *,
+    frame_5m: Any = None, frame_15m: Any = None,
+) -> str | None:
+    """Block ordinary closes while either confirmed HTF cycle supports the position."""
+    side = str((position or {}).get("side") or "").upper()
+    if side not in ("LONG", "SHORT"):
+        return "VETO_EXIT_HTF_SIDE_INVALID"
+    from core.gates.htf_trend_lock import _resolve_pairs
+
+    attrs = getattr(frame, "attrs", {})
+    pairs = _resolve_pairs(
+        frame,
+        frame_5m if frame_5m is not None else (
+            attrs.get("df_5m") if isinstance(attrs, Mapping) else None
+        ),
+        frame_15m if frame_15m is not None else (
+            attrs.get("df_15m") if isinstance(attrs, Mapping) else None
+        ),
+    )
+    if any(not isinstance(pairs.get(label), Mapping) for label in ("5m", "15m")):
+        return "VETO_EXIT_HTF_DATA_UNAVAILABLE"
+    for label in ("5m", "15m"):
+        try:
+            data = pairs[label]
+            delta = float(data["mid"]) - float(data["prev_mid"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return "VETO_EXIT_HTF_DATA_UNAVAILABLE"
+        if not math.isfinite(delta):
+            return "VETO_EXIT_HTF_DATA_UNAVAILABLE"
+        if (side == "LONG" and delta > 0) or (side == "SHORT" and delta < 0):
+            return "VETO_EXIT_HTF_CYCLE_UNCHANGED"
+    return None
+
+
 def meme_strategy_disaster_disabled(symbol: str, reason: str) -> bool:
     from core.symbol_aliases import is_meme_breakout_symbol
     from core.services.math_execution_gate import is_emergency_exit
@@ -579,6 +614,30 @@ class UltimateExitGatekeeper:
         if not math.isfinite(exit_price) or exit_price <= 0:
             logger.error("ULTIMATE_EXIT_INVALID_PRICE symbol=%s price=%s", symbol, price)
             return False
+
+        from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
+        is_explicit_manual_close = is_manual and str(reason).strip() == "手動平倉"
+        # Priority tickets are independently validated below against their
+        # position, reason, issue time, and quote. Do not make that evidence
+        # depend on unrelated HTF attrs being present on the 1m frame.
+        is_priority_ticket = normalized_reason.startswith("PRIORITY_EXIT_")
+        is_position_hard_stop = normalized_reason in {
+            "CIRCUIT_BREAKER_HARD_SL", "HARD_STOP_LOSS",
+            "EXIT_INITIAL_ATR_HARD_STOP", "EXIT_BY_INITIAL_HARD_STOP",
+        }
+        if (
+            not is_explicit_manual_close
+            and not is_priority_ticket
+            and not is_position_hard_stop
+            and not is_urgent_safety_exit_reason(reason)
+        ):
+            htf_block = htf_cycle_exit_block_reason(position, frame)
+            if htf_block is not None:
+                logger.info(
+                    "VETO_EXIT_HTF_CYCLE_UNCHANGED symbol=%s side=%s reason=%s gate=%s",
+                    symbol, (position or {}).get("side"), reason, htf_block,
+                )
+                return False
 
         if "EXIT_BY_GROSS_STAGED_PROFIT_LOCK" in normalized_reason:
             gross_lock = (position or {}).get("gross_profit_lock_state") or {}
