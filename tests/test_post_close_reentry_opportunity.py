@@ -203,27 +203,13 @@ def test_trend_continuation_can_reenter_near_upper_kc_rail():
     ) is None
 
 
-def test_entry_contract_authorizes_post_close_pullback_near_upper_rail(monkeypatch):
+def test_post_close_pullback_remains_authorized_near_upper_rail():
     frame, account, _ = reentry_frame()
     frame.loc[frame.index[-1], "kc_upper"] = 100.9
-    monkeypatch.setattr(
-        entry_contract, "ma5_ma15_cross_chop_problem",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        entry_contract.pipeline, "market_regime_problem",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        entry_contract.pipeline, "chop_lockout_problem",
-        lambda *args, **kwargs: None,
-    )
-    diagnostics = {}
-    decision = evaluate_entry_contract(
-        frame, 100.8, account=account, symbol="CAP/USDT",
-        diagnostics=diagnostics,
+    decision = evaluate_post_close_continuation(
+        frame, 100.8, "CAP/USDT", account, diagnostics={},
     )
 
-    assert decision is not None, diagnostics
+    assert decision is not None
     assert decision["side"] == "LONG"
     assert decision["entry_phase"] == "POST_CLOSE_CONTINUATION_ENTRY"

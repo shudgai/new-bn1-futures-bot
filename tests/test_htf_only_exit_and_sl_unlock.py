@@ -51,7 +51,8 @@ def _make_1m_df():
 
 
 def test_policy_config_reflects_htf_only_requirements():
-    assert POSITION_EXIT_POLICY_CONFIG["policy"] == "5M_AND_15M_CLOSED_KC_MID_MA5_MA15_REVERSAL"
+    assert POSITION_EXIT_POLICY_CONFIG["policy"] == "HTF_REVERSAL_OR_NET_ROE_PROFIT_LOCK"
+    assert POSITION_EXIT_POLICY_CONFIG["ordinary_kc_reversal"] == "5M_AND_15M_CLOSED_KC_MID_MA5_MA15_REVERSAL"
     assert POSITION_EXIT_POLICY_CONFIG["exit_decision_timeframe"] == "5M,15M"
     assert POSITION_EXIT_POLICY_CONFIG["exit_confirmation"] == "COMPLETED_CANDLES_ONLY"
     assert POSITION_EXIT_POLICY_CONFIG["ordinary_exit_1m_enabled"] is False

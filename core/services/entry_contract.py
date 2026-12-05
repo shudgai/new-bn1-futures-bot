@@ -1425,6 +1425,36 @@ def _post_close_long_opportunity(closed, close_id):
         previous = closed.loc[closed['timestamp'] < signal_stamp].iloc[-1]
         previous_ma5, previous_ma15 = float(previous['ma5']), float(previous['ma15'])
         signal_ma5, signal_ma15 = float(signal['ma5']), float(signal['ma15'])
+        prior_history = closed.loc[closed['timestamp'] < signal_stamp].tail(20)
+        if not prior_history.empty:
+            prior_high = max(float(value) for value in prior_history['high'])
+            prior_atr = float(previous['atr'])
+            body = signal_close - signal_open
+            momentum_breakout = (
+                all(math.isfinite(value) and value > 0 for value in (
+                    prior_high, prior_atr, previous_ma5, previous_ma15,
+                    signal_ma5, signal_ma15,
+                ))
+                and signal_open <= prior_high < signal_close
+                and (body >= 0.6 * prior_atr or math.isclose(
+                    body, 0.6 * prior_atr, rel_tol=1e-12, abs_tol=0.0,
+                ))
+                and signal_ma5 >= previous_ma5
+                and signal_ma15 > previous_ma15
+                and signal_ma5 > signal_ma15
+                and signal_close > signal_ma5
+            )
+            if momentum_breakout:
+                return {
+                    'kind': 'MOMENTUM_BREAKOUT',
+                    'bar_id': signal_stamp,
+                    'support': prior_high,
+                    'signal_high': signal_high,
+                    'signal_low': signal_low,
+                    'signal_close': signal_close,
+                    'atr': prior_atr,
+                }
+
         trend_ready = (
             all(math.isfinite(value) and value > 0 for value in (
                 previous_ma5, previous_ma15, signal_ma5, signal_ma15,
@@ -1468,7 +1498,11 @@ def _post_close_long_opportunity(closed, close_id):
                 if valid_pullback and touched_supports:
                     valid_multi_pullback = True
 
-            if single_bar_pullback or valid_multi_pullback:
+            pullback_history_healthy = all(
+                float(row['close']) >= float(row['ma15'])
+                for _, row in eligible.iloc[:-1].iterrows()
+            )
+            if pullback_history_healthy and (single_bar_pullback or valid_multi_pullback):
                 return {
                     'kind': 'PULLBACK_SUPPORT',
                     'bar_id': signal_stamp,
@@ -1479,33 +1513,6 @@ def _post_close_long_opportunity(closed, close_id):
                     'atr': float(previous.get('atr') or 0.),
                 }
 
-        previous = closed.loc[closed['timestamp'] < signal_stamp].tail(20)
-        if previous.empty:
-            return None
-        prior_high = max(float(value) for value in previous['high'])
-        prior = closed.loc[closed['timestamp'] < signal_stamp].iloc[-1]
-        prior_atr = float(prior['atr'])
-        body = signal_close - signal_open
-        if (all(math.isfinite(value) and value > 0 for value in (
-                    prior_high, prior_atr, previous_ma5, previous_ma15,
-                    signal_ma5, signal_ma15))
-                and signal_open <= prior_high < signal_close
-                and (body >= 0.6 * prior_atr or math.isclose(
-                    body, 0.6 * prior_atr, rel_tol=1e-12, abs_tol=0.0,
-                ))
-                and signal_ma5 >= previous_ma5
-                and signal_ma15 > previous_ma15
-                and signal_ma5 > signal_ma15
-                and signal_close > signal_ma5):
-            return {
-                'kind': 'MOMENTUM_BREAKOUT',
-                'bar_id': signal_stamp,
-                'support': prior_high,
-                'signal_high': signal_high,
-                'signal_low': signal_low,
-                'signal_close': signal_close,
-                'atr': prior_atr,
-            }
         return None
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
         return None
@@ -1546,8 +1553,9 @@ def evaluate_post_close_continuation(frame, quote, symbol, account, diagnostics=
         side = 'LONG' if close_action == 'CLOSE_LONG' else 'SHORT'
         close_id = float(latest_trade.get('id') or 0.)
         previous = closed.iloc[-1]
-        stamp = float(previous['timestamp'])
         previous_stamp = float(previous['timestamp'])
+        live = frame.iloc[-1]
+        stamp = float(live['timestamp'])
         quote = float(quote)
         if not all(math.isfinite(value) and value > 0
                    for value in (close_id, stamp, previous_stamp, quote)):

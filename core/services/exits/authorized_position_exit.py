@@ -194,7 +194,11 @@ def htf_cycle_exit_block_reason(
     position: Mapping[str, Any], frame: Any, *,
     frame_5m: Any = None, frame_15m: Any = None,
 ) -> str | None:
-    """Block ordinary closes while either confirmed HTF cycle supports the position."""
+    """Block ordinary closes while the confirmed 5M cycle supports the position.
+
+    The 15M snapshot is still required and supplied as context, but its slower
+    slope cannot veto an already confirmed 5M exit signal.
+    """
     side = str((position or {}).get("side") or "").upper()
     if side not in ("LONG", "SHORT"):
         return "VETO_EXIT_HTF_SIDE_INVALID"
@@ -210,9 +214,12 @@ def htf_cycle_exit_block_reason(
             attrs.get("df_15m") if isinstance(attrs, Mapping) else None
         ),
     )
-    if any(not isinstance(pairs.get(label), Mapping) for label in ("5m", "15m")):
+    if not isinstance(pairs.get("5m"), Mapping):
         return "VETO_EXIT_HTF_DATA_UNAVAILABLE"
-    for label in ("5m", "15m"):
+    # 5M is the execution timeframe for ordinary structure exits. 15M remains
+    # available as context, but must not veto a confirmed 5M cycle end; doing
+    # so can hold a position until the slower 15M slope finally catches up.
+    for label in ("5m",):
         try:
             data = pairs[label]
             delta = float(data["mid"]) - float(data["prev_mid"])

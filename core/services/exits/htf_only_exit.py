@@ -96,6 +96,7 @@ def evaluate_htf_only_ordinary_exit(
     """Evaluate ordinary structural exit strictly from completed 5M/15M HTF candles.
 
     Never uses 1M candles, 1M MA5/MA15, or 1M KC_MID.
+    A confirmed 5M reversal is sufficient; 15M is context and cannot postpone it.
     """
     side = str((position or {}).get("side") or "").upper()
     if side not in ("LONG", "SHORT"):
@@ -107,8 +108,10 @@ def evaluate_htf_only_ordinary_exit(
     p5 = pairs.get("5m")
     p15 = pairs.get("15m")
 
-    if not _is_valid_htf_snapshot(p5) or not _is_valid_htf_snapshot(p15):
-        return False, "HTF_DATA_INVALID", {"has_5m": p5 is not None, "has_15m": p15 is not None}
+    if not _is_valid_htf_snapshot(p5):
+        return False, "HTF_DATA_INVALID", {"has_5m": False, "has_15m": p15 is not None}
+    if not _is_valid_htf_snapshot(p15):
+        p15 = None
 
     # Check explicit unclosed/stale HTF attributes if provided
     attrs = getattr(frame, "attrs", {}) if frame is not None else {}
@@ -123,9 +126,11 @@ def evaluate_htf_only_ordinary_exit(
             except (TypeError, ValueError):
                 return False, "HTF_DATA_INVALID", {}
 
-    # 15M primary trend check: if 15M still strictly supports held side -> hold (pullback only)
+    # 5M is the primary confirmed exit timeframe. Keep 15M metrics for
+    # diagnostics, but do not wait for a full 15M reversal after 5M has
+    # confirmed the opposite structure.
     if side == "LONG":
-        p15_supports = (
+        p15_supports = bool(p15) and (
             float(p15["mid"]) > float(p15["prev_mid"])
             and float(p15["ma5"]) > float(p15["prev_ma5"])
             and float(p15["ma15"]) > float(p15["prev_ma15"])
@@ -136,7 +141,7 @@ def evaluate_htf_only_ordinary_exit(
             and float(p5["close"]) < float(p5["mid"])
         )
     else:
-        p15_supports = (
+        p15_supports = bool(p15) and (
             float(p15["mid"]) < float(p15["prev_mid"])
             and float(p15["ma5"]) < float(p15["prev_ma5"])
             and float(p15["ma15"]) < float(p15["prev_ma15"])
@@ -147,11 +152,8 @@ def evaluate_htf_only_ordinary_exit(
             and float(p5["close"]) > float(p5["mid"])
         )
 
-    if p15_supports:
-        return False, "HTF_EXIT_BLOCKED_15M_STILL_SUPPORTS_TREND", {"p15_supports": True, "p5_reversed": p5_reversed}
-
     if not p5_reversed:
-        return False, "HTF_EXIT_BLOCKED_5M_NOT_REVERSED", {"p15_supports": False, "p5_reversed": False}
+        return False, "HTF_EXIT_BLOCKED_5M_NOT_REVERSED", {"p15_supports": p15_supports, "p5_reversed": False}
 
     # 5M ATR buffer check (meme_holding=5M MA5 / 5M ATR 0.50) if 5M ATR is available
     atr_5m = p5.get("atr")
@@ -169,7 +171,7 @@ def evaluate_htf_only_ordinary_exit(
 
     return True, "EXIT_BY_HTF_5M_15M_STRUCTURE_REVERSAL", {
         "policy": POSITION_EXIT_POLICY_CONFIG["policy"],
-        "p15_supports": False,
+        "p15_supports": p15_supports,
         "p5_reversed": True,
     }
 
@@ -190,6 +192,28 @@ def evaluate_sl_lock_unlock(
     curr_ms = int(now_ms or time.time() * 1000)
     curr_sec = float(curr_ms) / 1000.0
     last_close_sec = float(getattr(state_machine, "last_close_ts", 0.0) or 0.0)
+
+    # Older persisted state may contain STOP_LOSS and the close timestamp in
+    # milliseconds while `last_close_ts` is absent/zero. Recover that finite
+    # timestamp so the lock expires instead of rejecting entries forever.
+    if not math.isfinite(last_close_sec) or last_close_sec <= 0.0:
+        try:
+            last_close_ms = float(
+                getattr(state_machine, "last_closed_timestamp_ms", 0.0) or 0.0
+            )
+            if not math.isfinite(last_close_ms) or last_close_ms <= 0.0:
+                last_close_ms = float(
+                    getattr(state_machine, "last_exit_candle_ts", 0.0) or 0.0
+                )
+            if last_close_ms > 0.0:
+                last_close_sec = (
+                    last_close_ms / 1000.0
+                    if last_close_ms >= 100_000_000_000
+                    else last_close_ms
+                )
+                state_machine.last_close_ts = last_close_sec
+        except (TypeError, ValueError, OverflowError):
+            last_close_sec = 0.0
 
     if last_close_sec <= 0.0 or (curr_sec - last_close_sec) < cooldown_sec:
         return False, "LAST_EXIT_SL_LOCK_COOLDOWN_ACTIVE"

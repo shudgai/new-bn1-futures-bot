@@ -475,9 +475,25 @@ def evaluate_htf_regime_entry_gate(
         lobster = False
         target_meme = False
 
+    early_turn_aligned = False
+    if lobster and state == "NEUTRAL":
+        # Allow an early entry after a confirmed 5M turn when 15M has stopped
+        # being decisively opposite and shows its first matching momentum.
+        # This avoids waiting for the slower 15M EMA20 slope to fully reverse.
+        try:
+            from core.gates.htf_trend_lock import (
+                _is_htf_early_turn_aligned,
+                _resolve_pairs,
+            )
+            pairs = _resolve_pairs(df_1m, df_5m, df_15m)
+            early_turn_aligned = _is_htf_early_turn_aligned(pairs, side)
+        except Exception:
+            early_turn_aligned = False
+    details["early_turn_aligned"] = early_turn_aligned
+
     target_meme_inputs: Optional[Dict[str, float]] = None
     # ── CHOP → 禁止所有開倉 ──
-    if state in {"CHOP", "NEUTRAL"}:
+    if state == "CHOP" or (state == "NEUTRAL" and not early_turn_aligned):
         prefix = "大週期中性等待" if state == "NEUTRAL" else "大週期震盪/糾結"
         reason = f"[禁開: {prefix}] {state_reason}"
         if lobster:

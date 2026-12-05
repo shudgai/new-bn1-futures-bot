@@ -223,7 +223,7 @@ def validate_htf_entry_trend(
         _regime_state, _regime_reason, _ = classify_htf_three_state(
             resolved_15m, resolved_5m, frame, symbol=symbol,
         )
-        if _regime_state == "CHOP" or (lobster and _regime_state in {"NEUTRAL", "UNKNOWN"}):
+        if _regime_state == "CHOP" or (lobster and _regime_state == "UNKNOWN"):
             reason_code = "NEUTRAL" if _regime_state == "NEUTRAL" else "CHOP"
             return False, f"BLOCKED_HTF_REGIME_{reason_code}: {_regime_reason}", {}
         expected_regime = "BULLISH" if side == "LONG" else "BEARISH"
@@ -567,6 +567,12 @@ def evaluate_htf_only_entry(
 
     regime_state = "UNKNOWN"
     regime_reason = ""
+    early_turn_side = None
+    try:
+        from core.symbol_aliases import is_lobster_symbol
+        lobster = is_lobster_symbol(symbol)
+    except ImportError:
+        lobster = False
     try:
         from core.gates.htf_regime_gate import (
             classify_htf_three_state,
@@ -575,13 +581,14 @@ def evaluate_htf_only_entry(
         regime_state, regime_reason, _ = classify_htf_three_state(
             resolved_15m, resolved_5m, frame, symbol=symbol,
         )
-        try:
-            from core.symbol_aliases import is_lobster_symbol
-            lobster = is_lobster_symbol(symbol)
-        except ImportError:
-            lobster = False
+        if lobster and regime_state == "NEUTRAL":
+            early_pairs = _resolve_pairs(frame, resolved_5m, resolved_15m)
+            if _is_htf_early_turn_aligned(early_pairs, "LONG"):
+                early_turn_side = "LONG"
+            elif _is_htf_early_turn_aligned(early_pairs, "SHORT"):
+                early_turn_side = "SHORT"
         if regime_state in ("CHOP", "UNKNOWN") or (
-            lobster and regime_state == "NEUTRAL"
+            lobster and regime_state == "NEUTRAL" and early_turn_side is None
         ):
             return None, f"BLOCKED_HTF_REGIME_{regime_state}:{regime_reason}", {
                 "htf_direction": overall_dir,
@@ -595,6 +602,9 @@ def evaluate_htf_only_entry(
     if lobster and regime_state in {"BULLISH", "BEARISH"}:
         cand_side = "LONG" if regime_state == "BULLISH" else "SHORT"
         trigger_tag = f"HTF_REGIME_{regime_state}_5M_ALIGNED"
+    elif lobster and early_turn_side in {"LONG", "SHORT"}:
+        cand_side = early_turn_side
+        trigger_tag = f"HTF_EARLY_5M_TURN_{cand_side}"
     elif overall_dir == "UPTREND":
         cand_side = "LONG"
         trigger_tag = "HTF_UPTREND"

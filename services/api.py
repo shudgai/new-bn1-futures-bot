@@ -2002,6 +2002,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             })
 
         block_markers = {}
+        entry_diagnostics = []
         # 1. 讀取 engine._entry_gate_diagnostics
         gate_diagnostics = getattr(engine, "_entry_gate_diagnostics", {})
         for (diag_sym, diag_side, diag_stage), diag_val in gate_diagnostics.items():
@@ -2028,12 +2029,21 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
         # 2. 讀取 engine._intercept_events (若有)
         for event in getattr(engine, "_intercept_events", {}).get(symbol, []):
             event_ts = int(event.get("timestamp") or 0)
+            if event_ts >= int(df["timestamp"].iloc[-1]) + interval_seconds * 1000:
+                continue
             matching_bars = df.index[df["timestamp"] <= event_ts]
             if len(matching_bars) == 0:
                 continue
             marker_idx = matching_bars[-1]
             reason = str(event.get("reason") or "")
             short_r, full_r = parse_intercept_info(reason)
+            entry_diagnostics.append({
+                "timestamp": int(df.loc[marker_idx, "timestamp"]),
+                "side": str(event.get("side") or "NONE").upper(),
+                "stage": str(event.get("stage") or "GATE"),
+                "reason": full_r,
+                "short_reason": short_r or reason[:48],
+            })
             block_markers.setdefault(marker_idx, []).append({
                 "action": "BLOCK",
                 "side": event.get("side", "NONE"),
@@ -2041,6 +2051,8 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "reason": full_r,
                 "short_reason": short_r,
             })
+        entry_diagnostics.sort(key=lambda item: item["timestamp"], reverse=True)
+        entry_diagnostics = entry_diagnostics[:100]
 
         # 3. 即時狀態診斷與 entry_block 構建（持倉時不顯示進場攔截，顯示持倉橫幅）
         entry_block = None
@@ -2134,6 +2146,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             "symbol": symbol,
             "timeframe": timeframe,
             "data": result,
+            "entry_diagnostics": entry_diagnostics,
             "entry_block": entry_block,
             "current_position": pos_info,
             "kc_direction": kc_direction,

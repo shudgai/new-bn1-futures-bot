@@ -2370,7 +2370,11 @@ class PaperAccount:
                 "WARNING",
             )
             return False
-        if math_reason == "PROFIT_CONFIRMED_TRUE_PIVOT_APPROVED":
+        pivot_exit_approved = math_reason in {
+            "PROFIT_CONFIRMED_TRUE_PIVOT_APPROVED",
+            "CONFIRMED_5M_TRUE_PIVOT_EXIT_APPROVED",
+        }
+        if pivot_exit_approved:
             from core.services.exits.strict_true_pivot import persist_profit_pivot_exit
 
             persist_profit_pivot_exit(self, symbol, position, close_reason, math_details)
@@ -2405,7 +2409,7 @@ class PaperAccount:
         pv_exit_approved = (math_reason == "PEAK_VALLEY_LOW_LATENCY_EXIT_APPROVED")
         if (DISABLE_STOP_LOSS and not is_manual and not mtf_exit_approved
                 and not profit_lock_close and not emergency_exit
-                and math_reason != "PROFIT_CONFIRMED_TRUE_PIVOT_APPROVED"
+                and not pivot_exit_approved
                 and not pv_exit_approved):
             reject_key = (symbol, close_reason)
             now_ts = time.time()
@@ -2414,7 +2418,7 @@ class PaperAccount:
                 self.log(f"⏸️ [自動停損已停用] 拒絕自動平倉 {symbol} ({close_reason})", "INFO")
             return False
         if (not is_manual and not mtf_exit_approved and ONLY_CLOSE_ON_PROFIT and not emergency_exit
-                and math_reason != "PROFIT_CONFIRMED_TRUE_PIVOT_APPROVED"
+                and not pivot_exit_approved
                 and not pv_exit_approved):
             pos = self.positions[symbol]
             side = pos["side"]

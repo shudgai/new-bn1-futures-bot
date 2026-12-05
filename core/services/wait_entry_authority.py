@@ -317,6 +317,25 @@ class WaitEntryAuthority:
     def _is_doji(candle: Mapping[str, float]) -> bool:
         return is_entry_doji(SimpleNamespace(**candle))
 
+    @classmethod
+    def _quote_adjusted_ma5_ma15(
+        cls, closed_candles: Sequence[Mapping[str, Any]], quote: Any,
+    ) -> tuple[Optional[float], Optional[float]]:
+        """Calculate live 1m SMA5/SMA15 using the current authoritative quote."""
+        live_quote = cls._number(quote)
+        if live_quote is None or live_quote <= 0 or not closed_candles:
+            return None, None
+        latest = closed_candles[-1]
+        close = cls._number(latest.get("close"))
+        ma5 = cls._number(latest.get("ma5"))
+        ma15 = cls._number(latest.get("ma15"))
+        if any(value is None or value <= 0 for value in (close, ma5, ma15)):
+            return None, None
+        return (
+            ma5 + (live_quote - close) / 5.0,
+            ma15 + (live_quote - close) / 15.0,
+        )
+
     @staticmethod
     def _trigger_id(symbol: str, side: str, live_bar_id: int, setup_bar_id: int) -> str:
         identity = f"{symbol}|{side}|{live_bar_id}|{setup_bar_id}"
@@ -459,13 +478,48 @@ class WaitEntryAuthority:
                 directional_big = body >= BIG_BODY_MIN * preceding["atr"]
                 missed_live_trigger = False
                 transition = None
+                try:
+                    current_ma5 = self._number(closed_candles[-1].get("ma5"))
+                    current_ma15 = self._number(closed_candles[-1].get("ma15"))
+                except (AttributeError, TypeError):
+                    current_ma5 = current_ma15 = None
+                long_ma_aligned = bool(
+                    current_ma5 is not None
+                    and current_ma15 is not None
+                    and current_ma5 > current_ma15
+                )
+                short_ma_aligned = bool(
+                    current_ma5 is not None
+                    and current_ma15 is not None
+                    and current_ma5 < current_ma15
+                )
+                if (
+                    (state.active_side == "LONG" and not long_ma_aligned)
+                    or (state.active_side == "SHORT" and not short_ma_aligned)
+                ):
+                    invalidated_side = state.active_side
+                    state.active_side = None
+                    state.setup_bar_id = None
+                    state.setup_atr = None
+                    state.diagnostic = "WAIT_SETUP_INVALIDATED_MA5_MA15_DIRECTION"
+                    self._append_event(
+                        "SETUP_INVALIDATED_MA5_MA15_DIRECTION",
+                        symbol,
+                        f"{latest_id}:{invalidated_side}",
+                        {
+                            "bar_id": latest_id,
+                            "side": invalidated_side,
+                            "ma5": current_ma5,
+                            "ma15": current_ma15,
+                        },
+                    )
                 if state.active_side is None:
-                    if color == "RED":
+                    if color == "RED" and long_ma_aligned:
                         state.active_side = "LONG"
                         state.setup_bar_id = latest_id
                         state.setup_atr = preceding["atr"]
                         transition = "SETUP_CREATED"
-                    elif color == "GREEN":
+                    elif color == "GREEN" and short_ma_aligned:
                         state.active_side = "SHORT"
                         state.setup_bar_id = latest_id
                         state.setup_atr = preceding["atr"]
@@ -571,6 +625,21 @@ class WaitEntryAuthority:
                 state.last_live_bar_id = live_id
                 state.frozen_live_atr = latest["atr"]
             fixed_atr = state.frozen_live_atr
+            latest_ma5, latest_ma15 = self._quote_adjusted_ma5_ma15(
+                closed_candles, quote,
+            )
+            if (
+                latest_ma5 is None
+                or latest_ma15 is None
+                or latest_ma5 <= 0
+                or latest_ma15 <= 0
+                or (state.active_side == "LONG" and latest_ma5 <= latest_ma15)
+                or (state.active_side == "SHORT" and latest_ma5 >= latest_ma15)
+            ):
+                state.diagnostic = "WAIT_MA5_MA15_DIRECTION_OPPOSES_ENTRY"
+                self._set_state(symbol, state)
+                self._save()
+                return {"status": state.diagnostic}
             directional_body = (
                 float(quote) - live["open"]
                 if state.active_side == "LONG"
@@ -899,6 +968,7 @@ class WaitEntryAuthority:
         position_present: bool,
         outcome: str,
         remaining_reconciled: bool = False,
+        failure_reason: Optional[str] = None,
     ) -> str:
         with self._lock:
             claim = self._data["claims"].get(trigger_id)
@@ -936,15 +1006,18 @@ class WaitEntryAuthority:
                 claim["status"] = "FAILED"
             else:
                 claim["status"] = "UNKNOWN"
+            event_payload = {
+                "trigger_id": trigger_id,
+                "authority": claim.get("authority", "WAIT"),
+                "filled_qty": claim.get("filled_qty", 0.0),
+            }
+            if failure_reason:
+                event_payload["failure_reason"] = str(failure_reason)[:500]
             self._append_event(
                 f"ENTRY_CLAIM_{claim['status']}",
                 claim["symbol"],
                 trigger_id,
-                {
-                    "trigger_id": trigger_id,
-                    "authority": claim.get("authority", "WAIT"),
-                    "filled_qty": claim.get("filled_qty", 0.0),
-                },
+                event_payload,
             )
             self._save()
             return claim["status"]

@@ -259,12 +259,14 @@ def close_5m_pivot_authority(
     side_u = str(held_side or "").upper()
     if side_u not in {"LONG", "SHORT"}:
         return False, "NOT_TRUE_PIVOT_BAD_SIDE", {}
-    bars = closed.iloc[max(0, len(closed) - 4):]
+    # Use only the latest left/extreme/confirmation trio. Falling back to an
+    # older pivot lets the exit fire several bars after its confirmation.
+    bars = closed.iloc[-3:]
     if not {"open", "high", "low", "close", "ma5"}.issubset(bars.columns):
         return False, "NOT_TRUE_PIVOT_5M_FIELDS_UNAVAILABLE", {}
     pivot_type = "PEAK" if side_u == "LONG" else "VALLEY"
     confirmed_before_entry = False
-    for pivot_idx in range(len(bars) - 2, 0, -1):
+    for pivot_idx in (1,):
         left, pivot, confirm = (
             bars.iloc[pivot_idx - 1],
             bars.iloc[pivot_idx],

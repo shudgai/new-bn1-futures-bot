@@ -47,10 +47,17 @@ def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
     )
 
     frame.at[0, "is_closed"] = True
-    assert entry_candle_exit_allowed(
+    assert not entry_candle_exit_allowed(
         position,
         101.5,
         entry_bar + 61_000,
+        "HARD_STOP_LOSS",
+        frame=frame,
+    )
+    assert entry_candle_exit_allowed(
+        position,
+        101.5,
+        entry_bar + 300_000,
         "HARD_STOP_LOSS",
         frame=frame,
     )
@@ -81,8 +88,6 @@ def test_entry_candle_allows_only_waterfall_and_manual_exits(side):
         position, 90.0, bar_open + 10_000, "EMERGENCY_EXTREME_ADVERSE_BAR",
     )
     for reason in (
-        "ACCOUNT_CIRCUIT_BREAKER",
-        "ACCOUNT_HARD_STOP",
         "CIRCUIT_BREAKER_HARD_SL",
         "HARD_STOP_LOSS",
         "ENTRY_CANDLE_STOP",
@@ -91,10 +96,22 @@ def test_entry_candle_allows_only_waterfall_and_manual_exits(side):
             position, 101.5, bar_open + 10_000, reason,
         )
     assert entry_candle_exit_allowed(
+        position, 101.5, bar_open + 10_000, "ACCOUNT_CIRCUIT_BREAKER",
+    )
+    assert entry_candle_exit_allowed(
+        position, 101.5, bar_open + 10_000, "ACCOUNT_HARD_STOP",
+    )
+    assert entry_candle_exit_allowed(
         position, 101.5, bar_open + 10_000, "手動平倉", is_manual=True,
     )
     assert entry_candle_exit_allowed(
         position, 101.5, bar_open + 60_000, "ACCOUNT_CIRCUIT_BREAKER",
+    )
+    assert not entry_candle_exit_allowed(
+        position, 101.5, bar_open + 60_000, "HARD_STOP_LOSS",
+    )
+    assert entry_candle_exit_allowed(
+        position, 101.5, bar_open + 300_000, "HARD_STOP_LOSS",
     )
 
 

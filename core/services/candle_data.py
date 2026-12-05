@@ -462,8 +462,12 @@ def log_entry_gate(engine, symbol, side, stage, reason, bar_id=None, **details):
         sym_events = events.setdefault(symbol, [])
         import time as _t
         try:
-            ev_ts = int(float(bar_id)) if bar_id and math.isfinite(float(bar_id)) and float(bar_id) > 1e11 else int(_t.time() * 1000)
-        except Exception:
+            raw_bar_ts = float(bar_id)
+            if not math.isfinite(raw_bar_ts) or raw_bar_ts <= 0:
+                raise ValueError("invalid bar timestamp")
+            # Candle timestamps may arrive in either Unix seconds or milliseconds.
+            ev_ts = int(raw_bar_ts * 1000 if raw_bar_ts < 1e11 else raw_bar_ts)
+        except (TypeError, ValueError, OverflowError):
             ev_ts = int(_t.time() * 1000)
         sym_events.append({
             "timestamp": ev_ts,

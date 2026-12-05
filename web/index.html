@@ -224,6 +224,10 @@
         .chart-pane { min-width: 0; height: 100%; position: relative; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: #fff; display: flex; flex-direction: column; }
         .chart-pane-header { padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
         .chart-symbol-trend { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; font-size: 14px; font-weight: 800; }
+        .chart-macro-trends { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .chart-macro-trend { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 3px 8px; font-size: 11px; font-weight: 800; white-space: nowrap; }
+        .chart-macro-trend small { font-size: 10px; font-weight: 600; opacity: .8; }
+        .chart-macro-trend.stale { background: #f1f5f9; color: #64748b; border: 1px dashed #94a3b8; }
         .chart-container { width: 100%; flex-grow: 1; height: 0; min-height: 0; }
         .chart-entry-notice {
             min-height: 44px; padding: 6px 12px; background: linear-gradient(135deg, #fffbeb, #fef3c7);
@@ -266,6 +270,16 @@
             display: flex; justify-content: center; align-items: center;
             pointer-events: none; background: rgba(255, 255, 255, 0.82);
         }
+        .chart-entry-diagnostics {
+            max-height: 170px; overflow-y: auto; border-top: 1px solid #e5e7eb;
+            padding: 8px 12px; background: #fff; font-size: 12px;
+        }
+        .chart-entry-diagnostic {
+            display: grid; grid-template-columns: 48px 48px 82px minmax(0, 1fr);
+            gap: 8px; align-items: start; padding: 4px 0; border-bottom: 1px solid #f1f5f9;
+        }
+        .chart-entry-diagnostic-time { font-family: monospace; font-weight: 700; color: #334155; }
+        .chart-entry-diagnostic-reason { overflow-wrap: anywhere; color: #475569; }
         .chart-modal:fullscreen {
             width: 100vw; height: 100vh; margin: 0; padding: 14px;
             border: 0; border-radius: 0; background: #fff;
@@ -641,7 +655,7 @@
                     📈 {{ chartModal.symbols.length > 1 ? '雙 K 線圖' : formatSymbol(chartModal.symbol) + ' K線圖' }}
                 </div>
                 <div class="chart-header-actions">
-                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA3(黃)、MA5(紫)、MA15(紅) 與 Keltner Channel（藍軌/深黑色 #111111 粗實線中軌 3px）；持倉防洗規則由策略 gate 獨立執行">1M K線 | MA3(黃)/MA5(紫)/MA15(紅) 與 KC通道(藍軌/黑中軌)</span>
+                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA3(黃)、MA5(紫)、MA15(紅) 與 Keltner Channel（藍軌/深黑色 #111111 粗實線中軌 3px）；下方另顯示 5M／15M 已收線 KC 中軌方向">1M K線 | MA3/MA5/MA15 與 KC通道</span>
                     <span class="badge" :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }" title="Binance API 1分鐘使用權重 (限制2400)">API Weight: {{ bot.api_weight_1m || 0 }}</span>
                     <button class="chart-modal-close" @click="closeChartModal" aria-label="關閉 K 線圖">×</button>
                 </div>
@@ -658,6 +672,16 @@
                                 🚫 {{ (chartModal.states[symbol] || {}).entryBlock.short_reason || '進場攔截' }}
                             </span>
                         </span>
+                        <div class="chart-macro-trends" :title="'直接讀取交易所原生 5M／15M K 線與 KC EMA20 中軌，只比較最近兩根已收線中軌。黑線是 1M KC，紅線是 1M MA15，方向可與大週期不同。此為圖表提示，不取代交易 Gate。'">
+                            <span v-for="tf in ['5m', '15m']" :key="tf"
+                                  class="chart-macro-trend"
+                                  :class="['market-mode-' + getMacroTrendClass((chartModal.states[symbol] || {})['htf' + tf]), { stale: (chartModal.states[symbol] || {})['htf' + tf]?.stale }]">
+                                {{ tf.toUpperCase() }} KC中軌 {{ getMacroTrendLabel((chartModal.states[symbol] || {})['htf' + tf]) }}
+                                <small v-if="(chartModal.states[symbol] || {})['htf' + tf]?.closedAt">{{ (chartModal.states[symbol] || {})['htf' + tf].closedAt }} 收線</small>
+                                <small v-else>資料不足</small>
+                                <small v-if="(chartModal.states[symbol] || {})['htf' + tf]?.stale">舊資料</small>
+                            </span>
+                        </div>
                         <!-- 持倉開倉資訊欄 (獨立行，幣種下方) -->
                         <div v-if="getPos(symbol)" class="chart-pos-info-bar">
                             <span class="chart-pos-info-item">
@@ -697,6 +721,16 @@
                         </div>
                     </div>
                     <div :id="'tv-chart-' + index" class="chart-container"></div>
+                    <div v-if="chartModal.states[symbol] && chartModal.states[symbol].entryDiagnostics" class="chart-entry-diagnostics">
+                        <div style="font-weight:700; color:#334155; margin-bottom:4px">最近進場攔截診斷（最多 100 筆）</div>
+                        <div v-if="!chartModal.states[symbol].entryDiagnostics.length" style="color:#64748b">目前保留範圍內沒有進場攔截紀錄</div>
+                        <div v-for="(item, diagnosticIndex) in chartModal.states[symbol].entryDiagnostics" :key="item.timestamp + '-' + item.side + '-' + item.stage + '-' + diagnosticIndex" class="chart-entry-diagnostic">
+                            <span class="chart-entry-diagnostic-time">{{ formatChartDiagnosticTime(item.timestamp) }}</span>
+                            <b :style="{color: item.side === 'SHORT' ? '#7c3aed' : item.side === 'LONG' ? '#059669' : '#64748b'}">{{ item.side === 'SHORT' ? '做空' : item.side === 'LONG' ? '做多' : '方向' }}</b>
+                            <span style="color:#64748b">{{ item.stage }}</span>
+                            <span class="chart-entry-diagnostic-reason" :title="item.reason">{{ item.short_reason }}{{ item.reason && item.reason !== item.short_reason ? '：' + item.reason : '' }}</span>
+                        </div>
+                    </div>
                     <div v-if="chartModal.states[symbol] && chartModal.states[symbol].loading" class="chart-status-overlay" style="color:var(--muted)">載入中...</div>
                     <div v-else-if="chartModal.states[symbol] && chartModal.states[symbol].error" class="chart-status-overlay" style="color:var(--down)">{{ chartModal.states[symbol].error }}</div>
                 </section>
@@ -863,6 +897,13 @@
                 }
             },
             methods: {
+            formatChartDiagnosticTime(timestamp) {
+                const value = Number(timestamp);
+                if (!Number.isFinite(value) || value <= 0) return '--:--';
+                return new Intl.DateTimeFormat('zh-TW', {
+                    timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+                }).format(new Date(value));
+            },
 
             openChartModal(symbol) {
                 this.destroyCharts();
@@ -874,7 +915,10 @@
                 this.chartModal.symbol = symbol;
                 this.chartModal.symbols = symbols;
                 this.chartModal.states = Object.fromEntries(
-                    symbols.map(item => [item, { loading: true, error: '', entryBlock: null }])
+                    symbols.map(item => [item, {
+                        loading: true, error: '', entryBlock: null,
+                        htf5m: null, htf15m: null, entryDiagnostics: [],
+                    }])
                 );
                 this.chartModal.show = true;
 
@@ -1052,7 +1096,17 @@
                     if (!ctx.chart || !this.chartModal.symbols.includes(symbol)) return;
                     
                     state.entryBlock = (json.cache || {}).source === 'stale' ? null : (json.entry_block || null);
+                    state.entryDiagnostics = (json.cache || {}).source === 'stale'
+                        ? (state.entryDiagnostics || [])
+                        : (Array.isArray(json.entry_diagnostics) ? json.entry_diagnostics : []);
                     state.ckTrend = (json.cache || {}).source === 'stale' ? 'wait' : this.getChartCkTrend(json.data);
+                    const staleKlines = (json.cache || {}).source === 'stale';
+                    if (staleKlines) {
+                        if (state.htf5m) state.htf5m.stale = true;
+                        if (state.htf15m) state.htf15m.stale = true;
+                    } else {
+                        this.refreshChartMacroTrends(symbol);
+                    }
                     const candles = [];
                     const ma3 = [];
                     const ma5 = [];
@@ -1370,6 +1424,8 @@
                         ctx.historySignature = null; // 發生異常時重設簽名，確保下次輪詢強制全量覆寫恢復正常
                         state.entryBlock = null;
                         state.ckTrend = 'wait';
+                        if (state.htf5m) state.htf5m.stale = true;
+                        if (state.htf15m) state.htf15m.stale = true;
                         ctx.failureCount = (ctx.failureCount || 0) + 1;
                         const retryDelay = Math.min(30000, 1000 * (2 ** Math.min(ctx.failureCount, 5)));
                         ctx.nextRetryAt = Date.now() + retryDelay;
@@ -1452,6 +1508,67 @@
                     if (currMid > prevMid) return 'bull';
                     if (currMid < prevMid) return 'bear';
                     return ma5Values[last] >= ma15Values[last] ? 'bull' : 'bear';
+                },
+                getNativeChartKcTrend(data, timeframeMinutes) {
+                    if (!Array.isArray(data) || ![5, 15].includes(timeframeMinutes)) return null;
+                    const closed = data.filter(bar => bar && bar.is_live === false
+                        && Number.isFinite(Number(bar.time))
+                        && Number.isFinite(Number(bar.kc_middle))
+                        && Number(bar.kc_middle) > 0);
+                    if (closed.length < 2) return { direction: 'wait', closedAt: null, stale: false };
+                    const previous = Number(closed[closed.length - 2].kc_middle);
+                    const current = Number(closed[closed.length - 1].kc_middle);
+                    const tolerance = Math.max(Math.abs(previous), Math.abs(current)) * 1e-12;
+                    const direction = current - previous > tolerance ? 'up'
+                        : previous - current > tolerance ? 'down' : 'flat';
+                    const closeTime = (Number(closed[closed.length - 1].time) + timeframeMinutes * 60) * 1000;
+                    const closedAt = new Intl.DateTimeFormat('zh-TW', {
+                        timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+                    }).format(new Date(closeTime));
+                    return { direction, closedAt, stale: false };
+                },
+                async refreshChartMacroTrends(symbol) {
+                    const state = this.chartModal.states[symbol];
+                    const now = Date.now();
+                    if (!state || state.macroTrendLoading || now < (state.macroTrendNextAt || 0)) return;
+                    state.macroTrendLoading = true;
+                    state.macroTrendNextAt = now + 30000;
+                    try {
+                        const responses = await Promise.all([5, 15].map(timeframeMinutes =>
+                            fetch(`/api/klines?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframeMinutes}m&limit=100&include_live=false&_=${now}`, {
+                                cache: 'no-store',
+                            })
+                        ));
+                        const payloads = await Promise.all(responses.map(async response => {
+                            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                            return response.json();
+                        }));
+                        if (!this.chartModal.symbols.includes(symbol)) return;
+                        state.htf5m = this.getNativeChartKcTrend(payloads[0].data, 5);
+                        state.htf15m = this.getNativeChartKcTrend(payloads[1].data, 15);
+                        payloads.forEach((payload, index) => {
+                            if ((payload.cache || {}).source === 'stale') {
+                                const key = index === 0 ? 'htf5m' : 'htf15m';
+                                if (state[key]) state[key].stale = true;
+                            }
+                        });
+                    } catch (error) {
+                        if (state.htf5m) state.htf5m.stale = true;
+                        if (state.htf15m) state.htf15m.stale = true;
+                        state.macroTrendNextAt = Date.now() + 10000;
+                    } finally {
+                        state.macroTrendLoading = false;
+                    }
+                },
+                getMacroTrendLabel(trend) {
+                    return ({ up: '向上', down: '向下', flat: '走平', wait: '等待資料' })[
+                        trend && trend.direction
+                    ] || '等待資料';
+                },
+                getMacroTrendClass(trend) {
+                    return ({ up: 'bull', down: 'bear', flat: 'range', wait: 'wait' })[
+                        trend && trend.direction
+                    ] || 'wait';
                 },
                 getChartMarketMode(symbol) {
                     const rawMode = String(

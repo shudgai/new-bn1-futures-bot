@@ -324,13 +324,14 @@ class ProductionAdapter(LegacyProductionAdapter):
 
     def tick(self, price: float, atr: float, net_pnl: float, bar: int,
              historical_high: float = 100, historical_low: float = 100) -> None:
-        # Inject the valuation boundary, not a production decision function.
-        previous = self.runtime.valuation
-        self.runtime.valuation = lambda state, quote: net_pnl
-        try:
-            self.tick_native(price, atr, bar, historical_high, historical_low)
-        finally:
-            self.runtime.valuation = previous
+        # Observe the real core valuation. Caller supplied PNL is evidence to
+        # compare, never an override of the production risk decision.
+        self.tick_native(price, atr, bar, historical_high, historical_low)
+        if self.native_net is not None and not math.isclose(
+                self.native_net, net_pnl, rel_tol=1e-9, abs_tol=1e-9):
+            raise ProductionValuationMismatch(
+                f"Core net={self.native_net}, contract net={net_pnl}; "
+                "independent PNL injection is unsupported; core was NOT overwritten")
 
     def tick_native(self, price: float, atr: float, bar: int,
                     historical_high: float = 100, historical_low: float = 100) -> None:

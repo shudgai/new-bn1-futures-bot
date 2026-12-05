@@ -5,6 +5,7 @@ from typing import Any, Mapping, MutableMapping, Sequence
 
 
 ENTRY_CANDLE_TIMEFRAME_MS = 60_000
+ENTRY_MACRO_CANDLE_TIMEFRAME_MS = 300_000
 
 _RESET_EXIT_STATE_KEYS = (
     "highest_price",
@@ -98,6 +99,28 @@ def is_entry_candle_exit_locked(
     return entry_bar is not None and current_bar is not None and current_bar <= entry_bar
 
 
+def is_entry_macro_candle_exit_locked(
+    position: Mapping[str, Any], timestamp_ms: Any,
+) -> bool:
+    """Hold ordinary exits until the 5m candle containing the entry has closed.
+
+    A new 5m candle must have started before this guard releases. This prevents
+    quote-driven exits from closing a fresh position during its entry candle.
+    """
+    opened = _timestamp_ms(
+        position.get("entry_kline_open_time")
+        or position.get("open_timestamp")
+        or position.get("entry_timestamp")
+    )
+    current = _timestamp_ms(timestamp_ms)
+    if opened is None or current is None:
+        # Missing timing evidence must not authorize an ordinary same-candle exit.
+        return True
+    entry_bar = int(opened // ENTRY_MACRO_CANDLE_TIMEFRAME_MS * ENTRY_MACRO_CANDLE_TIMEFRAME_MS)
+    current_bar = int(current // ENTRY_MACRO_CANDLE_TIMEFRAME_MS * ENTRY_MACRO_CANDLE_TIMEFRAME_MS)
+    return current_bar <= entry_bar
+
+
 def adverse_price_loss_pct(position: Mapping[str, Any], price: Any) -> float | None:
     try:
         side = str(position.get("side") or "").upper()
@@ -129,15 +152,23 @@ def entry_candle_exit_allowed(
     is_manual: bool = False,
     frame: Any = None,
 ) -> bool:
-    if not is_entry_candle_exit_locked(position, timestamp_ms, frame=frame):
-        return True
     if is_manual and str(close_reason or "").strip() == "手動平倉":
         return True
     reason = str(close_reason or "").upper()
-    return any(token in reason for token in (
+    if any(token in reason for token in (
         "WATERFALL", "EMERGENCY_DUMP_EXIT", "EMERGENCY_EXTREME_ADVERSE_BAR",
-        "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP",
-    ))
+        "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP", "ACCOUNT_HARD_STOP",
+        "ACCOUNT_CIRCUIT_BREAKER", "LIQUIDATION",
+        "FLASH_CRASH", "DATA_OUTAGE_HARD_STOP", "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER",
+    )):
+        return True
+    one_minute_locked = is_entry_candle_exit_locked(
+        position, timestamp_ms, frame=frame,
+    )
+    macro_candle_locked = is_entry_macro_candle_exit_locked(
+        position, timestamp_ms,
+    )
+    return not (one_minute_locked or macro_candle_locked)
 
 
 def initialize_synced_position_state(

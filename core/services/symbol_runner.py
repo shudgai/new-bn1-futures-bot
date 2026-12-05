@@ -1793,11 +1793,24 @@ async def _submit_claimed_authority(
         if isinstance(exc, ValueError) and str(exc).startswith(
             "[FORBIDDEN_ENTRY]",
         ):
+            failure_reason = str(exc)[:500]
             authority.resolve(
                 trigger_id,
                 filled_qty=0.0,
                 position_present=False,
                 outcome="FAILED",
+                failure_reason=failure_reason,
+            )
+            from core.services.candle_data import log_entry_gate
+            log_entry_gate(
+                engine,
+                symbol,
+                str(candidate.get("side") or "NONE"),
+                "EXECUTION",
+                failure_reason,
+                candidate.get("live_bar_id"),
+                quote=candidate.get("quote"),
+                trigger_id=trigger_id,
             )
             logger.warning(
                 "%s_ENTRY_REJECTED_BEFORE_SUBMIT symbol=%s side=%s trigger=%s reason=%s",
@@ -1885,6 +1898,11 @@ async def _submit_claimed_authority(
                 filled_quantity,
             )
         return synced
+    failure_reason = (
+        str(execution.get("reason") or execution.get("status") or "")
+        if isinstance(execution, dict)
+        else ("ENTRY_RETURNED_FALSE" if not opened else "POSITION_NOT_CONFIRMED")
+    )
     authority.resolve(
         trigger_id,
         filled_qty=filled_quantity,
@@ -1898,7 +1916,20 @@ async def _submit_claimed_authority(
             )
             else "UNKNOWN"
         ),
+        failure_reason=failure_reason,
     )
+    if failure_reason:
+        from core.services.candle_data import log_entry_gate
+        log_entry_gate(
+            engine,
+            symbol,
+            str(candidate.get("side") or "NONE"),
+            "EXECUTION",
+            failure_reason[:500],
+            candidate.get("live_bar_id"),
+            quote=candidate.get("quote"),
+            trigger_id=trigger_id,
+        )
     return False
 
 
@@ -2890,6 +2921,25 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     # Closed-candle signal, live-quote execution: recheck the selected KC room at
     # the actual submission price so a valid close cannot become a late chase.
     if intent.is_open:
+        # HTF-only entries use a separate signal route, but must still pass the
+        # same live 1m MA5/MA15 direction alignment as every other entry.
+        from core.services.entry_contract import entry_candle_color_problem
+        candle_color_problem = entry_candle_color_problem(
+            frame, quote, intent.side.value if intent.side else "",
+        )
+        if candle_color_problem:
+            log_entry_gate(
+                engine, symbol, intent.side.value if intent.side else "NONE",
+                "EXECUTION", candle_color_problem, current_bar_open_ms,
+                quote=float(quote), live_bar_open=float(live_bar_open),
+            )
+            logger.warning(
+                "ENTRY_CANDLE_COLOR_VETO symbol=%s side=%s reason=%s quote=%.8f live_open=%.8f",
+                symbol, intent.side.value if intent.side else "NONE",
+                candle_color_problem, float(quote), float(live_bar_open),
+            )
+            return
+
         # The strategy signal is based on a completed candle, but submission
         # happens at the live quote. Revalidate side, MA ordering, MA5 slope,
         # and the live candle color together so a stale SHORT cannot be sent
@@ -2914,29 +2964,59 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         lobster_htf_reversal_bypass = _lobster_confirmed_opposite_htf_reversal(
             symbol, sm, frame, intent.side, current_bar_open_ms,
         )
-        if paper_core_three_line_entry:
-            direction_valid = True
-        else:
-            from core.services.ma5_entry_slope import quote_adjusted_entry_mas
+        from core.services.ma5_entry_slope import quote_adjusted_entry_mas
 
-            live_mas = quote_adjusted_entry_mas(frame, quote)
-            if live_mas is None:
-                logger.warning(
-                    "🛡️ [STEP4_DRY_RUN_DIRECTION_VETO] symbol=%s side=%s reason=LIVE_MA_DATA_INVALID",
-                    symbol, intent.side.value if intent.side else "",
-                )
-                return
-            live_ma5, previous_ma5, live_ma15 = live_mas
+        live_mas = quote_adjusted_entry_mas(frame, quote)
+        if live_mas is None:
+            ma_alignment_problem = "BLOCKED_LIVE_MA5_MA15_DATA_INVALID"
+            log_entry_gate(
+                engine, symbol, intent.side.value if intent.side else "NONE",
+                "EXECUTION", ma_alignment_problem, current_bar_open_ms,
+                quote=float(quote), live_bar_open=float(live_bar_open),
+            )
+            logger.warning(
+                "ENTRY_MA_ALIGNMENT_VETO symbol=%s side=%s reason=%s",
+                symbol, intent.side.value if intent.side else "NONE",
+                ma_alignment_problem,
+            )
+            return
+        live_ma5, previous_ma5, live_ma15 = live_mas
+        if intent.side == Side.LONG and live_ma5 <= live_ma15:
+            ma_alignment_problem = "BLOCKED_LONG_MA5_NOT_ABOVE_MA15"
+        elif intent.side == Side.SHORT and live_ma5 >= live_ma15:
+            ma_alignment_problem = "BLOCKED_SHORT_MA5_NOT_BELOW_MA15"
+        else:
+            ma_alignment_problem = None
+        if ma_alignment_problem:
+            log_entry_gate(
+                engine, symbol, intent.side.value if intent.side else "NONE",
+                "EXECUTION", ma_alignment_problem, current_bar_open_ms,
+                quote=float(quote), live_bar_open=float(live_bar_open),
+                live_ma5=float(live_ma5), live_ma15=float(live_ma15),
+            )
+            logger.warning(
+                "ENTRY_MA_ALIGNMENT_VETO symbol=%s side=%s reason=%s ma5=%.8f ma15=%.8f",
+                symbol, intent.side.value if intent.side else "NONE",
+                ma_alignment_problem, live_ma5, live_ma15,
+            )
+            return
+        if paper_core_three_line_entry:
+            # The HTF signal may authorize a setup, but cannot override the
+            # live 1m candle direction or MA5/MA15 ordering.
+            direction_valid = (
+                quote > live_bar_open
+                if intent.side == Side.LONG
+                else quote < live_bar_open
+            )
+        else:
             if intent.side == Side.LONG:
                 direction_valid = (
                     quote > live_bar_open
-                    and (is_pivot_flip_intent or live_ma5 > live_ma15)
                     and live_ma5 > previous_ma5
                 )
             else:
                 direction_valid = (
                     quote < live_bar_open
-                    and (is_pivot_flip_intent or live_ma5 < live_ma15)
                     and live_ma5 < previous_ma5
                 )
         if not direction_valid:
@@ -2944,9 +3024,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 "🛡️ [STEP4_DRY_RUN_DIRECTION_VETO] symbol=%s side=%s quote=%.8f live_open=%.8f ma5=%.8f ma15=%.8f prev_ma5=%.8f reason=LIVE_SIDE_MISMATCH",
                 symbol, intent.side.value if intent.side else "", quote,
                 live_bar_open,
-                live_ma5 if not paper_core_three_line_entry else float("nan"),
-                live_ma15 if not paper_core_three_line_entry else float("nan"),
-                previous_ma5 if not paper_core_three_line_entry else float("nan"),
+                live_ma5, live_ma15, previous_ma5,
             )
             return
 
