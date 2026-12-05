@@ -322,8 +322,8 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
         pos=position,
         market_data={"raw_df": df, "current_price": 101.0, "symbol": "龙虾/USDT"},
     )
-    assert should_exit is True  # candidate only; final execution gate blocks while HTF is unchanged
-    assert exit_gate_reason == "EXIT_BY_HTF_5M_TRUE_PEAK"
+    assert should_exit is False  # final ExitGate holds while both HTF cycles remain aligned
+    assert exit_gate_reason == "VETO_HOLD: Step4 大週期仍支持持倉"
 
     # Changing 15m close relative to MA15 does not affect the 5m pivot authority.
     df.attrs["htf_trend_summary"]["15m"]["close"] = (

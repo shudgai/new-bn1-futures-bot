@@ -1,4 +1,4 @@
-"""Tests for new Net ROE dynamic profit lock (5%->0%, 10%+->peak-3%) and HTF-only exit policy."""
+"""Tests for the live 5% Net ROE peak-minus-3pp lock and HTF-only exits."""
 
 import time
 import pytest
@@ -112,6 +112,7 @@ def test_startup_policy_config_values():
     assert cfg["policy"] == "5M_AND_15M_CLOSED_KC_MID_MA5_MA15_REVERSAL"
     assert cfg["ordinary_exit_1m_enabled"] is False
     assert cfg["profit_lock_start_net_roe"] == 5
-    assert cfg["profit_lock_initial_floor_net_roe"] == 0
-    assert cfg["profit_lock_trailing_start_peak_net_roe"] == 10
+    assert cfg["profit_lock_initial_floor_net_roe"] == 2
+    assert cfg["profit_lock_trailing_start_peak_net_roe"] == 5
     assert cfg["profit_lock_trailing_drawdown_percentage_points"] == 3
+    assert cfg["profit_lock_evaluation"] == "EVERY_LIVE_QUOTE"

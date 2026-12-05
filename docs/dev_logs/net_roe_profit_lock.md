@@ -7,3 +7,10 @@ Track the highest observed Net ROE% from live quotes only. At a peak of +5%, arm
 Existing hard and separately authorized emergency exits remain active. The existing KC outer-band and shadow-support/resistance holds still veto soft exits, including giveback, while their hold conditions apply.
 
 Focused verification covers all four tier boundaries, long/short symmetry, fee/slippage matching the UI formula, stale quotes, missing margin, persisted arming, pending retry, and the Channel Swing realtime close whitelist.
+
+### [2026-12-05 11:32:19 UTC+8] - Modification Phase: Red-eye test expectation repair
+- **Author**: shudgai999 / Codex
+- **Target Files & Lines**: `tests/test_net_roe_profit_lock_v2.py`, `tests/test_gross_staged_wave_exit.py`, `tests/test_htf_cycle_exit_and_reentry.py`, `tests/test_step4_pipeline_hard_stop_and_exit.py`
+- **Modification Description**: Align assertions with the deployed live-quote lock (5% activation, peak minus 3 percentage points), immediate independent tick hard stop, and final HTF veto while both macro cycles still support the position. Add long/short live-quote lock coverage without candle data.
+- **Trigger Reason & Requirement**: User requested repair of the four red-eye test failures.
+- **Verification & Test Status**: Focused isolated run passed 23 tests. The broader run had flagged runtime-state file changes while service 8006 was active; broader integration tests were not repeated against those live state files.

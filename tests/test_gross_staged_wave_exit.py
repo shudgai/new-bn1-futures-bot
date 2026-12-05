@@ -109,3 +109,25 @@ def test_step4_net_roi_watermark_survives_state_machine_restart(tmp_path):
     )
     assert hit is True
     assert state["peak_net_roi"] == pytest.approx(13.0)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_paper_net_roi_lock_uses_live_quotes_without_closed_candles(side):
+    from core.services.paper_dual_trend_policy import paper_staged_profit_lock
+
+    position = _net_position_for_roi(side)
+
+    # No candle frame is available here: the live peak still arms the lock.
+    assert paper_staged_profit_lock(
+        position, None, _price_for_net_roi(side, 9.0),
+    ) is None
+    assert position["peak_net_roi"] == pytest.approx(9.0)
+    assert position["locked_roi_floor"] == pytest.approx(6.0)
+
+    # A quote above the floor holds; crossing the floor closes immediately.
+    assert paper_staged_profit_lock(
+        position, None, _price_for_net_roi(side, 6.1),
+    ) is None
+    assert paper_staged_profit_lock(
+        position, None, _price_for_net_roi(side, 5.99),
+    ) == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"

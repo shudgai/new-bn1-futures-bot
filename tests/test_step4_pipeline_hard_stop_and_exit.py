@@ -76,7 +76,7 @@ def _make_live_tick_exit_engine(tmp_path, sm):
     return engine, gateway
 
 
-def test_step4_live_quote_loss_stop_waits_for_htf_cycle_end(tmp_path):
+def test_step4_live_quote_hard_stop_closes_without_waiting_for_htf_cycle_end(tmp_path):
     from core.services.symbol_runner import execute_step4_live_waterfall_exit
 
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
@@ -97,11 +97,15 @@ def test_step4_live_quote_loss_stop_waits_for_htf_cycle_end(tmp_path):
         )
     )
 
-    assert closed is False
-    assert gateway.intents == []
-    assert sm.current_position is not None
-    assert sm.status == PositionStatus.OPEN
-    assert engine._paper_tracker.trade_history == []
+    assert closed is True
+    assert len(gateway.intents) == 1
+    assert gateway.intents[0].reason == "TICK_HARD_STOP_ROE"
+    assert sm.current_position is None
+    assert sm.status == PositionStatus.NONE
+    assert len(engine._paper_tracker.trade_history) == 2
+    close_record = engine._paper_tracker.trade_history[-1]
+    assert close_record.record_type == "CLOSE"
+    assert close_record.reason == "TICK_HARD_STOP_ROE"
 
 
 def test_step4_live_quote_updates_peak_but_net_loss_exit_waits_for_htf(tmp_path):
@@ -375,12 +379,12 @@ def test_net_roi_lock_curve_on_initial_margin():
             "locked_roi_floor": 0.0,
         },
     }
-    # At price 101.5 -> gross_pnl = 15.0; net_pnl ~ 13.99 -> ~7.0% Net ROI -> floor +2.0%
+    # At price 101.5, net ROE is about 6.95%; the live floor is peak minus 3pp.
     hit1, reason1, state1 = evaluate_net_roi_staged_profit_lock(pos, current_price=101.5, side="LONG")
     assert hit1 is False
     assert reason1 is None
     assert 5.0 <= state1["peak_net_roi"] < 10.0
-    assert state1["locked_roi_floor"] == 2.0
+    assert state1["locked_roi_floor"] == pytest.approx(state1["peak_net_roi"] - 3.0)
 
     # At price 102.6 -> gross_pnl = 26.0 -> ~12.49% Net ROI -> floor = peak - 3.0%
     hit2, _, state2 = evaluate_net_roi_staged_profit_lock(pos, current_price=102.6, side="LONG")
