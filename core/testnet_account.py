@@ -4478,6 +4478,11 @@ class BinanceTestnetAccount:
             finally:
                 self.closing_lock.discard(symbol)
         if not is_manual:
+            from core.services.math_execution_gate import is_emergency_exit
+            if is_emergency_exit(close_reason):
+                # Emergency evidence authorizes flattening the position, not
+                # leaving an unsafe remainder after a partial reduction.
+                return await self.close_position(symbol, current_price, close_reason)
             self.log(
                 f"POSITION_PARTIAL_EXIT_BLOCK symbol={symbol} reason={close_reason} "
                 "authority=FULL_SWING_HOLD_UNTIL_RAIL_TURN_OR_GROSS_LOCK",

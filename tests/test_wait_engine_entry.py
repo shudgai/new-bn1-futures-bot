@@ -310,7 +310,159 @@ def test_unknown_submission_requires_matching_position_and_reconciled_order(tmp_
     asyncio.run(submit_and_reconcile())
 
 
-def test_wait_entry_uses_shared_submit_lock_and_half_wallet_limit(tmp_path):
+def test_confirmed_wait_fill_is_written_to_step4_ledgers(tmp_path):
+    from core.models.paper_account_tracker import PaperAccountTracker
+    from core.models.trading_types import PositionStateMachine, PositionStatus
+    from core.services.symbol_runner import _submit_claimed_authority
+
+    symbol = "龙虾/USDT"
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    engine = _engine(authority)
+    engine.persist_state = False
+    engine._step4_state_machines = {
+        symbol: PositionStateMachine(symbol=symbol, cooldown_bars_config=0),
+    }
+    tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "paper_trades.jsonl"), auto_resume=False,
+    )
+    engine._paper_tracker = tracker
+    trigger = _claimed_trigger(authority, symbol=symbol, side="SHORT")
+    trigger_id = trigger["trigger_id"]
+    engine.account.execute_dual_tf_entry = None
+
+    async def execute_dual_tf_entry(**kwargs):
+        metadata = kwargs["meta_dict"]
+        engine.account.positions[symbol] = {
+            **metadata,
+            "symbol": symbol,
+            "side": "SHORT",
+            "qty": 1.0,
+            "entry_price": 99.0,
+            "mark_price": 99.0,
+            "leverage": 5.0,
+            "margin": 19.8,
+            "open_timestamp": 180_000 / 1000,
+            "reason": "WAIT_LIVE_BIG_TRIGGER_SHORT",
+            "entry_authority": "WAIT",
+            "sl": 0.0,
+            "tp": 0.0,
+        }
+        return True
+
+    engine.execute_dual_tf_entry = execute_dual_tf_entry
+    opened = asyncio.run(_submit_claimed_authority(
+        engine, symbol, _valid_market_frame("SHORT"), trigger,
+        authority_kind="WAIT", client_order_id=trigger["client_order_id"],
+        metadata={
+            "wait_trigger": trigger,
+            "wait_trigger_id": trigger_id,
+            "wait_client_order_id": trigger["client_order_id"],
+        },
+    ))
+
+    state_machine = engine._step4_state_machines[symbol]
+    records = tracker.get_open_position_records(symbol)
+    assert opened is True
+    assert authority.claim_snapshot(trigger_id)["status"] == "CONSUMED"
+    assert state_machine.status == PositionStatus.OPEN
+    assert state_machine.position_uid == authority.position_uuid_for_trigger(trigger_id)
+    assert len(records) == 1
+    assert records[0].position_id == state_machine.position_uid
+
+
+def test_startup_recovers_only_wait_claim_confirmed_account_position(tmp_path):
+    from core.models.paper_account_tracker import PaperAccountTracker
+    from core.models.trading_types import PositionStateMachine, PositionStatus
+    from core.services.symbol_runner import _sync_confirmed_wait_position
+
+    symbol = "龙虾/USDT"
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    trigger = _claimed_trigger(authority, symbol=symbol, side="SHORT")
+    trigger_id = trigger["trigger_id"]
+    position_uid = authority.position_uuid_for_trigger(trigger_id)
+    assert authority.resolve(
+        trigger_id, filled_qty=2.0, position_present=True,
+        outcome="FILLED", remaining_reconciled=True,
+    ) == "CONSUMED"
+
+    account = object.__new__(PaperAccount)
+    account.positions = {
+        symbol: {
+            "symbol": symbol,
+            "side": "SHORT",
+            "qty": 2.0,
+            "entry_price": 99.0,
+            "mark_price": 98.5,
+            "leverage": 5.0,
+            "margin": 39.6,
+            "open_timestamp": 180.0,
+            "reason": "WAIT_LIVE_BIG_TRIGGER_SHORT",
+            "entry_authority": "WAIT",
+            "entry_authority_claim_id": trigger_id,
+            "entry_client_order_id": trigger["client_order_id"],
+            "position_uuid": position_uid,
+            "sl": 0.0,
+            "tp": 0.0,
+        },
+    }
+    account.save_state = lambda: None
+    tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "recovery_trades.jsonl"), auto_resume=False,
+    )
+    state_machine = PositionStateMachine(symbol=symbol, cooldown_bars_config=0)
+    engine = SimpleNamespace(account=account, wait_entry_authority=authority)
+
+    recovered = _sync_confirmed_wait_position(
+        state_machine, tracker, engine, symbol, persist=False,
+    )
+
+    assert recovered is True
+    assert state_machine.status == PositionStatus.OPEN
+    assert state_machine.position_uid == position_uid
+    assert account.positions[symbol]["position_id"] == position_uid
+    assert len(tracker.get_open_position_records(symbol)) == 1
+
+
+def test_startup_does_not_recover_wait_position_with_quantity_mismatch(tmp_path):
+    from core.models.paper_account_tracker import PaperAccountTracker
+    from core.models.trading_types import PositionStateMachine
+    from core.services.symbol_runner import _sync_confirmed_wait_position
+
+    symbol = "龙虾/USDT"
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    trigger = _claimed_trigger(authority, symbol=symbol, side="SHORT")
+    trigger_id = trigger["trigger_id"]
+    assert authority.resolve(
+        trigger_id, filled_qty=2.0, position_present=True,
+        outcome="FILLED", remaining_reconciled=True,
+    ) == "CONSUMED"
+
+    account = object.__new__(PaperAccount)
+    account.positions = {
+        symbol: {
+            "symbol": symbol, "side": "SHORT", "qty": 3.0,
+            "entry_price": 99.0, "entry_authority": "WAIT",
+            "entry_authority_claim_id": trigger_id,
+            "entry_client_order_id": trigger["client_order_id"],
+            "position_uuid": authority.position_uuid_for_trigger(trigger_id),
+        },
+    }
+    tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "mismatch_trades.jsonl"), auto_resume=False,
+    )
+    state_machine = PositionStateMachine(symbol=symbol, cooldown_bars_config=0)
+    engine = SimpleNamespace(account=account, wait_entry_authority=authority)
+
+    recovered = _sync_confirmed_wait_position(
+        state_machine, tracker, engine, symbol, persist=False,
+    )
+
+    assert recovered is False
+    assert tracker.get_open_position_records(symbol) == []
+    assert state_machine.current_position is None
+
+
+def test_wait_entry_uses_shared_submit_lock_and_98_percent_wallet_cap(tmp_path):
     authority = WaitEntryAuthority(tmp_path / "wait.json")
     engine = _engine(authority)
     trigger = _claimed_trigger(authority)
@@ -424,6 +576,13 @@ def test_runner_reaches_wait_order_authority_for_all_symbol_directions(
     monkeypatch.setattr(config, "PAPER_TRADING", True)
     authority = WaitEntryAuthority(tmp_path / f"wait_{symbol}_{side}.json")
     engine = _engine(authority)
+    from core.models.paper_account_tracker import PaperAccountTracker
+    engine.persist_state = False
+    engine._paper_tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / f"paper_{symbol}_{side}.jsonl"),
+        auto_resume=False,
+    )
+    engine._step4_state_machines = {}
     baseline = {
         "timestamp": 1_020_000, "open": 100.0, "high": 100.5,
         "low": 99.5, "close": 100.0, "atr": 2.0, "is_closed": True,
@@ -465,8 +624,20 @@ def test_runner_reaches_wait_order_authority_for_all_symbol_directions(
         submitted.append(kwargs)
         metadata = kwargs["meta_dict"]
         engine.account.positions[kwargs["symbol"]] = {
+            **metadata,
+            "symbol": kwargs["symbol"],
             "side": kwargs["side"],
             "qty": 1.0,
+            "entry_price": kwargs["price"],
+            "mark_price": kwargs["price"],
+            "leverage": 5.0,
+            "margin": kwargs["price"] / 5.0,
+            "open_timestamp": time.time(),
+            "reason": "WAIT_LIVE_BIG_TRIGGER",
+            "entry_authority": "WAIT",
+            "entry_client_order_id": metadata["entry_client_order_id"],
+            "sl": 0.0,
+            "tp": 0.0,
             "entry_authority_claim_id": metadata["entry_authority_claim_id"],
             "position_uuid": metadata["position_uuid"],
         }

@@ -332,6 +332,117 @@ def _heal_stale_step4_position(
     return True
 
 
+def _restore_step4_position_from_matching_ledgers(
+    state_machine: Any, tracker: Any, engine: Any, symbol: str, persist: bool,
+) -> bool:
+    """Restore a missing Step 4 snapshot only from a matching account + OPEN ledger.
+
+    This runs before startup reconciliation. It deliberately requires the same
+    durable position UID, side, quantity, and entry price in PaperAccount and
+    the confirmed tracker snapshot; otherwise startup remains fail-closed.
+    """
+    from core.models.trading_types import PositionSnapshot, PositionStatus
+    from core.paper_account import PaperAccount
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    account = getattr(engine, "account", None)
+    if not isinstance(account, PaperAccount) or tracker is None:
+        return False
+    if getattr(state_machine, "current_position", None) is not None:
+        return False
+    status = str(getattr(getattr(state_machine, "status", None), "value", "") or "").upper()
+    if status not in ("", PositionStatus.NONE.value):
+        return False
+
+    canon = to_canonical_display_symbol(symbol)
+    account_positions = [
+        item for key, item in getattr(account, "positions", {}).items()
+        if isinstance(item, dict)
+        and to_canonical_display_symbol(str(item.get("symbol") or key)) == canon
+        and abs(float(item.get("qty", item.get("amount", 0.0)) or 0.0)) > 0.0
+    ]
+    if len(account_positions) != 1:
+        return False
+    position = account_positions[0]
+    account_uid = str(
+        position.get("position_uid") or position.get("position_id")
+        or position.get("position_uuid") or ""
+    )
+    side = str(position.get("side") or "").upper()
+    try:
+        quantity = abs(float(position.get("qty", position.get("amount", 0.0)) or 0.0))
+        entry_price = float(position.get("entry_price") or position.get("avgPrice") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (
+        not account_uid or side not in ("LONG", "SHORT")
+        or not math.isfinite(quantity) or quantity <= 0.0
+        or not math.isfinite(entry_price) or entry_price <= 0.0
+    ):
+        return False
+
+    try:
+        open_records = tracker.get_open_position_records(symbol)
+        if not open_records:
+            open_records = [
+                record for record in tracker.get_open_position_records()
+                if to_canonical_display_symbol(str(getattr(record, "symbol", "") or "")) == canon
+            ]
+    except Exception:
+        return False
+    if len(open_records) != 1:
+        return False
+    record = open_records[0]
+    record_uid = str(getattr(record, "position_uid", None) or getattr(record, "position_id", None) or "")
+    record_extra = getattr(record, "extra", None)
+    if not isinstance(record_extra, dict):
+        return False
+    snapshot_data = record_extra.get("position_snapshot")
+    if (
+        str(getattr(record, "record_type", "")).upper() != "OPEN"
+        or str(getattr(record, "execution_status", "CONFIRMED")).upper() != "CONFIRMED"
+        or record_uid != account_uid
+        or str(getattr(record, "side", "")).upper() != side
+        or not isinstance(snapshot_data, dict)
+        or tracker.get_closed_position_record(account_uid) is not None
+    ):
+        return False
+    try:
+        snapshot = PositionSnapshot.from_dict(snapshot_data)
+        snapshot_uid = str(
+            (snapshot.extra or {}).get("position_uid")
+            or (snapshot.extra or {}).get("position_id") or ""
+        )
+        if (
+            not snapshot.is_active
+            or to_canonical_display_symbol(snapshot.symbol) != canon
+            or snapshot_uid != account_uid
+            or snapshot.side.value != side
+            or not math.isclose(snapshot.qty, quantity, rel_tol=1e-8, abs_tol=1e-8)
+            or not math.isclose(snapshot.entry_price, entry_price, rel_tol=1e-8, abs_tol=1e-10)
+            or not math.isclose(float(record.qty), quantity, rel_tol=1e-8, abs_tol=_STEP4_LEDGER_QTY_ROUNDING_TOLERANCE)
+            or not math.isclose(float(record.entry_price), entry_price, rel_tol=1e-8, abs_tol=_STEP4_LEDGER_PRICE_ROUNDING_TOLERANCE)
+        ):
+            return False
+    except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
+        return False
+
+    state_machine.current_position = snapshot
+    state_machine.status = PositionStatus.OPEN
+    state_machine.position_uid = account_uid
+    state_machine.entry_ts = snapshot.open_timestamp_ms / 1000.0
+    state_machine.last_entry_candle_ts = float(
+        (snapshot.extra or {}).get("entry_candle_open_time_ms") or 0.0
+    )
+    if persist:
+        state_machine.save()
+    logger.warning(
+        "✅ [STEP4_POSITION_RESTORED_FROM_MATCHING_LEDGERS] symbol=%s side=%s uid=%s qty=%.8f",
+        symbol, side, account_uid, quantity,
+    )
+    return True
+
+
 def _heal_stale_step4_account_position(
     state_machine: Any,
     tracker: Any,
@@ -520,6 +631,194 @@ def _reconcile_step4_ledger_state(
     return False
 
 
+def _sync_confirmed_wait_position(
+    state_machine: Any,
+    tracker: Any,
+    engine: Any,
+    symbol: str,
+    *,
+    trigger_id: Optional[str] = None,
+    persist: bool = True,
+) -> bool:
+    """Recover a WAIT fill only when its durable claim exactly proves the account position."""
+    from core.config import TAKER_FEE_RATE
+    from core.models.paper_account_tracker import PaperAccountTracker
+    from core.models.trading_types import PositionStatus, PositionSnapshot, Side
+    from core.paper_account import PaperAccount
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    account = getattr(engine, "account", None)
+    authority = getattr(engine, "wait_entry_authority", None)
+    if not isinstance(account, PaperAccount) or authority is None or tracker is None:
+        return False
+
+    canonical = to_canonical_display_symbol(symbol)
+    matching_positions = [
+        position
+        for key, position in getattr(account, "positions", {}).items()
+        if isinstance(position, dict)
+        and to_canonical_display_symbol(str(position.get("symbol") or key)) == canonical
+    ]
+    if len(matching_positions) != 1:
+        return False
+    position = matching_positions[0]
+    position_trigger = str(position.get("entry_authority_claim_id") or "")
+    if not position_trigger or (trigger_id is not None and position_trigger != trigger_id):
+        return False
+
+    claim = authority.claim_snapshot(position_trigger)
+    claim_authority = str(claim.get("authority") or "WAIT").upper() if isinstance(claim, dict) else ""
+    if (
+        not isinstance(claim, dict)
+        or claim.get("status") != "CONSUMED"
+        or not claim.get("remaining_reconciled")
+        or str(position.get("entry_authority") or "").upper() != claim_authority
+        or claim_authority not in {"WAIT", "KC2BAR"}
+    ):
+        return False
+
+    expected_uid = authority.position_uuid_for_trigger(position_trigger)
+    side = str(position.get("side") or "").upper()
+    try:
+        quantity = float(position.get("qty") or 0.0)
+        entry_price = float(position.get("entry_price") or 0.0)
+        claim_quantity = float(claim.get("filled_qty") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (
+        str(claim.get("symbol") or "") != canonical
+        or side != str(claim.get("side") or "").upper()
+        or claim.get("position_uuid") != expected_uid
+        or position.get("position_uuid") != expected_uid
+        or position.get("entry_client_order_id") != claim.get("client_order_id")
+        or not math.isfinite(quantity)
+        or not math.isfinite(entry_price)
+        or quantity <= 0
+        or entry_price <= 0
+        or not math.isclose(quantity, claim_quantity, rel_tol=1e-8, abs_tol=1e-10)
+    ):
+        return False
+
+    position_id = expected_uid
+    if tracker.get_closed_position_record(position_id) is not None:
+        return False
+    open_records = tracker.get_open_position_records(symbol)
+    if not open_records:
+        open_records = [
+            record
+            for record in tracker.get_open_position_records()
+            if to_canonical_display_symbol(str(getattr(record, "symbol", "") or "")) == canonical
+        ]
+    if len(open_records) > 1:
+        return False
+    if open_records:
+        record = open_records[0]
+        if (
+            str(record.position_id or "") != position_id
+            or str(record.side or "").upper() != side
+            or not math.isclose(float(record.qty), quantity, rel_tol=1e-8, abs_tol=1e-10)
+            or not math.isclose(float(record.entry_price), entry_price, rel_tol=1e-8, abs_tol=1e-10)
+        ):
+            return False
+
+    current = getattr(state_machine, "current_position", None)
+    current_uid = str(
+        getattr(state_machine, "position_uid", "")
+        or ((getattr(current, "extra", None) or {}).get("position_uid") if current else "")
+        or ((getattr(current, "extra", None) or {}).get("position_id") if current else "")
+        or ""
+    )
+    if current is not None and current_uid != position_id:
+        return False
+
+    try:
+        opened_at = float(position.get("open_timestamp") or 0.0)
+        opened_ms = int(opened_at * 1000 if opened_at < 1e11 else opened_at)
+        live_bar_ms = int(claim.get("live_bar_id") or opened_ms)
+        leverage = float(position.get("leverage") or 5.0)
+        margin = float(position.get("margin") or (quantity * entry_price / max(leverage, 1.0)))
+        mark_price = float(position.get("mark_price") or entry_price)
+        unrealized = float(position.get("unrealized_pnl") or 0.0)
+        stop_loss = float(position.get("sl") or 0.0)
+        take_profit = float(position.get("tp") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    extra = {
+        **position,
+        "position_id": position_id,
+        "position_uid": position_id,
+        "entry_candle_open_time_ms": live_bar_ms,
+        "entry_reason": str(position.get("reason") or "WAIT_CONFIRMED_ENTRY"),
+    }
+    snapshot_data = {
+        "symbol": symbol,
+        "side": side,
+        "status": PositionStatus.OPEN.value,
+        "entry_price": entry_price,
+        "qty": quantity,
+        "leverage": leverage,
+        "margin": margin,
+        "mark_price": mark_price,
+        "unrealized_pnl": unrealized,
+        "open_timestamp_ms": opened_ms,
+        "stop_loss_price": stop_loss or None,
+        "take_profit_price": take_profit,
+        "extra": extra,
+    }
+
+    if not open_records:
+        tracker.on_open(
+            symbol=symbol,
+            side=side,
+            entry_price=entry_price,
+            qty=quantity,
+            open_fee=quantity * entry_price * TAKER_FEE_RATE,
+            reason=str(position.get("reason") or "WAIT_CONFIRMED_ENTRY"),
+            extra={
+                "entry_authority": claim_authority,
+                "entry_authority_claim_id": position_trigger,
+                "position_snapshot": snapshot_data,
+                "recovered_from_confirmed_wait_claim": True,
+            },
+            position_id=position_id,
+            position_uid=position_id,
+            trade_uid=f"{position_id}:OPEN",
+            transaction_id=str(position.get("entry_client_order_id") or position_trigger),
+        )
+
+    if current is None:
+        state_machine.on_entry(
+            side=Side(side),
+            entry_price=entry_price,
+            qty=quantity,
+            leverage=leverage,
+            margin=margin,
+            stop_loss_price=stop_loss or None,
+            take_profit_price=take_profit,
+            timestamp_ms=opened_ms,
+            extra=extra,
+        )
+    else:
+        state_machine.status = PositionStatus.OPEN
+        state_machine.current_position.status = PositionStatus.OPEN
+    state_machine.position_uid = position_id
+    state_machine.last_entry_candle_ts = float(live_bar_ms)
+    position["position_id"] = position_id
+    position["position_uid"] = position_id
+    if persist:
+        state_machine.save()
+        account.save_state()
+    logger.warning(
+        "✅ [WAIT_POSITION_LEDGER_SYNC] symbol=%s side=%s position_uid=%s recovered=%s",
+        symbol,
+        side,
+        position_id,
+        not bool(open_records),
+    )
+    return True
+
+
 def _ensure_step4_position_identity(
     state_machine: Any, tracker: Any, symbol: str, persist: bool,
 ) -> None:
@@ -681,6 +980,29 @@ async def execute_step4_live_waterfall_exit(
         frame = frames.get(symbol)
     if frame is None and isinstance(frames, dict):
         frame = frames.get(state_key)
+    try:
+        tick_net_roe = float(tick_details.get("current_net_roe"))
+    except (TypeError, ValueError, OverflowError):
+        tick_net_roe = float("nan")
+    if tick_exit and (not math.isfinite(tick_net_roe) or tick_net_roe < 0.0):
+        try:
+            from core.services.exits.htf_cycle_exit_gate import evaluate_htf_cycle_ended_exit
+
+            tick_htf_exit_ok, tick_htf_reason, _ = evaluate_htf_cycle_ended_exit(
+                snapshot,
+                frame,
+                frame_5m=(getattr(frame, "attrs", {}) or {}).get("df_5m"),
+                frame_15m=(getattr(frame, "attrs", {}) or {}).get("df_15m"),
+            )
+        except Exception as tick_htf_error:
+            tick_htf_exit_ok = False
+            tick_htf_reason = f"HTF_EXIT_CHECK_ERROR:{type(tick_htf_error).__name__}"
+        if not tick_htf_exit_ok:
+            logger.info(
+                "STEP4_TICK_STOP_DEFERRED_HTF_ACTIVE symbol=%s side=%s reason=%s gate=%s",
+                symbol, position.side.value, tick_reason, tick_htf_reason,
+            )
+            tick_exit = False
     evidence = None
     if isinstance(frame, pd.DataFrame) and not frame.empty:
         live_frame = frame.copy()
@@ -1554,14 +1876,51 @@ async def _submit_claimed_authority(
                 )
             )
     if opened and position and quantity > 0:
-        authority.resolve(
+        outcome = authority.resolve(
             trigger_id,
             filled_qty=filled_quantity,
             position_present=True,
             outcome="FILLED",
             remaining_reconciled=remaining_reconciled,
         )
-        return remaining_reconciled
+        if not remaining_reconciled or outcome != "CONSUMED":
+            return False
+
+        from core.models.paper_account_tracker import PaperAccountTracker
+        from core.models.trading_types import PositionStateMachine
+
+        state_machines = getattr(engine, "_step4_state_machines", None)
+        if not isinstance(state_machines, dict):
+            state_machines = engine._step4_state_machines = {}
+        state_machine = state_machines.get(symbol)
+        if state_machine is None:
+            safe_symbol = symbol.replace("/", "_").replace(":", "_")
+            state_path = os.path.join("data", f"state_machine_{safe_symbol}.json")
+            state_machine = PositionStateMachine.load_from_file(state_path, symbol=symbol)
+            if state_machine is None:
+                state_machine = PositionStateMachine(symbol=symbol, cooldown_bars_config=0)
+            state_machines[symbol] = state_machine
+
+        tracker = getattr(engine, "_paper_tracker", None)
+        if tracker is None:
+            tracker = engine._paper_tracker = PaperAccountTracker(auto_resume=True)
+        engine.account._paper_tracker = tracker
+        synced = _sync_confirmed_wait_position(
+            state_machine,
+            tracker,
+            engine,
+            symbol,
+            trigger_id=trigger_id,
+            persist=bool(getattr(engine, "persist_state", True)),
+        )
+        if not synced:
+            logger.critical(
+                "WAIT_ENTRY_STEP4_SYNC_REQUIRED symbol=%s trigger=%s qty=%.12g",
+                symbol,
+                trigger_id,
+                filled_quantity,
+            )
+        return synced
     authority.resolve(
         trigger_id,
         filled_qty=filled_quantity,
@@ -1662,6 +2021,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         exec_store = engine._sqlite_exec_store = SQLiteExecutionStore()
 
     if is_paper_account:
+        _restore_step4_position_from_matching_ledgers(
+            sm, paper_tracker, engine, symbol, persist_enabled,
+        )
+        _sync_confirmed_wait_position(
+            sm,
+            paper_tracker,
+            engine,
+            symbol,
+            persist=persist_enabled,
+        )
         # 2026-11-29 修正：對帳前先自我修復殘留 SM 持倉。SM 仍持有持倉但
         # 帳戶與帳務皆無持倉時，對帳會永遠 halt 於 THREE_WAY_PRESENCE_MISMATCH，
         # 先修復再讓 pipeline 繼續。
@@ -1883,11 +2252,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
     from core.config import get_leverage
     entry_leverage = float(get_leverage(symbol) or 5)
-    # Two fixed symbols share the wallet equally. This value is margin allocation;
-    # the tracker converts it to leveraged order notional and reserves fee buffer.
+    # Size each entry against the near-full wallet; the tracker caps it by the
+    # fee-safe balance still available and converts margin to leveraged notional.
     dynamic_notional = paper_tracker.calculate_order_notional(
         leverage=entry_leverage,
-        order_fraction=0.5,
+        order_fraction=0.98,
     )
 
     # 3a. 統一持倉來源：若 Step4 狀態機為空手，但 PaperAccount/交易所帳本仍有未平倉位，
@@ -2093,6 +2462,29 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 float(quote),
                 leverage=int(getattr(pos_now, "leverage", entry_leverage) or entry_leverage),
             )
+            try:
+                _tick_net_roe = float(_tick_det.get("current_net_roe"))
+            except (TypeError, ValueError, OverflowError):
+                _tick_net_roe = float("nan")
+            if _tick_exit and (not math.isfinite(_tick_net_roe) or _tick_net_roe < 0.0):
+                try:
+                    from core.services.exits.htf_cycle_exit_gate import evaluate_htf_cycle_ended_exit
+
+                    _tick_htf_exit_ok, _tick_htf_reason, _ = evaluate_htf_cycle_ended_exit(
+                        pos_now.to_dict(),
+                        frame,
+                        frame_5m=(getattr(frame, "attrs", {}) or {}).get("df_5m"),
+                        frame_15m=(getattr(frame, "attrs", {}) or {}).get("df_15m"),
+                    )
+                except Exception as _tick_htf_err:
+                    _tick_htf_exit_ok = False
+                    _tick_htf_reason = f"HTF_EXIT_CHECK_ERROR:{type(_tick_htf_err).__name__}"
+                if not _tick_htf_exit_ok:
+                    logger.info(
+                        "STEP4_TICK_STOP_DEFERRED_HTF_ACTIVE symbol=%s side=%s reason=%s gate=%s",
+                        symbol, pos_now.side.value, _tick_reason, _tick_htf_reason,
+                    )
+                    _tick_exit = False
             if _tick_exit:
                 logger.warning(
                     "🛑 [TICK_HARD_STOP_TRIGGERED] symbol=%s side=%s reason=%s quote=%.6f det=%s",
@@ -2392,10 +2784,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         })
     elif not is_paper_account and position_before is not None:
         from core.gates.htf_trend_lock import has_htf_trend_data, htf_cycle_ended_evidence
+        from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
         intent_reason_upper = str(intent.reason or "").upper()
-        intent_is_urgent_exit = intent.is_close and any(token in intent_reason_upper for token in (
-            "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY", "HARD_STOP", "STOP_LOSS",
-        ))
+        intent_is_urgent_exit = intent.is_close and is_urgent_safety_exit_reason(intent.reason)
         if intent_is_urgent_exit:
             pass
         elif has_htf_trend_data(frame) and htf_cycle_ended_evidence(frame, position_before.side.value) is not None:
@@ -2413,10 +2804,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 reason="STATE_A_HOLD_NO_PYRAMID",
             )
         elif intent.is_close:
-            reason_upper = str(intent.reason or "").upper()
-            if not any(token in reason_upper for token in (
-                "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY", "HARD_STOP", "STOP_LOSS",
-            )):
+            if not is_urgent_safety_exit_reason(intent.reason):
                 logger.info(
                     "🛡️ [ORDINARY_EXIT_1M_DISABLED] symbol=%s side=%s blocked_1m_reason=%s",
                     symbol, position_before.side.value, intent.reason,
@@ -2430,10 +2818,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         staged_lock_reason = _update_step4_net_lock(
             sm, position_before, frame, float(quote), persist_enabled,
         )
-        intent_reason_upper = str(intent.reason or "").upper()
-        if intent.is_close and any(token in intent_reason_upper for token in (
-            "CIRCUIT_BREAKER", "WATERFALL", "EMERGENCY", "HARD_STOP", "STOP_LOSS",
-        )):
+        from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
+        if intent.is_close and is_urgent_safety_exit_reason(intent.reason):
             staged_lock_reason = str(intent.reason)
 
         # ── [HTF_CYCLE_EXIT] 大週期結束檢查（比 htf_only_exit 更早、更敏感）──
@@ -2565,6 +2951,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             frame_5m=(getattr(frame, "attrs", {}) or {}).get("df_5m"),
             frame_15m=(getattr(frame, "attrs", {}) or {}).get("df_15m"),
         )
+        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+        htf_cycle_hold = htf_cycle_exit_block_reason(position_before.to_dict(), frame)
+        if htf_cycle_hold and not is_urgent_safety_exit_reason(authorized_exit):
+            logger.info(
+                "STEP4_HTF_UNCHANGED_HOLD symbol=%s side=%s reason=%s gate=%s",
+                symbol, position_before.side.value, authorized_exit or intent.reason,
+                htf_cycle_hold,
+            )
+            authorized_exit = None
+            pivot_ok = False
         if not is_urgent_safety_exit_reason(authorized_exit):
             if pivot_ok:
                 authorized_exit = pivot_reason
@@ -3368,7 +3764,6 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     "EXIT_BY_EXTREME_WATERFALL",
                     "P1秒級暴力反向插針熔斷",
                     "EMERGENCY",
-                    "STOP_LOSS",
                     "CIRCUIT_BREAKER",
                     "WATERFALL",
                 )

@@ -39,12 +39,24 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
             raise ValueError("preceding completed candle required")
         current, previous = frame.iloc[-1], frame.iloc[-2]
         stamp, prior_stamp = float(current["timestamp"]), float(previous["timestamp"])
-        if (not all(math.isfinite(v) and v >= 1e11 for v in (stamp, prior_stamp))
-                or stamp - prior_stamp != interval or prior_stamp not in closed["timestamp"].values
-                or prior_stamp + interval > snapshot
-                or stamp > snapshot
-                or stamp != math.floor(now / interval) * interval):
-            raise ValueError("invalid candle chronology")
+        chronology_errors = []
+        if not all(math.isfinite(v) and v >= 1e11 for v in (stamp, prior_stamp)):
+            chronology_errors.append("timestamp_unit_or_value")
+        if stamp - prior_stamp != interval:
+            chronology_errors.append("non_adjacent_bars")
+        if prior_stamp not in closed["timestamp"].values:
+            chronology_errors.append("previous_bar_not_closed")
+        if prior_stamp + interval > snapshot:
+            chronology_errors.append("snapshot_before_previous_close")
+        if stamp > snapshot:
+            chronology_errors.append("snapshot_before_current_open")
+        if stamp != math.floor(now / interval) * interval:
+            chronology_errors.append("current_bar_does_not_match_quote_minute")
+        if chronology_errors:
+            raise ValueError(
+                "invalid candle chronology: " + ",".join(chronology_errors)
+                + f" (current={stamp}, previous={prior_stamp}, snapshot={snapshot}, quote={now})"
+            )
         if (not isinstance(current.get("is_closed"), (bool, np.bool_))
                 or bool(current["is_closed"])):
             raise ValueError("current live candle finality required")
@@ -98,7 +110,13 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
         }
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
         symbol = position.get("symbol") if isinstance(position, dict) else None
-        logger.warning("WATERFALL_EVIDENCE_INVALID symbol=%s error=%s", symbol, exc)
+        message = str(exc)
+        if message.startswith("invalid candle chronology:") and "current_bar_does_not_match_quote_minute" in message:
+            # Minute-boundary fetch latency is expected: this candle snapshot
+            # cannot authorize a live-candle exit yet, but is not malformed.
+            logger.debug("WATERFALL_EVIDENCE_WAITING_FOR_CURRENT_BAR symbol=%s error=%s", symbol, message)
+        else:
+            logger.warning("WATERFALL_EVIDENCE_INVALID symbol=%s error=%s", symbol, exc)
         return None
 
 

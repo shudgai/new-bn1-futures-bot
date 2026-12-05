@@ -309,7 +309,7 @@ def test_htf_flat_holds_until_5m_true_peak_and_ltf_cannot_close(monkeypatch, tmp
 
 
 def test_wrong_direction_same_bar_tick_hard_stop(monkeypatch, tmp_path):
-    """開倉後同根 K 線立即反向大跌達 -2.5% ROE 時，TICK_HARD_STOP 不得被 same_entry_bar 阻擋。"""
+    """持倉 HTF 週期未結束時，單筆虧損止損不得越過 same-bar/HTF 持倉閘門。"""
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     df_1m = _make_1m_df(chop_1m=True)
     df_5m = _make_htf_df(300_000, "BULLISH")
@@ -344,11 +344,11 @@ def test_wrong_direction_same_bar_tick_hard_stop(monkeypatch, tmp_path):
 
     # 5x 槓桿下，價格跌 0.6% (100 -> 99.4) 即超過 -2.5% 淨 ROE
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df_1m, 99.4))
-    assert sm.status == PositionStatus.NONE
-    assert sm.current_position is None
-    assert engine.account.positions == {}
-    assert engine.account.position_meta == {}
-    assert engine._paper_tracker.get_closed_position_record(position_id) is not None
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+    assert engine.account.positions["龙虾/USDT"]["position_id"] == position_id
+    assert engine.account.position_meta["龙虾/USDT"]["position_id"] == position_id
+    assert engine._paper_tracker.get_closed_position_record(position_id) is None
 
 
 def test_stale_account_position_self_heals_from_confirmed_close_ledger(tmp_path):

@@ -528,7 +528,7 @@
                     </p>
                     <label class="desktop-manual-amount" style="display:flex; align-items:center; gap:8px; margin:8px 0; font-size:12px; font-weight:700;">
                         每筆保證金 (USDT)
-                        <input v-model.number="manualOrder.amount" type="number" min="5" step="5" inputmode="decimal" style="width:110px; padding:8px; border:1px solid var(--border); border-radius:8px;">
+                        <input v-model.number="manualOrder.amount" @input="manualOrderAmountDirty = true" type="number" min="5" step="5" inputmode="decimal" style="width:110px; padding:8px; border:1px solid var(--border); border-radius:8px;">
                     </label>
                     <div v-for="symbol in displaySymbols" :key="'manual-' + symbol" style="margin-top:10px;">
                         <div style="font-size:12px; font-weight:800; margin-bottom:5px;">{{ formatSymbol(symbol) }}</div>
@@ -543,7 +543,7 @@
                 <div v-if="bot.symbols && bot.symbols.length > 0" class="mobile-manual-trade-bar" style="gap:10px; margin-bottom:4px; flex-direction:column;">
                     <label style="display:flex; align-items:center; gap:8px; width:100%; font-size:12px; font-weight:700;">
                         每筆保證金 (USDT)
-                        <input v-model.number="manualOrder.amount" type="number" min="5" step="5" inputmode="decimal" style="width:110px; padding:9px; border:1px solid var(--border); border-radius:8px;">
+                        <input v-model.number="manualOrder.amount" @input="manualOrderAmountDirty = true" type="number" min="5" step="5" inputmode="decimal" style="width:110px; padding:9px; border:1px solid var(--border); border-radius:8px;">
                     </label>
                     <div v-for="symbol in displaySymbols" :key="'mobile-manual-' + symbol" style="width:100%;">
                         <div style="font-size:13px; font-weight:900; margin-bottom:5px;">{{ formatSymbol(symbol) }}</div>
@@ -641,7 +641,7 @@
                     📈 {{ chartModal.symbols.length > 1 ? '雙 K 線圖' : formatSymbol(chartModal.symbol) + ' K線圖' }}
                 </div>
                 <div class="chart-header-actions">
-                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA3(紫)、MA5(橘)、MA15(紅) 與 Keltner Channel（藍軌/深黑色 #111111 粗實線中軌 3px）；持倉防洗規則由策略 gate 獨立執行">1M K線 | MA3(紫)/MA5(橘)/MA15(紅) 與 KC通道(藍軌/黑中軌)</span>
+                    <span class="badge" style="background:var(--primary-bg); color:var(--primary)" title="顯示 1 分鐘 K 線、MA3(黃)、MA5(紫)、MA15(紅) 與 Keltner Channel（藍軌/深黑色 #111111 粗實線中軌 3px）；持倉防洗規則由策略 gate 獨立執行">1M K線 | MA3(黃)/MA5(紫)/MA15(紅) 與 KC通道(藍軌/黑中軌)</span>
                     <span class="badge" :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }" title="Binance API 1分鐘使用權重 (限制2400)">API Weight: {{ bot.api_weight_1m || 0 }}</span>
                     <button class="chart-modal-close" @click="closeChartModal" aria-label="關閉 K 線圖">×</button>
                 </div>
@@ -651,8 +651,8 @@
                     <div class="chart-pane-header">
                         <span class="chart-symbol-trend">
                             <span>{{ formatSymbol(symbol) }}</span>
-                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="盤整判定使用最近12根已收線 MA5/MA15 交叉次數及發散判定">
-                                {{ { chop: '盤整中 (嚴禁開倉)', bull: '趨勢運行中 (多空雙向監控)', bear: '趨勢運行中 (多空雙向監控)', range: '盤整中 (嚴禁開倉)', wait: '趨勢資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
+                            <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="圖表盤整提示依最近12根已收線 MA5/MA15 結構；此圖表標籤不是開倉 Gate。實際是否放行以交易決策 Gate 與下方阻擋原因為準。">
+                                {{ { chop: '盤整中 (圖表型態)', bull: '趨勢運行中 (多空雙向監控)', bear: '趨勢運行中 (多空雙向監控)', range: '盤整型態 (圖表提示)', wait: '趨勢資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
                             </span>
                             <span v-if="!getPos(symbol) && (chartModal.states[symbol] || {}).entryBlock" :title="((chartModal.states[symbol] || {}).entryBlock.detail || (chartModal.states[symbol] || {}).entryBlock.reason || '進場攔截')" style="font-size: 13px; margin-left: 6px; cursor: help; vertical-align: middle; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 2px 6px; color: #ef4444; font-weight: 500;">
                                 🚫 {{ (chartModal.states[symbol] || {}).entryBlock.short_reason || '進場攔截' }}
@@ -710,7 +710,6 @@
         createApp({
             data() {
                 return {
-                    
                 chartFullscreen: false,
                 chartModalHeight: localStorage.getItem('chartModalHeight') ? parseInt(localStorage.getItem('chartModalHeight')) : null,
                 chartModal: {
@@ -763,6 +762,7 @@
                         symbol: '龙虾/USDT',
                         amount: 50.0
                     },
+                    manualOrderAmountDirty: false,
                     exportDate: '',
                     aiAnalysisExpanded: false,
                     volatilityExpanded: false,
@@ -1002,8 +1002,8 @@
                     wickUpColor: '#10b981', wickDownColor: '#ef4444',
                     lastValueVisible: true, priceLineVisible: true
                 });
-                ctx.ma3Series = chart.addLineSeries({ color: '#a855f7', lineWidth: 1, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
-                ctx.ma5Series = chart.addLineSeries({ color: '#f97316', lineWidth: 2, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
+                ctx.ma3Series = chart.addLineSeries({ color: '#b8860b', lineWidth: 1, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
+                ctx.ma5Series = chart.addLineSeries({ color: '#a855f7', lineWidth: 2, title: '', priceScaleId: 'right', lastValueVisible: false, crosshairMarkerVisible: false });
                 ctx.ma5Series.applyOptions({
                     lastValueVisible: false,
                     priceFormat: {
@@ -1207,16 +1207,23 @@
                         }
                         
                         // 1. 取得階梯鎖利價位 (未達 +5% 鎖利門檻前拔除保本線，不顯示誤導的保本砍單線)
-                        const grossLock = pos.gross_profit_lock_state || {};
-                        const lockedAmt = parseFloat(pos.locked_profit_usdt || grossLock.locked_gross_pnl || 0);
-                        const lockedRoi = parseFloat(pos.locked_roi_pct || grossLock.locked_roi_pct || 0);
+                        const netLock = pos.net_roi_profit_lock_state || {};
+                        const lockedAmt = parseFloat(pos.locked_profit_usdt || 0);
+                        const lockedRoi = parseFloat(pos.locked_roi_pct || 0);
                         let bePrice = 0;
-                        if (grossLock.armed === true && lockedRoi > 0 && lockedAmt > 0 && entryPrice > 0) {
-                            const accBal = parseFloat(grossLock.account_balance || 150.0);
+                        if (lockedRoi > 0 && lockedAmt > 0 && entryPrice > 0) {
                             const posQty = parseFloat(pos.qty || 1000.0);
                             if (posQty > 0) {
-                                const targetGross = lockedRoi * accBal / 100.0;
-                                bePrice = pos.side === 'LONG' ? (entryPrice + targetGross / posQty) : (entryPrice - targetGross / posQty);
+                                const feeRate = parseFloat(pos.fee_rate || 0.0005);
+                                const slipRate = parseFloat(pos.slippage_pct || 0.0001);
+                                const entryFee = parseFloat(pos.entry_fee || entryPrice * posQty * feeRate);
+                                const funding = parseFloat(pos.accumulated_funding_fee || pos.funding_fee || 0);
+                                const targetNet = margin => margin * lockedRoi / 100;
+                                const initialMargin = parseFloat(netLock.initial_margin || pos.margin || 0);
+                                const netTarget = targetNet(initialMargin);
+                                bePrice = pos.side === 'LONG'
+                                    ? (netTarget + entryPrice * posQty + entryFee + funding) / (posQty * (1 - feeRate - slipRate))
+                                    : (entryPrice * posQty - netTarget - entryFee - funding) / (posQty * (1 + feeRate + slipRate));
                             }
                         }
 
@@ -1415,26 +1422,33 @@
                         if (signs[index] !== signs[index - 1]) crossCount += 1;
                     }
                     const last = recent.length - 1;
-                    let isDiverging = false;
-                    let currGap = 0;
-                    if (recent.length >= 3) {
-                        currGap = Math.abs(ma5Values[last] - ma15Values[last]);
-                        const prevGap = Math.abs(ma5Values[last - 1] - ma15Values[last - 1]);
-                        const isBullDiv = (ma5Values[last] > ma15Values[last]) && (ma5Values[last - 1] > ma15Values[last - 1]) && (currGap > prevGap);
-                        const isBearDiv = (ma5Values[last] < ma15Values[last]) && (ma5Values[last - 1] < ma15Values[last - 1]) && (currGap > prevGap);
-                        isDiverging = isBullDiv || isBearDiv;
-                    }
-                    const isTightlyBonded = ma15Values[last] > 0 && (currGap / ma15Values[last] < 0.0006) && !isDiverging;
-                    if ((crossCount >= 2 || isTightlyBonded) && !isDiverging) return 'chop';
-                    const previous = bars[bars.length - 2];
-                    const current = bars[bars.length - 1];
+                    const previous = recent[last - 1];
+                    const current = recent[last];
+                    const currGap = Math.abs(ma5Values[last] - ma15Values[last]);
+                    const gapRatio = currGap / ma15Values[last];
+                    const previousMa5 = ma5Values[last - 1];
+                    const previousMa15 = ma15Values[last - 1];
+                    const justGoldenCrossed = previousMa5 <= previousMa15
+                        && ma5Values[last] > ma15Values[last];
+                    const justDeathCrossed = previousMa5 >= previousMa15
+                        && ma5Values[last] < ma15Values[last];
+                    const currentClose = number(current.close);
+                    const currentMiddle = middleValues[last];
+                    const midBreakout = currentClose !== null && (
+                        (justGoldenCrossed && currentClose > currentMiddle)
+                        || (justDeathCrossed && currentClose < currentMiddle)
+                    );
+                    const maSpreadUnlocked = gapRatio >= 0.0005 || midBreakout;
+                    // Match closed_consolidation_evidence: >=3 MA crosses and
+                    // a sub-0.05% gap, unless a fresh cross broke the KC midline.
+                    if (crossCount >= 3 && gapRatio < 0.0005 && !maSpreadUnlocked) return 'chop';
                     const currMid = number(current.kc_middle);
                     const prevMid = number(previous.kc_middle);
                     const prevTime = number(previous.time);
                     const currTime = number(current.time);
                     if (currMid === null || prevMid === null || currMid <= 0 || prevMid <= 0
                             || prevTime === null || currTime === null || currTime - prevTime !== 60) return 'wait';
-                    // Market label follows the closed-bar mode; consolidation has its own hard entry block.
+                    // This is chart-only structure; execution gates own entry permission.
                     if (currMid > prevMid) return 'bull';
                     if (currMid < prevMid) return 'bear';
                     return ma5Values[last] >= ma15Values[last] ? 'bull' : 'bear';
@@ -1451,7 +1465,7 @@
                     return {
                         BULL: '趨勢運行中 (多空雙向監控)',
                         BEAR: '趨勢運行中 (多空雙向監控)',
-                        RANGE: '盤整中 (嚴禁開倉)',
+                        RANGE: '盤整型態 (開倉依實際 Gate)',
                         TREND: '趨勢確認中',
                         WAIT: '等待判定',
                     }[this.getChartMarketMode(symbol)];
@@ -1631,14 +1645,14 @@
                 },
                 isLockedProfitArmed(pos) {
                     if (!pos) return false;
-                    if (pos.gross_profit_lock_state) return Boolean(pos.gross_profit_lock_state.armed);
+                    if (pos.net_roi_profit_lock_state) return Number(pos.net_roi_profit_lock_state.locked_roi_floor || 0) > 0;
                     const cpp = pos.channel_profit_protection || {};
                     return Boolean(cpp.armed || (pos.locked_profit_usdt && pos.locked_profit_usdt > 0) || (pos.breakeven_price && pos.breakeven_price > 0));
                 },
                 getLockedProfitAmount(pos) {
                     if (!pos) return 0.0;
-                    if (pos.gross_profit_lock_state) {
-                        return Number(pos.gross_profit_lock_state.locked_gross_pnl || 0);
+                    if (pos.net_roi_profit_lock_state) {
+                        return Number(pos.locked_profit_usdt || 0);
                     }
                     if (pos.locked_profit_usdt !== undefined && pos.locked_profit_usdt !== null && pos.locked_profit_usdt > 0) {
                         return Number(pos.locked_profit_usdt);
@@ -1653,6 +1667,8 @@
                         return '狀態未確認';
                     }
                     const gross = pos.gross_profit_lock_state;
+                    const net = pos.net_roi_profit_lock_state || {};
+                    if (net.rule) return Number(net.locked_roi_floor || 0) > 0 ? pos.profit_lock_display_label : '未啟動（淨 ROE 未達 +5%）';
                     if (gross && gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '狀態不一致，待確認';
                     if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const state = pos.staged_profit_lock_state || {};
@@ -1663,6 +1679,10 @@
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';
+                    const net = pos.net_roi_profit_lock_state || {};
+                    if (net.rule) {
+                        return `淨 ROE 峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}%；鎖利底線 +${Number(net.locked_roi_floor || 0).toFixed(2)}%；目前淨 ROE ${Number(net.current_net_roi || 0).toFixed(2)}%；回吐 3 個百分點，於反向 5 分鐘收線確認`;
+                    }
                     const gross = pos.gross_profit_lock_state || {};
                     if (gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '鎖利狀態與計算數值不一致，無法確認實際出場條件';
                     if (gross.armed) {
@@ -1677,6 +1697,8 @@
                     return '';
                 },
                 getProfitLockCondition(pos) {
+                    const net = pos && pos.net_roi_profit_lock_state;
+                    if (net && net.rule) return '鎖利條件：淨 ROE 峰值達 +5% 啟動；鎖利底線隨峰值更新為峰值減 3 個百分點；每 +2.5 個百分點為一個顯示階段；反向 5 分鐘 K 線收線確認觸及底線才執行平倉。';
                     const state = pos && pos.gross_profit_lock_state;
                     const keys = ['start_threshold_pct', 'fee_buffer_pct', 'step_size_pct', 'breath_space_pct'];
                     if (!state || keys.some(key => state[key] == null || !Number.isFinite(Number(state[key])) || Number(state[key]) <= 0)) {
@@ -1704,6 +1726,9 @@
                             data.ticker_updated_at = currentTickerTime;
                         }
                         this.bot = data;
+                        if (!this.manualOrderAmountDirty && Number.isFinite(Number(data.trade_amount))) {
+                            this.manualOrder.amount = Number(data.trade_amount);
+                        }
                     } catch (e) {
                         console.error('Failed to fetch status', e);
                     }
@@ -1791,7 +1816,6 @@
                     try {
                         const res = await fetch(url, {
                             ...options,
-                            headers: { ...options.headers, 'x-api-key': 'local_dev_bypass' },
                             signal: controller.signal,
                         });
                         if (!res.ok) {

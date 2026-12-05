@@ -731,14 +731,22 @@ def validate_exit_math(
             except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
                 macro = "NEUTRAL"
             depth = (closed_band - closed_price) if side == "LONG" else (closed_price - closed_band)
-            # 無條件深度門檻：已收線收盤必須在反側外軌外 ≥ 0.5 × 訊號ATR（不再以大週期同向為前提）
-            if depth < 0.5 * sig_atr:
+            macro_aligned = (
+                (side == "LONG" and macro == "BULLISH")
+                or (side == "SHORT" and macro == "BEARISH")
+            )
+            # When macro structure still supports the position, require a
+            # completed close at least 0.5 signal ATR beyond the opposite rail.
+            # Neutral or reversed macro structure allows the live quote breach
+            # to exit immediately; the quote-outside check above still applies.
+            if macro_aligned and depth < 0.5 * sig_atr:
                 return False, "BLOCKED_EXIT_OPPOSITE_BREACH_UNCONFIRMED", {
                     "macro_trend": macro, "closed_depth_atr": depth / sig_atr,
                 }
             return True, "EMERGENCY_EXIT_OPPOSITE_BREACH_CONFIRMED", {
                 "exit_type": "OPPOSITE_KC_BAND_BREACH", "macro_trend": macro,
                 "closed_depth_atr": depth / sig_atr,
+                "confirmation": "CLOSED_BAR_DEPTH" if macro_aligned else "LIVE_QUOTE_MACRO_REVERSED_OR_NEUTRAL",
             }
 
         if "MEME_ADVERSE_STOP_LOSS" in norm_reason:

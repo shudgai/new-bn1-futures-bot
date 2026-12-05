@@ -389,9 +389,9 @@ def visible_tickers():
 
 
 def configured_trade_amount() -> float:
-    """Return half the wallet as each fixed symbol's margin allocation."""
+    """Return the near-full-wallet margin target, before fee-safe available cap."""
     wallet_balance = engine.account.get_wallet_balance()
-    return max(0.0, float(wallet_balance)) * 0.5
+    return max(0.0, float(wallet_balance)) * 0.98
 
 
 def _position_pnl(position: dict, current_price: float) -> tuple[float, float]:
@@ -520,16 +520,24 @@ def positions_with_triggers():
         merged["estimated_net_unrealized_pnl"] = net_pnl
 
         # 即時計算 ROI 階梯鎖利。API 與執行引擎共用同一狀態，避免 UI 顯示舊 ROE/ATR 樓層。
-        from core.services.exits.peak_trailing_exit import update_gross_lock_state
-        gross_lock_state = update_gross_lock_state(pos, current_price)
-        pos["gross_profit_lock_state"] = gross_lock_state
-        meta["gross_profit_lock_state"] = gross_lock_state
-        merged["gross_profit_lock_state"] = gross_lock_state
-        merged["profit_lock_display_label"] = gross_lock_state.get("display_label", "")
-        merged["locked_profit_usdt"] = float(gross_lock_state.get("locked_gross_pnl") or 0.0)
-        merged["locked_roi_pct"] = float(gross_lock_state.get("locked_roi_pct") or 0.0)
-        merged["locked_phase"] = int(gross_lock_state.get("level") or 0)
-        merged["trailing_profit_lock_armed"] = bool(gross_lock_state.get("armed"))
+        from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
+        net_lock_state = update_net_roi_profit_lock_state(
+            pos, current_price, merged.get("side"),
+        ) or {}
+        pos["net_roi_profit_lock_state"] = net_lock_state
+        meta["net_roi_profit_lock_state"] = net_lock_state
+        merged["net_roi_profit_lock_state"] = net_lock_state
+        locked_floor = float(net_lock_state.get("locked_roi_floor") or 0.0)
+        margin = float(net_lock_state.get("initial_margin") or 0.0)
+        merged["profit_lock_display_label"] = (
+            f"淨 ROE 峰值 {net_lock_state.get('peak_net_roi', 0.0):.2f}% / "
+            f"底線 {locked_floor:.2f}%" if locked_floor > 0 else "未啟動"
+        )
+        merged["locked_profit_usdt"] = margin * locked_floor / 100.0
+        merged["locked_roi_pct"] = locked_floor
+        merged["locked_phase"] = max(0, int((float(net_lock_state.get("peak_net_roi") or 0.0) - 5.0) // 2.5) + 1) if locked_floor > 0 else 0
+        merged["trailing_profit_lock_armed"] = locked_floor > 0
+        merged["gross_profit_lock_state"] = pos.get("gross_profit_lock_state", {})
 
         # --- 開倉原因 ---
         meta = getattr(engine.account, "position_meta", {}).get(symbol, {})
@@ -577,7 +585,6 @@ def positions_with_triggers():
                     roe_pct = (diff / pos.entry_price * lev * 100.0) if pos.entry_price > 0 else 0.0
 
                     # 整合 ROI 階梯鎖利標籤
-                    from core.services.exits.peak_trailing_exit import update_gross_lock_state
                     pos_dict = {
                         "side": side_str,
                         "entry_price": pos.entry_price,
@@ -589,8 +596,11 @@ def positions_with_triggers():
                         "lowest_price": getattr(pos, "lowest_price", getattr(pos, "extra", {}).get("lowest_price")),
                     }
                     _, estimated_net_pnl = _position_pnl(pos_dict, current_price)
-                    gross_lock_state = update_gross_lock_state(pos_dict, current_price)
-                    display_lbl = pos_dict.get("profit_lock_display_label") or (gross_lock_state.get("display_label") if gross_lock_state else "")
+                    from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
+                    net_lock_state = update_net_roi_profit_lock_state(pos_dict, current_price, side_str) or {}
+                    floor = float(net_lock_state.get("locked_roi_floor") or 0.0)
+                    display_lbl = f"淨 ROE 峰值 {net_lock_state.get('peak_net_roi', 0.0):.2f}% / 底線 {floor:.2f}%" if floor > 0 else "未啟動"
+                    lock_phase = max(0, int((float(net_lock_state.get("peak_net_roi") or 0.0) - 5.0) // 2.5) + 1) if floor > 0 else 0
 
                     result.append({
                         "symbol": symbol,
@@ -608,13 +618,14 @@ def positions_with_triggers():
                         "entry_reason": getattr(pos, "extra", {}).get("entry_reason") or "順勢突破開倉",
                         "status": sm.status.value,
                         "trigger": {"active": False, "reasons": []},
-                        "gross_profit_lock_state": gross_lock_state,
+                        "net_roi_profit_lock_state": net_lock_state,
+                        "gross_profit_lock_state": {},
                         "profit_lock_display_label": display_lbl,
-                        "locked_profit_usdt": float(gross_lock_state.get("locked_gross_pnl") or 0.0),
-                        "locked_roi_pct": float(gross_lock_state.get("locked_roi_pct") or 0.0),
-                        "locked_phase": int(gross_lock_state.get("level") or 0),
-                        "trailing_profit_lock_armed": bool(gross_lock_state.get("armed")),
-                        "phase_info": f"第{gross_lock_state.get('level', 0)}階" if gross_lock_state.get("armed") else None,
+                        "locked_profit_usdt": margin * floor / 100.0,
+                        "locked_roi_pct": floor,
+                        "locked_phase": lock_phase,
+                        "trailing_profit_lock_armed": floor > 0,
+                        "phase_info": f"第{lock_phase}階" if floor > 0 else None,
                     })
 
     return result
@@ -673,9 +684,28 @@ def all_historical_trades():
                                 "tp": None,
                             })
                         continue
-                    # 針對 CLOSE 紀錄：若已有對應的前序 OPEN 紀錄，直接配對消耗，絕不重複捏造開倉紀錄！
-                    if unclosed_opens.get(sym):
-                        unclosed_opens[sym].pop(0)
+                    # A completed trade's PnL must include both the entry and
+                    # exit fee. OPEN fees are booked when the position is
+                    # entered, so allocate that fee to the matching close row.
+                    matched_open = None
+                    allocated_open_fee = 0.0
+                    partial_close = str(extra.get("action") or "").upper() == "CLOSE_PARTIAL"
+                    open_queue = unclosed_opens.get(sym) or []
+                    if open_queue:
+                        matched_open = open_queue[0]
+                        open_qty = max(float(matched_open.get("qty") or 0.0), 0.0)
+                        open_fee_remaining = max(
+                            -float(matched_open.get("realized_pnl") or 0.0), 0.0
+                        )
+                        close_fraction = min(1.0, qty / open_qty) if open_qty > 0 else 1.0
+                        allocated_open_fee = open_fee_remaining * close_fraction
+                        if partial_close and close_fraction < 1.0:
+                            matched_open["qty"] = max(0.0, open_qty - qty)
+                            matched_open["realized_pnl"] = -max(
+                                0.0, open_fee_remaining - allocated_open_fee
+                            )
+                        else:
+                            open_queue.pop(0)
                     else:
                         # 僅相容完全沒有 OPEN 紀錄之舊紀錄
                         open_ts = int(extra.get("open_timestamp_ms") or 0)
@@ -710,6 +740,20 @@ def all_historical_trades():
                             else (entry_p - exit_p) * qty
                         )
                         close_fee = max(0.0, gross_pnl - pnl)
+                    if matched_open is None and allocated_open_fee == 0.0:
+                        # Older ledgers may have a CLOSE row but no OPEN row.
+                        # Estimate its missing entry fee using the configured
+                        # paper taker rate so its displayed net remains round-trip.
+                        open_fee_hint = extra.get("open_fee")
+                        if open_fee_hint is not None:
+                            allocated_open_fee = max(float(open_fee_hint), 0.0)
+                        else:
+                            snapshot = extra.get("position_snapshot")
+                            snapshot = snapshot if isinstance(snapshot, dict) else {}
+                            precise_entry = float(snapshot.get("entry_price") or entry_p)
+                            allocated_open_fee = max(
+                                precise_entry * qty * TAKER_FEE_RATE, 0.0
+                            )
                     records.append({
                         "id": ts,
                         "time": dt.strftime("%m/%d %H:%M:%S"),
@@ -720,7 +764,7 @@ def all_historical_trades():
                         "qty": qty,
                         "amount": amt,
                         "fee": round(float(close_fee), 4),
-                        "pnl": pnl,
+                        "pnl": round(pnl - allocated_open_fee, 4),
                         "status": "CLOSED",
                         "leverage": 5.0,
                         "signal_score": None,
@@ -1392,9 +1436,11 @@ async def toggle_bot(
     return {"is_running": True}
 
 @app.post("/api/manual_order")
-async def manual_order(req: ManualOrderRequest, request: Request, x_api_key: str = Header(None)):
-    if x_api_key != os.getenv("BINANCE_API_KEY") and x_api_key != "local_dev_bypass":
-        raise HTTPException(status_code=401, detail="API Key Permission Denied")
+async def manual_order(
+    req: ManualOrderRequest,
+    request: Request,
+    _same_origin: None = Depends(require_dashboard_control_origin),
+):
         
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
@@ -1716,6 +1762,35 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                                     "reason": str(extra.get("entry_reason") or "順勢進場開倉"),
                                 })
                             continue
+                        # A close record is sufficient to reconstruct its entry
+                        # marker if an older/missing OPEN ledger row was lost.
+                        # The open timestamp is persisted by manual and automatic
+                        # close paths; the nested snapshot covers older records.
+                        position_snapshot = extra.get("position_snapshot")
+                        if not isinstance(position_snapshot, dict):
+                            position_snapshot = {}
+                        try:
+                            raw_open_ts = float(
+                                data.get("open_timestamp_ms")
+                                or extra.get("open_timestamp_ms")
+                                or position_snapshot.get("open_timestamp_ms")
+                                or position_snapshot.get("open_timestamp")
+                                or 0.0
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            raw_open_ts = 0.0
+                        if 0 < raw_open_ts < 1e12:
+                            raw_open_ts *= 1000.0
+                        if raw_open_ts > 0 and entry_p > 0:
+                            marker_events.append({
+                                "action": f"OPEN_{side}",
+                                "price": entry_p,
+                                "timestamp": raw_open_ts,
+                                "reason": str(
+                                    extra.get("entry_reason")
+                                    or "歷史平倉紀錄補回開倉標記"
+                                ),
+                            })
                         if ts > 0 and exit_p > 0:
                             close_action = (
                                 f"PARTIAL_CLOSE_{side}"

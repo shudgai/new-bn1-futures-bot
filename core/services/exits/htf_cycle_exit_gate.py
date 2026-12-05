@@ -43,7 +43,28 @@ def evaluate_htf_cycle_ended_exit(
     except ImportError:
         return False, "HTF_CYCLE_EXIT_IMPORT_ERROR", {}
 
+    from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+    htf_block = htf_cycle_exit_block_reason(
+        position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
+    )
+    if htf_block is not None:
+        return False, f"HTF_CYCLE_ACTIVE_{htf_block}", {
+            "held_side": side,
+            "gate": htf_block,
+        }
+
     from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+    evidence = htf_cycle_ended_evidence(
+        frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
+    )
+    direction = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
+    if evidence is None:
+        return False, f"HTF_CYCLE_ACTIVE_{direction}", {
+            "htf_direction": direction,
+            "held_side": side,
+            "pivot_veto": "HTF_CYCLE_UNCHANGED",
+        }
 
     pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
         frame,
@@ -60,17 +81,6 @@ def evaluate_htf_cycle_ended_exit(
             pivot_reason,
         )
         return True, pivot_reason, pivot_details
-
-    evidence = htf_cycle_ended_evidence(
-        frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
-    )
-    direction = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
-    if evidence is None:
-        return False, f"HTF_CYCLE_ACTIVE_{direction}", {
-            "htf_direction": direction,
-            "held_side": side,
-            "pivot_veto": pivot_reason,
-        }
 
     return False, "HTF_CYCLE_ENDED_WAITING_5M_TRUE_PIVOT", {
         "htf_direction": direction,
@@ -111,6 +121,20 @@ def evaluate_htf_wrong_direction_stop(
         attrs = {}
     resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
     resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
+
+    from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+
+    htf_block = htf_cycle_exit_block_reason(
+        position,
+        frame,
+        frame_5m=resolved_5m,
+        frame_15m=resolved_15m,
+    )
+    if htf_block is not None:
+        return False, "HTF_WRONG_DIR_CYCLE_ACTIVE", {
+            "net_roe": net_roe,
+            "gate": htf_block,
+        }
 
     # 1. 大週期三態已轉為反向或 CHOP 且虧損
     try:

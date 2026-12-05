@@ -76,7 +76,7 @@ def _make_live_tick_exit_engine(tmp_path, sm):
     return engine, gateway
 
 
-def test_step4_live_quote_hard_stop_does_not_depend_on_fresh_kline(tmp_path):
+def test_step4_live_quote_loss_stop_waits_for_htf_cycle_end(tmp_path):
     from core.services.symbol_runner import execute_step4_live_waterfall_exit
 
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
@@ -97,17 +97,14 @@ def test_step4_live_quote_hard_stop_does_not_depend_on_fresh_kline(tmp_path):
         )
     )
 
-    assert closed is True
-    assert [intent.reason for intent in gateway.intents] == ["TICK_HARD_STOP_ROE"]
-    assert sm.current_position is None
-    assert sm.last_closed_reason == "TICK_HARD_STOP_ROE"
-    close_record = engine._paper_tracker.trade_history[-1]
-    assert close_record.record_type == "CLOSE"
-    assert close_record.reason == "TICK_HARD_STOP_ROE"
-    assert close_record.extra["quote_timestamp_ms"] == quote_ms
+    assert closed is False
+    assert gateway.intents == []
+    assert sm.current_position is not None
+    assert sm.status == PositionStatus.OPEN
+    assert engine._paper_tracker.trade_history == []
 
 
-def test_step4_live_quote_updates_peak_and_executes_breakeven_stop(tmp_path):
+def test_step4_live_quote_updates_peak_but_net_loss_exit_waits_for_htf(tmp_path):
     from core.services.symbol_runner import execute_step4_live_waterfall_exit
 
     sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
@@ -132,9 +129,10 @@ def test_step4_live_quote_updates_peak_and_executes_breakeven_stop(tmp_path):
         execute_step4_live_waterfall_exit(engine, "龙虾/USDT", 100.0, now_ms + 1)
     )
 
-    assert closed is True
-    assert [intent.reason for intent in gateway.intents] == ["TICK_BREAKEVEN_EXIT"]
-    assert sm.last_closed_reason == "TICK_BREAKEVEN_EXIT"
+    assert closed is False
+    assert gateway.intents == []
+    assert sm.current_position is not None
+    assert sm.status == PositionStatus.OPEN
 
 
 @pytest.mark.parametrize(

@@ -264,6 +264,7 @@ def _make_directional_15m_frame(side: str) -> pd.DataFrame:
 
 
 def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
+    from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
     df = _make_1m_df()
     position = {
         "side": "LONG",
@@ -302,7 +303,7 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
     assert htf_cycle_ended_evidence(df, "LONG") is not None
     assert paper_exit_reason(position, df, 101.0) is None
 
-    # A confirmed post-entry 5m peak authorizes closing without waiting for 15m reversal.
+    # A 5m pivot alone cannot close while either macro timeframe still supports the position.
     frame_5m = _make_5m_true_peak_df()
     df.attrs["df_5m"] = frame_5m
     df.attrs["htf_trend_summary"] = {
@@ -312,17 +313,16 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
     exit_ok, exit_reason, pivot_details = evaluate_htf_cycle_ended_exit(
         position, df, frame_5m=frame_5m,
     )
-    assert exit_ok is True
-    assert exit_reason == "EXIT_BY_HTF_5M_TRUE_PEAK"
-    assert pivot_details["timeframe"] == "5m"
-    assert pivot_details["15m_veto_applied"] is False
-    assert paper_exit_reason(position, df, 101.0) == "EXIT_BY_HTF_5M_TRUE_PEAK"
+    assert exit_ok is False
+    assert "HTF_CYCLE_ACTIVE_VETO_EXIT_HTF_CYCLE_UNCHANGED" == exit_reason
+    assert pivot_details["gate"] == "VETO_EXIT_HTF_CYCLE_UNCHANGED"
+    assert paper_exit_reason(position, df, 101.0) is None
 
     should_exit, exit_gate_reason, _ = ExitGate.evaluate(
         pos=position,
         market_data={"raw_df": df, "current_price": 101.0, "symbol": "龙虾/USDT"},
     )
-    assert should_exit is True
+    assert should_exit is True  # candidate only; final execution gate blocks while HTF is unchanged
     assert exit_gate_reason == "EXIT_BY_HTF_5M_TRUE_PEAK"
 
     # Changing 15m close relative to MA15 does not affect the 5m pivot authority.
@@ -336,7 +336,7 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
     assert long_break_ok is True
     assert long_break_reason == "EXIT_BY_HTF_5M_TRUE_PEAK"
 
-    # The same 5m peak is allowed after the 15m trend weakens/reverses.
+    # The 5m pivot becomes executable only after both 5m and 15m cycles end.
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("BULLISH"),
         "15m": _htf_snapshot("TURN_DOWN"),
@@ -380,29 +380,8 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
     assert short_hold_reason == "EXIT_BY_HTF_5M_TRUE_VALLEY"
     assert short_hold_details["timeframe"] == "5m"
 
-    # Changing 15m close relative to MA15 does not affect the 5m pivot authority.
-    short_frame.attrs["htf_trend_summary"]["15m"]["close"] = (
-        short_frame.attrs["htf_trend_summary"]["15m"]["ma15"] + 0.01
-    )
-    short_break_ok, short_break_reason, _ = close_5m_pivot_authority(
-        short_frame,
-        "SHORT",
-        position=short_position,
-        frame_5m=short_frame.attrs["df_5m"],
-    )
-    assert htf_direction(short_frame) == "DOWNTREND"
-    assert short_break_ok is True
-    assert short_break_reason == "EXIT_BY_HTF_5M_TRUE_VALLEY"
-
-    short_frame.attrs["htf_trend_summary"]["15m"] = _htf_snapshot("BULLISH")
-    short_release, short_release_reason, _ = close_5m_pivot_authority(
-        short_frame,
-        "SHORT",
-        position=short_position,
-        frame_5m=short_frame.attrs["df_5m"],
-    )
-    assert short_release is True
-    assert short_release_reason == "EXIT_BY_HTF_5M_TRUE_VALLEY"
+    short_frame.attrs["htf_trend_summary"]["15m"] = _htf_snapshot("BEARISH")
+    assert htf_cycle_exit_block_reason(short_position, short_frame) == "VETO_EXIT_HTF_CYCLE_UNCHANGED"
 
     post_pivot_position = {
         **position,
@@ -421,7 +400,6 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
     assert should_exit is True
     assert reason == "EXIT_BY_HTF_5M_TRUE_PEAK"
 
-    # Keep the independent cycle classifier's directional behavior unchanged.
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("TURN_DOWN"),
         "15m": _htf_snapshot("TURN_DOWN"),
@@ -432,6 +410,53 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
         "15m": _htf_snapshot("BULLISH"),
     }
     assert htf_cycle_ended_evidence(df, "SHORT") is not None
+
+
+def test_automated_close_gate_holds_while_either_macro_timeframe_is_unchanged():
+    from core.services.exits.authorized_position_exit import (
+        automated_position_exit_allowed,
+        htf_cycle_exit_block_reason,
+    )
+    from core.services.math_execution_gate import validate_exit_at_execution
+
+    symbol = "龙虾/USDT"
+    frame = _make_1m_df()
+    frame.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BULLISH"),
+        "15m": _htf_snapshot("BULLISH"),
+    }
+    position = {
+        "symbol": symbol,
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 1.0,
+        "open_timestamp": int(frame.iloc[0]["timestamp"]) / 1000,
+    }
+    account = SimpleNamespace(
+        position_meta={symbol: {}},
+        _channel_exit_frames={symbol: frame},
+    )
+
+    assert htf_cycle_exit_block_reason(position, frame) == "VETO_EXIT_HTF_CYCLE_UNCHANGED"
+    allowed, reason, details = validate_exit_at_execution(
+        account, symbol, position, 101.0, "ACTIVE_EXIT_TRUE_PIVOT",
+    )
+    assert not allowed
+    assert reason == "VETO_EXIT_HTF_CYCLE_UNCHANGED"
+    assert details["gate"] == reason
+    assert not automated_position_exit_allowed(
+        symbol, position, {}, "ACTIVE_EXIT_TRUE_PIVOT", 101.0, frame=frame,
+    )
+
+    frame.attrs["htf_trend_summary"]["15m"] = _htf_snapshot("TURN_DOWN")
+    assert htf_cycle_exit_block_reason(position, frame) == "VETO_EXIT_HTF_CYCLE_UNCHANGED"
+    frame.attrs["htf_trend_summary"]["5m"] = _htf_snapshot("TURN_DOWN")
+    assert htf_cycle_exit_block_reason(position, frame) is None
+
+    # Explicit manual closes and urgent safety exits bypass this ordinary-exit hold.
+    assert validate_exit_at_execution(
+        account, symbol, position, 101.0, "手動平倉",
+    )[0]
 
 
 def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate():
@@ -500,7 +525,7 @@ def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate(
     assert reason_bad_location.startswith("BLOCKED_MACRO_CANDLE_STRUCTURE:")
 
 
-def test_step4_closes_on_post_entry_5m_true_peak_without_15m_reversal(monkeypatch, tmp_path):
+def test_step4_holds_on_5m_pivot_until_15m_cycle_ends(monkeypatch, tmp_path):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     monkeypatch.setattr(
         "core.services.symbol_runner._heal_stale_step4_position",
@@ -558,7 +583,12 @@ def test_step4_closes_on_post_entry_5m_true_peak_without_15m_reversal(monkeypatc
         "5m": _htf_snapshot("BULLISH"),
         "15m": _htf_snapshot("BULLISH"),
     }
-    # A confirmed 5m pivot is sufficient while the 15m snapshot remains bullish.
+    # A 5m pivot cannot close while the 15m trend still supports the position.
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 101.4))
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+
+    df.attrs["htf_trend_summary"]["15m"] = _htf_snapshot("TURN_DOWN")
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 101.4))
     assert sm.status == PositionStatus.NONE
     assert sm.current_position is None

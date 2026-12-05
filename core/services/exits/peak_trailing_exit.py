@@ -1460,6 +1460,34 @@ def _gross_ladder_closed_bar_roi(position, snapshot, stamp, sign, entry, qty, ac
         return None
 
 
+def _net_roe_closed_5m(position, snapshot, quote_stamp):
+    """Return net ROE at a confirmed five-minute close, else fail closed."""
+    try:
+        bars = snapshot.get('history_5') if isinstance(snapshot, dict) else None
+        if not isinstance(bars, (list, tuple)) or len(bars) < 5:
+            return None
+        bars = bars[-5:]
+        stamps = [int(float(bar.get('ms') or 0)) for bar in bars]
+        if any(stamp <= 0 for stamp in stamps):
+            return None
+        if any(stamps[i] != stamps[i - 1] + 60000 for i in range(1, 5)):
+            return None
+        current_bar_open = math.floor(float(quote_stamp) / 60000) * 60000
+        if stamps[-1] != current_bar_open - 60000:
+            return None
+        # A 1m bar opened at :04 is the fifth and final bar of the 5m candle.
+        if stamps[-1] % 300000 != 240000:
+            return None
+        close = float(bars[-1].get('c') or 0)
+        if not math.isfinite(close) or close <= 0:
+            return None
+        side = str(position.get('side') or '').upper()
+        from core.services.exits.staged_profit_lock import calculate_staged_net_pnl_and_roe
+        return calculate_staged_net_pnl_and_roe(position, close, side)[1]
+    except (AttributeError, TypeError, ValueError, OverflowError, KeyError):
+        return None
+
+
 def kc_mid_slope_holds_position(position, snapshot):
     """v9.3 KC 中軌斜率死抱鎖（Fail-Closed）。
 
@@ -1517,6 +1545,7 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
             return None
         pending_at_start = (
             previous.get('pending') in (ABNORMAL_REASON, PEAK_REASON)
+            or previous.get('pending') == 'EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK'
             or (
                 POSITION_HARD_STOPS_ENABLED
                 and previous.get('pending') == HARD_REASON
@@ -1565,6 +1594,11 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
         gross_state = update_gross_lock_state(position, price, peak_price=state['peak_price'])
         if gross_state is None:
             return None
+        from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
+        # Maintain the net-ROE peak from the favorable price watermark. This
+        # policy is normalized by this position's initial margin, never equity.
+        update_net_roi_profit_lock_state(position, state['peak_price'], position.get('side'))
+        net_lock_state = update_net_roi_profit_lock_state(position, price, position.get('side'))
         peak_gross_pnl = float(gross_state['peak_gross_pnl'])
         current_gross_pnl = float(gross_state['current_gross_pnl'])
         locked_gross_pnl = float(gross_state['locked_gross_pnl'])
@@ -1583,7 +1617,7 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
 
         is_channel_swing = channel_initial_stop_disabled(position)
         ladder_reason, ladder_trigger = None, None
-        # Net ROE staged lock is retired; pullbacks must not authorize a close.
+        # Net-ROE floor is evaluated below on confirmed 5m closes.
 
         # 暴漲逃頂機制 (Parabolic Reversal Exit): 無視 CK 是否衰退
         parabolic_reason, parabolic_trigger = None, None
@@ -1709,37 +1743,24 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
                 and state.get('pending') == HARD_REASON):
             return dict(action='FULL_CLOSE', type=HARD_REASON, reason=HARD_REASON,
                         trigger=state.get('trigger') or 'INITIAL_ATR', price=price)
-        # v9.3 KC 中軌斜率死抱鎖：中軌仍順向傾斜（持多向上/持空向下）時，
-        # 一票否決 ④ 階梯鎖利與 ② 真峰谷平倉，交由 ⑤ 雙結構防守與 ① 緊急熔斷處理。
-        kc_slope_hold = kc_mid_slope_holds_position(position, snapshot)
-        # v9.0 ④ 階梯鎖利 Fail-Closed 收線定型門：僅在 1m K 線收線定型後評估，
-        # 且確認棒須實體占比 >= 0.25、綠 K 不平多、紅 K 不平空；
-        # 任一條件不通過即續抱（peak watermark 維持盤中更新，不受影響）。
-        closed_ladder_roi = _gross_ladder_closed_bar_roi(
-            position, snapshot, stamp, sign, entry, qty, state.get('account_balance'))
-        giveback_roi_points = (peak_gross_roi_pct - current_gross_roi_pct) if peak_gross_roi_pct > 0.0 else 0.0
-        if closed_ladder_roi is not None:
-            closed_giveback = (peak_gross_roi_pct - closed_ladder_roi) if peak_gross_roi_pct > 0.0 else 0.0
-        else:
-            closed_giveback = 0.0
-        if (state.get('pending') == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK'
-                or (locked_roi_pct > 0.0 and closed_ladder_roi is not None and (
-                    closed_ladder_roi < locked_roi_pct
-                    or math.isclose(closed_ladder_roi, locked_roi_pct, rel_tol=1e-9, abs_tol=1e-9)
-                    or closed_giveback >= (BREATH_SPACE_ROI_PCT - 1e-9)
-                ))):
-            if kc_slope_hold:
-                state.pop('pending', None)
-                state.pop('trigger', None)
-            else:
-                state.update(pending='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
-                             trigger='GROSS_USDT_STAGED_FLOOR')
-                return dict(action='FULL_CLOSE', type='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
-                            reason='EXIT_BY_GROSS_STAGED_PROFIT_LOCK',
-                            trigger='GROSS_USDT_STAGED_FLOOR', price=price,
-                            peak_gross_pnl=peak_gross_pnl,
-                            locked_gross_pnl=locked_gross_pnl,
-                            step=state['lock_step'])
+        # +5 net ROE arms a continuous peak-minus-3 percentage-point floor.
+        # Only a completed adverse 5m candle may execute it; KC slope does not
+        # veto a breached, already-earned protection floor.
+        if state.get('pending') == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK':
+            state.pop('pending', None)
+            state.pop('trigger', None)
+        closed_net_roe = _net_roe_closed_5m(position, snapshot, stamp)
+        if (net_lock_state and closed_net_roe is not None
+                and net_lock_state.get('locked_roi_floor', 0.0) > 0.0
+                and closed_net_roe <= net_lock_state['locked_roi_floor'] + 1e-7):
+            state.update(pending='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
+                         trigger='NET_ROE_PEAK_MINUS_3PP_5M_CLOSE')
+            return dict(action='FULL_CLOSE', type='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
+                        reason='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
+                        trigger='NET_ROE_PEAK_MINUS_3PP_5M_CLOSE', price=price,
+                        peak_net_roi=net_lock_state['peak_net_roi'],
+                        locked_roi_floor=net_lock_state['locked_roi_floor'],
+                        closed_net_roi=closed_net_roe)
         # v9.0 ① 緊急熔斷（b）瀑布：單根超大反向實體 K >= 1.5×訊號ATR 且貫穿 KC 中軌
         # （盤中：盤中棒原始開盤位於中軌順向側、最新價已收復至中軌反向側）。
         # 最高優先級，穿透 VETO_HOLD 與鐵律4；同一根 K 棒只觸發一次（持久化重試）。
@@ -1799,7 +1820,8 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
 
         if positive(stop) and sign*(price-stop) <= 0:
             reason, trigger = HARD_REASON, 'INITIAL_ATR'
-        elif state.get('pending') in (ABNORMAL_REASON, PEAK_REASON) or (
+        elif state.get('pending') in (ABNORMAL_REASON, PEAK_REASON,
+                                      'EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK') or (
                 POSITION_HARD_STOPS_ENABLED and state.get('pending') == HARD_REASON):
             reason, trigger = state['pending'], state.get('trigger', 'RETRY')
         else:

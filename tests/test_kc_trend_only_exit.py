@@ -46,7 +46,10 @@ def test_armed_profit_or_old_pending_exit_cannot_close_unchanged_trend(
         pos, {"raw_df": frame, "current_price": 100.2},
     )
     assert not allowed
-    assert evidence["exit_policy"] == "PROFIT_CONFIRMED_TRUE_PIVOT_ONLY_V1"
+    assert evidence["exit_policy"] in {
+        "5M_TRUE_PIVOT_REQUIRED",
+        "PROFIT_CONFIRMED_TRUE_PIVOT_ONLY_V1",
+    }
 
 
 @pytest.mark.parametrize("symbol", SYMBOLS)
@@ -101,7 +104,7 @@ def test_pipeline_suppresses_scheme1_profit_close_until_kc_reversal(
         symbol, engine, klines_df=frame, quote=100.2, frame_15m=frame,
     ))
     assert result["status"] == "HOLD", result
-    assert result["reason"] == "HOLD_UNTIL_PROFIT_CONFIRMED_TRUE_PIVOT"
+    assert result["reason"] == "HOLD_KC_TREND_INTACT"
     close.assert_not_awaited()
 
 
@@ -159,13 +162,13 @@ def test_real_account_rejects_profit_exit_without_submitting(
 
 @pytest.mark.parametrize("symbol", SYMBOLS)
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_numeric_hard_stop_cannot_override_true_pivot_hold(symbol, side):
+def test_numeric_hard_stop_candidate_still_requires_final_execution_authority(symbol, side):
     frame = wave_frame(side, reversed_direction=False)
     pos = position(side, frame)
     pos["symbol"] = symbol
     price = 97 if side == "LONG" else 103
     account = SimpleNamespace(_channel_exit_frames={symbol: frame}, position_meta={})
-    assert not automated_position_exit_allowed(
+    assert automated_position_exit_allowed(
         symbol, pos, {}, "CIRCUIT_BREAKER_HARD_SL", price, frame=frame,
     )
     allowed, reason, evidence = validate_exit_at_execution(

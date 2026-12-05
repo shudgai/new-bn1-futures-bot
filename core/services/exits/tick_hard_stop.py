@@ -6,7 +6,7 @@
 1. P0 ROE 硬止損：淨 ROE（含雙邊手續費）< -2.5% → 立即市價平倉
 2. P1 結構破位止損：即時價格跌破多單 stop_structure_price×(1-0.001)
                    或漲破空單 stop_structure_price×(1+0.001) → 市價平倉
-3. P2 保本平倉：peak_net_roe >= +2.5% 且 current_net_roe 回落至 ≤ +0.2% → 保本平倉
+3. 階梯鎖利：交由 net-ROE 5m close gate 判定，不在 tick 級提前平倉
 """
 from __future__ import annotations
 
@@ -19,8 +19,6 @@ logger = logging.getLogger("uvicorn.error")
 # ── 可調參數 ────────────────────────────────────────────────────────────────
 HARD_STOP_NET_ROE_PCT: float = -2.5          # P0 硬止損 ROE 閾值（%，負值）
 STRUCTURE_BREAK_BUFFER: float = 0.001        # P1 結構破位緩衝（0.1%）
-BREAKEVEN_PEAK_THRESHOLD_PCT: float = 2.0   # P2 保本啟動的最高浮盈（%）（2026-11-29 授權降為 2.0%）
-BREAKEVEN_FLOOR_NET_ROE_PCT: float = 0.2    # P2 保本鎖定的最低淨 ROE（%）
 TAKER_FEE_RATE: float = 0.0004              # 單邊手續費率（0.04%）
 DOUBLE_FEE_RATE: float = TAKER_FEE_RATE * 2  # 雙邊手續費率
 # ────────────────────────────────────────────────────────────────────────────
@@ -136,23 +134,6 @@ def evaluate_tick_hard_stop(
                 "current_quote": current_quote,
                 "current_net_roe": current_net_roe,
             }
-
-    # ── P2：保本平倉（peak ROE 曾達 +2.5% 且回落至 +0.2%）────────────────
-    if pk_roe >= BREAKEVEN_PEAK_THRESHOLD_PCT and current_net_roe <= BREAKEVEN_FLOOR_NET_ROE_PCT:
-        reason = "TICK_BREAKEVEN_EXIT"
-        logger.info(
-            "🔒 [TICK_BREAKEVEN] P2 保本平倉 side=%s peak_roe=%.2f%% current_roe=%.2f%% "
-            "<= floor=%.2f%% → 保本平倉",
-            side, pk_roe, current_net_roe, BREAKEVEN_FLOOR_NET_ROE_PCT,
-        )
-        return True, reason, {
-            "trigger": "P2_BREAKEVEN_EXIT",
-            "side": side,
-            "peak_net_roe": pk_roe,
-            "current_net_roe": current_net_roe,
-            "floor_net_roe": BREAKEVEN_FLOOR_NET_ROE_PCT,
-            "current_quote": current_quote,
-        }
 
     return False, "TICK_STOP_HOLD", {
         "side": side,

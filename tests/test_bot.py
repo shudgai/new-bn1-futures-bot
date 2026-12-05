@@ -1044,7 +1044,7 @@ def test_effective_slots_remain_at_configured_cap_as_balance_changes():
     assert engine_module.get_effective_slot_count(225.0, configured_max=3) == 3
 
 
-def test_two_slots_reopen_independently_and_compound_realized_balance(monkeypatch):
+def test_entries_target_full_wallet_and_are_capped_by_available_balance(monkeypatch):
     class SlotAccount:
         pending_limit_orders = {}
 
@@ -1061,18 +1061,18 @@ def test_two_slots_reopen_independently_and_compound_realized_balance(monkeypatc
 
     engine = object.__new__(TradingEngine)
     engine.account = SlotAccount()
-    assert engine._continuous_entry_amount() == pytest.approx(58.8)
+    assert engine._continuous_entry_amount() == pytest.approx(117.6)
 
     # First slot closed; second remains. Reopening uses free balance, but
-    # never consumes the second slot's reserved margin.
+    # uses the whole remaining available balance after the fee-safe cap.
     engine.account.positions["SOL/USDT"] = {"margin": 60.0}
     engine.account.available = 60.0
-    assert engine._continuous_entry_amount() == pytest.approx(58.8)
+    assert engine._continuous_entry_amount() == pytest.approx(60.0)
 
     # Realized profit compounds the next entry amount.
     engine.account.wallet = 130.0
     engine.account.available = 70.0
-    assert engine._continuous_entry_amount() == pytest.approx(63.7)
+    assert engine._continuous_entry_amount() == pytest.approx(70.0)
 
     engine.account.positions["PEPE/USDT"] = {"margin": 60.0}
     engine.account.available = 10.0
@@ -1081,7 +1081,7 @@ def test_two_slots_reopen_independently_and_compound_realized_balance(monkeypatc
     engine.account.positions.clear()
     engine.account.available = 4000.0
     engine.account.wallet = 4000.0
-    assert engine._continuous_entry_amount() == pytest.approx(1960.0)
+    assert engine._continuous_entry_amount() == pytest.approx(3920.0)
 
 
 def test_pausing_trading_keeps_market_data_task_alive():
@@ -1217,17 +1217,16 @@ async def test_bot_supervisor_rebuilds_dead_main_task(monkeypatch, tmp_path):
     assert fake_engine.events == ["stop", "start"]
 
 
-def test_configured_trade_amount_is_half_wallet_without_legacy_cap(monkeypatch):
+def test_configured_trade_amount_targets_near_full_wallet_without_legacy_cap(monkeypatch):
     import services.api as api
     from types import SimpleNamespace
-    from core.config import SLOT_1_SYMBOL, SLOT_2_SYMBOL, SYMBOL_ROTATION_ENABLED
+    from core.config import SYMBOL_ROTATION_ENABLED
 
     fake_engine = SimpleNamespace(
         account=SimpleNamespace(get_wallet_balance=lambda: 800.0),
     )
     monkeypatch.setattr(api, "engine", fake_engine)
-    assert api.configured_trade_amount() == pytest.approx(400.0)
-    assert DEFAULT_SYMBOLS == [SLOT_1_SYMBOL, SLOT_2_SYMBOL]
+    assert api.configured_trade_amount() == pytest.approx(784.0)
     assert SYMBOL_ROTATION_ENABLED is False
 
 

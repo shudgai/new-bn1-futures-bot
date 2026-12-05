@@ -97,13 +97,19 @@ def test_reset_rejects_exchange_account_without_mutation(monkeypatch):
     assert account.balance == 100
 
 
-def test_reset_supported_account_calls_existing_reset_once(monkeypatch):
+def test_reset_supported_account_calls_existing_reset_once(monkeypatch, tmp_path):
     from services import api
 
     account = SimpleNamespace(reset_state=Mock())
+    tracker = SimpleNamespace(
+        reset=Mock(),
+        log_file_path=str(tmp_path / "paper_trades.jsonl"),
+    )
     monkeypatch.setattr(api.engine, "account", account)
+    monkeypatch.setattr(api.engine, "_paper_tracker", tracker, raising=False)
     assert asyncio.run(api.reset_account())["status"] == "success"
     account.reset_state.assert_called_once_with()
+    tracker.reset.assert_called_once_with()
 
 
 @pytest.mark.parametrize("supports_reset", [True, False])
@@ -131,12 +137,16 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 let config;
 const alerts = [];
-let confirms = 0, calls = 0, clears = 0;
+let confirms = 0, calls = 0, clears = 0, prompts = 0;
 const sandbox = {
     Vue: {createApp(value) { config = value; return {mount() {}}; }},
     localStorage: {getItem() {return null;}},
     AbortController, console: {error() {}},
-    window: {alert(value) {alerts.push(value);}, confirm() {confirms++;return true;}},
+    window: {
+        alert(value) {alerts.push(value);},
+        confirm() {confirms++;return true;},
+        prompt() {prompts++;return 'test-control-password';},
+    },
     setTimeout() {return 1;}, clearTimeout() {clears++;},
 };
 vm.runInNewContext(SOURCE, sandbox);
@@ -156,17 +166,21 @@ async function main() {
     assert.equal(confirms, 0);
     app.bot = {paper_trading:true};
     assert.equal(config.computed.canResetAccount.call(app), true);
-    sandbox.fetch = async () => {
+    sandbox.fetch = async (_url, options) => {
         calls++;
+        assert.equal(options.headers['X-Dashboard-Control-Password'], undefined);
+        assert.equal(options.headers['x-api-key'], undefined);
         return {ok:false,status:400,json:async()=>({detail:'BLOCKED_STALE_DATA'})};
     };
     await app.placeOrder('TEST', 'LONG');
     assert.equal(app.isPlacingOrder, false);
+    assert.equal(prompts, 0);
     assert.equal(alerts.at(-1), 'BLOCKED_STALE_DATA');
     assert.equal(calls, 1);
     sandbox.fetch = async () => {calls++;throw new Error('offline');};
     await app.placeOrder('TEST','LONG');
     assert.equal(app.isPlacingOrder, false);
+    assert.equal(prompts, 0);
     assert.match(alerts.at(-1), /無法連線/);
     assert.equal(calls, 2);
     sandbox.setTimeout = callback => {queueMicrotask(callback);return 1;};
@@ -180,10 +194,12 @@ async function main() {
     };
     await app.placeOrder('TEST','LONG');
     assert.equal(app.isPlacingOrder, false);
+    assert.equal(prompts, 0);
     assert.match(alerts.at(-1), /操作逾時/);
     assert.match(alerts.at(-1), /勿重複送單/);
     assert.equal(calls, 3);
     assert.equal(clears, 3);
+    sandbox.setTimeout = () => 1;
     app.canResetAccount = true;
     sandbox.fetch = async () => {
         calls++;
@@ -192,6 +208,7 @@ async function main() {
     await app.resetAccount();
     assert.equal(app.isResetting, false);
     assert.equal(alerts.at(-1), 'EXCHANGE_RESET_UNSUPPORTED');
+    assert.equal(prompts, 1);
     assert.equal(calls, 4);
     sandbox.fetch = async () => {
         calls++;
@@ -200,6 +217,7 @@ async function main() {
     await app.resetAccount();
     assert.equal(app.isResetting, false);
     assert.match(alerts.at(-1), /RESET_OK$/);
+    assert.equal(prompts, 1);
     assert.equal(calls, 5);
 }
 main().catch(error => {console.error(error);process.exitCode=1;});

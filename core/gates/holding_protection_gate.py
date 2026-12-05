@@ -906,77 +906,14 @@ def _is_profit_lock_reason(reason: str) -> bool:
 
 
 def _verified_profit_lock_details(position, quote):
-    """Return evidence only when an armed profit floor is actually touched."""
-    gross_state = (position or {}).get('gross_profit_lock_state')
+    """Refresh net-ROE watermark without authorizing an intrabar lock exit."""
     try:
-        side = str((position or {}).get('side', '')).upper()
-        entry = float((position or {}).get('entry_price') or 0.0)
-        qty = abs(float((position or {}).get('qty', (position or {}).get('quantity', 0.0)) or 0.0))
-        price = float(quote)
-        peak_roi = float((gross_state or {}).get('peak_gross_roi_pct') or 0.0)
-        current_roi = float((gross_state or {}).get('current_gross_roi_pct') or 0.0)
-        locked_roi = float((gross_state or {}).get('locked_roi_pct') or 0.0)
-        locked_gross = float((gross_state or {}).get('locked_gross_pnl') or 0.0)
-        if side in ('LONG', 'SHORT') and entry > 0 and qty > 0 and price > 0:
-            current_gross = (price - entry) * qty if side == 'LONG' else (entry - price) * qty
-            current_roi = float(gross_state.get('current_gross_roi_pct', current_roi) or 0.0)
-            if (isinstance(gross_state, dict) and peak_roi >= 2.4 and locked_roi > 0.0
-                    and current_roi <= locked_roi + 1e-9):
-                return {
-                    'lock_type': 'GROSS_ACCOUNT_ROI_STAGED_FLOOR',
-                    'peak_gross_roi_pct': peak_roi,
-                    'locked_roi_pct': locked_roi,
-                    'current_gross_roi_pct': current_roi,
-                    'locked_gross_pnl': locked_gross,
-                    'current_gross_pnl': current_gross,
-                    'step': int((gross_state or {}).get('level') or 0),
-                }
-            if (isinstance(gross_state, dict)
-                    and 'current_gross_roi_pct' in gross_state
-                    and 'locked_roi_pct' in gross_state):
-                return None
+        from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
+        update_net_roi_profit_lock_state(
+            position, float(quote), str((position or {}).get('side') or '').upper(),
+        )
     except (AttributeError, TypeError, ValueError, OverflowError):
         pass
-
-    try:
-        from core.services.exits.staged_profit_lock import evaluate_staged_profit_lock
-        side = str((position or {}).get('side', '')).upper()
-        staged_exit, staged_reason, staged_meta = evaluate_staged_profit_lock(position, quote, side)
-        if staged_exit:
-            return staged_meta
-    except Exception:
-        pass
-
-    details = _ratchet_lock_details(position, quote)
-    if details is not None:
-        return details
-
-    try:
-        side = str((position or {}).get('side', '')).upper()
-        entry = float((position or {}).get('entry_price') or 0.0)
-        price = float(quote)
-        if side not in ('LONG', 'SHORT') or entry <= 0 or price <= 0:
-            return None
-        lock_state = (position or {}).get('channel_profit_protection') or {}
-        is_armed = (
-            (position or {}).get('breakeven_locked') is True
-            or (position or {}).get('is_breakeven_moved') is True
-            or (position or {}).get('breakeven_price') is not None
-            or (isinstance(lock_state, dict) and lock_state.get('armed') is True)
-        )
-        floor = float(
-            (position or {}).get('breakeven_price')
-            or (position or {}).get('active_stop_price')
-            or (lock_state.get('breakeven_price') if isinstance(lock_state, dict) else 0.0)
-            or 0.0
-        )
-        touched = (
-            price <= floor if side == 'LONG' else price >= floor
-        )
-        if is_armed and floor > 0 and touched:
-            return {'lock_type': 'ARMED_BREAKEVEN_OR_PROFIT_FLOOR', 'lock_price': floor}
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return None
     return None
 
 

@@ -167,6 +167,12 @@ class WaitEntryAuthority:
                 if claim.get("status") in {"CLAIMED", "UNKNOWN"}
             ]
 
+    def claim_snapshot(self, trigger_id: str) -> Optional[dict[str, Any]]:
+        """Return a detached claim record for safe execution-ledger reconciliation."""
+        with self._lock:
+            claim = self._data["claims"].get(str(trigger_id))
+            return dict(claim) if isinstance(claim, dict) else None
+
     def has_unknown_claims(self, except_trigger_id: Optional[str] = None) -> bool:
         with self._lock:
             return any(

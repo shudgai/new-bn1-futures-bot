@@ -715,7 +715,8 @@ def final_trend_alignment_problem(
                 if not (is_relaxed_ma_entry or is_confirmed_outer_entry) or trend == "DOWN":
                     return "BLOCKED_LONG_KC_NOT_UP"
             if (
-                previous_ma5 > previous_ma15
+                entry_confirmation == "MA_CROSSOVER"
+                and previous_ma5 > previous_ma15
                 and entry_confirmation != "MA_CROSSOVER_WICK_FOLLOW_THROUGH"
                 and not is_live_big_trigger
                 and not is_continuation_entry

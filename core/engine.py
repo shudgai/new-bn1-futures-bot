@@ -1699,7 +1699,22 @@ class TradingEngine:
                         eval_frame.attrs["live_kc_middle"] = float(mid_val)
                         eval_frame.attrs["live_kc_middle_bar_timestamp"] = current_minute_ms
 
-                    waterfall_evidence = live_adverse_waterfall_evidence(pos, eval_frame, price, now_ms=quote_ms)
+                    # A cached frame can lag by more than one minute while the
+                    # websocket continues delivering ticks. Do not pass that
+                    # stale frame to the live-candle evidence checker: it can
+                    # never establish the current candle chronology and only
+                    # produces repeated invalid-evidence warnings. The check
+                    # remains fail-closed until a current live candle exists.
+                    if (
+                        isinstance(eval_frame, pd.DataFrame)
+                        and len(eval_frame) >= 2
+                        and float(eval_frame.iloc[-1]["timestamp"]) == current_minute_ms
+                        and float(eval_frame.iloc[-2]["timestamp"]) == current_minute_ms - 60_000.0
+                        and bool(eval_frame.iloc[-2].get("is_closed", False))
+                    ):
+                        waterfall_evidence = live_adverse_waterfall_evidence(
+                            pos, eval_frame, price, now_ms=quote_ms,
+                        )
                     if waterfall_evidence is not None:
                         waterfall_reason = "EXIT_BY_EXTREME_WATERFALL"
                         self.account.log(
@@ -3935,7 +3950,7 @@ class TradingEngine:
         if wallet <= 0.0:
             wallet = available
 
-        target_capital = (wallet / 2.0) * 0.98
+        target_capital = wallet * 0.98
         return max(0.0, min(target_capital, available))
 
     _continuous_entry_price_is_safe = staticmethod(continuous_entry_price_is_safe)

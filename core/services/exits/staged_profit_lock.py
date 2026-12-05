@@ -21,8 +21,8 @@ EXIT_REASON_TIER1 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER1"
 EXIT_REASON_TIER2 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER2"
 EXIT_REASON_SCHEME1 = "EXIT_BY_SCHEME1_PROFIT_LOCK_MA3_MA15"
 NET_ROI_LOCK_START_PCT = 5.0
-NET_ROI_BASE_FLOOR_PCT = 2.0
 NET_ROI_TRAIL_GIVEBACK_PCT = 3.0
+NET_ROI_LOCK_RULE = "NET_ROE_PEAK_MINUS_3PP_FROM_5PP_V1"
 
 
 def check_exit_conditions(
@@ -260,20 +260,21 @@ def update_net_roi_profit_lock_state(
             if math.isclose(peak_roi, boundary, rel_tol=0.0, abs_tol=1e-9):
                 peak_roi = boundary
                 break
+        if state.get("rule") != NET_ROI_LOCK_RULE:
+            # Do not carry an account-balance gross-ROI floor into the
+            # position-margin net-ROE policy: they have different units.
+            state = {}
         previous_floor = max(
-            float(position.get("locked_roi_floor") or 0.0),
-            float(extra.get("locked_roi_floor") or 0.0),
+            float(position.get("net_roi_locked_floor") or 0.0),
+            float(extra.get("net_roi_locked_floor") or 0.0),
             float(state.get("locked_roi_floor") or 0.0),
         )
         candidate_floor = 0.0
         if peak_roi >= NET_ROI_LOCK_START_PCT:
-            candidate_floor = (
-                NET_ROI_BASE_FLOOR_PCT
-                if peak_roi < 10.0
-                else peak_roi - NET_ROI_TRAIL_GIVEBACK_PCT
-            )
+            candidate_floor = peak_roi - NET_ROI_TRAIL_GIVEBACK_PCT
         locked_floor = max(previous_floor, candidate_floor)
         state.update(
+            rule=NET_ROI_LOCK_RULE,
             peak_net_roi=peak_roi,
             locked_roi_floor=locked_floor,
             current_net_roi=current_roi,
@@ -287,6 +288,7 @@ def update_net_roi_profit_lock_state(
             current_net_roi=current_roi,
             current_net_pnl=net_pnl,
             net_roi_profit_lock_state=state,
+            net_roi_locked_floor=locked_floor,
         )
         extra.update(
             peak_net_roi=peak_roi,
@@ -295,6 +297,7 @@ def update_net_roi_profit_lock_state(
             current_net_pnl=net_pnl,
             initial_margin=initial_margin,
             net_roi_profit_lock_state=dict(state),
+            net_roi_locked_floor=locked_floor,
         )
         return {
             "peak_net_roi": peak_roi,
@@ -578,39 +581,26 @@ def evaluate_staged_profit_lock(
     current_ma3: Optional[float] = None,
     current_ma15: Optional[float] = None,
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
-    """Compatibility adapter for the account-equity gross ROI ladder."""
+    """Update the shared net-ROE watermark; exits require the 5m close gate."""
     if not position or current_price is None:
         return False, None, {}
     pos_side = str(side or position.get("side", "")).upper()
     if pos_side not in ("LONG", "SHORT"):
         return False, None, {}
-    from core.services.exits.peak_trailing_exit import (
-        GROSS_LOCK_RULE,
-        update_gross_lock_state,
-    )
-    state = update_gross_lock_state(position, current_price)
+    state = update_net_roi_profit_lock_state(position, current_price, pos_side)
     if not isinstance(state, dict):
         return False, None, {}
-    gross = float(state.get("current_gross_pnl") or 0.0)
-    peak = float(state.get("peak_gross_pnl") or 0.0)
-    floor = float(state.get("locked_gross_pnl") or 0.0)
-    current_roi = float(state.get("current_gross_roi_pct") or 0.0)
-    peak_roi = float(state.get("peak_gross_roi_pct") or 0.0)
-    floor_roi = float(state.get("locked_roi_pct") or 0.0)
-    level = int(state.get("lock_step") or 0)
+    net_pnl, net_roe, gross_pnl, total_costs = calculate_staged_net_pnl_and_roe(
+        position, current_price, pos_side,
+    )
     meta = {
-        "gross_pnl": gross,
-        "peak_gross_pnl": peak,
-        "locked_gross_pnl": floor,
-        "current_gross_roi_pct": current_roi,
-        "peak_gross_roi_pct": peak_roi,
-        "locked_roi_pct": floor_roi,
-        "stage": level,
-        "level": level,
-        "profit_lock_rule": GROSS_LOCK_RULE,
+        **state,
+        "current_net_pnl": net_pnl,
+        "current_net_roe_pct": net_roe,
+        "gross_pnl": gross_pnl,
+        "total_costs": total_costs,
+        "profit_lock_rule": NET_ROI_LOCK_RULE,
     }
-    if state.get("gross_lock_rule") == GROSS_LOCK_RULE and floor_roi > 0 and current_roi <= floor_roi + 1e-9:
-        return True, "EXIT_BY_GROSS_STAGED_PROFIT_LOCK", meta
     return False, None, meta
 
     if not position or current_price is None:
