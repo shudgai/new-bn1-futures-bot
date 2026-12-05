@@ -537,7 +537,8 @@ def positions_with_triggers():
         merged["locked_roi_pct"] = locked_floor
         merged["locked_phase"] = max(0, int((float(net_lock_state.get("peak_net_roi") or 0.0) - 5.0) // 2.5) + 1) if locked_floor > 0 else 0
         merged["trailing_profit_lock_armed"] = locked_floor > 0
-        merged["gross_profit_lock_state"] = pos.get("gross_profit_lock_state", {})
+        gross_lock_state = pos.get("gross_profit_lock_state", {}) or {}
+        merged["gross_profit_lock_state"] = gross_lock_state
 
         # --- 開倉原因 ---
         meta = getattr(engine.account, "position_meta", {}).get(symbol, {})

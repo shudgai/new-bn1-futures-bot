@@ -2953,7 +2953,13 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
         from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
         htf_cycle_hold = htf_cycle_exit_block_reason(position_before.to_dict(), frame)
-        if htf_cycle_hold and not is_urgent_safety_exit_reason(authorized_exit):
+        from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
+        lock_exit_authorized = is_profit_lock_reason(authorized_exit)
+        if (
+            htf_cycle_hold
+            and not is_urgent_safety_exit_reason(authorized_exit)
+            and not lock_exit_authorized
+        ):
             logger.info(
                 "STEP4_HTF_UNCHANGED_HOLD symbol=%s side=%s reason=%s gate=%s",
                 symbol, position_before.side.value, authorized_exit or intent.reason,
@@ -2961,7 +2967,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             )
             authorized_exit = None
             pivot_ok = False
-        if not is_urgent_safety_exit_reason(authorized_exit):
+        if lock_exit_authorized:
+            logger.info(
+                "STEP4_NET_ROI_LOCK_EXIT_AUTHORIZED symbol=%s side=%s reason=%s",
+                symbol, position_before.side.value, authorized_exit,
+            )
+        elif not is_urgent_safety_exit_reason(authorized_exit):
             if pivot_ok:
                 authorized_exit = pivot_reason
                 logger.info(
@@ -4130,6 +4141,18 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
             position = getattr(state_machine, "current_position", None)
         attrs = getattr(frame, "attrs", {}) if frame is not None else {}
         frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+        from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
+        if is_profit_lock_reason(reason) and str(reason or "").upper() == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
+            from core.services.paper_dual_trend_policy import paper_exit_reason
+
+            quote = (getattr(engine, "tickers", {}) or {}).get(symbol)
+            position_payload = (
+                position.to_dict() if hasattr(position, "to_dict") else position
+            )
+            if quote is not None and paper_exit_reason(
+                position_payload, frame, quote,
+            ) == reason:
+                return False
         ok, code, _details = close_5m_pivot_authority(
             frame,
             str(held_side or "").upper(),
@@ -4137,6 +4160,17 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
             frame_5m=frame_5m,
             frame_15m=attrs.get("df_15m") if isinstance(attrs, dict) else None,
         )
+        if ok:
+            from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+            htf_block = htf_cycle_exit_block_reason(
+                position.to_dict() if hasattr(position, "to_dict") else position,
+                frame,
+                frame_5m=frame_5m,
+                frame_15m=attrs.get("df_15m") if isinstance(attrs, dict) else None,
+            )
+            if htf_block is not None:
+                code = htf_block
+                ok = False
         if not ok:
             logger.warning(
                 "POSITION_EXIT_VETO_NOT_5M_TRUE_PIVOT symbol=%s side=%s reason=%s code=%s",

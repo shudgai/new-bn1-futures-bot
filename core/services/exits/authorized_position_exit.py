@@ -63,6 +63,14 @@ def swing_exit_authorization(
     metadata = metadata if isinstance(metadata, Mapping) else {}
     side = str(position.get("side") or "").upper()
 
+    if normalized == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
+        from core.services.paper_dual_trend_policy import paper_exit_reason
+
+        verified_reason = paper_exit_reason(dict(position), frame, quote)
+        if verified_reason == reason:
+            return True, "VERIFIED_NET_ROI_PROFIT_LOCK_FLOOR"
+        return False, "BLOCKED_UNVERIFIED_NET_ROI_PROFIT_LOCK_FLOOR"
+
     mtf_authority = _verified_mtf_exit_authority(
         position, metadata, reason, quote,
     )
@@ -614,6 +622,14 @@ class UltimateExitGatekeeper:
         if not math.isfinite(exit_price) or exit_price <= 0:
             logger.error("ULTIMATE_EXIT_INVALID_PRICE symbol=%s price=%s", symbol, price)
             return False
+
+        if normalized_reason == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
+            from core.services.paper_dual_trend_policy import paper_exit_reason
+
+            verified_reason = paper_exit_reason(
+                dict(position), frame, exit_price,
+            )
+            return verified_reason == reason
 
         from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
         is_explicit_manual_close = is_manual and str(reason).strip() == "手動平倉"

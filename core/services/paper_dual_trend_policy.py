@@ -604,6 +604,15 @@ def paper_exit_reason(
             ):
                 return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
 
+        # An armed net-ROE floor is a position-level profit protection. It is
+        # evaluated only at the latest confirmed 5m close and must not be
+        # vetoed by an otherwise-aligned HTF trend.
+        lock_reason = paper_staged_profit_lock(
+            position, frame, current_price=live_quote,
+        )
+        if lock_reason:
+            return lock_reason
+
         from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
         htf_block = htf_cycle_exit_block_reason(position, frame)
         if htf_block is not None:

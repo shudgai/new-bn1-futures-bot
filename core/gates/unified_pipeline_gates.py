@@ -413,11 +413,15 @@ class ExitGate:
         from core.gates.htf_trend_lock import has_htf_trend_data, is_htf_aligned_with_position
         pos_side_for_htf = str(pos.get("side") or "").upper()
         from core.gates.true_pivot_gate import close_5m_pivot_authority
+        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
 
         pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
             frame, pos_side_for_htf, position=pos,
         )
-        if pivot_ok:
+        pivot_htf_block = (
+            htf_cycle_exit_block_reason(pos, frame) if pivot_ok else None
+        )
+        if pivot_ok and pivot_htf_block is None:
             return True, pivot_reason, pivot_details
         priority_result = ExitGate._evaluate_core(
             pos, market_data, current_price, atr, kc_slope,
@@ -427,6 +431,19 @@ class ExitGate:
             market_data.symbol if isinstance(market_data, MarketDataSnapshot)
             else market_data.get("symbol", "")
         )
+        if pivot_ok and pivot_htf_block is not None:
+            if (
+                priority_result[0]
+                and priority_result[1] in ExitGate.ABSOLUTE_SAFETY_REASONS
+                and not meme_strategy_disaster_disabled(symbol, priority_result[1])
+            ):
+                return priority_result
+            return False, "VETO_HOLD: Step4 大週期仍支持持倉", {
+                "htf_gate": pivot_htf_block,
+                "suppressed_exit_reason": pivot_reason,
+                "pivot_details": pivot_details,
+                "exit_policy": "STEP4_HTF_CYCLE_REQUIRED_FOR_5M_PIVOT",
+            }
         if has_htf_trend_data(frame) and is_htf_aligned_with_position(frame, pos_side_for_htf):
             if (
                 priority_result[0]

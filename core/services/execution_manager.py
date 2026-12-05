@@ -7496,6 +7496,19 @@ class ExecutionManager:
                 frames = getattr(account, "_channel_exit_frames", {})
                 if isinstance(frames, dict):
                     raw_df = frames.get(symbol)
+            from core.paper_account import PaperAccount
+            verified_net_lock_exit = False
+            if (
+                isinstance(account, PaperAccount)
+                and reason_upper == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"
+                and position_side in ("LONG", "SHORT")
+                and not manual_exit
+            ):
+                from core.services.paper_dual_trend_policy import paper_exit_reason
+
+                verified_net_lock_exit = (
+                    paper_exit_reason(pos_obj, raw_df, price) == reason
+                )
             confirmed_pivot_exit = False
             if position_side in ("LONG", "SHORT") and not manual_exit:
                 from core.gates.true_pivot_gate import (
@@ -7503,7 +7516,10 @@ class ExecutionManager:
                     is_urgent_safety_exit_reason,
                 )
 
-                if not is_urgent_safety_exit_reason(reason):
+                if (
+                    not is_urgent_safety_exit_reason(reason)
+                    and not verified_net_lock_exit
+                ):
                     pivot_ok, pivot_code, _pivot_details = close_5m_pivot_authority(
                         raw_df,
                         position_side,
@@ -7527,7 +7543,6 @@ class ExecutionManager:
                         )
                         return False
                     confirmed_pivot_exit = True
-            from core.paper_account import PaperAccount
             if isinstance(account, PaperAccount) and raw_df is not None:
                 # The account's final math gate re-checks policy-authorized
                 # exits; publish the same snapshot before that check runs.
