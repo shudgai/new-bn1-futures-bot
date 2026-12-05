@@ -1236,7 +1236,8 @@ def _update_step4_net_lock(
         return reason
     state_keys = (
         "initial_margin", "entry_fee", "peak_net_roi", "locked_roi_floor",
-        "current_net_roi", "current_net_pnl", "net_roi_profit_lock_state",
+        "net_roi_locked_floor", "current_net_roi", "current_net_pnl",
+        "net_roi_profit_lock_state",
     )
     updated = False
     for key in state_keys:
@@ -2521,15 +2522,25 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             logger.debug("TICK_HARD_STOP_ERR symbol=%s err=%s", symbol, _tick_err)
 
         if same_entry_bar:
-            _update_step4_net_lock(sm, pos_now, frame, float(quote), persist_enabled)
-            logger.info(
-                "STEP4_SAME_BAR_EXIT_LOCK symbol=%s side=%s entry_bar_ms=%s current_bar_ms=%s",
-                symbol,
-                pos_now.side.value,
-                (pos_now.extra or {}).get("entry_candle_open_time_ms"),
-                current_bar_open_ms,
+            same_bar_profit_lock = _update_step4_net_lock(
+                sm, pos_now, frame, float(quote), persist_enabled,
             )
-            return
+            if same_bar_profit_lock:
+                # The same-bar guard suppresses ordinary candle exits only.
+                # A live net-ROE floor is an independent position-level lock.
+                logger.warning(
+                    "STEP4_SAME_BAR_PROFIT_LOCK_BYPASS symbol=%s side=%s reason=%s",
+                    symbol, pos_now.side.value, same_bar_profit_lock,
+                )
+            else:
+                logger.info(
+                    "STEP4_SAME_BAR_EXIT_LOCK symbol=%s side=%s entry_bar_ms=%s current_bar_ms=%s",
+                    symbol,
+                    pos_now.side.value,
+                    (pos_now.extra or {}).get("entry_candle_open_time_ms"),
+                    current_bar_open_ms,
+                )
+                return
 
     # 4. 產生決策意圖 TradeIntent
     _tick_pos = sm.current_position
@@ -2880,12 +2891,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 if (
                     (position_before.side == Side.LONG and _rg_state_now == "BEARISH")
                     or (position_before.side == Side.SHORT and _rg_state_now == "BULLISH")
-                    or (_rg_state_now == "NEUTRAL" and is_lobster_symbol(symbol))
                 ):
                     authorized_exit = (
-                        "EXIT_BY_HTF_REGIME_NEUTRAL_REVIEW"
-                        if _rg_state_now == "NEUTRAL"
-                        else "EXIT_BY_HTF_REGIME_REVERSAL"
+                        "EXIT_BY_HTF_REGIME_REVERSAL"
+                    )
+                elif _rg_state_now == "NEUTRAL" and is_lobster_symbol(symbol):
+                    logger.info(
+                        "STEP4_HTF_NEUTRAL_HOLD symbol=%s side=%s reason=WAIT_FOR_CONFIRMED_HTF_REVERSAL",
+                        symbol, position_before.side.value,
                     )
             except Exception as _rg_exit_err:
                 logger.debug("HTF_REGIME_EXIT_ERR symbol=%s err=%s", symbol, _rg_exit_err)

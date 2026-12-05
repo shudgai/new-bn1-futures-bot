@@ -30,9 +30,10 @@ POSITION_EXIT_POLICY_CONFIG: Dict[str, Any] = {
     "disaster_exits": "ENABLED",
     "net_roe_profit_lock": "ENABLED",
     "profit_lock_start_net_roe": 5,
-    "profit_lock_initial_floor_net_roe": 0,
-    "profit_lock_trailing_start_peak_net_roe": 10,
+    "profit_lock_initial_floor_net_roe": 2,
+    "profit_lock_trailing_start_peak_net_roe": 5,
     "profit_lock_trailing_drawdown_percentage_points": 3,
+    "profit_lock_evaluation": "EVERY_LIVE_QUOTE",
 }
 
 
@@ -45,7 +46,8 @@ def log_position_exit_policy_startup() -> None:
         "min_completed_held_bars_timeframe=%s htf_lock=%s disaster_exits=%s "
         "net_roe_profit_lock=%s profit_lock_start_net_roe=%s "
         "profit_lock_initial_floor_net_roe=%s profit_lock_trailing_start_peak_net_roe=%s "
-        "profit_lock_trailing_drawdown_percentage_points=%s",
+        "profit_lock_trailing_drawdown_percentage_points=%s "
+        "profit_lock_evaluation=%s",
         cfg["policy"],
         cfg["exit_decision_timeframe"],
         cfg["exit_confirmation"],
@@ -59,6 +61,7 @@ def log_position_exit_policy_startup() -> None:
         cfg["profit_lock_initial_floor_net_roe"],
         cfg["profit_lock_trailing_start_peak_net_roe"],
         cfg["profit_lock_trailing_drawdown_percentage_points"],
+        cfg["profit_lock_evaluation"],
     )
 
 

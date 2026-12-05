@@ -604,9 +604,8 @@ def paper_exit_reason(
             ):
                 return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
 
-        # An armed net-ROE floor is a position-level profit protection. It is
-        # evaluated only at the latest confirmed 5m close and must not be
-        # vetoed by an otherwise-aligned HTF trend.
+        # An armed net-ROE floor is position-level protection, evaluated on
+        # every live quote and independent of an otherwise-aligned HTF trend.
         lock_reason = paper_staged_profit_lock(
             position, frame, current_price=live_quote,
         )
@@ -632,43 +631,29 @@ def paper_exit_reason(
 def paper_staged_profit_lock(
     position: dict, frame: Any, current_price: Any = None,
 ) -> Optional[str]:
-    """Evaluate the net-ROE floor on the latest confirmed five-minute close."""
+    """Update and evaluate the position's net-ROE floor on every live quote."""
     try:
         if not isinstance(position, dict):
             return None
         quote = float(current_price) if current_price is not None else 0.0
         if not math.isfinite(quote) or quote <= 0:
             return None
-        closed = _closed_frame(frame)
-        if len(closed) < 5 or "close" not in closed:
-            return None
-        rows = closed.tail(5)
-        raw_stamps = rows["timestamp"].tolist() if "timestamp" in rows else rows.index.tolist()
-        stamps = [to_epoch_seconds(value) for value in raw_stamps]
-        if any(stamp is None for stamp in stamps):
-            return None
-        if any(stamps[i] != stamps[i - 1] + 60 for i in range(1, 5)):
-            return None
-        if stamps[-1] % 300 != 240:
-            return None
-        close_price = float(closed.iloc[-1].close)
-        if not math.isfinite(close_price) or close_price <= 0:
-            return None
         extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
         payload = dict(extra)
         payload.update({key: value for key, value in position.items() if key != "extra"})
         from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state, evaluate_net_roi_staged_profit_lock
 
-        # Record the intrabar favorable excursion, but only authorize an exit
-        # from the completed five-minute candle's net ROE.
+        # Use the same live quote for both the peak watermark and floor check.
+        # Waiting for a 5m close can erase the lock before it is evaluated.
         update_net_roi_profit_lock_state(payload, quote, str(payload.get("side") or "").upper())
 
         hit, reason, _meta = evaluate_net_roi_staged_profit_lock(
-            payload, close_price, side=str(payload.get("side") or "").upper(),
+            payload, quote, side=str(payload.get("side") or "").upper(),
         )
         state_keys = (
             "initial_margin", "entry_fee", "peak_net_roi", "locked_roi_floor",
-            "current_net_roi", "current_net_pnl", "net_roi_profit_lock_state",
+            "net_roi_locked_floor", "current_net_roi", "current_net_pnl",
+            "net_roi_profit_lock_state",
         )
         for key in state_keys:
             if key in payload:
