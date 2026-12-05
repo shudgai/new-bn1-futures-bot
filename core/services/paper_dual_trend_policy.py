@@ -612,7 +612,9 @@ def paper_exit_reason(
         if lock_reason:
             return lock_reason
 
-        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+        from core.services.exits.authorized_position_exit import (
+            htf_cycle_exit_block_reason,
+        )
         htf_block = htf_cycle_exit_block_reason(position, frame)
         if htf_block is not None:
             return None
@@ -622,7 +624,10 @@ def paper_exit_reason(
         pivot_ok, pivot_reason, _ = close_5m_pivot_authority(
             frame, side, position=position,
         )
-        return pivot_reason if pivot_ok else None
+        if pivot_ok:
+            # A 5m pivot is actionable only after the supporting HTF cycle ends.
+            return pivot_reason
+        return None
     except (TypeError, ValueError, KeyError, IndexError, OverflowError):
         return None
     return None

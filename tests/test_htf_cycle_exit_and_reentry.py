@@ -168,7 +168,6 @@ def _make_5m_true_peak_df() -> pd.DataFrame:
         (99.5, 100.0, 99.0, 99.8),
         (100.0, 102.0, 99.8, 101.0),
         (100.8, 101.5, 100.2, 100.4),
-        (101.2, 101.4, 99.8, 100.0),
     ]
     rows = []
     for index, (opened, high, low, close) in enumerate(bars):
@@ -304,7 +303,8 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
     assert paper_exit_reason(position, df, 101.0) is None
 
     # A 5m pivot alone cannot close while either macro timeframe still supports the position.
-    frame_5m = _make_5m_true_peak_df()
+    frame_5m = _make_5m_true_peak_df().iloc[:3].copy()
+    frame_5m.attrs["timeframe_ms"] = 300_000
     df.attrs["df_5m"] = frame_5m
     df.attrs["htf_trend_summary"] = {
         "5m": _htf_snapshot("BULLISH"),
@@ -323,7 +323,7 @@ def test_htf_cycle_exit_waits_for_weak_macro_trend_and_post_entry_5m_pivot():
         market_data={"raw_df": df, "current_price": 101.0, "symbol": "龙虾/USDT"},
     )
     assert should_exit is False  # final ExitGate holds while both HTF cycles remain aligned
-    assert exit_gate_reason == "VETO_HOLD: Step4 大週期仍支持持倉"
+    assert exit_gate_reason == "VETO_HOLD"
 
     # Changing 15m close relative to MA15 does not affect the 5m pivot authority.
     df.attrs["htf_trend_summary"]["15m"]["close"] = (
@@ -457,6 +457,52 @@ def test_automated_close_gate_holds_while_either_macro_timeframe_is_unchanged():
     assert validate_exit_at_execution(
         account, symbol, position, 101.0, "手動平倉",
     )[0]
+
+
+def test_confirmed_5m_pivot_cannot_bypass_aligned_macro_cycle():
+    from core.services.exits.authorized_position_exit import (
+        UltimateExitGatekeeper,
+        swing_exit_authorization,
+    )
+    from core.services.math_execution_gate import validate_exit_at_execution
+
+    symbol = "龙虾/USDT"
+    frame = _make_1m_df()
+    # Use the left / peak / confirmation trio; the helper's fourth bar is
+    # intentionally beyond that pivot and would invalidate its confirmation.
+    frame_5m = _make_5m_true_peak_df().iloc[:3].copy()
+    frame.attrs["df_5m"] = frame_5m
+    frame.attrs["htf_trend_summary"] = {
+        "5m": _htf_snapshot("BULLISH"),
+        "15m": _htf_snapshot("BULLISH"),
+    }
+    position = {
+        "symbol": symbol,
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 1.0,
+        "open_timestamp_ms": 1_700_000_000_000,
+    }
+    reason = "EXIT_BY_HTF_5M_TRUE_PEAK"
+    account = SimpleNamespace(
+        position_meta={symbol: {}},
+        _channel_exit_frames={symbol: frame},
+    )
+
+    pivot_ok, pivot_reason, _ = close_5m_pivot_authority(
+        frame, "LONG", position=position, frame_5m=frame_5m,
+    )
+    assert pivot_ok and pivot_reason == reason
+    assert paper_exit_reason(position, frame, 101.0) is None
+    assert swing_exit_authorization(
+        account, symbol, position, reason, 101.0, frame,
+    ) == (False, "VETO_EXIT_HTF_CYCLE_UNCHANGED")
+    assert validate_exit_at_execution(
+        account, symbol, position, 101.0, reason,
+    )[0] is False
+    assert UltimateExitGatekeeper.can_execute_exit(
+        symbol, position, {}, reason, 101.0, frame=frame,
+    ) is False
 
 
 def test_paper_entry_uses_core_three_lines_while_htf_validator_remains_separate():

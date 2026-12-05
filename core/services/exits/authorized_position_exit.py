@@ -63,6 +63,23 @@ def swing_exit_authorization(
     metadata = metadata if isinstance(metadata, Mapping) else {}
     side = str(position.get("side") or "").upper()
 
+    if normalized in {
+        "EXIT_BY_HTF_5M_TRUE_PEAK", "EXIT_BY_HTF_5M_TRUE_VALLEY",
+    }:
+        htf_block = htf_cycle_exit_block_reason(position, frame)
+        if htf_block is not None:
+            return False, htf_block
+        from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+        confirmed, confirmed_reason, _ = close_5m_pivot_authority(
+            frame, side, position=position,
+        )
+        return (
+            (True, "VERIFIED_TRUE_SWING_END")
+            if confirmed and confirmed_reason == reason
+            else (False, "BLOCKED_UNVERIFIED_5M_TRUE_PIVOT")
+        )
+
     if normalized == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
         from core.services.paper_dual_trend_policy import paper_exit_reason
 
@@ -630,6 +647,20 @@ class UltimateExitGatekeeper:
                 dict(position), frame, exit_price,
             )
             return verified_reason == reason
+
+        if normalized_reason in {
+            "EXIT_BY_HTF_5M_TRUE_PEAK", "EXIT_BY_HTF_5M_TRUE_VALLEY",
+        }:
+            htf_block = htf_cycle_exit_block_reason(position, frame)
+            if htf_block is not None:
+                return False
+            from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+            confirmed, confirmed_reason, _ = close_5m_pivot_authority(
+                frame, str(position.get("side") or "").upper(),
+                position=position,
+            )
+            return bool(confirmed and confirmed_reason == reason)
 
         from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
         is_explicit_manual_close = is_manual and str(reason).strip() == "手動平倉"

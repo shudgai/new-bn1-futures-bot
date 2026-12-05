@@ -1558,6 +1558,26 @@ def validate_exit_at_execution(
 
     from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
     normalized_close_reason = str(close_reason or "").strip().upper()
+    if normalized_close_reason in {
+        "EXIT_BY_HTF_5M_TRUE_PEAK", "EXIT_BY_HTF_5M_TRUE_VALLEY",
+    }:
+        from core.services.exits.authorized_position_exit import (
+            htf_cycle_exit_block_reason,
+        )
+        htf_block = htf_cycle_exit_block_reason(position, frame)
+        if htf_block is not None:
+            return False, htf_block, {"exit_type": "BLOCKED", "gate": htf_block}
+        from core.gates.true_pivot_gate import close_5m_pivot_authority
+
+        confirmed, confirmed_reason, evidence = close_5m_pivot_authority(
+            frame, str(position.get("side") or "").upper(),
+            position=position,
+        )
+        if confirmed and confirmed_reason == close_reason:
+            return True, "CONFIRMED_5M_TRUE_PIVOT_EXIT_APPROVED", evidence
+        return False, "BLOCKED_UNVERIFIED_5M_TRUE_PIVOT", {
+            "exit_type": "BLOCKED",
+        }
     position_hard_stop = normalized_close_reason in {
         "CIRCUIT_BREAKER_HARD_SL", "HARD_STOP_LOSS",
         "EXIT_INITIAL_ATR_HARD_STOP", "EXIT_BY_INITIAL_HARD_STOP",
