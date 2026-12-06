@@ -922,6 +922,12 @@ def revalidate_entry_method(
     method = str(context.get("entry_method_authority") or "")
     if method not in ENTRY_METHODS:
         return False, "BLOCKED_ENTRY_METHOD_UNSUPPORTED"
+    if final_submission:
+        from core.services.entry_contract import entry_candle_color_problem
+
+        color_problem = entry_candle_color_problem(frame, quote, side)
+        if color_problem:
+            return False, color_problem
     if method == MTF_KC_STATE_MACHINE:
         from core.services.mtf_kc_state_machine import evaluate_mtf_entry
 

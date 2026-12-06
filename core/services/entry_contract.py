@@ -1182,18 +1182,57 @@ def continuation_direction_problem(side, opening, close, ma5, previous_ma5):
 
 
 def entry_candle_color_problem(frame, quote, side):
-    """Require the active entry candle to agree with the order direction."""
+    """Require a verified, current 1m candle to agree with the order direction."""
     try:
-        if side not in ('LONG', 'SHORT') or frame is None or frame.empty:
+        if (
+            side not in ('LONG', 'SHORT')
+            or not isinstance(frame, pd.DataFrame)
+            or frame.empty
+        ):
             return 'BLOCKED_BY_INVALID_CANDLE_COLOR_DATA'
+
+        attrs = frame.attrs
+        interval = float(attrs.get("timeframe_ms") or 0)
+        snapshot_ms = float(attrs.get("snapshot_ms") or 0)
+        if 1e8 < snapshot_ms < 1e11:
+            snapshot_ms *= 1000
+        age_ms = time.time() * 1000 - snapshot_ms
+        required_columns = {
+            "timestamp", "is_closed", "open", "high", "low", "close",
+        }
+        if (
+            attrs.get("entry_finality_verified") is not True
+            or interval != 60_000
+            or not math.isfinite(snapshot_ms)
+            or snapshot_ms <= 0
+            or not 0 <= age_ms <= 180_000
+            or not required_columns.issubset(frame.columns)
+        ):
+            return 'BLOCKED_ACTIVE_LIVE_CANDLE_UNAVAILABLE'
+
+        live_rows = frame.loc[frame["is_closed"].eq(False)]
+        if len(live_rows) != 1 or live_rows.index[-1] != frame.index[-1]:
+            return 'BLOCKED_ACTIVE_LIVE_CANDLE_UNAVAILABLE'
+
         bar = frame.iloc[-1]
-        opening = float(bar['open'])
-        if 'is_closed' in frame.columns and bool(bar['is_closed']):
-            close = float(bar['close'])
-        else:
-            close = float(quote)
-        if not all(math.isfinite(value) and value > 0 for value in (opening, close)):
-            return 'BLOCKED_BY_INVALID_CANDLE_COLOR_DATA'
+        timestamp = float(bar["timestamp"])
+        if 1e8 < timestamp < 1e11:
+            timestamp *= 1000
+        opening, high, low, live_close = (
+            float(bar[key]) for key in ("open", "high", "low", "close")
+        )
+        close = float(quote)
+        if (
+            not math.isfinite(timestamp)
+            or not timestamp <= snapshot_ms < timestamp + interval
+            or not all(
+                math.isfinite(value) and value > 0
+                for value in (opening, high, low, live_close, close)
+            )
+            or high < max(opening, live_close)
+            or low > min(opening, live_close)
+        ):
+            return 'BLOCKED_ACTIVE_LIVE_CANDLE_UNAVAILABLE'
         if close == opening:
             return 'BLOCKED_LONG_ON_DOJI_CANDLE' if side == 'LONG' else 'BLOCKED_SHORT_ON_DOJI_CANDLE'
         if side == 'LONG' and close < opening:
@@ -1600,8 +1639,8 @@ def evaluate_post_close_continuation(frame, quote, symbol, account, diagnostics=
                             action='ENTER', side=side, type='TRIGGER_C_CONTINUATION',
                             reason=f'POST_CLOSE_{side}_TREND_CONTINUATION_REENTRY',
                             price=quote, entry_atr=float(previous['atr']),
-                            confirmation_bar_id=stamp, close_price=close_price,
-                            intrabar=False, entry_phase='POST_CLOSE_CONTINUATION_ENTRY',
+                            confirmation_bar_id=stamp, close_price=quote,
+                            intrabar=True, entry_phase='POST_CLOSE_CONTINUATION_ENTRY',
                             trend_continuation_reentry=True,
                             breakout_bar_id=previous_stamp,
                             pair_confirmation_bar_id=float(prior['timestamp']),
@@ -1912,10 +1951,6 @@ def evaluate_continuation_entry(frame, quote, code=None, symbol: str = '', accou
         opening = float(live['open'])
         upper = float(live['kc_upper'])
         lower = float(live['kc_lower'])
-        if (quote > opening and quote <= upper) or (quote < opening and quote >= lower):
-            if diagnostics is not None:
-                diagnostics['reason'] = 'BLOCKED_CONTINUATION_QUOTE_RETURNED_INSIDE_KC'
-            return None
         qualification = getattr(account, 'breakout_qualification', {}).get(symbol)
         if (isinstance(qualification, dict)
                 and qualification.get('side') in ('LONG', 'SHORT')
@@ -1929,6 +1964,10 @@ def evaluate_continuation_entry(frame, quote, code=None, symbol: str = '', accou
             return post_close
         if (diagnostics is not None
                 and diagnostics.get('reason', '').startswith('BLOCKED_POST_CLOSE_')):
+            return None
+        if (quote > opening and quote <= upper) or (quote < opening and quote >= lower):
+            if diagnostics is not None:
+                diagnostics['reason'] = 'BLOCKED_CONTINUATION_QUOTE_RETURNED_INSIDE_KC'
             return None
         closed = closed_entry_candles(frame)
         if closed.empty or float(frame.iloc[-1]['timestamp']) != float(closed.iloc[-1]['timestamp']) + 60000:
@@ -3245,6 +3284,10 @@ def pre_flight_safety_check(
             BEARISH_INSTANT_BREAKOUT_CODE,
             BULLISH_INSTANT_BREAKOUT_CODE,
         )
+        is_true_pivot_entry = decision_type in (
+            'AUTHORIZED_BY_PEAK_REVERSAL_FLIP_SHORT',
+            'AUTHORIZED_BY_VALLEY_REVERSAL_FLIP_LONG',
+        )
         from core.symbol_aliases import is_lobster_symbol
         is_lobster_cross = (
             is_lobster_symbol(symbol)
@@ -3307,10 +3350,6 @@ def pre_flight_safety_check(
             # A peak-flip candidate is generated only from the matched, freshly
             # closed long exit plus a new decisive bearish candle. It is the
             # narrowly authorized same-bar reversal path.
-            is_true_pivot_entry = decision_type in (
-                'AUTHORIZED_BY_PEAK_REVERSAL_FLIP_SHORT',
-                'AUTHORIZED_BY_VALLEY_REVERSAL_FLIP_LONG',
-            )
             same_bar_problem = (
                 None if is_true_pivot_entry or decision_type == 'AUTHORIZED_BY_PEAK_FLIP_SHORT' or is_lobster_cross
                 else same_bar_close_entry_problem(account, symbol, frame, side)
@@ -3438,8 +3477,10 @@ def pre_flight_safety_check(
         if slope_atr is None:
             return False, "BLOCKED_BY_MA5_SLOPE_INVALID"
         if is_trend_continuation:
-            if ma5_slope < 0:
+            if side == 'LONG' and ma5_slope < 0:
                 return False, "BLOCKED_BY_MA5_SLOPE_DOWN"
+            if side == 'SHORT' and ma5_slope > 0:
+                return False, "BLOCKED_BY_MA5_SLOPE_UP"
         elif is_midline_break:
             if ((side == 'LONG' and ma5_slope <= 0)
                     or (side == 'SHORT' and ma5_slope >= 0)):
@@ -4079,17 +4120,18 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
                     return reject(reentry_problem)
         is_peak_flip = (decision.get('type') == 'AUTHORIZED_BY_PEAK_FLIP_SHORT'
                         or is_true_pivot_entry)
-        direction_problem = (
-            None if is_peak_flip else live_ma5_entry_direction_problem(
-                frame, quote, decision.get('side'),
-            )
-        )
-        if direction_problem:
-            return reject(direction_problem)
         is_post_close_continuation = (
             decision.get('type') == 'TRIGGER_C_CONTINUATION'
             and decision.get('entry_phase') == 'POST_CLOSE_CONTINUATION_ENTRY'
         )
+        direction_problem = (
+            None if is_peak_flip else
+            entry_direction_problem(frame, quote, decision.get('side'))
+            if is_post_close_continuation else
+            live_ma5_entry_direction_problem(frame, quote, decision.get('side'))
+        )
+        if direction_problem:
+            return reject(direction_problem)
         is_wick_confirmation = decision.get('entry_phase') == 'WICK_NEXT_BAR_CONFIRM'
         if (decision.get('type') not in FLAT_LINE_BREAKOUT_TYPES
                 and not is_post_close_continuation
@@ -4244,11 +4286,32 @@ def evaluate_entry_contract(frame, price=None, code=None, *, account=None, symbo
         from core.services.strategies.wave_start_entry import (
             evaluate_wave_start_entry,
         )
+        post_close_diagnostics = {}
+        if (
+            account is not None
+            and symbol not in getattr(account, 'positions', {})
+            and code in (None, 'TRIGGER_C_CONTINUATION')
+            and not bool(frame.iloc[-1].get('is_closed', True))
+        ):
+            post_close_candidate = evaluate_post_close_continuation(
+                frame,
+                price if price is not None else float(frame.iloc[-1].get('close', 0.0)),
+                symbol,
+                account,
+                diagnostics=post_close_diagnostics,
+            )
+            if post_close_candidate is not None:
+                return authorize(post_close_candidate, post_close_candidate['price'])
+            if (code == 'TRIGGER_C_CONTINUATION'
+                    and post_close_diagnostics.get('reason')):
+                return reject(post_close_diagnostics['reason'])
         wave_candidate = evaluate_wave_start_entry(
             frame, price if price is not None else float(frame.iloc[-1].get("close", 0.0)),
             account=account, symbol=symbol, requested_side=requested_side,
         )
         if wave_candidate is None:
+            if post_close_diagnostics.get('reason'):
+                return reject(post_close_diagnostics['reason'])
             return reject("WAIT_KC_MIDLINE_SETUP_OR_MACRO_RETEST")
         duplicate = any(
             trade.get("symbol") == symbol

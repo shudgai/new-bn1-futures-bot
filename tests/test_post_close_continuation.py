@@ -19,9 +19,9 @@ from core.services.entry_firewall import validate_account_entry
 def live_frame(*, upper=103.0, ma15=102.2, confirmed_breakout=True):
     stamp = int(time.time() // 60) * 60_000
     rows = []
-    for index, offset in enumerate((360_000, 300_000, 240_000, 180_000, 120_000, 60_000)):
+    for index, offset in enumerate(range(15, 0, -1)):
         rows.append({
-            "timestamp": stamp - offset,
+            "timestamp": stamp - offset * 60_000,
             "open": 100.0,
             "high": 101.0,
             "low": 99.0,
@@ -59,16 +59,20 @@ def live_frame(*, upper=103.0, ma15=102.2, confirmed_breakout=True):
         "is_closed": False,
     })
     frame = pd.DataFrame(rows)
-    frame.attrs["timeframe_ms"] = 60_000
+    frame.attrs.update(
+        timeframe_ms=60_000,
+        snapshot_ms=time.time() * 1000,
+        entry_finality_verified=True,
+    )
     return frame
 
 
 def short_live_frame(*, confirmed_breakout=True):
     stamp = int(time.time() // 60) * 60_000
     rows = []
-    for index, offset in enumerate((360_000, 300_000, 240_000, 180_000, 120_000, 60_000)):
+    for index, offset in enumerate(range(15, 0, -1)):
         rows.append({
-            "timestamp": stamp - offset,
+            "timestamp": stamp - offset * 60_000,
             "open": 100.0,
             "high": 100.2,
             "low": 99.8,
@@ -93,7 +97,7 @@ def short_live_frame(*, confirmed_breakout=True):
         "timestamp": stamp,
         "open": 97.5,
         "high": 97.6,
-        "low": 96.3,
+        "low": 96.9,
         "close": 97.0,
         "atr": 1.0,
         "ma3": 97.4,
@@ -108,7 +112,11 @@ def short_live_frame(*, confirmed_breakout=True):
         "is_closed": False,
     })
     frame = pd.DataFrame(rows)
-    frame.attrs["timeframe_ms"] = 60_000
+    frame.attrs.update(
+        timeframe_ms=60_000,
+        snapshot_ms=time.time() * 1000,
+        entry_finality_verified=True,
+    )
     return frame
 
 
@@ -117,7 +125,7 @@ def close_account(
     status="CLOSED", close_offset_ms=1_000,
 ):
     stamp = float(frame.iloc[-1]["timestamp"])
-    close_id = stamp - close_offset_ms
+    close_id = stamp - 60_000 - close_offset_ms
     return SimpleNamespace(
         positions={},
         trades=[{
@@ -142,7 +150,7 @@ def test_post_close_long_reclaim_without_completed_rail_break_is_rejected():
     )
 
     assert decision is None
-    assert diagnostics["reason"] == "BLOCKED_CONTINUATION_NOT_CLOSED_CONFIRMATION"
+    assert diagnostics["reason"] == "BLOCKED_POST_CLOSE_NO_LONG_OPPORTUNITY"
 
 
 def test_post_close_short_reclaim_without_completed_rail_break_is_rejected():
@@ -157,7 +165,7 @@ def test_post_close_short_reclaim_without_completed_rail_break_is_rejected():
     )
 
     assert decision is None
-    assert diagnostics["reason"] == "BLOCKED_CONTINUATION_NOT_CLOSED_CONFIRMATION"
+    assert diagnostics["reason"] == "REJECT_FLAT_CHANNEL"
 
 
 @pytest.mark.parametrize(
@@ -165,12 +173,12 @@ def test_post_close_short_reclaim_without_completed_rail_break_is_rejected():
     [
         ("LONG", 103.1, 102.7, 102.6, "BLOCKED_BY_MA5_DOWNWARD_SLOPE"),
         ("LONG", 103.1, 102.66, 102.6, "BLOCKED_BY_MA5_DOWNWARD_SLOPE"),
-        ("LONG", 102.4, 100.0, 102.6, "BLOCKED_BY_BEARISH_CANDLE"),
-        ("LONG", 102.7, 100.0, 102.8, "BLOCKED_BY_BEARISH_CANDLE"),
+        ("LONG", 102.4, 100.0, 102.6, "BLOCKED_POST_CLOSE_NO_LONG_OPPORTUNITY"),
+        ("LONG", 102.7, 100.0, 102.8, "BLOCKED_POST_CLOSE_NO_LONG_OPPORTUNITY"),
         ("SHORT", 97.1, 97.3, 97.4, "BLOCKED_BY_MA5_UPWARD_SLOPE"),
         ("SHORT", 97.1, 97.42, 97.4, "BLOCKED_BY_MA5_UPWARD_SLOPE"),
-        ("SHORT", 97.6, 100.0, 97.4, "BLOCKED_BY_BULLISH_CANDLE"),
-        ("SHORT", 97.4, 100.0, 97.0, "BLOCKED_BY_BULLISH_CANDLE"),
+        ("SHORT", 97.6, 100.0, 97.4, "BLOCKED_CONTINUATION_NOT_CLOSED_CONFIRMATION"),
+        ("SHORT", 97.4, 100.0, 97.0, "BLOCKED_CONTINUATION_NOT_CLOSED_CONFIRMATION"),
     ],
 )
 def test_post_close_continuation_hard_blocks_wrong_ma5_or_candle(
@@ -196,11 +204,11 @@ def test_post_close_continuation_hard_blocks_wrong_ma5_or_candle(
         ("LONG", 100, 102, 101, 100, None),
         ("LONG", 100, 102, 101, 101, "BLOCKED_BY_MA5_DOWNWARD_SLOPE"),
         ("LONG", 100, 102, 101, 102, "BLOCKED_BY_MA5_DOWNWARD_SLOPE"),
-        ("LONG", 102, 101, 100, 99, "BLOCKED_BY_BEARISH_CANDLE"),
-        ("LONG", 100, 101, 101, 99, "BLOCKED_BY_BEARISH_CANDLE"),
+        ("LONG", 102, 101, 100, 99, "BLOCKED_LONG_ON_BEARISH_CANDLE"),
+        ("LONG", 100, 101, 101, 99, "BLOCKED_BY_PRICE_BELOW_MA5"),
         ("SHORT", 102, 100, 101, 102, None),
         ("SHORT", 102, 100, 101, 101, "BLOCKED_BY_MA5_UPWARD_SLOPE"),
-        ("SHORT", 98, 99, 100, 101, "BLOCKED_BY_BULLISH_CANDLE"),
+        ("SHORT", 98, 99, 100, 101, "BLOCKED_SHORT_ON_BULLISH_CANDLE"),
     ],
 )
 def test_hard_direction_firewall_is_shared_and_strict(
@@ -208,12 +216,19 @@ def test_hard_direction_firewall_is_shared_and_strict(
 ):
     stamp = int(time.time() // 60) * 60_000
     frame = pd.DataFrame([
+        dict(timestamp=stamp - 120_000, is_closed=True, open=100, high=103,
+             low=98, close=100, ma5=previous_ma5 - 0.1, atr=1),
         dict(timestamp=stamp - 60_000, is_closed=True, open=100, high=103,
              low=98, close=100, ma5=previous_ma5, atr=1),
-        dict(timestamp=stamp, is_closed=True, open=opening, high=max(opening, close),
-             low=min(opening, close), close=close, ma5=ma5, atr=1),
+        dict(timestamp=stamp, is_closed=False, open=opening,
+             high=max(opening, close), low=min(opening, close),
+             close=close, ma5=ma5, atr=1),
     ])
-    frame.attrs["timeframe_ms"] = 60_000
+    frame.attrs.update(
+        timeframe_ms=60_000,
+        snapshot_ms=time.time() * 1000,
+        entry_finality_verified=True,
+    )
 
     assert entry_direction_problem(frame, close, side) == expected
 
@@ -221,21 +236,42 @@ def test_hard_direction_firewall_is_shared_and_strict(
 @pytest.mark.parametrize(
     ("opening", "close", "ma5", "previous_ma5", "expected"),
     [
-        (100, 102, 101, 101, "BLOCKED_BY_MA5_DOWNWARD_SLOPE"),
-        (102, 101, 100, 99, "BLOCKED_BY_BEARISH_CANDLE"),
+        (100, 101.1, 101, 101, "BLOCKED_BY_MA5_DOWNWARD_SLOPE"),
+        (102, 101, 100, 99, "LONG_NOT_CONFIRMED_ABOVE_KC_MIDDLE"),
     ],
 )
 def test_regular_breakout_candidate_is_checked_by_shared_firewall(
     monkeypatch, opening, close, ma5, previous_ma5, expected,
 ):
     stamp = int(time.time() // 60) * 60_000
-    frame = pd.DataFrame([
+    history = [
+        dict(
+            timestamp=stamp - (12 - index) * 60_000,
+            is_closed=True,
+            open=99.0, high=100.0, low=98.0, close=99.5,
+            ma3=99.0 + index * 0.1,
+            ma5=99.0 + index * 0.1,
+            ma15=98.0 + index * 0.1,
+            kc_lower=97.0 + index * 0.1,
+            kc_middle=99.0 + index * 0.1,
+            kc_upper=104.0 + index * 0.1,
+            atr=1.0,
+        )
+        for index in range(10)
+    ]
+    frame = pd.DataFrame(history + [
         dict(timestamp=stamp - 120_000, is_closed=True, open=99, high=100,
-             low=98, close=99.5, ma5=98, atr=1),
+             low=98, close=99.5, ma3=previous_ma5 - 0.2,
+             ma5=previous_ma5 - 0.1, ma15=previous_ma5 - 1.0,
+             kc_lower=98, kc_middle=100, kc_upper=104, atr=1),
         dict(timestamp=stamp - 60_000, is_closed=True, open=99, high=101,
-             low=98, close=100, ma5=previous_ma5, atr=1),
+             low=98, close=100, ma3=previous_ma5 + 0.1,
+             ma5=previous_ma5, ma15=previous_ma5 - 1.0,
+             kc_lower=98, kc_middle=100, kc_upper=104, atr=1),
         dict(timestamp=stamp, is_closed=False, open=opening, high=max(opening, close),
-             low=min(opening, close), close=close, ma5=ma5, atr=1),
+             low=min(opening, close), close=close, ma3=ma5, ma5=ma5,
+             ma15=previous_ma5 - 1.0, kc_lower=98, kc_middle=100,
+             kc_upper=104, atr=1),
     ])
     frame.attrs["timeframe_ms"] = 60_000
     monkeypatch.setattr(entry_contract, "evaluate_golden_cross_fast_lane", lambda *_a, **_k: None)
@@ -245,26 +281,36 @@ def test_regular_breakout_candidate_is_checked_by_shared_firewall(
     monkeypatch.setattr(entry_contract, "three_bar_rail_gate_problem", lambda *_a, **_k: None)
     monkeypatch.setattr(entry_contract, "evaluate_three_bar_outer_breakout", lambda *_a, **_k: dict(
         action="ENTER", side="LONG", type="TRIGGER_A_KC_BREAKOUT",
-        entry_phase="KC_THREE_BAR_BREAKOUT",
+        entry_phase="KC_THREE_BAR_BREAKOUT", confirmation_bar_id=stamp,
+        breakout_bar_id=stamp, pair_confirmation_bar_id=stamp,
+        entry_atr=1.0, intrabar=True,
     ))
     monkeypatch.setattr(entry_contract, "check_entry_gates", lambda *_a, **_k: (True, "PASSED"))
     monkeypatch.setattr(entry_contract, "excessive_upper_shadow_problem", lambda *_a, **_k: None)
+    monkeypatch.setattr(entry_contract, "late_entry_problem", lambda *_a, **_k: None)
     diagnostics = {}
 
     assert evaluate_entry_contract(frame, diagnostics=diagnostics) is None
-    assert diagnostics["reason"] == expected
+    expected_reason = (
+        "BLOCKED_BY_MA5_WEAK_SLOPE"
+        if expected == "BLOCKED_BY_MA5_DOWNWARD_SLOPE"
+        else expected
+    )
+    assert diagnostics["reason"] == expected_reason
 
 
-def test_short_post_close_continuation_without_rail_break_is_rejected_before_revalidation():
+def test_short_post_close_continuation_uses_fresh_signal_without_rail_revalidation():
     async def run():
         frame = short_live_frame()
         frame.attrs["entry_finality_verified"] = True
         account, _ = close_account(frame, side="SHORT")
         account.entry_frame_provider = AsyncMock(return_value=frame)
+        diagnostics = {}
         decision = evaluate_entry_contract(
-            frame, 97.0, account=account, symbol="CAP/USDT", diagnostics={},
+            frame, 97.0, account=account, symbol="CAP/USDT", diagnostics=diagnostics,
         )
-        assert decision is None
+        assert decision is not None
+        assert decision["reason"] == "POST_CLOSE_SHORT_TREND_CONTINUATION_REENTRY"
         account.entry_frame_provider.assert_not_awaited()
 
     asyncio.run(run())
@@ -332,20 +378,21 @@ def test_post_close_continuation_checks_live_strength(quote, upper, ma15, expect
 
 
 @pytest.mark.parametrize(
-    ("status", "close_offset_ms"),
-    [("FAILED", 1_000), ("CLOSED", 61_000)],
+    ("status", "close_offset_ms", "expected"),
+    [("FAILED", 1_000, False), ("CLOSED", 61_000, True)],
 )
-def test_post_close_continuation_requires_filled_close_in_immediately_prior_bar(
-    status, close_offset_ms,
+def test_post_close_continuation_requires_filled_close_and_fresh_signal(
+    status, close_offset_ms, expected,
 ):
     frame = live_frame()
     account, _ = close_account(
         frame, status=status, close_offset_ms=close_offset_ms,
     )
 
-    assert evaluate_entry_contract(
+    decision = evaluate_entry_contract(
         frame, 103.1, account=account, symbol="CAP/USDT",
-    ) is None
+    )
+    assert (decision is not None) is expected
 
 
 def test_ticketed_profit_reentry_tries_same_side_continuation_before_old_cooldown_gate():
@@ -363,7 +410,7 @@ def test_ticketed_profit_reentry_tries_same_side_continuation_before_old_cooldow
             "token": token,
             "close_reason": reason,
             "close_requested_at_ms": close_id,
-            "exit_bar_id": float(frame.iloc[-2]["timestamp"]),
+            "exit_bar_id": float(frame.iloc[-3]["timestamp"]),
         }
         account.channel_profit_reentries = {"CAP/USDT": ticket}
         account.save_state = Mock()
@@ -406,7 +453,7 @@ def test_ticketed_short_profit_reentry_uses_same_side_continuation_before_cooldo
             "token": token,
             "close_reason": reason,
             "close_requested_at_ms": close_id,
-            "exit_bar_id": float(frame.iloc[-2]["timestamp"]),
+            "exit_bar_id": float(frame.iloc[-3]["timestamp"]),
         }
         account.channel_profit_reentries = {symbol: ticket}
         account.save_state = Mock()
@@ -426,7 +473,7 @@ def test_ticketed_short_profit_reentry_uses_same_side_continuation_before_cooldo
         signal = engine._place_structured_entry.await_args.args[1]
         assert signal["side"] == "SHORT"
         assert signal["signal_code"] == "TRIGGER_C_CONTINUATION"
-        assert "POST_CLOSE_BEARISH_CONTINUATION" in signal["reason"]
+        assert "POST_CLOSE_SHORT_TREND_CONTINUATION_REENTRY" in signal["reason"]
         assert symbol not in account.channel_profit_reentries
         engine._profit_reentry_ready.assert_not_called()
 

@@ -47,6 +47,19 @@ def _verified_mtf_exit_authority(
     return False, "BLOCKED_MTF_EXIT_EVIDENCE"
 
 
+def _verified_net_roe_lock_exit(
+    position: Mapping[str, Any], reason: str, quote: float,
+) -> bool:
+    from core.services.exits.staged_profit_lock import (
+        evaluate_net_roi_staged_profit_lock,
+    )
+
+    should_exit, verified_reason, _ = evaluate_net_roi_staged_profit_lock(
+        dict(position), quote, str(position.get("side") or "").upper(),
+    )
+    return bool(should_exit and verified_reason == reason)
+
+
 def swing_exit_authorization(
     account: Any,
     symbol: str,
@@ -62,6 +75,16 @@ def swing_exit_authorization(
     normalized = str(reason or "").upper()
     metadata = metadata if isinstance(metadata, Mapping) else {}
     side = str(position.get("side") or "").upper()
+
+    if "TRUE_PIVOT_MIDLINE_REVERSAL" in normalized:
+        return False, "BLOCKED_1M_MIDLINE_EXIT_DISABLED"
+
+    if normalized == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
+        from core.services.exits.htf_only_exit import evaluate_htf_only_ordinary_exit
+        allowed, verified_reason, _ = evaluate_htf_only_ordinary_exit(position, frame)
+        return (True, "VERIFIED_5M_MIDLINE_REVERSAL") if (
+            allowed and verified_reason == reason
+        ) else (False, "BLOCKED_UNVERIFIED_5M_MIDLINE_REVERSAL")
 
     if normalized in {
         "EXIT_BY_HTF_5M_TRUE_PEAK", "EXIT_BY_HTF_5M_TRUE_VALLEY",
@@ -81,10 +104,7 @@ def swing_exit_authorization(
         )
 
     if normalized == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
-        from core.services.paper_dual_trend_policy import paper_exit_reason
-
-        verified_reason = paper_exit_reason(dict(position), frame, quote)
-        if verified_reason == reason:
+        if _verified_net_roe_lock_exit(position, reason, quote):
             return True, "VERIFIED_NET_ROI_PROFIT_LOCK_FLOOR"
         return False, "BLOCKED_UNVERIFIED_NET_ROI_PROFIT_LOCK_FLOOR"
 
@@ -194,41 +214,7 @@ def htf_cycle_exit_block_reason(
     position: Mapping[str, Any], frame: Any, *,
     frame_5m: Any = None, frame_15m: Any = None,
 ) -> str | None:
-    """Block ordinary closes while the confirmed 5M cycle supports the position.
-
-    The 15M snapshot is still required and supplied as context, but its slower
-    slope cannot veto an already confirmed 5M exit signal.
-    """
-    side = str((position or {}).get("side") or "").upper()
-    if side not in ("LONG", "SHORT"):
-        return "VETO_EXIT_HTF_SIDE_INVALID"
-    from core.gates.htf_trend_lock import _resolve_pairs
-
-    attrs = getattr(frame, "attrs", {})
-    pairs = _resolve_pairs(
-        frame,
-        frame_5m if frame_5m is not None else (
-            attrs.get("df_5m") if isinstance(attrs, Mapping) else None
-        ),
-        frame_15m if frame_15m is not None else (
-            attrs.get("df_15m") if isinstance(attrs, Mapping) else None
-        ),
-    )
-    if not isinstance(pairs.get("5m"), Mapping):
-        return "VETO_EXIT_HTF_DATA_UNAVAILABLE"
-    # 5M is the execution timeframe for ordinary structure exits. 15M remains
-    # available as context, but must not veto a confirmed 5M cycle end; doing
-    # so can hold a position until the slower 15M slope finally catches up.
-    for label in ("5m",):
-        try:
-            data = pairs[label]
-            delta = float(data["mid"]) - float(data["prev_mid"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return "VETO_EXIT_HTF_DATA_UNAVAILABLE"
-        if not math.isfinite(delta):
-            return "VETO_EXIT_HTF_DATA_UNAVAILABLE"
-        if (side == "LONG" and delta > 0) or (side == "SHORT" and delta < 0):
-            return "VETO_EXIT_HTF_CYCLE_UNCHANGED"
+    """HTF direction may not veto an independently triggered position exit."""
     return None
 
 
@@ -648,12 +634,14 @@ class UltimateExitGatekeeper:
             return False
 
         if normalized_reason == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
-            from core.services.paper_dual_trend_policy import paper_exit_reason
-
-            verified_reason = paper_exit_reason(
-                dict(position), frame, exit_price,
+            return _verified_net_roe_lock_exit(
+                position, reason, exit_price,
             )
-            return verified_reason == reason
+
+        if normalized_reason == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
+            from core.services.exits.htf_only_exit import evaluate_htf_only_ordinary_exit
+            allowed, verified_reason, _ = evaluate_htf_only_ordinary_exit(position, frame)
+            return bool(allowed and verified_reason == reason)
 
         if normalized_reason in {
             "EXIT_BY_HTF_5M_TRUE_PEAK", "EXIT_BY_HTF_5M_TRUE_VALLEY",
@@ -670,29 +658,6 @@ class UltimateExitGatekeeper:
             return bool(confirmed and confirmed_reason == reason)
 
         from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
-        is_explicit_manual_close = is_manual and str(reason).strip() == "手動平倉"
-        # Priority tickets are independently validated below against their
-        # position, reason, issue time, and quote. Do not make that evidence
-        # depend on unrelated HTF attrs being present on the 1m frame.
-        is_priority_ticket = normalized_reason.startswith("PRIORITY_EXIT_")
-        is_position_hard_stop = normalized_reason in {
-            "CIRCUIT_BREAKER_HARD_SL", "HARD_STOP_LOSS",
-            "EXIT_INITIAL_ATR_HARD_STOP", "EXIT_BY_INITIAL_HARD_STOP",
-        }
-        if (
-            not is_explicit_manual_close
-            and not is_priority_ticket
-            and not is_position_hard_stop
-            and not is_urgent_safety_exit_reason(reason)
-        ):
-            htf_block = htf_cycle_exit_block_reason(position, frame)
-            if htf_block is not None:
-                logger.info(
-                    "VETO_EXIT_HTF_CYCLE_UNCHANGED symbol=%s side=%s reason=%s gate=%s",
-                    symbol, (position or {}).get("side"), reason, htf_block,
-                )
-                return False
-
         if "EXIT_BY_GROSS_STAGED_PROFIT_LOCK" in normalized_reason:
             gross_lock = (position or {}).get("gross_profit_lock_state") or {}
             try:

@@ -612,6 +612,11 @@ def paper_exit_reason(
         if lock_reason:
             return lock_reason
 
+        from core.services.exits.htf_only_exit import evaluate_htf_only_ordinary_exit
+        htf_exit, htf_reason, _ = evaluate_htf_only_ordinary_exit(position, frame)
+        if htf_exit:
+            return htf_reason
+
         from core.services.exits.authorized_position_exit import (
             htf_cycle_exit_block_reason,
         )
@@ -656,7 +661,7 @@ def paper_staged_profit_lock(
             payload, quote, side=str(payload.get("side") or "").upper(),
         )
         state_keys = (
-            "initial_margin", "entry_fee", "peak_net_roi", "locked_roi_floor",
+            "position_uid", "initial_margin", "entry_fee", "peak_net_roi", "locked_roi_floor",
             "net_roi_locked_floor", "current_net_roi", "current_net_pnl",
             "net_roi_profit_lock_state",
         )

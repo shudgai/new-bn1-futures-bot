@@ -477,9 +477,8 @@ def evaluate_htf_regime_entry_gate(
 
     early_turn_aligned = False
     if lobster and state == "NEUTRAL":
-        # Allow an early entry after a confirmed 5M turn when 15M has stopped
-        # being decisively opposite and shows its first matching momentum.
-        # This avoids waiting for the slower 15M EMA20 slope to fully reverse.
+        # Closed 5m alignment may lead while 15m is neutral, but an explicitly
+        # opposing 15m KC/MA structure still blocks entry.
         try:
             from core.gates.htf_trend_lock import (
                 _is_htf_early_turn_aligned,

@@ -1601,7 +1601,7 @@ def validate_exit_at_execution(
             account_safety_exit = any(token in normalized for token in (
                 "ACCOUNT_CIRCUIT_BREAKER", "ACCOUNT_HARD_STOP", "LIQUIDATION",
             ))
-            if not account_safety_exit:
+            if not account_safety_exit and normalized != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
                 from core.services.exits.authorized_position_exit import (
                     swing_exit_authorization,
                 )

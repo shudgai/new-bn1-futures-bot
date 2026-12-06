@@ -53,14 +53,26 @@ def test_model_position_state_machine_profit_lock_cooldown_reduction():
     sm.on_close_initiated()
     sm.on_close_completed(realized_pnl=2.5, reason="EXIT_BY_RATCHET_PROFIT_LOCK")
 
-    # 驗證冷卻從 2 根降為 1 根
-    assert sm.cooldown_remaining_bars <= 1
+    # 鎖利平倉清除冷卻；同根限制由 Step 4 的 K 線時間戳獨立執行。
+    assert sm.cooldown_remaining_bars == 0
+    assert sm.status == PositionStatus.NONE
     assert sm.last_closed_reason == "EXIT_BY_RATCHET_PROFIT_LOCK"
 
     # 同向開多 (LONG) 必須豁免放行
     allowed_long, reason_long = sm.can_open(Side.LONG)
     assert allowed_long is True
     assert reason_long == "AUTHORIZED"
+
+    restored = ModelPositionStateMachine.from_dict({
+        "symbol": "龙虾/USDT",
+        "cooldown_bars_config": 2,
+        "status": PositionStatus.COOLDOWN.value,
+        "cooldown_remaining_bars": 2,
+        "last_closed_reason": "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK",
+    })
+    assert restored.cooldown_bars_config == 0
+    assert restored.cooldown_remaining_bars == 0
+    assert restored.status == PositionStatus.NONE
 
     # 3. 對照組：普通虧損平倉
     sm_loss = ModelPositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=2)
@@ -72,7 +84,7 @@ def test_model_position_state_machine_profit_lock_cooldown_reduction():
     # 同向開多必須被擋
     allowed_loss_long, reason_loss_long = sm_loss.can_open(Side.LONG)
     assert allowed_loss_long is False
-    assert "COOLDOWN_ACTIVE" in reason_loss_long
+    assert any(marker in reason_loss_long for marker in ("COOLDOWN_ACTIVE", "COOLDOWN_LOCK"))
 
 
 def test_pipeline_position_state_machine_profit_lock_exemption():

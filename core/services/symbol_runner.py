@@ -1524,13 +1524,45 @@ def _observe_wait_entry(engine, symbol, frame, quote, position_open):
         position_open=position_open,
         authoritative_position_state=position_state_verified,
     )
+    signal_bar = (
+        closed.iloc[-1].get("timestamp")
+        if not closed.empty and "timestamp" in closed
+        else live_row.get("timestamp")
+    )
     if result.get("status") in ("TRIGGER_AVAILABLE", "TRIGGER_CLAIMED"):
+        trigger_id = str(result.get("trigger_id") or "")
+        audited = getattr(engine, "_wait_audited_trigger_ids", None)
+        if not isinstance(audited, dict):
+            audited = engine._wait_audited_trigger_ids = {}
+        if trigger_id and audited.get(symbol) != trigger_id:
+            from core.services.order_audit_trail import OrderAuditTrail
+
+            signal_id = OrderAuditTrail.signal_id(
+                symbol, str(result.get("side") or "NONE"), signal_bar,
+            )
+            OrderAuditTrail.record_signal_generated(
+                symbol=symbol,
+                side=str(result.get("side") or "NONE"),
+                price=float(quote),
+                source="WAIT_LIVE_BIG_TRIGGER",
+                bar_timestamp=float(signal_bar or 0.0),
+                signal_id=signal_id,
+            )
+            audited[symbol] = trigger_id
         logger.info(
             "WAIT_ENTRY_CANDIDATE symbol=%s side=%s trigger=%s status=%s",
             symbol, result.get("side"), result.get("trigger_id"),
             result.get("status"),
         )
         return result
+    log_entry_gate(
+        engine,
+        symbol,
+        str(result.get("side") or "NONE"),
+        "WAIT_ENTRY",
+        str(result.get("status") or "WAIT_ENTRY_NO_RESULT"),
+        signal_bar,
+    )
     return None
 
 
@@ -1544,6 +1576,10 @@ async def _run_wait_authorities(
     account = engine.account
     await _reconcile_wait_claims(engine, symbol)
     if symbol in getattr(account, "positions", {}):
+        log_entry_gate(
+            engine, symbol, "NONE", "WAIT_ENTRY", "WAIT_POSITION_OPEN",
+            frame.iloc[-1].get("timestamp") if frame is not None and not frame.empty else None,
+        )
         authority.suspend_for_position(symbol)
         _dispatch_wait_outbox(authority, symbol)
         return False
@@ -1554,6 +1590,10 @@ async def _run_wait_authorities(
             "WAIT_ENTRY_BLOCK symbol=%s reason=FINALITY_PROVIDER_MISSING",
             symbol,
         )
+        log_entry_gate(
+            engine, symbol, "NONE", "WAIT_ENTRY", "FINALITY_PROVIDER_MISSING",
+            frame.iloc[-1].get("timestamp") if frame is not None and not frame.empty else None,
+        )
         return False
     try:
         entry_frame = await boundary_provider(symbol, timeframe_ms=60_000)
@@ -1561,6 +1601,10 @@ async def _run_wait_authorities(
         logger.exception(
             "WAIT_ENTRY_BLOCK symbol=%s reason=FINALITY_REFRESH_FAILED",
             symbol,
+        )
+        log_entry_gate(
+            engine, symbol, "NONE", "WAIT_ENTRY", "FINALITY_REFRESH_FAILED",
+            frame.iloc[-1].get("timestamp") if frame is not None and not frame.empty else None,
         )
         return False
     if (
@@ -1572,6 +1616,10 @@ async def _run_wait_authorities(
         logger.warning(
             "WAIT_ENTRY_BLOCK symbol=%s reason=UNVERIFIED_FINALITY_FRAME",
             symbol,
+        )
+        log_entry_gate(
+            engine, symbol, "NONE", "WAIT_ENTRY", "UNVERIFIED_FINALITY_FRAME",
+            frame.iloc[-1].get("timestamp") if frame is not None and not frame.empty else None,
         )
         return False
 
@@ -1601,6 +1649,10 @@ async def _run_wait_authorities(
             "ENTRY_AUTHORITY_ARBITRATION_BLOCK symbol=%s sides=%s",
             symbol, sorted({item["side"] for item in candidates}),
         )
+        log_entry_gate(
+            engine, symbol, "NONE", "WAIT_ENTRY", "BLOCKED_OPPOSITE_AUTHORITIES",
+            entry_frame.iloc[-1].get("timestamp"),
+        )
         return False
     if arbitration["status"] == "NO_AUTHORITY":
         return False
@@ -1611,6 +1663,18 @@ async def _run_wait_authorities(
         or symbol in getattr(account, "pending_limit_orders", {})
         or authority.has_unknown_claims()
     ):
+        reason = (
+            "DAILY_HALT" if daily_halt else
+            "EXIT_ONLY" if exit_only else
+            "CLOSING_LOCK" if symbol in getattr(account, "closing_lock", set()) else
+            "PENDING_ORDER" if symbol in getattr(account, "pending_limit_orders", {}) else
+            "UNKNOWN_ORDER_CLAIM"
+        )
+        log_entry_gate(
+            engine, symbol, str(arbitration["winner"].get("side") or "NONE"),
+            "WAIT_ORDER_SAFETY", reason,
+            entry_frame.iloc[-1].get("timestamp"),
+        )
         return False
 
     winner = arbitration["winner"]
@@ -1876,6 +1940,8 @@ async def _submit_claimed_authority(
             state_machine = PositionStateMachine.load_from_file(state_path, symbol=symbol)
             if state_machine is None:
                 state_machine = PositionStateMachine(symbol=symbol, cooldown_bars_config=0)
+            else:
+                state_machine.cooldown_bars_config = 0
             state_machines[symbol] = state_machine
 
         tracker = getattr(engine, "_paper_tracker", None)
@@ -1959,6 +2025,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         state_file = os.path.join("data", f"state_machine_{safe_sym}.json")
         loaded_sm = PositionStateMachine.load_from_file(state_file, symbol=symbol) if persist_enabled else None
         if loaded_sm is not None:
+            loaded_sm.cooldown_bars_config = 0
             if loaded_sm.status == PositionStatus.OPEN and (
                 loaded_sm.current_position is None or float(getattr(loaded_sm.current_position, "qty", 0.0) or 0.0) <= 0
             ):
@@ -2206,6 +2273,48 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
     curr_row = decision_frame.iloc[-1]
     prev_row = decision_frame.iloc[-2] if len(decision_frame) >= 2 else curr_row
+    signal_bar_timestamp = curr_row.get("timestamp")
+    try:
+        signal_bar_ms = int(
+            float(signal_bar_timestamp) * 1000
+            if float(signal_bar_timestamp) < 1e11
+            else float(signal_bar_timestamp)
+        )
+    except (TypeError, ValueError, OverflowError):
+        signal_bar_ms = None
+
+    def audit_entry_block(gate: str, reason: str, side: Optional[str] = None, **details: Any) -> None:
+        log_entry_gate(
+            engine,
+            symbol,
+            side or "NONE",
+            gate,
+            reason,
+            signal_bar_timestamp,
+            gate=gate,
+            **details,
+        )
+
+    def audit_entry_signal(side: str, source: str) -> None:
+        from core.services.order_audit_trail import OrderAuditTrail
+
+        signal_id = OrderAuditTrail.signal_id(symbol, side, signal_bar_ms)
+        audited = getattr(engine, "_step4_audited_signal_ids", None)
+        if not isinstance(audited, dict):
+            audited = engine._step4_audited_signal_ids = {}
+        key = (symbol, side)
+        if audited.get(key) == signal_id:
+            return
+        OrderAuditTrail.record_signal_generated(
+            symbol=symbol,
+            side=side,
+            price=float(quote),
+            source=source,
+            bar_timestamp=float(signal_bar_timestamp) if signal_bar_timestamp is not None else 0.0,
+            signal_id=signal_id,
+        )
+        audited[key] = signal_id
+
     live_row = frame.iloc[-1]
     live_bar_open = float(
         live_row.get("open", curr_row.get("open", quote))
@@ -2593,6 +2702,23 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 reason=str(_htf_entry_reason or "BLOCKED_HTF_ONLY_NO_SIGNAL"),
                 indicators=dict(getattr(intent, "indicators", {}) or {}),
             )
+            audit_entry_block(
+                "HTF_ONLY_ENTRY",
+                str(_htf_entry_reason or "BLOCKED_HTF_ONLY_NO_SIGNAL"),
+                _htf_side or "NONE",
+                entry_details=_htf_entry_det,
+            )
+    if intent.is_open:
+        audit_entry_signal(
+            intent.side.value if intent.side else "NONE",
+            str(intent.reason or "STEP4_ENTRY_SIGNAL"),
+        )
+    elif position_before is None and intent.reason:
+        audit_entry_block(
+            "STEP4_SIGNAL_EVAL",
+            str(intent.reason),
+            intent.side.value if intent.side else "NONE",
+        )
     if is_paper_account and intent.is_open and not is_pivot_flip_signal:
         # ── [HTF_REGIME_GATE] 大週期三態分類一票否決（CHOP/逆勢/天花板追多/地板追空）──
         try:
@@ -2608,6 +2734,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 current_price_timestamp=_entry_quote_timestamp,
             )
             if not _rg_ok:
+                audit_entry_block(
+                    "HTF_REGIME",
+                    str(_rg_reason),
+                    intent.side.value if intent.side else "NONE",
+                    gate_details=_rg_det,
+                )
                 logger.info(
                     "🚫 [HTF_REGIME_GATE_VETO] symbol=%s side=%s reason=%s",
                     symbol, intent.side.value if intent.side else "", _rg_reason,
@@ -2629,12 +2761,22 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 last_closed_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", None),
             )
             if trend_problem:
+                audit_entry_block(
+                    "PAPER_HTF_TREND",
+                    str(trend_problem),
+                    intent.side.value if intent.side else "NONE",
+                )
                 logger.info(
                     "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
                     symbol, intent.side.value if intent.side else "", trend_problem,
                 )
                 return
         if not math.isfinite(float(inp.atr)) or float(inp.atr) <= 0:
+            audit_entry_block(
+                "ENTRY_DATA",
+                "ENTRY_ATR_INVALID",
+                intent.side.value if intent.side else "NONE",
+            )
             logger.info(
                 "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=ENTRY_ATR_INVALID",
                 symbol, intent.side.value if intent.side else "",
@@ -2658,6 +2800,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     if intent.side == Side.LONG else quote + hard_stop_dist
                 )
             if not math.isfinite(intent.suggested_sl_price) or intent.suggested_sl_price <= 0:
+                audit_entry_block(
+                    "ENTRY_RISK",
+                    "INITIAL_ATR_STOP_INVALID",
+                    intent.side.value if intent.side else "NONE",
+                )
                 logger.info(
                     "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=INITIAL_ATR_STOP_INVALID",
                     symbol, intent.side.value if intent.side else "",
@@ -2675,7 +2822,6 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     elif not is_paper_account and position_before is not None:
         from core.gates.htf_trend_lock import has_htf_trend_data, htf_cycle_ended_evidence
         from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
-        intent_reason_upper = str(intent.reason or "").upper()
         intent_is_urgent_exit = intent.is_close and is_urgent_safety_exit_reason(intent.reason)
         if intent_is_urgent_exit:
             pass
@@ -2826,27 +2972,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             frame_15m=(getattr(frame, "attrs", {}) or {}).get("df_15m"),
         )
         from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
-        htf_cycle_hold = htf_cycle_exit_block_reason(position_before.to_dict(), frame)
         from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
         lock_exit_authorized = is_profit_lock_reason(authorized_exit)
-        if (
-            htf_cycle_hold
-            and not is_urgent_safety_exit_reason(authorized_exit)
-            and not lock_exit_authorized
-        ):
-            logger.info(
-                "STEP4_HTF_UNCHANGED_HOLD symbol=%s side=%s reason=%s gate=%s",
-                symbol, position_before.side.value, authorized_exit or intent.reason,
-                htf_cycle_hold,
-            )
-            authorized_exit = None
-            pivot_ok = False
         if lock_exit_authorized:
             logger.info(
                 "STEP4_NET_ROI_LOCK_EXIT_AUTHORIZED symbol=%s side=%s reason=%s",
                 symbol, position_before.side.value, authorized_exit,
             )
-        elif not is_urgent_safety_exit_reason(authorized_exit):
+        elif (
+            authorized_exit != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+            and not is_urgent_safety_exit_reason(authorized_exit)
+        ):
             if pivot_ok:
                 authorized_exit = pivot_reason
                 logger.info(
@@ -3159,6 +3295,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     "🛑 [STEP4_SAFETY_LOCK_BLOCKED] symbol=%s side=%s — MANUAL_REVIEW/RECONCILIATION_REQUIRED 啟用中，禁止新開倉",
                     symbol, intent.side.value if intent.side else "",
                 )
+                audit_entry_block(
+                    "ENTRY_SAFETY_LOCK",
+                    "MANUAL_REVIEW_OR_RECONCILIATION_REQUIRED",
+                    intent.side.value if intent.side else "NONE",
+                )
                 return
             from core.symbol_aliases import to_canonical_display_symbol
             from core.paper_account import PaperAccount
@@ -3171,6 +3312,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 logger.info(
                     "🧊 [BLACK_SWAN_COOLDOWN] symbol=%s side=%s remaining=%.0fs — 黑天鵝熔斷冷卻期內禁止任何新開倉",
                     symbol, intent.side.value if intent.side else "", bs_rem,
+                )
+                audit_entry_block(
+                    "BLACK_SWAN_COOLDOWN",
+                    f"BLACK_SWAN_COOLDOWN_ACTIVE_{bs_rem:.0f}s",
+                    intent.side.value if intent.side else "NONE",
                 )
                 return
 
@@ -3185,8 +3331,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "🛡️ [STEP4_PAPER_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
                         symbol, intent.side.value if intent.side else "", chop_reason,
                     )
+                    audit_entry_block(
+                        "PAPER_ENTRY_CHOP",
+                        str(chop_reason),
+                        intent.side.value if intent.side else "NONE",
+                    )
                     return
 
+            post_exit_same_side_authorized = False
             if isinstance(getattr(engine, "account", None), PaperAccount) and not is_pivot_flip_intent:
                 from core.services.paper_dual_trend_policy import paper_entry_problem
 
@@ -3205,12 +3357,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             "🛡️ [STEP4_PAPER_TREND_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
                             symbol, intent.side.value if intent.side else "", trend_problem,
                         )
+                        audit_entry_block(
+                            "PAPER_HTF_TREND",
+                            str(trend_problem),
+                            intent.side.value if intent.side else "NONE",
+                        )
                         return
-                # ── [POST_EXIT_5M_REENTRY_GUARD] 平倉後必須形成新的完整 5M K 棒並重驗 5M/15M 結構，舊訊號失效 ──
+                # ── [POST_EXIT_5M_REENTRY_GUARD] 新 1M 訊號須通過 5M/15M 結構驗證，舊訊號失效 ──
                 try:
                     from core.services.post_exit_reentry_guard import evaluate_post_exit_5m_reentry_gate
                     _attrs_pe = getattr(frame, "attrs", {}) or {}
-                    _sig_bar_ms = (getattr(intent, "extra", None) or {}).get("closed_bar_timestamp")
+                    _sig_bar_ms = (
+                        (getattr(intent, "extra", None) or {}).get("closed_bar_timestamp")
+                        or signal_bar_ms
+                    )
                     _signal_after_exit = False
                     try:
                         _sig_ms = int(float(_sig_bar_ms)) if _sig_bar_ms is not None else 0
@@ -3239,15 +3399,35 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             signal_bar_ms=_sig_bar_ms,
                         )
                     if not _pe_ok:
+                        audit_entry_block(
+                            "POST_EXIT_REENTRY",
+                            str(_pe_reason),
+                            intent.side.value if intent.side else "NONE",
+                            gate_details=_pe_det,
+                        )
                         logger.info(
                             "🛡️ [POST_EXIT_5M_REENTRY_BLOCKED] symbol=%s side=%s reason=%s det=%s",
                             symbol, intent.side.value if intent.side else "", _pe_reason, _pe_det,
                         )
                         return
+                    post_exit_same_side_authorized = (
+                        _pe_ok
+                        and _pe_reason == "PERMIT_POST_EXIT_SAME_SIDE_REENTRY"
+                        and intent.side.value == str(
+                            getattr(getattr(sm, "last_closed_side", None), "value",
+                                    getattr(sm, "last_closed_side", None)) or ""
+                        ).upper()
+                    )
                 except Exception as _pe_err:
-                    logger.debug("POST_EXIT_5M_REENTRY_ERR symbol=%s err=%s", symbol, _pe_err)
+                    audit_entry_block(
+                        "POST_EXIT_REENTRY",
+                        f"POST_EXIT_REENTRY_EVALUATION_ERROR:{type(_pe_err).__name__}",
+                        intent.side.value if intent.side else "NONE",
+                    )
+                    logger.exception("POST_EXIT_5M_REENTRY_ERR symbol=%s", symbol)
+                    return
                 from core.gates.htf_trend_lock import has_htf_trend_data, validate_htf_entry_trend
-                if has_htf_trend_data(frame):
+                if has_htf_trend_data(frame) and not post_exit_same_side_authorized:
                     # ── [HTF_CYCLE_START 優先窗口] 大週期剛啟動的前3根K線優先放行（若乖離不過大）──
                     _cycle_start_bypass = False
                     try:
@@ -3282,6 +3462,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             frame, intent.side.value, symbol=symbol,
                         )
                         if not htf_ok:
+                            audit_entry_block(
+                                "HTF_TREND_LOCK",
+                                str(htf_reason),
+                                intent.side.value if intent.side else "NONE",
+                            )
                             logger.info(
                                 "🛡️ [STEP4_HTF_STATE_D_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
                                 symbol, intent.side.value if intent.side else "", htf_reason,
@@ -3323,12 +3508,22 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "🛡️ [REENTRY_SAME_BAR_BLOCKED] symbol=%s side=%s 平倉後同根 K 線禁止接回",
                         symbol, intent.side.value,
                     )
+                    audit_entry_block(
+                        "POST_EXIT_REENTRY",
+                        "BLOCKED_SAME_1M_BAR_POST_EXIT",
+                        intent.side.value,
+                    )
                     return
                 reentry_cnt = int(getattr(sm, "re_entry_count_in_wave", 0) or 0)
                 if reentry_cnt >= 2:
                     logger.info(
                         "🛡️ [BLOCKED_MAX_REENTRY_PER_WAVE] symbol=%s side=%s count=%d/2 — 已達波段順勢接回上限",
                         symbol, intent.side.value, reentry_cnt,
+                    )
+                    audit_entry_block(
+                        "REENTRY_LIMIT",
+                        f"BLOCKED_MAX_REENTRY_PER_WAVE_{reentry_cnt}",
+                        intent.side.value,
                     )
                     return
                 if is_profit_lock_reentry and not str(intent.reason or "").startswith("REENTRY_"):
@@ -3339,6 +3534,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 is_profit_lock_reentry or is_pivot_flip_intent or lobster_htf_reversal_bypass
             ):
                 logger.info("🛡️ [LOCK] symbol=%s 本波段已滿2單 (count=%d)，等待大週期轉向", symbol, sm.wave_trade_count)
+                audit_entry_block(
+                    "WAVE_TRADE_LIMIT",
+                    f"BLOCKED_WAVE_TRADE_LIMIT_{sm.wave_trade_count}",
+                    intent.side.value if intent.side else "NONE",
+                )
                 return
 
             # 鐵律 2: 上一筆止損平倉後進入有限冷卻與 HTF 確認解鎖機制（Phase 4）
@@ -3351,6 +3551,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     logger.info(
                         "🛡️ [LAST_EXIT_SL_LOCK] symbol=%s reason=%s — 鎖定中禁止開倉",
                         symbol, sl_unlock_reason,
+                    )
+                    audit_entry_block(
+                        "STOP_LOSS_REENTRY_LOCK",
+                        str(sl_unlock_reason),
+                        intent.side.value if intent.side else "NONE",
                     )
                     return
             elif lobster_htf_reversal_bypass and getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
@@ -3381,6 +3586,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 getattr(sm, "last_exit_reason", "") == "TAKE_PROFIT"
                 and getattr(sm, "last_exit_price", 0.0) > 0
                 and not paper_core_three_line_entry
+                and not post_exit_same_side_authorized
             ):
                 last_ep = sm.last_exit_price
                 if intent.side == Side.LONG:
@@ -3393,6 +3599,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             "🛡️ [WAIT_PULLBACK] symbol=%s 見好就收後等待回踩中軌，禁止原位追單 (dist_ok=%s near_mid=%s bar_green=%s)",
                             symbol, pullback_dist_ok, near_support_ok, closed_bar_confirmed,
                         )
+                        audit_entry_block(
+                            "POST_EXIT_PULLBACK",
+                            "TAKE_PROFIT_REENTRY_PULLBACK_NOT_CONFIRMED",
+                            intent.side.value,
+                            gate_details={
+                                "pullback_dist_ok": pullback_dist_ok,
+                                "near_support_ok": near_support_ok,
+                                "closed_bar_confirmed": closed_bar_confirmed,
+                            },
+                        )
                         return
                 elif intent.side == Side.SHORT:
                     # 做空接回：價格必須先實質反彈（高於 last_exit_price 至少 0.4% 且靠近中軌或 MA15），上一根已收盤K線翻黑跌破 MA5
@@ -3404,6 +3620,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             "🛡️ [WAIT_PULLBACK] symbol=%s 見好就收後等待回踩中軌，禁止原位追單 (dist_ok=%s near_mid=%s bar_red=%s)",
                             symbol, bounce_dist_ok, near_res_ok, closed_bar_confirmed,
                         )
+                        audit_entry_block(
+                            "POST_EXIT_PULLBACK",
+                            "TAKE_PROFIT_REENTRY_PULLBACK_NOT_CONFIRMED",
+                            intent.side.value,
+                            gate_details={
+                                "bounce_dist_ok": bounce_dist_ok,
+                                "near_res_ok": near_res_ok,
+                                "closed_bar_confirmed": closed_bar_confirmed,
+                            },
+                        )
                         return
 
             # 鐵律 4: 防盤中未收盤 K 線逆勢大陰/大陽線 (以已收盤 df.iloc[-2] 為基準，未收盤大逆向一票否決)
@@ -3412,21 +3638,37 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             if live_atr > 0:
                 if intent.side == Side.LONG and (unclosed_open - quote) >= 0.6 * live_atr and quote < unclosed_open:
                     logger.info("🛡️ [VETO] symbol=%s 當前盤中出現逆勢大陰線，一票否決開多", symbol)
+                    audit_entry_block(
+                        "LIVE_CANDLE_COLOR",
+                        "LIVE_ADVERSE_CANDLE_VETO",
+                        intent.side.value,
+                    )
                     return
                 elif intent.side == Side.SHORT and (quote - unclosed_open) >= 0.6 * live_atr and quote > unclosed_open:
                     logger.info("🛡️ [VETO] symbol=%s 當前盤中出現逆勢大陽線，一票否決開空", symbol)
+                    audit_entry_block(
+                        "LIVE_CANDLE_COLOR",
+                        "LIVE_ADVERSE_CANDLE_VETO",
+                        intent.side.value,
+                    )
                     return
 
             canonical_symbol = to_canonical_display_symbol(symbol)
-            # 冷卻期嚴格攔截：禁止無條件繞過冷卻連續開倉
+            # A fresh same-side post-exit signal with confirmed 5M/15M support
+            # may bypass lifecycle cooldown, but not the same-bar or wave limits.
             if sm.cooldown_remaining_bars > 0 and not (
                 same_bar_pivot_flip
                 and intent.side != getattr(sm, "last_closed_side", None)
-            ) and not lobster_htf_reversal_bypass:
+            ) and not lobster_htf_reversal_bypass and not post_exit_same_side_authorized:
                 logger.info(
                     "⏳ [STATE_COOLDOWN_ACTIVE (Remaining: %d K-lines)] symbol=%s side=%s — 平倉後降溫冷卻中，拒絕開倉",
                     sm.cooldown_remaining_bars, symbol,
                     intent.side.value if intent.side else "",
+                )
+                audit_entry_block(
+                    "ENTRY_COOLDOWN",
+                    f"STATE_COOLDOWN_ACTIVE_{sm.cooldown_remaining_bars}",
+                    intent.side.value if intent.side else "NONE",
                 )
                 return
             if same_bar_pivot_flip and intent.side != getattr(sm, "last_closed_side", None):
@@ -3437,12 +3679,21 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 sm.cooldown_remaining_bars = 0
                 sm.status = PositionStatus.NONE
                 allowed, block_reason = True, "AUTHORIZED_LOBSTER_CONFIRMED_HTF_REVERSAL"
+            elif post_exit_same_side_authorized:
+                sm.cooldown_remaining_bars = 0
+                sm.status = PositionStatus.NONE
+                allowed, block_reason = True, "AUTHORIZED_POST_EXIT_SAME_SIDE_HTF_REENTRY"
             else:
                 allowed, block_reason = sm.can_open(intent.side)
             if not allowed:
                 logger.info(
                     "🛡️ [STEP4_DRY_RUN_BLOCKED] symbol=%s side=%s reason=%s block=%s",
                     symbol, intent.side.value if intent.side else "", intent.reason, block_reason,
+                )
+                audit_entry_block(
+                    "POSITION_STATE",
+                    str(block_reason),
+                    intent.side.value if intent.side else "NONE",
                 )
                 return
 
@@ -3467,6 +3718,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 logger.info(
                     "🛡️ [STEP4_EXEC_GUARD_OPEN_BLOCKED] symbol=%s side=%s reason=%s",
                     symbol, intent.side.value if intent.side else "", guard_reason,
+                )
+                audit_entry_block(
+                    "EXECUTION_GUARD",
+                    str(guard_reason),
+                    intent.side.value if intent.side else "NONE",
                 )
                 return
 
@@ -3498,7 +3754,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         symbol, intent.side.value if intent.side else "",
                     )
                     return
-                if not (same_bar_pivot_flip or is_new_core_cycle_after_exit or lobster_htf_reversal_bypass):
+                if not (
+                    same_bar_pivot_flip
+                    or is_new_core_cycle_after_exit
+                    or lobster_htf_reversal_bypass
+                    or post_exit_same_side_authorized
+                ):
                     allowed_at_submit, submit_block_reason = sm.can_open(intent.side)
                     if not allowed_at_submit:
                         logger.info(
@@ -3506,6 +3767,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                             symbol,
                             intent.side.value if intent.side else "",
                             submit_block_reason,
+                        )
+                        audit_entry_block(
+                            "POSITION_STATE_AT_SUBMIT",
+                            str(submit_block_reason),
+                            intent.side.value if intent.side else "NONE",
                         )
                         return
 
@@ -3517,6 +3783,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         logger.info(
                             "🛡️ [STEP4_CROSS_LEDGER_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
                             symbol, intent.side.value if intent.side else "", cross_problem,
+                        )
+                        audit_entry_block(
+                            "CROSS_LEDGER",
+                            str(cross_problem),
+                            intent.side.value if intent.side else "NONE",
                         )
                         return
                     engine.account._step4_entry_in_progress.add(canonical_symbol)
@@ -4060,6 +4331,8 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
             state_machines = getattr(engine, "_step4_state_machines", {})
             state_machine = state_machines.get(symbol) if isinstance(state_machines, dict) else None
             position = getattr(state_machine, "current_position", None)
+        if "TRUE_PIVOT_MIDLINE_REVERSAL" in str(reason or "").upper():
+            return True
         attrs = getattr(frame, "attrs", {}) if frame is not None else {}
         frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
         from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
@@ -4081,17 +4354,6 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
             frame_5m=frame_5m,
             frame_15m=attrs.get("df_15m") if isinstance(attrs, dict) else None,
         )
-        if ok:
-            from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
-            htf_block = htf_cycle_exit_block_reason(
-                position.to_dict() if hasattr(position, "to_dict") else position,
-                frame,
-                frame_5m=frame_5m,
-                frame_15m=attrs.get("df_15m") if isinstance(attrs, dict) else None,
-            )
-            if htf_block is not None:
-                code = htf_block
-                ok = False
         if not ok:
             logger.warning(
                 "POSITION_EXIT_VETO_NOT_5M_TRUE_PIVOT symbol=%s side=%s reason=%s code=%s",

@@ -129,6 +129,7 @@ def test_timely_live_breakout_entry_without_waiting_bar_close():
             "atr": 0.05,
             "is_closed": True,
         })
+    rows[-1].update(close=100.02, high=100.04)
     # Live forming bar breaks out strongly above kc_middle & ma15
     rows.append({
         "timestamp": 1700000000000 + 25 * 60000,
@@ -196,7 +197,7 @@ def test_htf_unchanged_blocks_1m_pivot_exit(monkeypatch, tmp_path):
 
     account = object.__new__(PaperAccount)
     account.balance = 1000.0
-    account.positions = {}
+    account.positions = {"龙虾/USDT": sm.current_position.to_dict()}
     account._step4_entry_in_progress = set()
     account._step4_close_in_progress = set()
     account._paper_cross_entry_locks = {}

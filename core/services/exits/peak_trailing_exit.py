@@ -1617,7 +1617,7 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
 
         is_channel_swing = channel_initial_stop_disabled(position)
         ladder_reason, ladder_trigger = None, None
-        # Net-ROE floor is evaluated below on confirmed 5m closes.
+        # Net-ROE floor is evaluated on every validated quote.
 
         # 暴漲逃頂機制 (Parabolic Reversal Exit): 無視 CK 是否衰退
         parabolic_reason, parabolic_trigger = None, None
@@ -1743,24 +1743,34 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
                 and state.get('pending') == HARD_REASON):
             return dict(action='FULL_CLOSE', type=HARD_REASON, reason=HARD_REASON,
                         trigger=state.get('trigger') or 'INITIAL_ATR', price=price)
-        # +5 net ROE arms a continuous peak-minus-3 percentage-point floor.
-        # Only a completed adverse 5m candle may execute it; KC slope does not
-        # veto a breached, already-earned protection floor.
+        if state.get('pending') == 'EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK':
+            return dict(
+                action='FULL_CLOSE',
+                type='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
+                reason='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
+                trigger=state.get('trigger') or 'NET_ROE_PEAK_MINUS_7PP',
+                price=price,
+                peak_net_roi=net_lock_state['peak_net_roi'],
+                locked_roi_floor=net_lock_state['locked_roi_floor'],
+                current_net_roi=net_lock_state['current_net_roi'],
+            )
         if state.get('pending') == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK':
             state.pop('pending', None)
             state.pop('trigger', None)
-        closed_net_roe = _net_roe_closed_5m(position, snapshot, stamp)
-        if (net_lock_state and closed_net_roe is not None
-                and net_lock_state.get('locked_roi_floor', 0.0) > 0.0
-                and closed_net_roe <= net_lock_state['locked_roi_floor'] + 1e-7):
+        if (
+            net_lock_state
+            and net_lock_state['peak_net_roi'] >= 5.0
+            and net_lock_state['current_net_roi']
+            <= net_lock_state['locked_roi_floor'] + 1e-7
+        ):
             state.update(pending='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
-                         trigger='NET_ROE_PEAK_MINUS_3PP_5M_CLOSE')
+                         trigger='NET_ROE_PEAK_MINUS_7PP')
             return dict(action='FULL_CLOSE', type='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
                         reason='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
-                        trigger='NET_ROE_PEAK_MINUS_3PP_5M_CLOSE', price=price,
+                        trigger='NET_ROE_PEAK_MINUS_7PP', price=price,
                         peak_net_roi=net_lock_state['peak_net_roi'],
                         locked_roi_floor=net_lock_state['locked_roi_floor'],
-                        closed_net_roi=closed_net_roe)
+                        current_net_roi=net_lock_state['current_net_roi'])
         # v9.0 ① 緊急熔斷（b）瀑布：單根超大反向實體 K >= 1.5×訊號ATR 且貫穿 KC 中軌
         # （盤中：盤中棒原始開盤位於中軌順向側、最新價已收復至中軌反向側）。
         # 最高優先級，穿透 VETO_HOLD 與鐵律4；同一根 K 棒只觸發一次（持久化重試）。

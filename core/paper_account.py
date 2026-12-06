@@ -2338,7 +2338,9 @@ class PaperAccount:
                 return False
             if exit_frame is None:
                 exit_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
-        if not is_manual or str(close_reason).strip() != "手動平倉":
+        if (not is_manual or str(close_reason).strip() != "手動平倉") and str(
+            close_reason or ""
+        ).upper() != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
             from core.gates.holding_protection_gate import is_safety_exit_reason
             from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
             if ((not is_safety_exit_reason(close_reason)

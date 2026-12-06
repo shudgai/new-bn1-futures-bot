@@ -158,17 +158,16 @@ def entry_candle_exit_allowed(
     if any(token in reason for token in (
         "WATERFALL", "EMERGENCY_DUMP_EXIT", "EMERGENCY_EXTREME_ADVERSE_BAR",
         "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP", "ACCOUNT_HARD_STOP",
-        "ACCOUNT_CIRCUIT_BREAKER", "LIQUIDATION",
+        "ACCOUNT_CIRCUIT_BREAKER", "CIRCUIT_BREAKER", "LIQUIDATION",
         "FLASH_CRASH", "DATA_OUTAGE_HARD_STOP", "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER",
+        "NET_ROE", "PROFIT_LOCK", "STAGED_PROFIT_LOCK", "HARD_STOP", "STOP_LOSS",
+        "ENTRY_CANDLE_STOP",
     )):
         return True
     one_minute_locked = is_entry_candle_exit_locked(
         position, timestamp_ms, frame=frame,
     )
-    macro_candle_locked = is_entry_macro_candle_exit_locked(
-        position, timestamp_ms,
-    )
-    return not (one_minute_locked or macro_candle_locked)
+    return not one_minute_locked
 
 
 def initialize_synced_position_state(

@@ -43,6 +43,9 @@ def _closed_pair(frame: Any, expected_ms: int):
             "close": float(curr["close"]),
             "open": float(curr["open"]),
         }
+        if "timestamp" in prev and "timestamp" in curr:
+            values["prev_timestamp"] = float(prev["timestamp"])
+            values["timestamp"] = float(curr["timestamp"])
         if not all(math.isfinite(v) and v > 0 for v in values.values()):
             return None
         history = closed.iloc[-4:]
@@ -170,29 +173,50 @@ def htf_cycle_start_evidence(
 
 
 def _is_htf_early_turn_aligned(pairs: Dict[str, Any], side: str) -> bool:
-    """Allow entry when 5m has clearly turned in `side` and 15m is no longer opposing and shows initial turn."""
+    """Allow aligned closed 5m direction while 15m is neutral, unless it opposes."""
+    side = str(side or "").upper()
+    if side not in {"LONG", "SHORT"}:
+        return False
     want_up = side == "LONG"
     p5 = pairs.get("5m")
     p15 = pairs.get("15m")
-    if not isinstance(p5, dict):
+    if not isinstance(p5, dict) or not isinstance(p15, dict):
         return False
+    try:
+        p5_prev_mid = float(p5["prev_mid"])
+        p5_mid = float(p5["mid"])
+        p5_prev_ma5 = float(p5["prev_ma5"])
+        p5_ma5 = float(p5["ma5"])
+        p5_close = float(p5["close"])
+        p15_prev_mid = float(p15["prev_mid"])
+        p15_mid = float(p15["mid"])
+        p15_ma5 = float(p15["ma5"])
+        p15_ma15 = float(p15["ma15"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    values = (
+        p5_prev_mid, p5_mid, p5_prev_ma5, p5_ma5, p5_close,
+        p15_prev_mid, p15_mid, p15_ma5, p15_ma15,
+    )
+    if not all(math.isfinite(value) and value > 0 for value in values):
+        return False
+
+    current_5m_slope = p5_mid - p5_prev_mid
     if want_up:
-        p5_turned = (p5["mid"] > p5["prev_mid"]) and (p5["ma5"] > p5["prev_ma5"]) and (p5["close"] > p5["mid"])
+        aligned_5m = (
+            current_5m_slope > 0
+            and p5_ma5 > p5_prev_ma5
+            and p5_close > p5_mid
+        )
+        opposing_15m = p15_mid < p15_prev_mid and p15_ma5 < p15_ma15
     else:
-        p5_turned = (p5["mid"] < p5["prev_mid"]) and (p5["ma5"] < p5["prev_ma5"]) and (p5["close"] < p5["mid"])
-    if not p5_turned:
-        return False
-    if isinstance(p15, dict):
-        opposite_dir = "DOWNTREND" if want_up else "UPTREND"
-        if _five_line_direction(p15) == opposite_dir:
-            return False
-        if want_up:
-            p15_turning = (p15["ma5"] > p15["prev_ma5"]) or (p15["mid"] > p15["prev_mid"] and p15["close"] > p15["mid"])
-        else:
-            p15_turning = (p15["ma5"] < p15["prev_ma5"]) or (p15["mid"] < p15["prev_mid"] and p15["close"] < p15["mid"])
-        if not p15_turning:
-            return False
-    return True
+        aligned_5m = (
+            current_5m_slope < 0
+            and p5_ma5 < p5_prev_ma5
+            and p5_close < p5_mid
+        )
+        opposing_15m = p15_mid > p15_prev_mid and p15_ma5 > p15_ma15
+    return aligned_5m and not opposing_15m
 
 
 def validate_htf_entry_trend(
@@ -604,7 +628,7 @@ def evaluate_htf_only_entry(
         trigger_tag = f"HTF_REGIME_{regime_state}_5M_ALIGNED"
     elif lobster and early_turn_side in {"LONG", "SHORT"}:
         cand_side = early_turn_side
-        trigger_tag = f"HTF_EARLY_5M_TURN_{cand_side}"
+        trigger_tag = f"HTF_NEUTRAL_15M_5M_ALIGNED_{cand_side}"
     elif overall_dir == "UPTREND":
         cand_side = "LONG"
         trigger_tag = "HTF_UPTREND"
@@ -614,10 +638,10 @@ def evaluate_htf_only_entry(
     elif overall_dir == "FLAT":
         if _is_htf_early_turn_aligned(pairs, "LONG"):
             cand_side = "LONG"
-            trigger_tag = "HTF_CYCLE_START_EARLY_LONG"
+            trigger_tag = "HTF_5M_ALIGNED_LONG"
         elif _is_htf_early_turn_aligned(pairs, "SHORT"):
             cand_side = "SHORT"
-            trigger_tag = "HTF_CYCLE_START_EARLY_SHORT"
+            trigger_tag = "HTF_5M_ALIGNED_SHORT"
         elif (
             regime_state == "BULLISH"
             and isinstance(p5, dict)

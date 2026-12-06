@@ -657,10 +657,12 @@ class DualTrackExitStrategy(IExitStrategy):
         if not candidate_exit:
             return None
 
-        # 極端安全風控（緊急暴跌防護、安全熔斷；⚠️ 2026-10-27 最高指示：開倉後不要硬止損割肉）
-        if candidate_exit in ('FAIL_SAFE_EMERGENCY_EXIT', 'EMERGENCY_DUMP_EXIT'):
+        # Position-bound emergency and net-ROE exits are not subject to trend immunity.
+        if any(token in str(candidate_exit).upper() for token in (
+            'FAIL_SAFE_EMERGENCY_EXIT', 'EMERGENCY_DUMP', 'WATERFALL',
+            'CIRCUIT_BREAKER', 'HARD_STOP', 'NET_ROE_PROFIT_LOCK',
+        )):
             return candidate_exit
-
         # 凡任何出場邏輯（包含階梯鎖利、利潤回吐平倉、指標平倉等）欲發出平倉訊號前，必須強制通過此 Gate 審查
         side = position.get('side')
         c_open = current_price

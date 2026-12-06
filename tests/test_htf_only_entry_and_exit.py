@@ -50,6 +50,8 @@ def _make_1m_df(bars: int = 30, *, chop_1m: bool = True) -> pd.DataFrame:
         })
     df = pd.DataFrame(rows)
     df.attrs["timeframe_ms"] = 60_000
+    df.attrs["snapshot_ms"] = time.time() * 1000
+    df.attrs["entry_finality_verified"] = True
     return df
 
 
@@ -133,10 +135,105 @@ def _make_5m_true_peak_df() -> pd.DataFrame:
     return frame
 
 
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_htf_entry_uses_closed_5m_alignment_when_15m_is_not_opposing(side):
+    from core.gates.htf_trend_lock import _is_htf_early_turn_aligned
+
+    p5 = (
+        {
+            "prev2_mid": 100.0, "prev_mid": 99.0, "mid": 99.5,
+            "prev_ma5": 99.0, "ma5": 99.2, "close": 100.0,
+        }
+        if side == "LONG"
+        else {
+            "prev2_mid": 100.0, "prev_mid": 101.0, "mid": 100.5,
+            "prev_ma5": 101.0, "ma5": 100.8, "close": 100.0,
+        }
+    )
+    p15 = {"prev_mid": 100.0, "mid": 100.0, "ma5": 100.0, "ma15": 100.0}
+    pairs = {"5m": p5, "15m": p15}
+
+    assert _is_htf_early_turn_aligned(pairs, side)
+
+    p15.update(
+        {"prev_mid": 100.0, "mid": 99.0, "ma5": 98.0, "ma15": 99.0}
+        if side == "LONG"
+        else {"prev_mid": 100.0, "mid": 101.0, "ma5": 102.0, "ma15": 101.0}
+    )
+    assert not _is_htf_early_turn_aligned(pairs, side)
+
+    p15.update({"prev_mid": 100.0, "mid": 100.0, "ma5": 100.0, "ma15": 100.0})
+    p5["prev2_mid"] = 98.0 if side == "LONG" else 102.0
+    assert _is_htf_early_turn_aligned(pairs, side)
+
+    p5.pop("prev2_mid")
+    assert _is_htf_early_turn_aligned(pairs, side)
+    p5["mid"] = p5["prev_mid"]
+    assert not _is_htf_early_turn_aligned(pairs, side)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_htf_only_entry_authorizes_first_5m_turn_with_neutral_15m(monkeypatch, side):
+    import core.gates.htf_regime_gate as regime_gate
+    import core.gates.htf_trend_lock as trend_gate
+
+    p5 = (
+        {
+            "prev2_mid": 100.0, "prev_mid": 99.0, "mid": 99.5,
+            "prev_ma5": 99.0, "ma5": 99.2, "close": 100.0,
+        }
+        if side == "LONG"
+        else {
+            "prev2_mid": 100.0, "prev_mid": 101.0, "mid": 100.5,
+            "prev_ma5": 101.0, "ma5": 100.8, "close": 100.0,
+        }
+    )
+    p15 = {"prev_mid": 100.0, "mid": 100.0, "ma5": 100.0, "ma15": 100.0}
+    frame = pd.DataFrame()
+    frame.attrs["htf_trend_summary"] = {"5m": p5, "15m": p15}
+
+    monkeypatch.setattr(
+        regime_gate, "classify_htf_three_state",
+        lambda *args, **kwargs: ("NEUTRAL", "TEST_NEUTRAL", {}),
+    )
+    monkeypatch.setattr(
+        regime_gate, "evaluate_htf_regime_entry_gate",
+        lambda **kwargs: (True, "TEST_REGIME_ALLOWED", {}),
+    )
+    monkeypatch.setattr(
+        trend_gate, "validate_htf_entry_trend",
+        lambda *args, **kwargs: (True, "TEST_HTF_ALLOWED", {}),
+    )
+
+    result = trend_gate.evaluate_htf_only_entry(
+        frame, quote=100.0, symbol="龙虾/USDT",
+    )
+    assert result[0] == side
+    assert f"HTF_NEUTRAL_15M_5M_ALIGNED_{side}" in result[1]
+
+    p5["prev2_mid"] = 98.0 if side == "LONG" else 102.0
+    continuation = trend_gate.evaluate_htf_only_entry(
+        frame, quote=100.0, symbol="龙虾/USDT",
+    )
+    assert continuation[0] == side
+    assert f"HTF_NEUTRAL_15M_5M_ALIGNED_{side}" in continuation[1]
+
+    p15.update(
+        {"prev_mid": 100.0, "mid": 99.0, "ma5": 98.0, "ma15": 99.0}
+        if side == "LONG"
+        else {"prev_mid": 100.0, "mid": 101.0, "ma5": 102.0, "ma15": 101.0}
+    )
+    blocked = trend_gate.evaluate_htf_only_entry(
+        frame, quote=100.0, symbol="龙虾/USDT",
+    )
+    assert blocked[0] is None
+
+
 def _make_engine(tmp_path, sm: PositionStateMachine) -> SimpleNamespace:
     account = object.__new__(PaperAccount)
     account.balance = 1000.0
     account.available_balance = 1000.0
+    account.logs = []
     account.positions = {}
     account.position_meta = {}
     account._step4_entry_in_progress = set()

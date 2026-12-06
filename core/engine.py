@@ -4215,7 +4215,9 @@ class TradingEngine:
                         'SUCCESS',
                     )
                     return
-        if daily_halt or not self._profit_reentry_ready(symbol, ticket, frame, price):
+        if daily_halt:
+            return
+        if not self._profit_reentry_ready(symbol, ticket, frame, price):
             return
         # [EMERGENCY FAIL-CLOSED]
         # Temporarily disabled until unified entry contract is integrated.

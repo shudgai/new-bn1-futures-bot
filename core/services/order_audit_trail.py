@@ -10,7 +10,9 @@ Path: core/services/order_audit_trail.py
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
+import math
 import os
 import time
 from typing import Any, Dict, Optional
@@ -26,6 +28,22 @@ AUDIT_LOG_FILE = os.path.join(
 
 class OrderAuditTrail:
     @staticmethod
+    def _signal_bar_ms(value: Any) -> Optional[int]:
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            return None
+        return int(timestamp * 1000 if timestamp < 1e11 else timestamp)
+
+    @classmethod
+    def signal_id(cls, symbol: str, side: str, signal_bar_ms: Any) -> str:
+        bar_ms = cls._signal_bar_ms(signal_bar_ms)
+        identity = f"{symbol}|{side}|{bar_ms if bar_ms is not None else 'unknown'}"
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    @staticmethod
     def _write_audit_log(entry: Dict[str, Any]) -> None:
         try:
             os.makedirs(os.path.dirname(AUDIT_LOG_FILE), exist_ok=True)
@@ -33,6 +51,38 @@ class OrderAuditTrail:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception as exc:
             logger.error(f"Failed to write audit log: {exc}")
+
+    @classmethod
+    def record_entry_gate_block(
+        cls,
+        *,
+        symbol: str,
+        side: str,
+        gate: str,
+        reason: str,
+        signal_bar_ms: Any,
+        signal_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        normalized_bar_ms = cls._signal_bar_ms(signal_bar_ms)
+        entry = {
+            "timestamp": time.time(),
+            "iso_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "stage": "2_ENTRY_GATE_EVAL",
+            "signal_id": signal_id or cls.signal_id(symbol, side, normalized_bar_ms),
+            "symbol": symbol,
+            "side": side,
+            "gate": gate,
+            "reason": str(reason),
+            "signal_bar_ms": normalized_bar_ms,
+            "passed": False,
+            "data": details or {},
+        }
+        cls._write_audit_log(entry)
+        logger.info(
+            "🔍 [AUDIT:2_ENTRY_GATE_EVAL] %s %s gate=%s reason=%s signal_bar_ms=%s",
+            symbol, side, gate, reason, normalized_bar_ms,
+        )
 
     @classmethod
     def record_stage(

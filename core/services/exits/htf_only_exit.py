@@ -1,9 +1,9 @@
-"""HTF-ONLY ordinary exit policy (5M/15M closed candles) and finite STOP_LOSS unlock.
+"""HTF structure exits, confirmed 1m midline reversals, and finite STOP_LOSS unlock.
 
 Rules enforced:
-- Ordinary exits MUST be decided solely by completed 5M / 15M candles.
-- 1M signals (MA5/MA15 cross, KC_MID, TRUE_PIVOT, 1M ATR buffer, 1M held bars) MUST NOT trigger ordinary exits.
-- Missing/stale/unclosed HTF data is strictly Fail-Closed for ordinary exits.
+- Explicit 1m midline reversals require the KC midline and MA3/MA5 cross confirmation.
+- Confirmed 5M/15M structure exits remain available, but cannot veto an authorized exit.
+- Missing/stale/unclosed HTF data is Fail-Closed only for HTF structure exits.
 - Net ROE Profit Lock and Disaster/Emergency exits remain independent and unblocked.
 """
 
@@ -17,24 +17,24 @@ from typing import Any, Dict, Optional, Tuple
 logger = logging.getLogger("uvicorn.error")
 
 POSITION_EXIT_POLICY_CONFIG: Dict[str, Any] = {
-    "policy": "HTF_REVERSAL_OR_NET_ROE_PROFIT_LOCK",
-    "ordinary_kc_reversal": "5M_AND_15M_CLOSED_KC_MID_MA5_MA15_REVERSAL",
-    "exit_decision_timeframe": "5M,15M",
-    "exit_confirmation": "COMPLETED_CANDLES_ONLY",
-    "ordinary_exit_1m_enabled": False,
+    "policy": "1M_MIDLINE_REVERSAL_OR_HTF_STRUCTURE_OR_NET_ROE_LOCK",
+    "ordinary_kc_reversal": "1M_KC_MIDLINE_WITH_MA3_MA5_CROSS",
+    "exit_decision_timeframe": "1M,5M,15M",
+    "exit_confirmation": "1M_CLOSED_MIDLINE_CROSS_AND_HTF_COMPLETED_CANDLES",
+    "ordinary_exit_1m_enabled": True,
     "meme_holding_timeframe": "5M",
-    "meme_holding_buffer_atr": 0.50,
+    "meme_holding_buffer_atr": 0.0,
     "min_completed_held_bars_timeframe": "5M",
-    "min_completed_held_bars": 5,
+    "min_completed_held_bars": 0,
     "htf_lock": "FAIL_CLOSED_ON_MISSING_DATA",
     "disaster_exits": "ENABLED",
     "single_position_hard_stops": "DISABLED",
     "account_hard_stops": "ENABLED",
     "net_roe_profit_lock": "ENABLED",
     "profit_lock_start_net_roe": 5,
-    "profit_lock_initial_floor_net_roe": 2,
+    "profit_lock_initial_floor_net_roe": 0,
     "profit_lock_trailing_start_peak_net_roe": 5,
-    "profit_lock_trailing_drawdown_percentage_points": 3,
+    "profit_lock_trailing_drawdown_percentage_points": 7,
     "profit_lock_evaluation": "EVERY_LIVE_QUOTE",
 }
 
@@ -137,7 +137,6 @@ def evaluate_htf_only_ordinary_exit(
         )
         p5_reversed = (
             float(p5["mid"]) < float(p5["prev_mid"])
-            and float(p5["ma5"]) < float(p5["prev_ma5"])
             and float(p5["close"]) < float(p5["mid"])
         )
     else:
@@ -148,28 +147,27 @@ def evaluate_htf_only_ordinary_exit(
         )
         p5_reversed = (
             float(p5["mid"]) > float(p5["prev_mid"])
-            and float(p5["ma5"]) > float(p5["prev_ma5"])
             and float(p5["close"]) > float(p5["mid"])
         )
 
     if not p5_reversed:
         return False, "HTF_EXIT_BLOCKED_5M_NOT_REVERSED", {"p15_supports": p15_supports, "p5_reversed": False}
 
-    # 5M ATR buffer check (meme_holding=5M MA5 / 5M ATR 0.50) if 5M ATR is available
-    atr_5m = p5.get("atr")
-    if atr_5m is not None:
+    # Only a completed 5m candle after the actual fill can end this position.
+    opened = (position or {}).get("open_timestamp") or (position or {}).get("entry_timestamp")
+    if opened is not None and p5.get("timestamp") is not None:
         try:
-            atr_val = float(atr_5m)
-            if math.isfinite(atr_val) and atr_val > 0.0:
-                buf = 0.50 * atr_val
-                if side == "LONG" and float(p5["close"]) >= float(p5["ma5"]) - buf:
-                    return False, "HTF_EXIT_BLOCKED_5M_ATR_BUFFER", {"atr_5m": atr_val, "buffer": buf}
-                if side == "SHORT" and float(p5["close"]) <= float(p5["ma5"]) + buf:
-                    return False, "HTF_EXIT_BLOCKED_5M_ATR_BUFFER", {"atr_5m": atr_val, "buffer": buf}
-        except (TypeError, ValueError):
-            pass
+            opened_ms = float(opened)
+            if opened_ms < 1e11:
+                opened_ms *= 1000.0
+            if float(p5["timestamp"]) <= opened_ms:
+                return False, "HTF_EXIT_BLOCKED_PRE_ENTRY_CANDLE", {
+                    "5m_bar_timestamp": p5["timestamp"], "open_timestamp_ms": opened_ms,
+                }
+        except (TypeError, ValueError, OverflowError):
+            return False, "HTF_EXIT_BLOCKED_INVALID_ENTRY_TIME", {}
 
-    return True, "EXIT_BY_HTF_5M_15M_STRUCTURE_REVERSAL", {
+    return True, "EXIT_BY_HTF_5M_MIDLINE_REVERSAL", {
         "policy": POSITION_EXIT_POLICY_CONFIG["policy"],
         "p15_supports": p15_supports,
         "p5_reversed": True,

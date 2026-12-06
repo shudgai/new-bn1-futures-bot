@@ -9,6 +9,7 @@ import pytest
 
 from core.services.exits.authorized_position_exit import (
     UltimateExitGatekeeper, automated_position_exit_allowed,
+    swing_exit_authorization,
 )
 from core.services.exits.strict_true_pivot import store_confirmed_pivot_exit
 
@@ -122,6 +123,66 @@ def test_hard_stop_priority_exit_remains_exempt_from_midline_gate():
     )
 
     assert allowed is True
+
+
+@pytest.mark.parametrize(
+    ("side", "rows", "quote"),
+    [
+        (
+            "LONG",
+            [
+                {"kc_middle": 100.0, "ma3": 102.0, "ma5": 101.0, "close": 102.0},
+                {"kc_middle": 101.0, "ma3": 102.0, "ma5": 101.0, "close": 101.5},
+                {"kc_middle": 100.5, "ma3": 100.0, "ma5": 100.5, "close": 100.0},
+            ],
+            100.0,
+        ),
+        (
+            "SHORT",
+            [
+                {"kc_middle": 100.0, "ma3": 98.0, "ma5": 99.0, "close": 98.0},
+                {"kc_middle": 99.0, "ma3": 98.0, "ma5": 99.0, "close": 98.5},
+                {"kc_middle": 99.5, "ma3": 100.0, "ma5": 99.5, "close": 100.0},
+            ],
+            100.0,
+        ),
+    ],
+)
+def test_1m_midline_turn_and_ma_cross_do_not_authorize_exit(side, rows, quote):
+    active_position = position(side)
+    frame = pd.DataFrame([
+        {"open": row["close"], **row} for row in rows
+    ])
+
+    allowed, authority = swing_exit_authorization(
+        None,
+        "LOBSTER/USDT",
+        active_position,
+        "TRUE_PIVOT_MIDLINE_REVERSAL",
+        quote,
+        frame,
+    )
+
+    assert allowed is False
+    assert authority == "BLOCKED_1M_MIDLINE_EXIT_DISABLED"
+
+
+def test_1m_midline_exit_remains_blocked_in_entry_minute():
+    active_position = position("LONG")
+    active_position["open_timestamp"] = time.time()
+    frame = pd.DataFrame([
+        {"open": 102.0, "close": 102.0, "kc_middle": 100.0, "ma3": 102.0, "ma5": 101.0},
+        {"open": 101.5, "close": 101.5, "kc_middle": 101.0, "ma3": 102.0, "ma5": 101.0},
+        {"open": 101.0, "close": 100.0, "kc_middle": 100.5, "ma3": 100.0, "ma5": 100.5},
+    ])
+
+    allowed, authority = swing_exit_authorization(
+        None, "LOBSTER/USDT", active_position,
+        "TRUE_PIVOT_MIDLINE_REVERSAL", 100.0, frame,
+    )
+
+    assert allowed is False
+    assert authority == "BLOCKED_1M_MIDLINE_EXIT_DISABLED"
 
 
 def test_blocks_ordinary_and_loss_exits_for_lobster_and_cap():
@@ -413,10 +474,10 @@ def test_sequential_time_series_pullback_vs_true_peak_exit():
         "raw_df": df_step3,
     }
     should_exit3, reason3, _meta3 = ExitGate.evaluate(pos, m_data_step3, current_price=104.0)
-    # This fixture contains only 1m data. A 1m pivot alone cannot authorize an
-    # exit while the required 5m/15m cycle evidence is unavailable.
-    assert should_exit3 is False
-    assert "VETO_HOLD" in reason3
+    # The 5/5/2 net-ROE floor was reached before this 1m-only pivot could
+    # authorize an ordinary exit.
+    assert should_exit3 is True
+    assert reason3 == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"
 
 
 def test_bearish_trend_short_pullback_hold_integration_test():

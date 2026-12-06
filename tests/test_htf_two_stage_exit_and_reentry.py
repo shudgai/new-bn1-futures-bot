@@ -373,6 +373,7 @@ class TestSectionB_PostExitReentry:
             state_machine=sm, target_side="SHORT",
             frame_5m=rebound_5m, frame_15m=_strong_bear_15m(),
             current_1m_bar_ms=1700002400000,
+            signal_bar_ms=1700002400000,
         )
         assert ok is False
         assert reason == "BLOCKED_SHORT_CHASE_DURING_5M_REBOUND"
@@ -389,6 +390,7 @@ class TestSectionB_PostExitReentry:
             state_machine=sm, target_side="LONG",
             frame_5m=drop_5m, frame_15m=_strong_bull_15m(),
             current_1m_bar_ms=1700002400000,
+            signal_bar_ms=1700002400000,
         )
         assert ok is False
         assert reason == "BLOCKED_LONG_CHASE_DURING_5M_DROP"
@@ -413,6 +415,7 @@ class TestSectionB_PostExitReentry:
             state_machine=sm, target_side="SHORT",
             frame_5m=bear_resumed_5m, frame_15m=_strong_bear_15m(),
             current_1m_bar_ms=1700002400000,
+            signal_bar_ms=1700002400000,
         )
         assert ok is True
         assert reason == "PERMIT_POST_EXIT_SAME_SIDE_REENTRY"
@@ -429,6 +432,7 @@ class TestSectionB_PostExitReentry:
             state_machine=sm, target_side="LONG",
             frame_5m=bull_resumed_5m, frame_15m=_strong_bull_15m(),
             current_1m_bar_ms=1700002400000,
+            signal_bar_ms=1700002400000,
         )
         assert ok is True
         assert reason == "PERMIT_POST_EXIT_SAME_SIDE_REENTRY"
@@ -446,6 +450,7 @@ class TestSectionB_PostExitReentry:
             state_machine=sm, target_side="LONG",
             frame_5m=same_5m_df, frame_15m=_weakening_bear_15m(),
             current_1m_bar_ms=1700001660000,
+            signal_bar_ms=1700001660000,
         )
         assert ok is False
         assert reason == "BLOCKED_WAIT_NEW_5M_CANDLE_AFTER_EXIT"
@@ -458,6 +463,7 @@ class TestSectionB_PostExitReentry:
             frame_5m=_reversal_bear_5m(),
             frame_15m=_strong_bull_15m(),
             current_1m_bar_ms=1700002400000,
+            signal_bar_ms=1700002400000,
         )
         assert ok is False
         assert reason == "BLOCKED_FLIP_15M_STILL_STRONG_BULL"
@@ -471,9 +477,72 @@ class TestSectionB_PostExitReentry:
             frame_5m=_reversal_bull_5m(),
             frame_15m=_weakening_bear_15m(),
             current_1m_bar_ms=1700002400000,
+            signal_bar_ms=1700002400000,
         )
         assert ok is True
         assert reason == "PERMIT_POST_EXIT_OPPOSITE_ENTRY"
+
+    @pytest.mark.parametrize(
+        ("side", "frame_5m", "frame_15m"),
+        [
+            (
+                "LONG",
+                _make_tf_df([
+                    {"timestamp": 1700001000000, "open": 99.8, "close": 100.0, "kc_middle": 99.8, "ma5": 99.9, "ma15": 99.7},
+                    {"timestamp": 1700001300000, "open": 100.0, "close": 100.2, "kc_middle": 100.0, "ma5": 100.1, "ma15": 99.8},
+                    {"timestamp": 1700001600000, "open": 100.2, "close": 100.6, "kc_middle": 100.2, "ma5": 100.4, "ma15": 100.0},
+                ]),
+                _strong_bull_15m(),
+            ),
+            (
+                "SHORT",
+                _make_tf_df([
+                    {"timestamp": 1700001000000, "open": 100.2, "close": 100.0, "kc_middle": 100.2, "ma5": 100.1, "ma15": 100.3},
+                    {"timestamp": 1700001300000, "open": 100.0, "close": 99.8, "kc_middle": 100.0, "ma5": 99.9, "ma15": 100.2},
+                    {"timestamp": 1700001600000, "open": 99.8, "close": 99.4, "kc_middle": 99.8, "ma5": 99.6, "ma15": 100.0},
+                ]),
+                _strong_bear_15m(),
+            ),
+        ],
+    )
+    def test_b12_same_side_reentry_needs_fresh_1m_and_supported_htf_without_new_5m(
+        self, side, frame_5m, frame_15m,
+    ):
+        exit_ts = 1700001800000
+        sm = self._closed_sm(Side(side), exit_ts)
+        ok, reason, details = evaluate_post_exit_5m_reentry_gate(
+            state_machine=sm,
+            target_side=side,
+            frame_5m=frame_5m,
+            frame_15m=frame_15m,
+            current_1m_bar_ms=1700001840000,
+            signal_bar_ms=1700001840000,
+        )
+
+        assert ok is True
+        assert reason == "PERMIT_POST_EXIT_SAME_SIDE_REENTRY"
+        assert details["bar_5m_ms"] == sm.last_exit_5m_bar_ms
+
+    def test_b13_same_side_reentry_blocks_unsupported_15m(self):
+        exit_ts = 1700001800000
+        sm = self._closed_sm(Side.LONG, exit_ts)
+        bull_5m = _make_tf_df([
+            {"timestamp": 1700001000000, "open": 99.8, "close": 100.0, "kc_middle": 99.8, "ma5": 99.9, "ma15": 99.7},
+            {"timestamp": 1700001300000, "open": 100.0, "close": 100.2, "kc_middle": 100.0, "ma5": 100.1, "ma15": 99.8},
+            {"timestamp": 1700001600000, "open": 100.2, "close": 100.6, "kc_middle": 100.2, "ma5": 100.4, "ma15": 100.0},
+        ])
+
+        ok, reason, _ = evaluate_post_exit_5m_reentry_gate(
+            state_machine=sm,
+            target_side="LONG",
+            frame_5m=bull_5m,
+            frame_15m=_strong_bear_15m(),
+            current_1m_bar_ms=1700001840000,
+            signal_bar_ms=1700001840000,
+        )
+
+        assert ok is False
+        assert reason == "BLOCKED_POST_EXIT_15M_DIRECTION_UNSUPPORTED"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -556,10 +625,12 @@ class TestSectionC_ExecutionSafety:
                 {"timestamp": 1700001300000, "open": 100.2, "close": 99.9, "kc_middle": 100.2, "ma5": 100.0, "ma15": 100.3},
                 {"timestamp": 1700001600000, "open": 99.9, "close": 99.5, "kc_middle": 99.9, "ma5": 99.7, "ma15": 100.1},
             ]),
+            frame_15m=_strong_bear_15m(),
             current_1m_bar_ms=1700001660000,
+            signal_bar_ms=exit_ts,
         )
         assert ok is False
-        assert reason == "BLOCKED_WAIT_NEW_5M_CANDLE_AFTER_EXIT"
+        assert reason == "BLOCKED_STALE_PRE_EXIT_SIGNAL"
 
     def test_c06_cas_conflict_prevents_concurrent_duplicate_open(self, tmp_path):
         from core.services.unified_execution_saga import SQLiteCASConflictError

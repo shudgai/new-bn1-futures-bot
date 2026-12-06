@@ -13,10 +13,8 @@ import pandas as pd
 def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_staleness_ms=180_000):
     """Authorize an intrabar adverse body using the preceding closed ATR.
 
-    This is an immediate disaster exit: it has no entry grace period and does
-    not wait for the current 1m candle to close. The 5m/15m trend must be
-    confirmed opposite the position before this strategy exit is allowed;
-    account hard stops remain independent.
+    This is an immediate disaster exit: it has no entry grace period, higher-
+    timeframe direction requirement, or current-candle close wait.
     """
     logger = logging.getLogger(__name__)
     try:
@@ -27,28 +25,6 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
         side = str(position.get("side") or "").upper()
         if side not in ("LONG", "SHORT"):
             raise ValueError("invalid position side")
-        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
-
-        htf_block = htf_cycle_exit_block_reason(position, frame)
-        from core.gates.htf_trend_lock import htf_frame_direction
-
-        opposite_direction = "DOWNTREND" if side == "LONG" else "UPTREND"
-        direction_5m = htf_frame_direction(frame, "5m")
-        direction_15m = htf_frame_direction(frame, "15m")
-        macro_reversed = (
-            direction_5m == opposite_direction
-            and direction_15m == opposite_direction
-        )
-        if htf_block == "VETO_EXIT_HTF_CYCLE_UNCHANGED" or (
-            htf_block is None and not macro_reversed
-        ):
-            logger.info(
-                "WATERFALL_EXIT_VETO_HTF_NOT_REVERSED symbol=%s side=%s "
-                "gate=%s direction_5m=%s direction_15m=%s",
-                position.get("symbol"), side, htf_block or "NONE",
-                direction_5m, direction_15m,
-            )
-            return None
         now = time.time() * 1000 if now_ms is None else float(now_ms)
         snapshot = float(frame.attrs["snapshot_ms"])
         interval = float(frame.attrs["timeframe_ms"])
@@ -132,7 +108,6 @@ def live_adverse_waterfall_evidence(position, frame, quote, *, now_ms=None, max_
             "side": side, "body": body, "atr": atr, "threshold": threshold,
             "kc_middle": middle, "quote": price, "candle_open": opening,
             "bar_timestamp": stamp, "reference_bar_timestamp": prior_stamp,
-            "htf_cycle_gate": htf_block or "HTF_CYCLE_ENDED_OR_UNAVAILABLE",
         }
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
         symbol = position.get("symbol") if isinstance(position, dict) else None

@@ -98,7 +98,7 @@ def evaluate_post_exit_5m_reentry_gate(
 
     強制檢查項目：
     1. 舊訊號失效：訊號來源 K 棒時間戳必須嚴格晚於平倉時所屬 1M K 棒。
-    2. 最低等待條件：至少等待 1 根新的完整 5M K 棒（current_5m_bar_ms > last_exit_5m_bar_ms）。
+    2. 同向接回使用平倉後的新 1M 訊號；反向進場仍須等待新的完整 5M K 棒。
     3. 同向防追單：
        - SHORT 平倉後，若 5M 正在強力反彈，即使 15M 仍偏空也不得追空；須等 5M 回調結束且重新出現空頭結構。
        - LONG 平倉後，若 5M 正在強力下跌，即使 15M 仍偏多也不得追多；須等 5M 下跌結束且重新出現多頭結構。
@@ -139,11 +139,13 @@ def evaluate_post_exit_5m_reentry_gate(
 
     if signal_bar_ms is not None and signal_bar_ms > 0:
         sig_ms = int(signal_bar_ms * 1000.0 if signal_bar_ms < 1e11 else signal_bar_ms)
-        if last_exit_1m_ms > 0 and sig_ms <= last_exit_1m_ms:
+        if last_exit_ts_ms > 0 and sig_ms <= last_exit_ts_ms:
             return False, "BLOCKED_STALE_PRE_EXIT_SIGNAL", {
                 "signal_bar_ms": sig_ms,
-                "last_exit_1m_ms": last_exit_1m_ms,
+                "last_exit_timestamp_ms": last_exit_ts_ms,
             }
+    else:
+        return False, "BLOCKED_POST_EXIT_SIGNAL_TIMESTAMP_MISSING", {}
 
     # 2. 解析 5M / 15M 已收盤結構（只看平倉後形成的完整 5M K 棒）
     from core.services.exits.htf_two_stage_exit import _resolve_5m_15m_metrics
@@ -164,13 +166,6 @@ def evaluate_post_exit_5m_reentry_gate(
     if bar_5m_ms <= 0 and effective_1m_ms > 0:
         # 已完成的上一根 5M K 棒開盤時間 = ((effective_1m_ms // 300_000) - 1) * 300_000
         bar_5m_ms = ((effective_1m_ms // 300_000) - 1) * 300_000
-
-    # 強制至少等待一根新的完整 5M K 棒形成（bar_5m_ms 必須嚴格晚於平倉當下的 5M K 棒開盤時間）
-    if last_exit_5m_ms > 0 and bar_5m_ms <= last_exit_5m_ms:
-        return False, "BLOCKED_WAIT_NEW_5M_CANDLE_AFTER_EXIT", {
-            "bar_5m_ms": bar_5m_ms,
-            "last_exit_5m_ms": last_exit_5m_ms,
-        }
 
     # 3. 同方向重新進場：嚴禁在 5M 反向動能尚未結束時追單
     if side == last_closed_side:
@@ -207,9 +202,41 @@ def evaluate_post_exit_5m_reentry_gate(
                 return False, "BLOCKED_WAIT_5M_BULL_REENTRY_STRUCTURE", {
                     "5m_close": m5["close"], "5m_open": m5["open"], "5m_mid": m5["mid"],
                 }
-        return True, "PERMIT_POST_EXIT_SAME_SIDE_REENTRY", {"bar_5m_ms": bar_5m_ms}
+        if m15 is None:
+            return False, "BLOCKED_POST_EXIT_15M_DATA_UNAVAILABLE", {}
+        if side == "LONG":
+            m15_supports_side = (
+                m15["slope_curr"] > 0
+                and m15["ma5"] >= m15["prev_ma5"]
+                and m15["ma15"] >= m15["prev_ma15"]
+                and m15["close"] > m15["mid"]
+                and m15["close"] >= m15["ma5"]
+            )
+        else:
+            m15_supports_side = (
+                m15["slope_curr"] < 0
+                and m15["ma5"] <= m15["prev_ma5"]
+                and m15["ma15"] <= m15["prev_ma15"]
+                and m15["close"] < m15["mid"]
+                and m15["close"] <= m15["ma5"]
+            )
+        if not m15_supports_side:
+            return False, "BLOCKED_POST_EXIT_15M_DIRECTION_UNSUPPORTED", {
+                "15m_slope": m15["slope_curr"],
+                "15m_close": m15["close"],
+                "15m_mid": m15["mid"],
+            }
+        return True, "PERMIT_POST_EXIT_SAME_SIDE_REENTRY", {
+            "bar_5m_ms": bar_5m_ms,
+            "last_exit_5m_ms": last_exit_5m_ms,
+        }
 
     # 4. 反手開立相反方向：須 5M 完整收盤確認新結構，且 15M 不再明確強力支持原持倉方向
+    if last_exit_5m_ms > 0 and bar_5m_ms <= last_exit_5m_ms:
+        return False, "BLOCKED_WAIT_NEW_5M_CANDLE_AFTER_EXIT", {
+            "bar_5m_ms": bar_5m_ms,
+            "last_exit_5m_ms": last_exit_5m_ms,
+        }
     if side == "LONG":
         m5_bull_confirmed = (m5["close"] > m5["open"]) and (m5["close"] > m5["mid"]) and (m5["ma5"] > m5["prev_ma5"])
         if not m5_bull_confirmed:

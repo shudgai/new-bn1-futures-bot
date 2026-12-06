@@ -668,9 +668,6 @@
                             <span class="market-mode-badge" :class="'market-mode-' + ((chartModal.states[symbol] || {}).ckTrend || 'wait')" title="圖表盤整提示依最近12根已收線 MA5/MA15 結構；此圖表標籤不是開倉 Gate。實際是否放行以交易決策 Gate 與下方阻擋原因為準。">
                                 {{ { chop: '盤整中 (圖表型態)', bull: '趨勢運行中 (多空雙向監控)', bear: '趨勢運行中 (多空雙向監控)', range: '盤整型態 (圖表提示)', wait: '趨勢資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
                             </span>
-                            <span v-if="!getPos(symbol) && (chartModal.states[symbol] || {}).entryBlock" :title="((chartModal.states[symbol] || {}).entryBlock.detail || (chartModal.states[symbol] || {}).entryBlock.reason || '進場攔截')" style="font-size: 13px; margin-left: 6px; cursor: help; vertical-align: middle; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 2px 6px; color: #ef4444; font-weight: 500;">
-                                🚫 {{ (chartModal.states[symbol] || {}).entryBlock.short_reason || '進場攔截' }}
-                            </span>
                         </span>
                         <div class="chart-macro-trends" :title="'直接讀取交易所原生 5M／15M K 線與 KC EMA20 中軌，只比較最近兩根已收線中軌。黑線是 1M KC，紅線是 1M MA15，方向可與大週期不同。此為圖表提示，不取代交易 Gate。'">
                             <span v-for="tf in ['5m', '15m']" :key="tf"
@@ -916,7 +913,7 @@
                 this.chartModal.symbols = symbols;
                 this.chartModal.states = Object.fromEntries(
                     symbols.map(item => [item, {
-                        loading: true, error: '', entryBlock: null,
+                        loading: true, error: '',
                         htf5m: null, htf15m: null, entryDiagnostics: [],
                     }])
                 );
@@ -1095,7 +1092,6 @@
                     // 使用者已切換幣種或圖表已被明確關閉時，不碰新的圖表實體。
                     if (!ctx.chart || !this.chartModal.symbols.includes(symbol)) return;
                     
-                    state.entryBlock = (json.cache || {}).source === 'stale' ? null : (json.entry_block || null);
                     state.entryDiagnostics = (json.cache || {}).source === 'stale'
                         ? (state.entryDiagnostics || [])
                         : (Array.isArray(json.entry_diagnostics) ? json.entry_diagnostics : []);
@@ -1158,22 +1154,6 @@
                                 }
                             });
 
-                        // 處理攔截標記 (block_markers，標示於 K 棒上)
-                        [...(d.block_markers || [])].forEach(block => {
-                            const side = String(block.side || '').toUpperCase();
-                            const pos = side === 'SHORT' ? 'aboveBar' : side === 'LONG' ? 'belowBar' : 'aboveBar';
-                            const blockText = block.short_reason ? `🚫 ${block.short_reason}` : '🚫';
-                            const color = '#ef4444';
-                            const shape = 'circle';
-                            if (positionGroups[pos]) {
-                                if (!positionGroups[pos].text.includes('🚫')) {
-                                    positionGroups[pos].text += ` ${blockText}`;
-                                }
-                            } else {
-                                positionGroups[pos] = { position: pos, color, shape, text: blockText };
-                            }
-                        });
-                        
                         Object.values(positionGroups).forEach(m => {
                             tradeMarkers.push({
                                 time: d.time, ...m,
@@ -1422,7 +1402,6 @@
                 } catch (e) {
                     if (this.chartModal.symbols.includes(symbol)) {
                         ctx.historySignature = null; // 發生異常時重設簽名，確保下次輪詢強制全量覆寫恢復正常
-                        state.entryBlock = null;
                         state.ckTrend = 'wait';
                         if (state.htf5m) state.htf5m.stale = true;
                         if (state.htf15m) state.htf15m.stale = true;

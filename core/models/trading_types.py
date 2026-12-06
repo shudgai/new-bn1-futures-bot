@@ -221,8 +221,12 @@ class PositionStateMachine:
             return False, "POSITION_CLOSING_IN_PROGRESS: 平倉處理中，禁止直接反手"
 
         now = time.time()
-        # 1. 平倉後強制冷卻鎖（至少 120 秒 / 2 根 1m K 線）
-        if getattr(self, "last_close_ts", 0.0) > 0 and (now - self.last_close_ts < 120.0):
+        # Profit-lock re-entry uses the candle lock in Step 4, not a wall-clock delay.
+        if (
+            not self._is_last_closed_profit_lock()
+            and getattr(self, "last_close_ts", 0.0) > 0
+            and (now - self.last_close_ts < 120.0)
+        ):
             remain = int(120.0 - (now - self.last_close_ts))
             return False, f"[COOLDOWN] COOLDOWN_LOCK: 距離上次平倉未滿 120 秒，禁止開倉 (剩餘 {remain} 秒)"
 
@@ -381,6 +385,10 @@ class PositionStateMachine:
             self.status = PositionStatus.NONE
             self.cooldown_remaining_bars = 0
 
+        if self._is_last_closed_profit_lock():
+            self.status = PositionStatus.NONE
+            self.cooldown_remaining_bars = 0
+
     def on_bar_closed(self) -> None:
         """Advance the cooldown timer upon every closed 1m candle."""
         if self.status == PositionStatus.OPEN and self.current_position:
@@ -470,7 +478,7 @@ class PositionStateMachine:
     def from_dict(cls, data: Dict[str, Any]) -> PositionStateMachine:
         sm = cls(
             symbol=str(data.get("symbol", "")),
-            cooldown_bars_config=int(data.get("cooldown_bars_config", 2)),
+            cooldown_bars_config=0,
             max_consecutive_losses=int(data.get("max_consecutive_losses", 2)),
             chop_window_bars=int(data.get("chop_window_bars", 15)),
             chop_cooldown_bars=int(data.get("chop_cooldown_bars", 5)),
@@ -483,6 +491,10 @@ class PositionStateMachine:
         sm.consecutive_losses = int(data.get("consecutive_losses", 0))
         sm.loss_history = [int(ts) for ts in data.get("loss_history", [])]
         sm.last_closed_reason = str(data.get("last_closed_reason", ""))
+        if sm._is_last_closed_profit_lock():
+            sm.cooldown_remaining_bars = 0
+            if sm.status == PositionStatus.COOLDOWN:
+                sm.status = PositionStatus.NONE
         last_closed = data.get("last_closed_side")
         sm.last_closed_side = Side(last_closed) if last_closed else None
         sm.last_closed_timestamp_ms = int(data.get("last_closed_timestamp_ms", 0))

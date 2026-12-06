@@ -1,4 +1,4 @@
-"""Tests for the live 5% Net ROE peak-minus-3pp lock and HTF-only exits."""
+"""Tests for the live 5% Net ROE peak-minus-7pp lock."""
 
 import time
 import pytest
@@ -62,10 +62,10 @@ def test_net_roe_stage1_5pct_arms_floor_0_and_exits_at_0():
 @pytest.mark.parametrize(
     "peak_target,expected_floor",
     [
-        (10.0, 7.0),
-        (13.0, 10.0),
-        (15.0, 12.0),
-        (20.0, 17.0),
+        (10.0, 3.0),
+        (13.0, 6.0),
+        (15.0, 8.0),
+        (20.0, 13.0),
     ],
 )
 def test_net_roe_stage2_trailing_floors(peak_target, expected_floor):
@@ -75,11 +75,12 @@ def test_net_roe_stage2_trailing_floors(peak_target, expected_floor):
         "profit_lock_active": True,
         "peak_net_roe": peak_target,
         "profit_lock_floor": expected_floor,
-        "profit_lock_stage": 2,
+        "profit_lock_stage": int(peak_target // 5),
+        "profit_lock_version": "NET_ROE_5_5_2_V3",
     }
     # Current price gives ~peak_target - 1% (above floor) -> hold
     should_exit, _, meta = evaluate_net_roe_profit_lock(pos, 100.0 + (peak_target - 1.0) / 10.0)
-    assert meta["profit_lock_stage"] == 2
+    assert meta["profit_lock_stage"] == int(peak_target // 5)
     assert pytest.approx(meta["profit_lock_floor"], abs=1e-6) == expected_floor
     assert should_exit is False
 
@@ -109,10 +110,10 @@ def test_funding_fee_included_in_net_roe():
 
 def test_startup_policy_config_values():
     cfg = POSITION_EXIT_POLICY_CONFIG
-    assert cfg["policy"] == "5M_AND_15M_CLOSED_KC_MID_MA5_MA15_REVERSAL"
-    assert cfg["ordinary_exit_1m_enabled"] is False
+    assert cfg["policy"] == "1M_MIDLINE_REVERSAL_OR_HTF_STRUCTURE_OR_NET_ROE_LOCK"
+    assert cfg["ordinary_exit_1m_enabled"] is True
     assert cfg["profit_lock_start_net_roe"] == 5
-    assert cfg["profit_lock_initial_floor_net_roe"] == 2
+    assert cfg["profit_lock_initial_floor_net_roe"] == 0
     assert cfg["profit_lock_trailing_start_peak_net_roe"] == 5
-    assert cfg["profit_lock_trailing_drawdown_percentage_points"] == 3
+    assert cfg["profit_lock_trailing_drawdown_percentage_points"] == 7
     assert cfg["profit_lock_evaluation"] == "EVERY_LIVE_QUOTE"

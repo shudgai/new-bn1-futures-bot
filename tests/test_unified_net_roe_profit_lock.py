@@ -2,14 +2,14 @@
 tests/test_unified_net_roe_profit_lock.py
 =========================================
 驗證共享淨 ROE 鎖利規則：
-1. 淨 ROE 達 +5% 時啟動，初始保護線為 0%。
-2. 峰值淨 ROE 達 +10% 後，保護線為峰值減 3 個百分點。
+1. 淨 ROE 達 +5% 時啟動，底線為 max(0, peak - 7)。
+2. 底線隨峰值連續上升且永不下降。
 3. 保護線只會收緊，持倉識別碼變更時不沿用舊持倉狀態。
 5. 驗證項目包含：
    - +4.9% 不啟動鎖利
    - 首次達到 +5% 時啟動但不平倉
-   - 峰值低於 +10% 時保護線為 0%，達 +10% 後採 3 個百分點回撤線
-   - 最高 +30%，目前 +28% 不得觸發
+   - 每個有效峰值都使用峰值減 7 個百分點
+   - 最高 +30%，目前 +28% 高於 +23% 底線，不觸發
    - 創新高後立即推升鎖利線
    - 多單 LONG 與空單 SHORT 完全對稱符合
    - 重啟後能恢復同一筆持倉的鎖利狀態
@@ -94,13 +94,14 @@ def test_first_hit_5_percent_arms_without_exit(side):
     ("peak_roe", "expected_floor"),
     [
         (5.1, 0.0),
-        (9.9, 0.0),
-        (10.1, 7.1),
-        (15.1, 12.1),
-        (20.1, 17.1),
-        (22.1, 19.1),
-        (30.1, 27.1),
-        (50.1, 47.1),
+        (9.9, 2.9),
+        (10.1, 3.1),
+        (15.1, 8.1),
+        (20.1, 13.1),
+        (22.1, 15.1),
+        (30.1, 23.1),
+        (32.19, 25.19),
+        (50.1, 43.1),
     ],
 )
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
@@ -149,9 +150,9 @@ def test_highest_30_current_28_does_not_trigger(side):
     price_28 = _price_for_net_roe(side, 28.0, entry=entry, leverage=5.0)
     should_exit, reason, meta = evaluate_net_roe_profit_lock(pos, price_28, side)
     
-    assert should_exit is False, "最高 +30% 目前 +28%（底線為 26%）不得觸發"
+    assert should_exit is False, "最高 +30% 目前 +28%（底線為 23%）不得觸發"
     assert meta["profit_lock_active"] is True
-    assert math.isclose(meta["profit_lock_floor"], 27.0, abs_tol=0.05)
+    assert math.isclose(meta["profit_lock_floor"], 23.0, abs_tol=0.05)
 
 
 # ── 5. 創新高後，鎖利線立即依新高更新 ──
@@ -173,39 +174,39 @@ def test_new_high_immediately_updates_floor():
     assert math.isclose(pos["peak_net_roe"], 5.1, abs_tol=0.05)
     assert math.isclose(pos["profit_lock_floor"], 0.0, abs_tol=0.05)
 
-    # 2. 創高達 10% -> 保護線更新至 7%
+    # 2. 創高達 10% -> 保護線更新至 3%
     p10 = _price_for_net_roe("LONG", 10.1, entry=entry, leverage=5.0)
     evaluate_net_roe_profit_lock(pos, p10)
     assert math.isclose(pos["peak_net_roe"], 10.1, abs_tol=0.05)
-    assert math.isclose(pos["profit_lock_floor"], 7.1, abs_tol=0.05)
+    assert math.isclose(pos["profit_lock_floor"], 3.1, abs_tol=0.05)
     
-    # 3. 創高達 16% -> 保護線立即上推至 13% (16 - 3)
+    # 3. 創高達 16% -> 保護線立即上推至 9% (16 - 7)
     p16 = _price_for_net_roe("LONG", 16.1, entry=entry, leverage=5.0)
     evaluate_net_roe_profit_lock(pos, p16)
     assert math.isclose(pos["peak_net_roe"], 16.1, abs_tol=0.05)
-    assert math.isclose(pos["profit_lock_floor"], 13.1, abs_tol=0.05)
+    assert math.isclose(pos["profit_lock_floor"], 9.1, abs_tol=0.05)
     
-    # 4. 回吐至 13.5%（高於 13%）不觸發
-    p13_5 = _price_for_net_roe("LONG", 13.5, entry=entry, leverage=5.0)
-    exit_13_5, _, _ = evaluate_net_roe_profit_lock(pos, p13_5)
-    assert exit_13_5 is False
+    # 4. 回吐至 9.5%（高於 9%）不觸發
+    p9_5 = _price_for_net_roe("LONG", 9.5, entry=entry, leverage=5.0)
+    exit_9_5, _, _ = evaluate_net_roe_profit_lock(pos, p9_5)
+    assert exit_9_5 is False
     
-    # 5. 回吐低於 13.1% 保護線時觸發
-    p13_0 = _price_for_net_roe("LONG", 13.0, entry=entry, leverage=5.0)
-    exit_13_0, reason, meta = evaluate_net_roe_profit_lock(pos, p13_0)
-    assert exit_13_0 is True
+    # 5. 回吐到 9% 保護線時立即觸發
+    p9_0 = _price_for_net_roe("LONG", 9.0, entry=entry, leverage=5.0)
+    exit_9_0, reason, meta = evaluate_net_roe_profit_lock(pos, p9_0)
+    assert exit_9_0 is True
     assert reason == "EXIT_BY_NET_ROE_PROFIT_LOCK"
 
 
 # ── 6. 浮點數精度與邊界值測試 ──
 def test_floating_point_precision_boundaries():
-    # 舊版 tiered helper 已停用；鎖利狀態由 evaluate_net_roe_profit_lock 管理。
-    assert tiered_net_roe_floor(7.9999999) == (None, 0)
-    assert tiered_net_roe_floor(8.0) == (None, 0)
+    assert tiered_net_roe_floor(4.9999999) == (None, 0)
+    assert tiered_net_roe_floor(5.0) == (0.0, 1)
+    assert tiered_net_roe_floor(32.19) == pytest.approx((25.19, 6))
     # 邊界值相等判定
-    assert has_reached_net_roe_floor(4.000000001, 4.0) is True
-    assert has_reached_net_roe_floor(4.0, 4.0) is True
-    assert has_reached_net_roe_floor(4.0001, 4.0) is False
+    assert has_reached_net_roe_floor(25.000000001, 25.0) is True
+    assert has_reached_net_roe_floor(25.0, 25.0) is True
+    assert has_reached_net_roe_floor(25.0001, 25.0) is False
 
 
 # ── 7. 重啟後能恢復同一筆持倉的鎖利狀態 ──
@@ -228,13 +229,13 @@ def test_restart_state_restoration():
     }
     
     reloaded_pos = copy.deepcopy(original_pos)
-    p19 = _price_for_net_roe("LONG", 19.0, entry=100.0, leverage=5.0)
-    should_exit, reason, meta = evaluate_net_roe_profit_lock(reloaded_pos, p19)
+    p15 = _price_for_net_roe("LONG", 15.0, entry=100.0, leverage=5.0)
+    should_exit, reason, meta = evaluate_net_roe_profit_lock(reloaded_pos, p15)
     
     assert should_exit is True
     assert reason == "EXIT_BY_NET_ROE_PROFIT_LOCK"
     assert math.isclose(meta["peak_net_roe"], 22.0, abs_tol=0.05)
-    assert math.isclose(meta["profit_lock_floor"], 19.0, abs_tol=0.05)
+    assert math.isclose(meta["profit_lock_floor"], 15.0, abs_tol=0.05)
 
 
 # ── 8. 新交易不繼承舊交易的最高 ROE ──
@@ -283,7 +284,7 @@ def test_new_trade_does_not_inherit_old_trade_peak():
 
 
 # ── 9. ExitGate.evaluate 主交易流程整合驗證 ──
-def test_exit_gate_requires_confirmed_pivot_for_ordinary_profit_lock():
+def test_exit_gate_authorizes_net_roe_lock_without_pivot():
     entry = 100.0
     pos = {
         "symbol": "BTC/USDT",
@@ -308,7 +309,7 @@ def test_exit_gate_requires_confirmed_pivot_for_ordinary_profit_lock():
     should_exit_20, _, meta20 = ExitGate.evaluate(pos, snap20)
     assert should_exit_20 is False
     
-    # 2. 即使觸及一般鎖利線，沒有已確認真峰谷仍不得平倉。
+    # 2. 峰值 +20% 後回落至 +13% 底線，無須等待 5M 真峰谷。
     p13 = _price_for_net_roe("LONG", 13.0, entry=entry, leverage=5.0)
     snap13 = {
         "symbol": "BTC/USDT",
@@ -322,9 +323,8 @@ def test_exit_gate_requires_confirmed_pivot_for_ordinary_profit_lock():
     }
     should_exit_13, reason_13, meta13 = ExitGate.evaluate(pos, snap13)
     
-    assert should_exit_13 is False, "未確認真峰谷前，普通鎖利不得提前平倉"
-    assert reason_13 == "VETO_HOLD"
-    assert meta13["exit_policy"] == "5M_TRUE_PIVOT_REQUIRED"
+    assert should_exit_13 is True
+    assert reason_13 == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"
 
 
 # ── 10. 硬止損優先級不受影響 ──

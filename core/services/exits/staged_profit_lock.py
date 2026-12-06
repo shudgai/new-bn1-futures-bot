@@ -20,11 +20,9 @@ TIER2_RETAIN_RATIO = 0.85
 EXIT_REASON_TIER1 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER1"
 EXIT_REASON_TIER2 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER2"
 EXIT_REASON_SCHEME1 = "EXIT_BY_SCHEME1_PROFIT_LOCK_MA3_MA15"
-NET_ROI_LOCK_START_PCT = 10.0
-NET_ROI_TIER2_START_PCT = 20.0
-NET_ROI_TIER1_FLOOR_PCT = 4.0
-NET_ROI_TIER2_FLOOR_PCT = 12.0
-NET_ROI_LOCK_RULE = "NET_ROE_STAGED_FLOORS_10_TO_4_20_TO_12_V2"
+NET_ROI_LOCK_START_PCT = 5.0
+NET_ROI_LOCK_GIVEBACK_PCT = 7.0
+NET_ROI_LOCK_RULE = "NET_ROE_PEAK_MINUS_7PP_FROM_5PP_V3"
 
 
 def check_exit_conditions(
@@ -252,28 +250,40 @@ def update_net_roi_profit_lock_state(
         state = position.get("net_roi_profit_lock_state") or extra.get("net_roi_profit_lock_state")
         if not isinstance(state, dict):
             state = {}
+        position_uid = str(
+            position.get("position_uid")
+            or extra.get("position_uid")
+            or position.get("position_id")
+            or position.get("id")
+            or (
+                f"{position.get('symbol', '')}:{pos_side}:"
+                f"{position.get('open_timestamp_ms') or position.get('open_timestamp')}:"
+                f"{entry}:{qty}"
+            )
+        )
+        same_position = state.get("position_uid") == position_uid
+        same_rule = same_position and state.get("rule") == NET_ROI_LOCK_RULE
+        if not same_position:
+            state = {}
         peak_roi = max(
-            float(position.get("peak_net_roi") or 0.0),
-            float(extra.get("peak_net_roi") or 0.0),
-            float(state.get("peak_net_roi") or 0.0),
+            float(position.get("peak_net_roi") or 0.0) if same_position else 0.0,
+            float(extra.get("peak_net_roi") or 0.0) if same_position else 0.0,
+            float(state.get("peak_net_roi") or 0.0) if same_position else 0.0,
             current_roi,
         )
-        for boundary in (NET_ROI_LOCK_START_PCT, NET_ROI_TIER2_START_PCT):
+        for boundary in (NET_ROI_LOCK_START_PCT,):
             if math.isclose(peak_roi, boundary, rel_tol=0.0, abs_tol=1e-9):
                 peak_roi = boundary
                 break
-        same_rule = state.get("rule") == NET_ROI_LOCK_RULE
-        if not same_rule:
-            # Do not carry an account-balance gross-ROI floor into the
-            # position-margin net-ROE policy: they have different units.
-            state = {}
         previous_floor = float(state.get("locked_roi_floor") or 0.0) if same_rule else 0.0
-        candidate_floor = 0.0
-        if peak_roi >= NET_ROI_LOCK_START_PCT:
-            candidate_floor = NET_ROI_TIER2_FLOOR_PCT if peak_roi >= NET_ROI_TIER2_START_PCT else NET_ROI_TIER1_FLOOR_PCT
+        candidate_floor = (
+            max(0.0, peak_roi - NET_ROI_LOCK_GIVEBACK_PCT)
+            if peak_roi >= NET_ROI_LOCK_START_PCT else 0.0
+        )
         locked_floor = max(previous_floor, candidate_floor)
         state.update(
             rule=NET_ROI_LOCK_RULE,
+            position_uid=position_uid,
             peak_net_roi=peak_roi,
             locked_roi_floor=locked_floor,
             current_net_roi=current_roi,
@@ -282,6 +292,7 @@ def update_net_roi_profit_lock_state(
             initial_margin=initial_margin,
         )
         position.update(
+            position_uid=position_uid,
             peak_net_roi=peak_roi,
             locked_roi_floor=locked_floor,
             current_net_roi=current_roi,
@@ -290,6 +301,7 @@ def update_net_roi_profit_lock_state(
             net_roi_locked_floor=locked_floor,
         )
         extra.update(
+            position_uid=position_uid,
             peak_net_roi=peak_roi,
             locked_roi_floor=locked_floor,
             current_net_roi=current_roi,
@@ -320,7 +332,7 @@ def evaluate_net_roi_staged_profit_lock(
     if state is None:
         return False, None, {}
     hit = (
-        state["locked_roi_floor"] > 0.0
+        state["peak_net_roi"] >= NET_ROI_LOCK_START_PCT
         and state["current_net_roi"] <= state["locked_roi_floor"] + 1e-7
     )
     return (
@@ -331,18 +343,13 @@ def evaluate_net_roi_staged_profit_lock(
 
 
 def calculate_stage2_revised_floor_roe(peak_roe: float) -> Tuple[int, Optional[float]]:
-    """Compatibility helper mapped to the shared gross ROI percentage ladder (V3: 8→+4, step +5)."""
+    """Compatibility adapter for the active 5/5/2 net-ROE lock."""
     try:
-        from core.services.exits.peak_trailing_exit import (
-            FEE_BUFFER_ROI_PCT,
-            STEP_SIZE_ROI_PCT,
-            START_THRESHOLD_ROI_PCT,
-        )
         peak = float(peak_roe)
-        if not math.isfinite(peak) or peak < START_THRESHOLD_ROI_PCT - 1e-9:
+        if not math.isfinite(peak) or peak < NET_ROI_LOCK_START_PCT - 1e-9:
             return 0, None
-        level = math.floor((peak - START_THRESHOLD_ROI_PCT + 1e-9) / STEP_SIZE_ROI_PCT) + 1
-        return int(level), round(FEE_BUFFER_ROI_PCT + (level - 1) * STEP_SIZE_ROI_PCT, 2)
+        level = math.floor(peak / 5.0)
+        return int(level), max(0.0, peak - NET_ROI_LOCK_GIVEBACK_PCT)
     except (TypeError, ValueError, OverflowError):
         return 0, None
 

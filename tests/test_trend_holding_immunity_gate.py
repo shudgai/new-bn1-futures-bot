@@ -124,6 +124,35 @@ class TestTrendHoldingImmunityGate:
         exit_result = strategy.evaluate_exit(position, frame=df, current_price=101.5, is_closed=True)
         assert exit_result is None
 
+    def test_ma3_rail_turn_must_pass_holding_immunity(self):
+        strategy = DualTrackExitStrategy()
+        position = {
+            'side': 'LONG',
+            'entry_price': 100.0,
+            'qty': 1.0,
+            'margin': 100.0,
+        }
+        frame = pd.DataFrame([{
+            'timestamp': 1_700_000_000_000,
+            'open': 100.0,
+            'high': 102.0,
+            'low': 99.0,
+            'close': 101.0,
+            'ma5': 101.0,
+            'ma15': 100.5,
+            'kc_middle': 100.0,
+            'kc_upper': 110.0,
+            'kc_lower': 90.0,
+            'is_closed': True,
+        }])
+        strategy._evaluate_raw_exit = lambda *args, **kwargs: (
+            'EXIT_BY_MA3_KC_RAIL_TURN'
+        )
+
+        assert strategy.evaluate_exit(
+            position, frame=frame, current_price=101.0, is_closed=True,
+        ) is None
+
     def test_dual_track_exit_strategy_allows_exit_when_pierced_ma15(self):
         """DualTrackExitStrategy 整合測試：當收盤價實體摜破 MA15 時，正常放行平倉"""
         strategy = DualTrackExitStrategy()

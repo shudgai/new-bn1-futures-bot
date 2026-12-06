@@ -28,23 +28,24 @@ def tick(p, roe, stamp, fee=.0005, slip=.0001):
     [
         (5.99, 0.6, False),
         (6.0, 0.49, False),
-        (6.0, 0.5, True),
+        (6.0, 0.5, False),
         (float('nan'), 0.5, False),
         (6.0, float('inf'), False),
     ],
 )
-def test_breakeven_requires_both_peak_net_roe_and_atr(peak_net_roe, favorable_atr, expected):
+def test_legacy_breakeven_lock_remains_disabled(peak_net_roe, favorable_atr, expected):
     assert should_arm_breakeven_lock(peak_net_roe, favorable_atr) is expected
 
 
 @pytest.mark.parametrize('side', ['LONG', 'SHORT'])
 @pytest.mark.parametrize('roe', [5.0, 9.0, 13.0, 21.0])
-def test_ui_net_roe_profit_lock_is_disabled(side, roe):
+def test_live_net_roe_profit_lock_uses_peak_minus_seven(side, roe):
     p = position(side)
-    assert tick(p, roe / 100, 61000) is None
-    assert tick(p, (roe - 2.) / 100, 62000) is None
-    assert not p[STATE_KEY].get('net_roe_lock_armed')
-    assert 'net_roe_lock_floor_pct' not in p[STATE_KEY]
+    tick(p, roe / 100, 61000)
+    if roe >= 5:
+        assert p['net_roi_profit_lock_state']['locked_roi_floor'] == pytest.approx(roe - 7)
+        assert p['net_roi_profit_lock_state']['peak_net_roi'] == pytest.approx(roe)
+    assert tick(p, (roe - 8.) / 100, 62000) == 'EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK'
 
 
 @pytest.mark.parametrize('side', ['LONG', 'SHORT'])

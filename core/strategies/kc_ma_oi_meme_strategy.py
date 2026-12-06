@@ -15,22 +15,42 @@ import pandas as pd
 
 from core.models.trading_types import IntentType, PositionSnapshot, Side, TradeIntent
 from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
+from core.services.exits.staged_profit_lock import evaluate_net_roi_staged_profit_lock
 
 logger = logging.getLogger("strategy.kc_ma_meme")
 
 
-def _true_pivot_and_midline_turn(position: PositionSnapshot, frame: pd.DataFrame) -> bool:
-    """Require either a confirmed post-entry true pivot OR a confirmed KC midline + MA15 reversal."""
+def _true_pivot_and_midline_turn(
+    position: PositionSnapshot | Dict[str, Any],
+    frame: pd.DataFrame,
+    *,
+    midline_only: bool = False,
+) -> bool:
+    """Require a confirmed pivot or a KC midline reversal with an MA3/MA5 cross."""
     try:
-        from core.gates.holding_protection_gate import has_confirmed_true_pivot
-
-        position_data = position.to_dict()
-        position_data["open_timestamp"] = position.open_timestamp_ms
-        has_pivot, _, _ = has_confirmed_true_pivot(
-            position_data, frame, float(frame.iloc[-1]["close"]),
+        if isinstance(position, dict):
+            position_data = dict(position)
+            extra = position_data.get("extra")
+            position_side = str(position_data.get("side") or "").upper()
+        else:
+            position_data = position.to_dict()
+            extra = position_data.get("extra")
+            position_side = (
+                position.side.value if isinstance(position.side, Side)
+                else str(position.side).upper()
+            )
+        position_data["open_timestamp"] = (
+            position_data.get("open_timestamp_ms")
+            or position_data.get("open_timestamp")
+            or (extra.get("open_timestamp") if isinstance(extra, dict) else 0)
         )
-        if has_pivot:
-            return True
+        if not midline_only:
+            from core.gates.holding_protection_gate import has_confirmed_true_pivot
+            has_pivot, _, _ = has_confirmed_true_pivot(
+                position_data, frame, float(frame.iloc[-1]["close"]),
+            )
+            if has_pivot:
+                return True
 
         # 中軌與 MA15 明確轉向平倉：當高點/低點橫盤後才跌破/突破中軌與 MA15 時，
         # 只要 KC 中軌與 MA15 轉向且收盤實體確認跌破/突破雙線，即確認波段反轉。
@@ -38,39 +58,55 @@ def _true_pivot_and_midline_turn(position: PositionSnapshot, frame: pd.DataFrame
             return False
         curr = frame.iloc[-1]
         prev = frame.iloc[-2]
+        prev2 = frame.iloc[-3]
         c_close = float(curr.get("close", 0.0))
-        c_open = float(curr.get("open", c_close))
-        p_close = float(prev.get("close", c_close))
         c_kc_mid = float(curr.get("kc_middle", curr.get("kc_mid", 0.0)) or 0.0)
         p_kc_mid = float(prev.get("kc_middle", prev.get("kc_mid", c_kc_mid)) or c_kc_mid)
-        c_ma15 = float(curr.get("ma15", 0.0) or 0.0)
-        p_ma15 = float(prev.get("ma15", c_ma15) or c_ma15)
+        p2_kc_mid = float(prev2.get("kc_middle", prev2.get("kc_mid", p_kc_mid)) or p_kc_mid)
         c_ma5 = float(curr.get("ma5", 0.0) or 0.0)
         p_ma5 = float(prev.get("ma5", c_ma5) or c_ma5)
         c_ma3 = float(curr.get("ma3", c_ma5) or c_ma5)
         p_ma3 = float(prev.get("ma3", p_ma5) or p_ma5)
-        c_atr = float(curr.get("atr", 0.0) or 0.0)
-        if c_kc_mid <= 0 or c_ma15 <= 0:
+        if min(c_kc_mid, p_kc_mid, p2_kc_mid, c_ma5, p_ma5, c_ma3, p_ma3) <= 0:
             return False
 
-        body = abs(c_close - c_open)
-        strong_body = c_atr > 0 and body >= 0.35 * c_atr
-
-        if position.side == Side.LONG:
-            midline_turning_down = c_kc_mid < p_kc_mid or (c_kc_mid <= p_kc_mid and c_ma15 < p_ma15)
-            below_both = c_close < c_kc_mid and c_close < c_ma15
-            prev_below_both = p_close < p_kc_mid and p_close < p_ma15
-            momentum_down = (c_ma5 < p_ma5 or c_ma3 < p_ma3) and c_close < c_open
-            return bool(midline_turning_down and below_both and momentum_down and (prev_below_both or strong_body))
-        if position.side == Side.SHORT:
-            midline_turning_up = c_kc_mid > p_kc_mid or (c_kc_mid >= p_kc_mid and c_ma15 > p_ma15)
-            above_both = c_close > c_kc_mid and c_close > c_ma15
-            prev_above_both = p_close > p_kc_mid and p_close > p_ma15
-            momentum_up = (c_ma5 > p_ma5 or c_ma3 > p_ma3) and c_close > c_open
-            return bool(midline_turning_up and above_both and momentum_up and (prev_above_both or strong_body))
+        if position_side == "LONG":
+            ma3_ma5_cross_down = p_ma3 >= p_ma5 and c_ma3 < c_ma5
+            midline_turning_down = c_kc_mid < p_kc_mid and p_kc_mid >= p2_kc_mid
+            return bool(midline_turning_down and ma3_ma5_cross_down and c_close < c_kc_mid)
+        if position_side == "SHORT":
+            ma3_ma5_cross_up = p_ma3 <= p_ma5 and c_ma3 > c_ma5
+            midline_turning_up = c_kc_mid > p_kc_mid and p_kc_mid <= p2_kc_mid
+            return bool(midline_turning_up and ma3_ma5_cross_up and c_close > c_kc_mid)
         return False
     except (KeyError, TypeError, ValueError, IndexError, OverflowError):
         return False
+
+
+def _evaluate_net_roe_lock(position: PositionSnapshot, price: float) -> Optional[str]:
+    position_data = position.to_dict()
+    extra = position_data.get("extra", {})
+    position_data["position_uid"] = (
+        extra.get("position_uid")
+        or extra.get("position_id")
+        or (
+            f"{position.symbol}:{position.side.value}:"
+            f"{position.open_timestamp_ms}:{position.entry_price}:{position.qty}"
+        )
+    )
+    if position.margin > 0:
+        position_data["initial_margin"] = position.margin
+    triggered, reason, _ = evaluate_net_roi_staged_profit_lock(
+        position_data, price, position.side.value,
+    )
+    position.extra.update(position_data.get("extra", {}))
+    for key in (
+        "position_uid", "peak_net_roi", "locked_roi_floor", "current_net_roi",
+        "current_net_pnl", "net_roi_profit_lock_state", "net_roi_locked_floor",
+    ):
+        if key in position_data:
+            position.extra[key] = position_data[key]
+    return reason if triggered else None
 
 
 @dataclass
@@ -493,6 +529,8 @@ class KCMaOIStrategy:
             prev_open = float(prev["open"])
             prev_kc_mid = float(prev["kc_middle"])
             pivot_midline_exit = _true_pivot_and_midline_turn(current_position, df)
+            from core.services.paper_dual_trend_policy import is_entry_candle_locked
+            entry_candle_locked = is_entry_candle_locked(current_position, df)
 
             # 記錄是否曾突破 KC 外軌（走完主波段）
             if current_position.side == Side.LONG and high_price >= kc_upper:
@@ -606,6 +644,23 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
+                lock_reason = _evaluate_net_roe_lock(current_position, live_quote)
+                if lock_reason:
+                    indicator_meta["exit_class"] = "PROFIT_LOCK"
+                    indicator_meta["decision_json"] = self._create_decision_json(
+                        "CLOSE_LONG", 0.99, kc_pos_ratio_long, lock_reason,
+                    )
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                        side=Side.LONG, price=live_quote, close_ratio=1.0,
+                        reason=lock_reason, indicators=indicator_meta,
+                    )
+                if entry_candle_locked:
+                    return TradeIntent(
+                        intent_type=IntentType.NONE, symbol=symbol, side=Side.LONG,
+                        price=live_quote, reason="ENTRY_CANDLE_GENERAL_EXIT_HOLD",
+                        indicators=indicator_meta,
+                    )
                 if pivot_midline_exit:
                     reason_msg = "TRUE_PIVOT_MIDLINE_REVERSAL 真峰頂確認，立即平多並評估反手"
                     indicator_meta["decision_json"] = self._create_decision_json(
@@ -739,7 +794,7 @@ class KCMaOIStrategy:
                 # 嚴禁因回踩開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
 
                 # 普通反轉只走 P3；外軌觸碰、影線或 MA3 抖動不得繞過中軌確認。
-                if bars_held < self.config.initial_protection_bars:
+                if entry_candle_locked:
                     prev_body_low = min(prev_open, prev_close)
                     prev_body_high = max(prev_open, prev_close)
                     extreme_engulf = (
@@ -767,7 +822,7 @@ class KCMaOIStrategy:
                         )
                     return TradeIntent(
                         intent_type=IntentType.NONE, symbol=sym,
-                        reason=f"HOLD_MINIMUM_CLOSED_BARS_LONG ({bars_held}/{self.config.initial_protection_bars})",
+                        reason="ENTRY_CANDLE_GENERAL_EXIT_HOLD",
                         indicators=indicator_meta,
                     )
 
@@ -776,6 +831,23 @@ class KCMaOIStrategy:
                 # (2) 收盤實質跌破中軌與 MA5（Close < KC_mid 且 Close < MA5）
                 # (3) KC 上軌明確轉向向下（KC_upper[t] < KC_upper[t-1]）
                 # (4) MA5 向下拐頭與實體紅 K（MA5[t] < MA5[t-1] 且 Close < Open）
+                lock_reason = _evaluate_net_roe_lock(current_position, live_quote)
+                if lock_reason:
+                    indicator_meta["exit_class"] = "PROFIT_LOCK"
+                    indicator_meta["decision_json"] = self._create_decision_json(
+                        "CLOSE_SHORT", 0.99, kc_pos_ratio_short, lock_reason,
+                    )
+                    return TradeIntent(
+                        intent_type=IntentType.CLOSE_ALL, symbol=symbol,
+                        side=Side.SHORT, price=live_quote, close_ratio=1.0,
+                        reason=lock_reason, indicators=indicator_meta,
+                    )
+                if entry_candle_locked:
+                    return TradeIntent(
+                        intent_type=IntentType.NONE, symbol=symbol, side=Side.SHORT,
+                        price=live_quote, reason="ENTRY_CANDLE_GENERAL_EXIT_HOLD",
+                        indicators=indicator_meta,
+                    )
                 if pivot_midline_exit:
                     reason_msg = "TRUE_PIVOT_MIDLINE_REVERSAL 平多 (真峰頂確認且KC中軌轉下)"
                     dec = self._create_decision_json("CLOSE_LONG", 0.90, kc_pos_ratio_long, reason_msg)
@@ -1040,7 +1112,7 @@ class KCMaOIStrategy:
                 # 嚴禁因回彈開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
 
                 # 普通反轉只走 P3；外軌觸碰、影線或 MA5 V 型不得繞過中軌確認。
-                if bars_held < self.config.initial_protection_bars:
+                if entry_candle_locked:
                     prev_body_low = min(prev_open, prev_close)
                     prev_body_high = max(prev_open, prev_close)
                     extreme_engulf = (
@@ -1068,7 +1140,7 @@ class KCMaOIStrategy:
                         )
                     return TradeIntent(
                         intent_type=IntentType.NONE, symbol=sym,
-                        reason=f"HOLD_MINIMUM_CLOSED_BARS_SHORT ({bars_held}/{self.config.initial_protection_bars})",
+                        reason="ENTRY_CANDLE_GENERAL_EXIT_HOLD",
                         indicators=indicator_meta,
                     )
 

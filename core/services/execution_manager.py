@@ -7869,6 +7869,19 @@ class ExecutionManager:
                 if isinstance(frames, dict):
                     entry_frame = frames.get(symbol)
             if not manual_entry:
+                from core.services.entry_contract import entry_candle_color_problem
+
+                candle_color_problem = entry_candle_color_problem(
+                    entry_frame, price, str(side).upper(),
+                )
+                if candle_color_problem:
+                    cls._last_open_error[symbol] = candle_color_problem
+                    logger.warning(
+                        "ENTRY_FINAL_CANDLE_COLOR_VETO symbol=%s side=%s reason=%s",
+                        symbol, side, candle_color_problem,
+                    )
+                    return False
+            if not manual_entry:
                 from core.gates.true_pivot_gate import entry_pivot_authority
 
                 _tp_ok, _tp_code, _tp_details = entry_pivot_authority(

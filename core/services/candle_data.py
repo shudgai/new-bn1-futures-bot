@@ -454,6 +454,28 @@ def log_entry_gate(engine, symbol, side, stage, reason, bar_id=None, **details):
         return
     cache[key] = fingerprint
 
+    from core.services.order_audit_trail import OrderAuditTrail
+
+    reason_text = str(reason)
+    if "HTF_REGIME" in reason_text:
+        audit_gate = "HTF_REGIME"
+    elif "HTF_TREND" in reason_text or "HTF_STATE" in reason_text:
+        audit_gate = "HTF_TREND_LOCK"
+    elif "POST_EXIT" in reason_text or "STALE_PRE_EXIT" in reason_text:
+        audit_gate = "POST_EXIT_REENTRY"
+    elif reason_text.startswith("WAIT_"):
+        audit_gate = "WAIT_ENTRY"
+    else:
+        audit_gate = str(details.get("gate") or stage)
+    OrderAuditTrail.record_entry_gate_block(
+        symbol=symbol,
+        side=side,
+        gate=audit_gate,
+        reason=reason_text,
+        signal_bar_ms=bar_id,
+        details={"source_stage": stage, **details},
+    )
+
     # 同步紀錄至 _intercept_events 供前端 K 線圖繪製攔截 Marker
     if any(kw in str(reason) for kw in ("REJECT", "BLOCKED", "FAIL", "VETO", "CHOP", "WAIT_")):
         events = getattr(engine, "_intercept_events", None)

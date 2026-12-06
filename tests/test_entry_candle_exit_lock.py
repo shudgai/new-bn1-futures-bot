@@ -38,7 +38,7 @@ def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
     }])
     frame.attrs["timeframe_ms"] = 60_000
 
-    assert not entry_candle_exit_allowed(
+    assert entry_candle_exit_allowed(
         position,
         101.5,
         entry_bar + 61_000,
@@ -47,7 +47,7 @@ def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
     )
 
     frame.at[0, "is_closed"] = True
-    assert not entry_candle_exit_allowed(
+    assert entry_candle_exit_allowed(
         position,
         101.5,
         entry_bar + 61_000,
@@ -64,7 +64,7 @@ def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_entry_candle_allows_only_waterfall_and_manual_exits(side):
+def test_entry_candle_allows_protective_and_manual_exits(side):
     bar_open = 1_700_000_000_000
     position = {
         "side": side,
@@ -75,7 +75,7 @@ def test_entry_candle_allows_only_waterfall_and_manual_exits(side):
     assert not entry_candle_exit_allowed(
         position, 99.9, bar_open + 10_000, "FIVE_LINES_BULLISH_EXIT",
     )
-    assert not entry_candle_exit_allowed(
+    assert entry_candle_exit_allowed(
         position, 101.5, bar_open + 10_000, "HARD_STOP_LOSS",
     )
     assert entry_candle_exit_allowed(
@@ -92,7 +92,7 @@ def test_entry_candle_allows_only_waterfall_and_manual_exits(side):
         "HARD_STOP_LOSS",
         "ENTRY_CANDLE_STOP",
     ):
-        assert not entry_candle_exit_allowed(
+        assert entry_candle_exit_allowed(
             position, 101.5, bar_open + 10_000, reason,
         )
     assert entry_candle_exit_allowed(
@@ -107,7 +107,7 @@ def test_entry_candle_allows_only_waterfall_and_manual_exits(side):
     assert entry_candle_exit_allowed(
         position, 101.5, bar_open + 60_000, "ACCOUNT_CIRCUIT_BREAKER",
     )
-    assert not entry_candle_exit_allowed(
+    assert entry_candle_exit_allowed(
         position, 101.5, bar_open + 60_000, "HARD_STOP_LOSS",
     )
     assert entry_candle_exit_allowed(

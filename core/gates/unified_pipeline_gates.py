@@ -171,7 +171,7 @@ class ExitGate:
     """
     出場裁決唯一裁決官：
     1. 硬止損及緊急避險 -> 立即允許
-    2. 一般策略出口只允許已收線 KC 中軌反向，鎖利與峰谷不得提前平倉
+    2. 一般策略出口只允許已確認大週期結構；不以單一 1m 峰谷或中軌訊號平倉
     """
 
     OPPOSITE_BREACH_MIN_DEPTH_ATR = 0.5
@@ -327,8 +327,19 @@ class ExitGate:
             pos, market_data, current_price, atr, kc_slope, account,
         )
         should_exit, reason, meta = result
-        from core.paper_account import PaperAccount
-        if isinstance(account, PaperAccount):
+        if should_exit and str(reason or "").upper() in {
+            "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK",
+            "EXIT_BY_NET_ROE_PROFIT_LOCK",
+        }:
+            return result
+        if should_exit and reason in ExitGate.ABSOLUTE_SAFETY_REASONS:
+            return result
+        is_paper_account = False
+        if account is not None:
+            from core.paper_account import PaperAccount
+
+            is_paper_account = isinstance(account, PaperAccount)
+        if is_paper_account:
             frame = (
                 market_data.raw_df if isinstance(market_data, MarketDataSnapshot)
                 else market_data.get("raw_df") if isinstance(market_data, dict) else None
@@ -410,10 +421,7 @@ class ExitGate:
         evidence = live_adverse_waterfall_evidence(pos, frame, quote)
         if evidence is not None:
             return True, "EXIT_BY_EXTREME_WATERFALL", evidence
-        from core.services.exits.authorized_position_exit import (
-            htf_cycle_exit_block_reason,
-        )
-        pos_side_for_htf = str(pos.get("side") or "").upper()
+        position_side = str(pos.get("side") or "").upper()
         from core.gates.true_pivot_gate import close_5m_pivot_authority
 
         symbol = pos.get("symbol") or (
@@ -423,68 +431,36 @@ class ExitGate:
         priority_result = ExitGate._evaluate_core(
             pos, market_data, current_price, atr, kc_slope,
         )
-        htf_block = htf_cycle_exit_block_reason(pos, frame)
-        if htf_block is not None:
-            from core.services.exits.authorized_position_exit import meme_strategy_disaster_disabled
-            if (
-                priority_result[0]
-                and priority_result[1] in ExitGate.ABSOLUTE_SAFETY_REASONS
-                and not meme_strategy_disaster_disabled(symbol, priority_result[1])
-            ):
-                return priority_result
-            from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
-            if priority_result[0] and is_profit_lock_reason(priority_result[1]):
-                return priority_result
-            return False, "VETO_HOLD", {
-                **(priority_result[2] or {}),
-                "htf_state": (
-                    "STATE_A_HOLD"
-                    if htf_block == "VETO_EXIT_HTF_CYCLE_UNCHANGED"
-                    else htf_block
-                ),
-                "suppressed_exit_reason": priority_result[1] if priority_result[0] else None,
-            }
+        if (
+            priority_result[0]
+            and priority_result[1] in ExitGate.ABSOLUTE_SAFETY_REASONS
+        ):
+            return priority_result
+
+        executable_quote = float(quote or 0.0)
+        if math.isfinite(executable_quote) and executable_quote > 0:
+            from core.services.exits.staged_profit_lock import (
+                evaluate_net_roi_staged_profit_lock,
+            )
+
+            lock_hit, lock_reason, lock_details = evaluate_net_roi_staged_profit_lock(
+                pos, executable_quote, position_side,
+            )
+            if lock_hit:
+                return True, str(lock_reason), lock_details
 
         pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
-            frame, pos_side_for_htf, position=pos,
+            frame, position_side, position=pos,
         )
         if pivot_ok:
             return True, pivot_reason, pivot_details
         from core.services.exits.authorized_position_exit import meme_strategy_disaster_disabled
-        if (
-            priority_result[0]
-            and (
-                priority_result[1] in ExitGate.ABSOLUTE_SAFETY_REASONS
-                or priority_result[1] in ExitGate.PROFIT_LOCK_EXIT_REASONS
-                or priority_result[1] in ExitGate.PIVOT_EXIT_REASONS
-                or "PROFIT_LOCK" in str(priority_result[1]).upper()
-                or "RATCHET" in str(priority_result[1]).upper()
-                or "TRAILING_LOCK" in str(priority_result[1]).upper()
-                or "STAGE" in str(priority_result[1]).upper()
-                or "PIVOT" in str(priority_result[1]).upper()
-            )
-            and not meme_strategy_disaster_disabled(symbol, priority_result[1])
-        ):
-            return priority_result
-        if (
-            priority_result[0]
-            and priority_result[1] in ("CLOSE_LONG_AT_TOP", "CLOSE_SHORT_AT_BOTTOM")
-            and (priority_result[2] or {}).get("top_bottom_reversal", {}).get("triggers")
-            and "FIRST_CLOSED_SWING_REVERSAL"
-            in (priority_result[2] or {}).get("top_bottom_reversal", {}).get("triggers", [])
-        ):
-            # The first closed reversal bar is the swing-end signal. Do not
-            # route it back through the slower three-point profit-pivot gate.
-            return priority_result
         frame = (
             market_data.raw_df if isinstance(market_data, MarketDataSnapshot)
             else market_data.get("raw_df") if isinstance(market_data, dict) else None
         )
         from core.services.exits.abnormal_candle_exit import two_closed_adverse_abnormal_evidence
-        from core.services.exits.strict_true_pivot import (
-            PROFIT_PIVOT_EXIT_POLICY, PROFIT_PIVOT_PENDING_KEY, profitable_true_pivot_exit,
-            store_confirmed_pivot_exit,
-        )
+        from core.services.exits.strict_true_pivot import PROFIT_PIVOT_EXIT_POLICY
 
         abnormal = two_closed_adverse_abnormal_evidence(pos, frame)
         if abnormal is not None and not meme_strategy_disaster_disabled(symbol, "EXIT_BY_TWO_CLOSED_ADVERSE_ABNORMAL"):
@@ -504,13 +480,6 @@ class ExitGate:
             market_data.current_price if isinstance(market_data, MarketDataSnapshot)
             else market_data.get("current_price")
         )
-        pivot = (
-            profitable_true_pivot_exit(pos, frame, quote=pivot_quote)
-            if pivot_quote is not None else None
-        )
-        if pivot is not None:
-            store_confirmed_pivot_exit(pos, pivot, key=PROFIT_PIVOT_PENDING_KEY)
-            return True, pivot[0], pivot[1]
         return False, ExitGate.GENERAL_EXIT_VETO_REASON, {
             **(priority_result[2] or {}),
             "suppressed_exit_reason": priority_result[1],

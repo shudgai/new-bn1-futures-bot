@@ -1,9 +1,9 @@
-"""HTF cycle exit gate — ordinary closes require a confirmed post-entry 5m pivot.
+"""HTF cycle exit gate — confirmed 5m midline reversals exit without pivot delay.
 
 規則：
-- 已收線的 5m 真峰／真谷是一般結構平倉依據；5m 已確認結束時不等待 15m 轉向。
+- 已收線的 5m 中軌轉向並由收盤價穿越中軌確認，即為一般結構平倉依據。
 - 15m 用於趨勢背景與診斷，不得單獨否決已確認的 5m 出場。
-- 5m 進入 FLAT 或反向但尚未確認真峰谷時，只記錄等待，不放行平倉。
+- 5m KC 中軌反向且已收線收盤穿越中軌時放行；15m 和三點峰谷不額外延遲。
 - 與 tick_hard_stop 分離：本模組只看已收盤的 HTF K 線，不用即時報價。
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ def evaluate_htf_cycle_ended_exit(
     frame_5m: Any = None,
     frame_15m: Any = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """判斷是否已有開倉後的 5m 真峰／真谷確認。
+    """判斷是否已有開倉後的 5m 中軌反轉收線確認。
 
     Args:
         position: 當前持倉 dict，需含 'side'。
@@ -56,6 +56,18 @@ def evaluate_htf_cycle_ended_exit(
             "held_side": side,
             "gate": htf_block,
         }
+
+    from core.services.exits.htf_only_exit import evaluate_htf_only_ordinary_exit
+
+    ordinary_ok, ordinary_reason, ordinary_details = evaluate_htf_only_ordinary_exit(
+        position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
+    )
+    if ordinary_ok:
+        logger.info(
+            "[HTF_5M_MIDLINE_REVERSAL_EXIT] symbol=%s side=%s details=%s",
+            (position or {}).get("symbol", "?"), side, ordinary_details,
+        )
+        return True, ordinary_reason, ordinary_details
 
     from core.gates.true_pivot_gate import close_5m_pivot_authority
 
