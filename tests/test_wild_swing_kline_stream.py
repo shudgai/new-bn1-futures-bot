@@ -532,3 +532,26 @@ def test_testnet_order_boundary_uses_canonical_contract_symbol(
     raw_create_order.assert_awaited_once_with(
         exchange_symbol, "market", "sell", 1.0, None, {"reduceOnly": True},
     )
+
+
+def test_expired_minute_websocket_cache_refreshes_via_rest():
+    async def scenario():
+        engine = _engine_with_kline_cache()
+        engine.exchange = type("Exchange", (), {})()
+        fresh_rows = _ohlcv_rows(count=20)
+        expired_rows = [
+            [row[0] - 60_000, *row[1:]] for row in fresh_rows
+        ]
+        engine.exchange.fetch_ohlcv = AsyncMock(return_value=fresh_rows)
+        engine._wild_swing_kline_cache[LOBSTER] = expired_rows
+        engine._wild_swing_kline_updated_at[LOBSTER] = time.monotonic()
+
+        frame = await engine.fetch_klines(
+            LOBSTER, timeframe="1m", limit=20, keep_live=True,
+        )
+
+        assert len(frame) == 20
+        assert not bool(frame.iloc[-1]["is_closed"])
+        engine.exchange.fetch_ohlcv.assert_awaited_once()
+
+    asyncio.run(scenario())

@@ -1145,11 +1145,20 @@ class TradingEngine:
             candles = getattr(self, "_wild_swing_kline_cache", {}).get(symbol)
             if timeframe == "1m":
                 updated_at = getattr(self, "_wild_swing_kline_updated_at", {}).get(symbol)
+                latest_candle_active = True
+                if keep_live and candles:
+                    try:
+                        latest_candle_active = (
+                            float(candles[-1][0]) + 60_000.0 > time.time() * 1000.0
+                        )
+                    except (TypeError, ValueError, IndexError):
+                        latest_candle_active = False
                 if (
                     updated_at is not None
                     and time.monotonic() - updated_at <= WILD_SWING_KLINE_WS_MAX_AGE_SECONDS
                     and candles
                     and len(candles) >= limit
+                    and latest_candle_active
                 ):
                     try:
                         frame = frame_from_ohlcv_snapshot(

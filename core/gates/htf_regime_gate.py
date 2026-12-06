@@ -36,6 +36,7 @@ LOBSTER_MIN_ROOM_PCT: float = DOUBLE_FEE_PCT  # 0.08%, fee-aware relaxed in-chan
 LOBSTER_MAX_OUTER_EXTENSION_ATR: float = 2.5
 LOBSTER_MAX_MA5_DISTANCE_ATR: float = 1.0
 TARGET_MEME_MIN_ROOM_PCT: float = LOBSTER_MIN_ROOM_PCT
+QUOTE_CLOCK_SKEW_TOLERANCE_SECONDS: float = 2.0
 # ────────────────────────────────────────────────────────────────────────────
 
 
@@ -79,7 +80,10 @@ def _target_meme_closed_1m_inputs(
         quote_age = time.time() - quote_ts
     except (TypeError, ValueError, OverflowError):
         return None, "LOBSTER_PEPE_QUOTE_TIMESTAMP_UNAVAILABLE"
-    if not math.isfinite(quote_age) or not 0 <= quote_age <= 5.0:
+    if (
+        not math.isfinite(quote_age)
+        or not -QUOTE_CLOCK_SKEW_TOLERANCE_SECONDS <= quote_age <= 5.0
+    ):
         return None, "LOBSTER_PEPE_STALE_QUOTE"
 
     attrs = getattr(frame, "attrs", {})

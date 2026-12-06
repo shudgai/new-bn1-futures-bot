@@ -146,6 +146,13 @@ def test_stale_quote_and_invalid_atr_fail_closed(symbol):
     assert not allowed
     assert reason == "LOBSTER_PEPE_STALE_QUOTE"
 
+    # Minor exchange clock aheadness (~250ms) must not falsely reject live quotes.
+    allowed_skew, reason_skew, _ = evaluate_htf_regime_entry_gate(
+        "LONG", frame_15m, frame_5m, frame_1m, price, symbol,
+        current_price_timestamp=time.time() + 0.25,
+    )
+    assert allowed_skew, reason_skew
+
     frame_1m.loc[frame_1m.index[-1], "atr"] = 0.0
     allowed, reason, _ = evaluate_htf_regime_entry_gate(
         "LONG", frame_15m, frame_5m, frame_1m, price, symbol,

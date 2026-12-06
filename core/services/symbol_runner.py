@@ -5228,6 +5228,72 @@ async def _process_wild_swing_symbol(
     return [], []
 
 
+def _verify_runner_1m_entry_finality(frame: Any) -> bool:
+    """Verify closed-bar continuity and an active forming 1m candle before marking finality."""
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return False
+    attrs = getattr(frame, "attrs", None)
+    if not isinstance(attrs, dict):
+        return False
+    if "entry_finality_verified" in attrs:
+        return attrs.get("entry_finality_verified") is True
+
+    try:
+        interval = float(attrs.get("timeframe_ms") or 0.0)
+        snapshot_ms = float(attrs.get("snapshot_ms") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        attrs["entry_finality_verified"] = False
+        return False
+    if 1e8 < snapshot_ms < 1e11:
+        snapshot_ms *= 1000.0
+    age_ms = time.time() * 1000.0 - snapshot_ms
+    required_cols = {"timestamp", "is_closed", "open", "high", "low", "close"}
+    if (
+        interval != 60_000.0
+        or not math.isfinite(snapshot_ms)
+        or snapshot_ms <= 0
+        or not -5_000.0 <= age_ms <= 180_000.0
+        or not required_cols.issubset(frame.columns)
+    ):
+        attrs["entry_finality_verified"] = False
+        return False
+
+    from core.services.candle_data import closed_entry_candles
+
+    closed = closed_entry_candles(frame)
+    if len(closed) < 20:
+        attrs["entry_finality_verified"] = False
+        return False
+
+    live_rows = frame.loc[frame["is_closed"].eq(False)]
+    if len(live_rows) != 1 or live_rows.index[-1] != frame.index[-1]:
+        attrs["entry_finality_verified"] = False
+        return False
+
+    try:
+        live_ts = float(frame.iloc[-1]["timestamp"])
+        closed_ts = float(closed.iloc[-1]["timestamp"])
+        if 1e8 < live_ts < 1e11:
+            live_ts *= 1000.0
+        if 1e8 < closed_ts < 1e11:
+            closed_ts *= 1000.0
+    except (KeyError, TypeError, ValueError, OverflowError):
+        attrs["entry_finality_verified"] = False
+        return False
+
+    if (
+        not math.isfinite(live_ts)
+        or not math.isfinite(closed_ts)
+        or live_ts != closed_ts + 60_000.0
+        or not live_ts <= snapshot_ms < live_ts + 60_000.0
+    ):
+        attrs["entry_finality_verified"] = False
+        return False
+
+    attrs["entry_finality_verified"] = True
+    return True
+
+
 async def process_single_symbol_runner(engine, symbol, now_time, btc_1m_turn, daily_halt,
                                        exit_frame=None, exit_quote=None, exit_only=False):
     # 1. 狀態與交易所同步（防重啟失步）
@@ -5268,6 +5334,7 @@ async def process_single_symbol_runner(engine, symbol, now_time, btc_1m_turn, da
             frame = engine.strategy.compute_indicators(frame.copy())
             if float(frame.attrs.get("timeframe_ms", 0) or 0) != 60_000.0:
                 return [], []
+        _verify_runner_1m_entry_finality(frame)
         quote = float(
             exit_quote
             if exit_quote is not None

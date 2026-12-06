@@ -1205,7 +1205,7 @@ def entry_candle_color_problem(frame, quote, side):
             or interval != 60_000
             or not math.isfinite(snapshot_ms)
             or snapshot_ms <= 0
-            or not 0 <= age_ms <= 180_000
+            or not -5_000 <= age_ms <= 180_000
             or not required_columns.issubset(frame.columns)
         ):
             return 'BLOCKED_ACTIVE_LIVE_CANDLE_UNAVAILABLE'
