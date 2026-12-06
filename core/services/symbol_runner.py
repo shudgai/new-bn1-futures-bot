@@ -2927,16 +2927,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
 
         # ── [HTF_REGIME_EXIT] 大週期三態明確反轉 → 平倉 ──
-        if not authorized_exit:
-            try:
-                from core.gates.htf_regime_gate import classify_htf_three_state
-                attrs_htf_r = getattr(frame, "attrs", {}) or {}
-                _rg_state_now, _, _ = classify_htf_three_state(
-                    attrs_htf_r.get("df_15m"),
-                    attrs_htf_r.get("df_5m"),
-                    frame,
-                    symbol=symbol,
-                )
+        _rg_state_now = None
+        try:
+            from core.gates.htf_regime_gate import classify_htf_three_state
+            attrs_htf_r = getattr(frame, "attrs", {}) or {}
+            _rg_state_now, _, _ = classify_htf_three_state(
+                attrs_htf_r.get("df_15m"),
+                attrs_htf_r.get("df_5m"),
+                frame,
+                symbol=symbol,
+            )
+            if not authorized_exit:
                 from core.symbol_aliases import is_lobster_symbol
                 if (
                     (position_before.side == Side.LONG and _rg_state_now == "BEARISH")
@@ -2950,8 +2951,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "STEP4_HTF_NEUTRAL_HOLD symbol=%s side=%s reason=WAIT_FOR_CONFIRMED_HTF_REVERSAL",
                         symbol, position_before.side.value,
                     )
-            except Exception as _rg_exit_err:
-                logger.debug("HTF_REGIME_EXIT_ERR symbol=%s err=%s", symbol, _rg_exit_err)
+        except Exception as _rg_exit_err:
+            logger.debug("HTF_REGIME_EXIT_ERR symbol=%s err=%s", symbol, _rg_exit_err)
 
         if not authorized_exit:
             # 仍保留 paper_exit_reason 的硬止損檢查（不經 1M）
@@ -2974,15 +2975,25 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
         from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
         lock_exit_authorized = is_profit_lock_reason(authorized_exit)
+        htf_direction_unchanged = (
+            (position_before.side == Side.LONG and _rg_state_now == "BULLISH")
+            or (position_before.side == Side.SHORT and _rg_state_now == "BEARISH")
+        )
         if lock_exit_authorized:
             logger.info(
                 "STEP4_NET_ROI_LOCK_EXIT_AUTHORIZED symbol=%s side=%s reason=%s",
                 symbol, position_before.side.value, authorized_exit,
             )
-        elif (
-            authorized_exit != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
-            and not is_urgent_safety_exit_reason(authorized_exit)
-        ):
+        elif is_urgent_safety_exit_reason(authorized_exit):
+            pass
+        elif htf_direction_unchanged:
+            if authorized_exit or pivot_ok:
+                logger.info(
+                    "STEP4_HTF_DIRECTION_UNCHANGED_HOLD symbol=%s side=%s htf_state=%s blocked_reason=%s",
+                    symbol, position_before.side.value, _rg_state_now, authorized_exit or pivot_reason,
+                )
+            authorized_exit = None
+        elif authorized_exit != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
             if pivot_ok:
                 authorized_exit = pivot_reason
                 logger.info(
