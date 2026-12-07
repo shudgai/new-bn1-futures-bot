@@ -712,7 +712,7 @@
                             <span class="chart-pos-info-item" v-if="getPos(symbol)">
                                 <span class="chart-pos-info-label">保底鎖利:</span>
                                 <span :class="['locked-profit-badge', lockedProfitBump[symbol] ? 'bump' : '', isLockedProfitArmed(getPos(symbol)) ? '' : 'zero']" :title="getLockedProfitStatusTitle(getPos(symbol))">
-                                    {{ getLockedProfitDisplay(getPos(symbol)) }}
+                                    {{ getChartLockedProfitDisplay(getPos(symbol)) }}
                                 </span>
                             </span>
                         </div>
@@ -1772,6 +1772,16 @@
                     const amt = this.getLockedProfitAmount(pos) || 0;
                     if (amt > 0) return `+${amt.toFixed(2)} USDT 🛡️已保本`;
                     return '狀態未確認';
+                },
+                getChartLockedProfitDisplay(pos) {
+                    if (!pos) return '狀態未確認';
+                    const net = pos.net_roi_profit_lock_state || {};
+                    const floor = Number(pos.locked_roi_pct ?? net.locked_roi_floor ?? 0);
+                    const amount = Number(pos.locked_profit_usdt || 0);
+                    if (floor > 0 && amount > 0) {
+                        return `+${amount.toFixed(2)} USDT / +${floor.toFixed(2)}%`;
+                    }
+                    return `未啟動（峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}% / 需達 +10%）`;
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';
