@@ -519,7 +519,7 @@ def positions_with_triggers():
         merged["unrealized_pnl"] = gross_pnl
         merged["estimated_net_unrealized_pnl"] = net_pnl
 
-        # 即時計算 ROI 階梯鎖利。API 與執行引擎共用同一狀態，避免 UI 顯示舊 ROE/ATR 樓層。
+        # 即時計算 ROI 階梯鎖利。API 與執行引擎共用同一狀態，避免 UI 顯示過期階數。
         from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
         net_lock_state = update_net_roi_profit_lock_state(
             pos, current_price, merged.get("side"),
@@ -535,7 +535,8 @@ def positions_with_triggers():
         )
         merged["locked_profit_usdt"] = margin * locked_floor / 100.0
         merged["locked_roi_pct"] = locked_floor
-        merged["locked_phase"] = (2 if float(net_lock_state.get("peak_net_roi") or 0.0) >= 20.0 else 1) if locked_floor > 0 else 0
+        peak_net_roi = float(net_lock_state.get("peak_net_roi") or 0.0)
+        merged["locked_phase"] = max(1, int((peak_net_roi - 10.0) // 5.0) + 1) if locked_floor > 0 else 0
         merged["trailing_profit_lock_armed"] = locked_floor > 0
         gross_lock_state = pos.get("gross_profit_lock_state", {}) or {}
         merged["gross_profit_lock_state"] = gross_lock_state
@@ -601,7 +602,8 @@ def positions_with_triggers():
                     net_lock_state = update_net_roi_profit_lock_state(pos_dict, current_price, side_str) or {}
                     floor = float(net_lock_state.get("locked_roi_floor") or 0.0)
                     display_lbl = f"淨 ROE 峰值 {net_lock_state.get('peak_net_roi', 0.0):.2f}% / 底線 {floor:.2f}%" if floor > 0 else "未啟動"
-                    lock_phase = (2 if float(net_lock_state.get("peak_net_roi") or 0.0) >= 20.0 else 1) if floor > 0 else 0
+                    peak_net_roi = float(net_lock_state.get("peak_net_roi") or 0.0)
+                    lock_phase = max(1, int((peak_net_roi - 10.0) // 5.0) + 1) if floor > 0 else 0
 
                     result.append({
                         "symbol": symbol,

@@ -40,7 +40,7 @@ def test_profit_lock_needs_both_closed_5m_bar_and_live_quote(side):
     position = _position(side)
     peak = 106.0 if side == "LONG" else 94.0  # +30% net ROE
     trigger = 104.0 if side == "LONG" else 96.0  # +20% net ROE
-    recovered = 104.2 if side == "LONG" else 95.8
+    recovered = 105.2 if side == "LONG" else 94.8
 
     _, _, armed = evaluate_net_roi_staged_profit_lock(
         position, peak, side,
@@ -48,15 +48,15 @@ def test_profit_lock_needs_both_closed_5m_bar_and_live_quote(side):
         atr_5m=1.0,
     )
     assert armed["peak_net_roi"] == pytest.approx(30.0)
-    assert armed["trailing_giveback_roe_pct"] == pytest.approx(10.0)
-    assert armed["locked_roi_floor"] == pytest.approx(20.0)
+    assert armed["trailing_giveback_roe_pct"] == pytest.approx(5.0)
+    assert armed["locked_roi_floor"] == pytest.approx(25.0)
 
     hit, _, state = evaluate_net_roi_staged_profit_lock(
         position, trigger, side,
         confirmation_price=recovered,
     )
     assert hit is False  # quote is through the floor, but closed 5m candle recovered
-    assert state["locked_roi_floor"] == pytest.approx(20.0)
+    assert state["locked_roi_floor"] == pytest.approx(25.0)
 
     hit, reason, state = evaluate_net_roi_staged_profit_lock(
         position, trigger, side,
@@ -69,7 +69,7 @@ def test_profit_lock_needs_both_closed_5m_bar_and_live_quote(side):
 
 @pytest.mark.parametrize(
     ("peak_roe", "expected_floor"),
-    [(9.99, 0.0), (10.0, 4.0), (15.0, 8.0), (20.0, 12.0), (25.0, 17.0)],
+    [(9.99, 0.0), (10.0, 5.0), (14.99, 5.0), (15.0, 10.0), (20.0, 15.0), (25.0, 20.0)],
 )
 def test_floor_schedule_meets_milestones_and_never_arms_early(peak_roe, expected_floor):
     position = _position()
@@ -88,10 +88,10 @@ def test_floor_does_not_trigger_when_live_quote_recovers_above_it():
     )
 
     hit, _, state = evaluate_net_roi_staged_profit_lock(
-        position, 104.2, "LONG", confirmation_price=104.0,
+        position, 105.2, "LONG", confirmation_price=105.0,
     )
     assert hit is False
-    assert state["locked_roi_floor"] == pytest.approx(20.0)
+    assert state["locked_roi_floor"] == pytest.approx(25.0)
 
 
 def test_5m_reference_requires_verified_close_and_atr():
@@ -103,15 +103,15 @@ def test_5m_reference_requires_verified_close_and_atr():
     assert last_closed_5m_lock_reference(frame) is None
 
 
-def test_atr_giveback_buffer_is_frozen_and_floor_only_rises():
+def test_fixed_five_point_giveback_and_floor_only_rises():
     position = _position()
     _, _, state = evaluate_net_roi_staged_profit_lock(
         position, 106.0, "LONG", confirmation_price=106.0, atr_5m=1.0,
     )
-    assert state["locked_roi_floor"] == pytest.approx(20.0)
+    assert state["locked_roi_floor"] == pytest.approx(25.0)
 
     _, _, state = evaluate_net_roi_staged_profit_lock(
         position, 108.0, "LONG", confirmation_price=108.0, atr_5m=2.0,
     )
-    assert state["trailing_giveback_roe_pct"] == pytest.approx(10.0)
-    assert state["locked_roi_floor"] == pytest.approx(30.0)
+    assert state["trailing_giveback_roe_pct"] == pytest.approx(5.0)
+    assert state["locked_roi_floor"] == pytest.approx(35.0)

@@ -21,8 +21,8 @@ EXIT_REASON_TIER1 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER1"
 EXIT_REASON_TIER2 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER2"
 EXIT_REASON_SCHEME1 = "EXIT_BY_SCHEME1_PROFIT_LOCK_MA3_MA15"
 NET_ROI_LOCK_START_PCT = 10.0
-NET_ROI_LOCK_GIVEBACK_PCT = 8.0
-NET_ROI_LOCK_RULE = "NET_ROE_10_20_4_12_V1"
+NET_ROI_LOCK_GIVEBACK_PCT = 5.0
+NET_ROI_LOCK_RULE = "NET_ROE_5_POINT_STAGES_V2"
 
 
 def check_exit_conditions(
@@ -277,19 +277,7 @@ def update_net_roi_profit_lock_state(
             if math.isclose(peak_roi, boundary, rel_tol=0.0, abs_tol=1e-9):
                 peak_roi = boundary
                 break
-        trailing_giveback = float(state.get("trailing_giveback_roe_pct") or 0.0) if same_rule else 0.0
-        try:
-            atr_value = float(atr_5m) if atr_5m is not None else 0.0
-            if (
-                trailing_giveback <= 0.0
-                and peak_roi >= NET_ROI_LOCK_START_PCT
-                and math.isfinite(atr_value) and atr_value > 0
-            ):
-                trailing_giveback = (
-                    atr_value / entry * leverage * 100.0 * 2.0
-                )
-        except (TypeError, ValueError, OverflowError):
-            trailing_giveback = 0.0
+        trailing_giveback = NET_ROI_LOCK_GIVEBACK_PCT if peak_roi >= NET_ROI_LOCK_START_PCT else 0.0
         previous_floor = float(state.get("locked_roi_floor") or 0.0) if same_rule else 0.0
         from core.services.exits.net_roe_profit_lock import tiered_net_roe_floor
         calculated_floor, _ = tiered_net_roe_floor(
@@ -417,7 +405,7 @@ def last_closed_5m_close(frame: Any) -> Optional[float]:
 
 
 def calculate_stage2_revised_floor_roe(peak_roe: float) -> Tuple[int, Optional[float]]:
-    """Compatibility adapter for the shared 10/20/4/12 net-ROE lock."""
+    """Compatibility adapter for the shared 5-point net-ROE stages."""
     try:
         peak = float(peak_roe)
         if not math.isfinite(peak):

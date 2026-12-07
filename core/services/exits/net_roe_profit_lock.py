@@ -6,12 +6,12 @@ from typing import Optional, Tuple, Dict, Any
 
 @dataclass(frozen=True)
 class NetRoeLockConfig:
-    """Arm at +10%, lock +4%, then rise to +12% at a +20% peak."""
+    """Arm at +10%, then raise the locked floor by 5 points per 5-point stage."""
     tier1_start: float = 10.0
-    tier1_floor: float = 4.0
-    tier2_start: float = 20.0
-    tier2_floor: float = 12.0
-    tier2_giveback: float = 8.0
+    tier1_floor: float = 5.0
+    tier2_start: float = 15.0
+    tier2_floor: float = 10.0
+    tier2_giveback: float = 5.0
 
 
 DEFAULT_LOCK_CONFIG = NetRoeLockConfig()
@@ -34,21 +34,18 @@ def tiered_net_roe_floor(
     config: Optional[NetRoeLockConfig] = None,
     trailing_giveback_pct: Optional[float] = None,
 ) -> Tuple[Optional[float], int]:
-    """Return +4% at a +10% peak, +12% at +20%, then trail by 8 points."""
+    """Lock +5% at a +10% peak, then add 5 locked points per 5 peak points."""
     try:
         cfg = config or DEFAULT_LOCK_CONFIG
         peak = float(peak_net_roe_pct)
         if not math.isfinite(peak) or peak < cfg.tier1_start:
             return None, 0
-        if peak < cfg.tier2_start:
-            span = cfg.tier2_start - cfg.tier1_start
-            floor_span = cfg.tier2_floor - cfg.tier1_floor
-            return cfg.tier1_floor + (peak - cfg.tier1_start) * floor_span / span, 1
-        giveback = max(
-            cfg.tier2_giveback,
-            float(trailing_giveback_pct or 0.0),
-        )
-        return max(cfg.tier2_floor, peak - giveback), 2
+        stage_size = cfg.tier2_start - cfg.tier1_start
+        floor_step = cfg.tier2_floor - cfg.tier1_floor
+        if stage_size <= 0 or floor_step <= 0:
+            return None, 0
+        stage = int(math.floor((peak - cfg.tier1_start) / stage_size)) + 1
+        return cfg.tier1_floor + (stage - 1) * floor_step, stage
     except (TypeError, ValueError, OverflowError):
         return None, 0
 
@@ -153,7 +150,7 @@ def evaluate_net_roe_profit_lock(
     same_position = isinstance(state, dict) and state.get("position_uid") == pos_uid
     same_rule = (
         same_position
-        and state.get("profit_lock_version") == "NET_ROE_10_20_4_12_V1"
+        and state.get("profit_lock_version") == "NET_ROE_5_POINT_STAGES_V2"
     )
     if not same_position:
         state = {
@@ -162,7 +159,7 @@ def evaluate_net_roe_profit_lock(
             "peak_net_roe": current_roe,
             "profit_lock_floor": None,
             "profit_lock_stage": 0,
-            "profit_lock_version": "NET_ROE_10_20_4_12_V1",
+            "profit_lock_version": "NET_ROE_5_POINT_STAGES_V2",
         }
         position["net_roe_profit_lock_state"] = state
 
@@ -195,7 +192,7 @@ def evaluate_net_roe_profit_lock(
         "profit_lock_floor": floor,
         "profit_lock_stage": stage,
         "last_profit_lock_update": now_ts,
-        "profit_lock_version": "NET_ROE_10_20_4_12_V1",
+        "profit_lock_version": "NET_ROE_5_POINT_STAGES_V2",
     })
     position["profit_lock_active"] = active
     position["peak_net_roe"] = peak_roe
@@ -210,7 +207,7 @@ def evaluate_net_roe_profit_lock(
         "current_net_roe": current_roe,
         "profit_lock_floor": floor,
         "profit_lock_stage": stage,
-        "profit_lock_version": "NET_ROE_10_20_4_12_V1",
+        "profit_lock_version": "NET_ROE_5_POINT_STAGES_V2",
     }
     if active and floor is not None and has_reached_net_roe_floor(current_roe, floor):
         return True, "EXIT_BY_NET_ROE_PROFIT_LOCK", meta
