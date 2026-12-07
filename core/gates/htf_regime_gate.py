@@ -215,69 +215,23 @@ def _lobster_htf_regime(
         "atr": atr if atr is not None else 0.0,
     }
 
-    if (close_5m is not None and close_5m > 0
-            and kc5_now is not None and kc5_now > 0
-            and kc5_prev is not None and kc5_prev > 0
-            and kc5_now > kc5_prev and close_5m > kc5_now):
+    kc5_valid = (
+        close_5m is not None and math.isfinite(close_5m) and close_5m > 0
+        and kc5_now is not None and math.isfinite(kc5_now) and kc5_now > 0
+        and kc5_prev is not None and math.isfinite(kc5_prev) and kc5_prev > 0
+    )
+    kc5_eps = 1e-12 * max(1.0, abs(kc5_prev)) if kc5_valid else 0.0
+    if kc5_valid and kc5_now > kc5_prev + kc5_eps and close_5m > kc5_now:
         details["5m_gate_dir"] = "BULLISH"
-    elif (close_5m is not None and close_5m > 0
-            and kc5_now is not None and kc5_now > 0
-            and kc5_prev is not None and kc5_prev > 0
-            and kc5_now < kc5_prev and close_5m < kc5_now):
+        state, reason = "BULLISH", "LOBSTER_5M_KC_MIDDLE_UP"
+    elif kc5_valid and kc5_now < kc5_prev - kc5_eps and close_5m < kc5_now:
         details["5m_gate_dir"] = "BEARISH"
+        state, reason = "BEARISH", "LOBSTER_5M_KC_MIDDLE_DOWN"
     else:
         details["5m_gate_dir"] = "NEUTRAL"
-
-    ema20_valid = (
-        close_15m is not None and close_15m > 0
-        and ema20_now is not None and ema20_prev is not None and ema20_slope is not None
-        and ema20_now > 0 and ema20_prev > 0
-    )
-    if ema20_valid:
-        slope = ema20_slope
-        wick_only_cross = (
-            open_15m is not None and high_15m is not None and low_15m is not None
-            and (
-                (close_15m < ema20_now and open_15m < ema20_now and high_15m > ema20_now)
-                or (close_15m > ema20_now and open_15m > ema20_now and low_15m < ema20_now)
-            )
+        state, reason = "NEUTRAL", (
+            "LOBSTER_5M_KC_DATA_INVALID" if not kc5_valid else "LOBSTER_5M_KC_FLAT_OR_DIVERGENT"
         )
-        if wick_only_cross:
-            state, reason = "NEUTRAL", "LOBSTER_EMA20_WICK_ONLY_CROSS"
-        elif close_15m > ema20_now and slope >= 0 and details["5m_gate_dir"] == "BULLISH":
-            state, reason = "BULLISH", "LOBSTER_EMA20_CLOSED_UP_AND_5M_BULLISH"
-        elif close_15m < ema20_now and slope <= 0 and details["5m_gate_dir"] == "BEARISH":
-            state, reason = "BEARISH", "LOBSTER_EMA20_CLOSED_DOWN_AND_5M_BEARISH"
-        else:
-            state, reason = "NEUTRAL", "LOBSTER_EMA20_OR_5M_DIRECTION_NOT_ALIGNED"
-    else:
-        # Cold-start fallback: closed KC middle slope plus close-side, still
-        # requiring the independent 5m KC direction to agree.
-        kc_wick_only_cross = (
-            close_15m is not None and open_15m is not None
-            and high_15m is not None and low_15m is not None
-            and kc15_now is not None
-            and (
-                (close_15m < kc15_now and open_15m < kc15_now and high_15m > kc15_now)
-                or (close_15m > kc15_now and open_15m > kc15_now and low_15m < kc15_now)
-            )
-        )
-        if kc_wick_only_cross:
-            state, reason = "NEUTRAL", "LOBSTER_KC_FALLBACK_WICK_ONLY_CROSS"
-        elif (close_15m is not None and close_15m > 0
-                and kc15_now is not None and kc15_now > 0
-                and kc15_prev is not None and kc15_prev > 0
-                and kc15_now > kc15_prev and close_15m > kc15_now
-                and details["5m_gate_dir"] == "BULLISH"):
-            state, reason = "BULLISH", "LOBSTER_EMA20_MISSING_KC_FALLBACK_BULLISH"
-        elif (close_15m is not None and close_15m > 0
-                and kc15_now is not None and kc15_now > 0
-                and kc15_prev is not None and kc15_prev > 0
-                and kc15_now < kc15_prev and close_15m < kc15_now
-                and details["5m_gate_dir"] == "BEARISH"):
-            state, reason = "BEARISH", "LOBSTER_EMA20_MISSING_KC_FALLBACK_BEARISH"
-        else:
-            state, reason = "NEUTRAL", "LOBSTER_EMA20_MISSING_KC_FALLBACK_UNCONFIRMED"
 
     logger.info(
         "HTF_REGIME symbol=龙虾/USDT 15m_closed_close=%s 15m_EMA20=%s "

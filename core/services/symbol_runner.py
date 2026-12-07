@@ -2993,6 +2993,15 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     symbol, position_before.side.value, _rg_state_now, authorized_exit or pivot_reason,
                 )
             authorized_exit = None
+        elif _rg_state_now is not None and (
+            (position_before.side == Side.LONG and _rg_state_now != "BULLISH")
+            or (position_before.side == Side.SHORT and _rg_state_now != "BEARISH")
+        ) and __import__("core.symbol_aliases", fromlist=["is_lobster_symbol"]).is_lobster_symbol(symbol):
+            authorized_exit = authorized_exit or "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+            logger.info(
+                "STEP4_5M_MIDLINE_ENDED_EXIT_AUTHORIZED symbol=%s side=%s htf_state=%s reason=%s",
+                symbol, position_before.side.value, _rg_state_now, authorized_exit,
+            )
         elif authorized_exit != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
             if pivot_ok:
                 authorized_exit = pivot_reason

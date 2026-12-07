@@ -246,3 +246,27 @@ def test_other_symbols_keep_legacy_ema15_ema40_classifier():
     ])
     frame15.attrs.update(is_closed_only=True, timeframe_ms=900_000)
     assert classify_htf_three_state(frame15, symbol="CAP/USDT")[0] == "BEARISH"
+
+
+def test_lobster_5m_kc_down_allows_short_even_when_15m_ema20_still_up():
+    frame15, frame5 = _snapshot(
+        close15=12.0, ema15_prev=10.0, ema15=11.0,
+        kc15_prev=10.0, kc15=11.0,
+        close5=9.5, kc5_prev=10.5, kc5=10.0,
+    )
+    state, reason, _ = classify_htf_three_state(frame15, frame5, symbol="龙虾/USDT")
+    assert state == "BEARISH"
+    assert reason == "LOBSTER_5M_KC_MIDDLE_DOWN"
+    state_alias, _, _ = classify_htf_three_state(frame15, frame5, symbol="LOBSTER/USDT")
+    assert state_alias == "BEARISH"
+
+
+def test_lobster_5m_kc_up_allows_long_even_when_15m_ema20_still_down():
+    frame15, frame5 = _snapshot(
+        close15=9.0, ema15_prev=11.0, ema15=10.0,
+        kc15_prev=11.0, kc15=10.0,
+        close5=10.5, kc5_prev=9.5, kc5=10.0,
+    )
+    state, reason, _ = classify_htf_three_state(frame15, frame5, symbol="龙虾/USDT")
+    assert state == "BULLISH"
+    assert reason == "LOBSTER_5M_KC_MIDDLE_UP"
