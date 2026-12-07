@@ -553,9 +553,58 @@ def reconcile_three_way_startup(
     cas_status = str(cas_state.get("status") or "NONE").upper()
     cas_uid = str(cas_state.get("position_uid") or "")
     cas_side = str(cas_state.get("side") or "").upper()
+    # A confirmed full close is authoritative evidence that an otherwise-flat
+    # CAS OPEN row is stale.  Require every independent ledger to be flat and
+    # reject partial, pending, mismatched, or anonymous close records.
+    confirmed_close = None
+    if cas_status == "OPEN" and cas_uid and tracker is not None:
+        try:
+            confirmed_close = tracker.get_closed_position_record(cas_uid)
+        except Exception:
+            confirmed_close = None
+    close_extra = getattr(confirmed_close, "extra", None) or {}
+    close_uid = str(
+        getattr(confirmed_close, "position_uid", None)
+        or getattr(confirmed_close, "position_id", None)
+        or ""
+    )
+    close_side = str(getattr(confirmed_close, "side", "") or "").upper()
+    close_symbol = _canonical_symbol(str(getattr(confirmed_close, "symbol", "") or ""))
+    close_qty = abs(float(getattr(confirmed_close, "qty", 0.0) or 0.0))
+    close_evidence_valid = bool(
+        confirmed_close is not None
+        and str(getattr(confirmed_close, "record_type", "")).upper() == "CLOSE"
+        and str(getattr(confirmed_close, "execution_status", "")).upper() == "CONFIRMED"
+        and str(close_extra.get("action", "CLOSE_ALL")).upper() == "CLOSE_ALL"
+        and close_uid == cas_uid
+        and close_side == cas_side
+        and close_symbol == canon
+        and close_qty > 0
+        and float(getattr(confirmed_close, "entry_price", 0.0) or 0.0) > 0
+        and float(getattr(confirmed_close, "exit_price", 0.0) or 0.0) > 0
+    )
+    expected_stale_cas_reason = (
+        f"CAS_POSITION_MISMATCH(status=OPEN,uid={cas_uid},side={cas_side})"
+    )
+    review_reasons = (
+        str(cas_state.get("manual_review_reason") or "").strip(),
+        str(getattr(account, "manual_review_reason", "") or "").strip(),
+    )
+    only_generated_cas_flags = all(
+        not review_reason or expected_stale_cas_reason in review_reason
+        for review_reason in review_reasons
+    )
+    cas_flat_after_confirmed_close = bool(
+        cas_status == "OPEN"
+        and close_evidence_valid
+        and not has_acct and not has_sm and not has_tracker
+        and not unresolved_txs
+        and canon not in getattr(account, "closing_lock", set())
+        and only_generated_cas_flags
+    )
     if cas_status == "CLOSING":
         reasons.append("CAS_CLOSE_IN_PROGRESS")
-    elif cas_status == "OPEN" and (
+    elif cas_status == "OPEN" and not cas_flat_after_confirmed_close and (
         not has_acct or not has_sm or not has_tracker
         or cas_uid != sm_uid or cas_side != sm_side
     ):

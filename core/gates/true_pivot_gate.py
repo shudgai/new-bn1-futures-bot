@@ -344,7 +344,7 @@ def close_5m_pivot_authority(
 
 
 def is_urgent_safety_exit_reason(reason: str) -> bool:
-    """Return whether an account-level or catastrophic exit may bypass the 5m pivot exit.
+    """Return whether a hard-safety or explicit immediate exit may bypass the 5m pivot gate.
 
     Generic HARD_STOP/HARD_SL/EMERGENCY labels also describe ordinary
     position-level exits, so they must remain subject to the HTF cycle gate.
@@ -356,4 +356,5 @@ def is_urgent_safety_exit_reason(reason: str) -> bool:
         "FLASH_CRASH", "DATA_OUTAGE_HARD_STOP",
         "CIRCUIT_BREAKER_EMERGENCY_DATA_OUTAGE",
         "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER", "閃崩", "瀑布",
+        "TURBO_PEAK_TRAILING_EXIT",
     ))

@@ -394,3 +394,66 @@ def test_stale_flags_do_not_mask_real_mismatch(tmp_path):
     assert sm.manual_review is True
     assert len(tracker.get_open_position_records("龙虾/USDT")) == 1
 
+
+def test_confirmed_full_close_repairs_stale_open_cas(tmp_path):
+    """A verified close record allows safe repair of a CAS row left OPEN."""
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    tracker = PaperAccountTracker(log_file_path=str(tmp_path / "paper_trades.jsonl"), auto_resume=False)
+    account = _empty_paper_account()
+    account.save_state = lambda: None
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm._state_filepath = str(tmp_path / "sm.json")
+    uid = "uid-confirmed-close"
+    mismatch = f"CAS_POSITION_MISMATCH(status=OPEN,uid={uid},side=LONG)"
+    store.update_cas_state(
+        "龙虾/USDT", expected_revision=0, status="OPEN", position_uid=uid,
+        side="LONG", manual_review=1, reconciliation_required=1,
+        manual_review_reason=mismatch,
+    )
+    account.manual_review = account.reconciliation_required = True
+    account.manual_review_reason = mismatch
+    tracker.on_open(
+        symbol="龙虾/USDT", side="LONG", entry_price=100.0, qty=2.0,
+        open_fee=0.1, reason="OPEN_LONG", position_id=uid, position_uid=uid,
+        trade_uid=f"{uid}:OPEN",
+    )
+    tracker.on_realized_pnl(
+        symbol="龙虾/USDT", side="LONG", entry_price=100.0, exit_price=110.0,
+        qty=2.0, realized_pnl=20.0, close_fee=0.1, reason="TEST_CLOSE",
+        extra={"action": "CLOSE_ALL"}, position_id=uid, position_uid=uid,
+        trade_uid=f"{uid}:CLOSE", execution_status="CONFIRMED",
+    )
+
+    report = reconcile_three_way_startup(
+        "龙虾/USDT", account, sm, tracker, store=store, persist=True,
+    )
+    assert report.reconciled is True
+    assert report.reasons == []
+    assert store.get_cas_state("龙虾/USDT")["status"] == "NONE"
+    assert store.get_cas_state("龙虾/USDT")["position_uid"] == ""
+    assert account.manual_review is False
+    assert sm.manual_review is False
+
+
+def test_partial_close_does_not_repair_stale_open_cas(tmp_path):
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    tracker = PaperAccountTracker(log_file_path=str(tmp_path / "paper_trades.jsonl"), auto_resume=False)
+    account = _empty_paper_account()
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    uid = "uid-partial-close"
+    store.update_cas_state(
+        "龙虾/USDT", expected_revision=0, status="OPEN", position_uid=uid, side="LONG",
+    )
+    tracker.on_realized_pnl(
+        symbol="龙虾/USDT", side="LONG", entry_price=100.0, exit_price=110.0,
+        qty=1.0, realized_pnl=10.0, reason="PARTIAL", extra={"action": "CLOSE_PARTIAL"},
+        position_id=uid, position_uid=uid, trade_uid=f"{uid}:PARTIAL",
+        execution_status="CONFIRMED",
+    )
+    report = reconcile_three_way_startup(
+        "龙虾/USDT", account, sm, tracker, store=store, persist=True,
+    )
+    assert report.reconciled is False
+    assert any("CAS_POSITION_MISMATCH" in reason for reason in report.reasons)
+    assert store.get_cas_state("龙虾/USDT")["status"] == "OPEN"
+

@@ -108,6 +108,7 @@ def is_profit_lock_reason(reason: Any) -> bool:
         "BREAKEVEN_LOCK",
         "LADDER LOCK",
         "LADDER_LOCK",
+        "TURBO_PEAK_TRAILING_EXIT",
     )
     if any(token in r for token in tokens):
         return True

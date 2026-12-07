@@ -624,6 +624,7 @@ class UltimateExitGatekeeper:
         is_profit_lock_reason = any(token in normalized_reason for token in (
             "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN",
             "階梯", "移動鎖利", "動態移動鎖利", "STEPWISE",
+            "TURBO_PEAK_TRAILING_EXIT",
         ))
         if is_wave_symbol and is_profit_lock_reason:
             # 2026-11-21 核心授權：已啟動鎖利保護利潤為最高優先級，豁免 wave-hold 攔截！
@@ -636,6 +637,24 @@ class UltimateExitGatekeeper:
         if not math.isfinite(exit_price) or exit_price <= 0:
             logger.error("ULTIMATE_EXIT_INVALID_PRICE symbol=%s price=%s", symbol, price)
             return False
+
+        if normalized_reason == "TURBO_PEAK_TRAILING_EXIT":
+            payload = position.to_dict() if hasattr(position, "to_dict") else position
+            extra = payload.get("extra") if isinstance(payload, Mapping) else None
+            state = extra.get("turbo_peak_trailing") if isinstance(extra, Mapping) else None
+            try:
+                entry = float(payload.get("entry_price"))
+                peak = float(state.get("peak_price"))
+                armed = state.get("trailing_armed") is True
+                side = str(payload.get("side") or "").upper()
+                callback = (peak - exit_price) / peak if side == "LONG" else (exit_price - peak) / peak
+                move = (peak - entry) / entry if side == "LONG" else (entry - peak) / entry
+                return bool(
+                    armed and side in ("LONG", "SHORT") and entry > 0 and peak > 0
+                    and move >= 0.018 and callback >= 0.005
+                )
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return False
 
         if normalized_reason == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
             return _verified_net_roe_lock_exit(

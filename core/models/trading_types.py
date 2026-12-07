@@ -274,6 +274,14 @@ class PositionStateMachine:
         )
         candle_open_ms = candle_open_ms // 60_000 * 60_000
         extra_dict["entry_candle_open_time_ms"] = candle_open_ms
+        position_uid = str(
+            extra_dict.get("position_uid") or extra_dict.get("position_id") or ""
+        )
+        extra_dict["turbo_peak_trailing"] = {
+            "position_uid": position_uid or f"{getattr(side, 'value', side)}:{now_ms}:{entry_price:.12g}",
+            "peak_price": float(entry_price),
+            "trailing_armed": False,
+        }
         self.entry_ts = float(now_ms) / 1000.0
         self.last_entry_candle_ts = float(candle_open_ms)
         snapshot = PositionSnapshot(
@@ -321,6 +329,7 @@ class PositionStateMachine:
             "BREAKEVEN_LOCK",
             "LADDER LOCK",
             "LADDER_LOCK",
+            "TURBO_PEAK_TRAILING_EXIT",
         )
         if any(token in r for token in tokens):
             return True
@@ -340,6 +349,7 @@ class PositionStateMachine:
         if self.current_position:
             self.last_closed_side = self.current_position.side
             _pos_extra = self.current_position.extra or {}
+            _pos_extra.pop("turbo_peak_trailing", None)
             self.last_exit_position_uid = str(
                 getattr(self, "position_uid", "")
                 or _pos_extra.get("position_uid")

@@ -1232,6 +1232,41 @@ def _update_step4_net_lock(
     return reason
 
 
+def _update_step4_turbo_peak_trailing(
+    state_machine: Any, position: Any, frame: Any, quote: float,
+    symbol: str, account: Any, persist: bool,
+) -> Optional[dict[str, Any]]:
+    from core.services.exits.turbo_peak_trailing import update_turbo_peak_trailing
+
+    extra = getattr(position, "extra", None)
+    previous_state = copy.deepcopy(extra.get("turbo_peak_trailing")) if isinstance(extra, dict) else None
+    evidence = update_turbo_peak_trailing(position, quote, frame=frame)
+    current_state = extra.get("turbo_peak_trailing") if isinstance(extra, dict) else None
+    if current_state != previous_state and persist:
+        state_machine.save()
+    if not evidence:
+        return None
+
+    if evidence.get("newly_triggered"):
+        from core.services.order_audit_trail import OrderAuditTrail
+
+        logger.warning(
+            "TURBO_PEAK_TRAILING_EXIT symbol=%s side=%s entry_price=%.10g "
+            "peak_price=%.10g exit_price=%.10g drawdown_pct=%.4f",
+            symbol, evidence["side"], evidence["entry_price"],
+            evidence["peak_price"], evidence["exit_price"], evidence["drawdown_pct"],
+        )
+        OrderAuditTrail.record_exit_trigger(
+            symbol=symbol,
+            side=evidence["side"],
+            reason=evidence["reason"],
+            position_uid=evidence["position_uid"],
+            data=evidence,
+            account=account,
+        )
+    return evidence
+
+
 def _order_result_requires_reconciliation(result: Any) -> bool:
     return str(getattr(result, "status", "") or "").upper() in {
         "UNKNOWN", "PARTIALLY_FILLED", "POSITION_REMAINS",
@@ -2470,6 +2505,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     )
 
     # 3b. 【第零優先級】黑天鵝物理熔斷層（最高權限，直接無視大週期 VETO 鎖）
+    turbo_exit_evidence = None
     if sm.current_position is not None and sm.current_position.is_active and quote > 0:
         from core.services.exits.black_swan_protection import (
             activate_black_swan_cooldown,
@@ -2558,16 +2594,23 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     pos_now.status = PositionStatus.OPEN
             return
 
+        turbo_exit_evidence = _update_step4_turbo_peak_trailing(
+            sm, pos_now, frame, float(quote), symbol,
+            getattr(engine, "account", None), persist_enabled,
+        )
+
         if same_entry_bar:
-            same_bar_profit_lock = _update_step4_net_lock(
-                sm, pos_now, frame, float(quote), persist_enabled,
+            same_bar_exit_reason = (
+                "TURBO_PEAK_TRAILING_EXIT"
+                if turbo_exit_evidence else
+                _update_step4_net_lock(sm, pos_now, frame, float(quote), persist_enabled)
             )
-            if same_bar_profit_lock:
+            if same_bar_exit_reason:
                 # The same-bar guard suppresses ordinary candle exits only.
-                # A live net-ROE floor is an independent position-level lock.
+                # Position-level Turbo and net-ROE locks are independent exits.
                 logger.warning(
                     "STEP4_SAME_BAR_PROFIT_LOCK_BYPASS symbol=%s side=%s reason=%s",
-                    symbol, pos_now.side.value, same_bar_profit_lock,
+                    symbol, pos_now.side.value, same_bar_exit_reason,
                 )
             else:
                 logger.info(
@@ -2661,6 +2704,36 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             quote_timestamp=_entry_quote_timestamp,
             symbol=symbol,
         )
+        if _htf_side in ("LONG", "SHORT"):
+            # 1m 濾網：開多時 1m 紅K或 1m 中軌向下禁止開多；開空時 1m 綠K或 1m 中軌向上禁止開空
+            _ltf_block_reason = None
+            try:
+                from core.services.candle_data import confirmed_kc_midline_slope
+                _kc_slope_1m = confirmed_kc_midline_slope(frame)
+                _live_open_1m = float(frame.iloc[-1]["open"]) if frame is not None and len(frame) > 0 else 0.0
+                if _htf_side == "LONG":
+                    if _live_open_1m > 0 and float(quote) < _live_open_1m:
+                        _ltf_block_reason = "BLOCKED_LONG_ON_1M_RED_CANDLE"
+                    elif _kc_slope_1m is not None and _kc_slope_1m < 0:
+                        _ltf_block_reason = "BLOCKED_LONG_ON_1M_KC_MID_DOWN"
+                elif _htf_side == "SHORT":
+                    if _live_open_1m > 0 and float(quote) > _live_open_1m:
+                        _ltf_block_reason = "BLOCKED_SHORT_ON_1M_GREEN_CANDLE"
+                    elif _kc_slope_1m is not None and _kc_slope_1m > 0:
+                        _ltf_block_reason = "BLOCKED_SHORT_ON_1M_KC_MID_UP"
+            except Exception:
+                pass
+
+            if _ltf_block_reason:
+                logger.info(
+                    "🛡️ [HTF_ONLY_ENTRY_BLOCKED_BY_1M_FILTER] symbol=%s side=%s reason=%s quote=%.6f",
+                    symbol,
+                    _htf_side,
+                    _ltf_block_reason,
+                    float(quote),
+                )
+                _htf_side = None
+
         if _htf_side in ("LONG", "SHORT"):
             cand_side_enum = Side(_htf_side)
             indicators = dict(getattr(intent, "indicators", {}) or {})
@@ -2822,7 +2895,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     elif not is_paper_account and position_before is not None:
         from core.gates.htf_trend_lock import has_htf_trend_data, htf_cycle_ended_evidence
         from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
-        intent_is_urgent_exit = intent.is_close and is_urgent_safety_exit_reason(intent.reason)
+        if turbo_exit_evidence:
+            intent = TradeIntent(
+                intent_type=IntentType.CLOSE_ALL,
+                symbol=symbol,
+                side=position_before.side,
+                price=float(quote),
+                reason="TURBO_PEAK_TRAILING_EXIT",
+                extra={"turbo_peak_trailing": turbo_exit_evidence},
+            )
+        intent_is_urgent_exit = (
+            bool(turbo_exit_evidence)
+            or (intent.is_close and is_urgent_safety_exit_reason(intent.reason))
+        )
         if intent_is_urgent_exit:
             pass
         elif has_htf_trend_data(frame) and htf_cycle_ended_evidence(frame, position_before.side.value) is not None:
@@ -2854,6 +2939,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         staged_lock_reason = _update_step4_net_lock(
             sm, position_before, frame, float(quote), persist_enabled,
         )
+        if turbo_exit_evidence:
+            staged_lock_reason = "TURBO_PEAK_TRAILING_EXIT"
+            logger.warning(
+                "STEP4_TURBO_EXIT_AUTHORIZED symbol=%s side=%s details=%s",
+                symbol, position_before.side.value, turbo_exit_evidence,
+            )
         from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
         if intent.is_close and is_urgent_safety_exit_reason(intent.reason):
             staged_lock_reason = str(intent.reason)
@@ -3857,6 +3948,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "account_balance": float(paper_tracker.current_balance),
                         "position_id": position_id,
                         "position_uid": position_id,
+                        "turbo_peak_trailing": {
+                            "position_uid": position_id,
+                            "peak_price": entry_price,
+                            "trailing_armed": False,
+                        },
                         "entry_candle_open_time_ms": current_bar_open_ms,
                         "entry_candle_open_ts": current_bar_open_ms // 1000 if current_bar_open_ms else None,
                         "initial_margin": initial_margin,
@@ -4010,6 +4106,13 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 from core.gates.holding_protection_gate import is_safety_exit_reason
                 from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
 
+                is_hard_disaster_stop = (
+                    "HARD_STOP" in reason_upper
+                    or "CIRCUIT_BREAKER" in reason_upper
+                    or "STOP_LOSS" in reason_upper
+                    or "MANUAL" in reason_upper
+                    or "TURBO_PEAK_TRAILING_EXIT" in reason_upper
+                )
                 is_tp_or_sl = any(k in reason_upper for k in ("TAKE_PROFIT", "STOP_LOSS", "PROFIT_LOCK"))
                 is_staged_lock = is_profit_lock_reason(intent.reason) or intent.reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
                 is_emergency = (
@@ -4019,17 +4122,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     or "OPPOSITE_KC_BAND_BREACH" in reason_upper
                     or "CIRCUIT_BREAKER" in reason_upper
                 )
-                is_reversal_stop = (
-                    "TREND_REVERSAL_STOP" in reason_upper
-                    or "破線轉虧無條件離場" in str(intent.reason or "")
-                    or "TRUE_PIVOT_MIDLINE_REVERSAL" in str(intent.reason or "")
-                    or "趨勢反轉＋重心" in str(intent.reason or "")
-                )
-                # 徹底移除「大週期不變就死扛不平倉」與 1M 中軌對 5M/15M 平倉的反向阻擋：
-                # 見好就收(TAKE_PROFIT)、急跌硬止損(STOP_LOSS)、大週期結束(HTF_CYCLE_END)及兩階段反轉(HTF_TWO_STAGE)均直接放行
-                paper_policy_exempt = is_tp_or_sl or is_staged_lock or is_emergency or is_reversal_stop or "HTF_CYCLE_END" in reason_upper or "HTF_TWO_STAGE" in reason_upper or "HTF_" in reason_upper or "MANUAL" in reason_upper
 
-                if not paper_policy_exempt:
+                # 開倉後，只要中軌及大週期沒變方向就不要平倉（僅保留極端硬止損與手動平倉）
+                if not is_hard_disaster_stop:
                     pos_side = sm.current_position.side.value if sm.current_position else ""
                     from core.services.candle_data import kc_midline_exit_hold_evidence
 
@@ -4039,21 +4134,32 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         pos_side,
                         slope_only=True,
                     )
+                    macro_aligned = (
+                        (pos_side == "LONG" and curr_macro_trend in ("BULLISH", "UPTREND"))
+                        or (pos_side == "SHORT" and curr_macro_trend in ("BEARISH", "DOWNTREND"))
+                    )
+                    midline_unchanged = bool(paper_midline_evidence.get("hold"))
+                    should_hold = midline_unchanged or macro_aligned
                     logger.info(
-                        "📋 [STEP4_PAPER_EXIT_MIDLINE_AUDIT] symbol=%s side=%s reason=%s applied=true decision=%s evidence=%s",
+                        "📋 [STEP4_PAPER_EXIT_MIDLINE_AUDIT] symbol=%s side=%s reason=%s applied=true decision=%s midline_hold=%s macro_aligned=%s macro_trend=%s evidence=%s",
                         symbol,
-                        sm.current_position.side.value if sm.current_position else "",
+                        pos_side,
                         intent.reason,
-                        "HOLD" if paper_midline_evidence.get("hold") else "ALLOW",
+                        "HOLD" if should_hold else "ALLOW",
+                        midline_unchanged,
+                        macro_aligned,
+                        curr_macro_trend,
                         paper_midline_evidence,
                     )
-                    if paper_midline_evidence.get("hold"):
+                    if should_hold:
                         logger.info(
-                            "🛡️ [STEP4_KC_MIDLINE_EXIT_BLOCKED] symbol=%s side=%s reason=%s evidence=%s",
+                            "🛡️ [STEP4_KC_MIDLINE_OR_MACRO_EXIT_BLOCKED] symbol=%s side=%s reason=%s midline_hold=%s macro_aligned=%s macro_trend=%s",
                             symbol,
-                            sm.current_position.side.value if sm.current_position else "",
+                            pos_side,
                             intent.reason,
-                            paper_midline_evidence,
+                            midline_unchanged,
+                            macro_aligned,
+                            curr_macro_trend,
                         )
                         return
                 else:
@@ -4232,6 +4338,8 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                 "kc_midline_guard_skip_reason": paper_midline_skip_reason,
                                 "kc_midline_exit_evidence": paper_midline_evidence,
                                 **({"htf_exit_state": "EXIT_COMPLETED"} if is_5m_trend_exit else {}),
+                                **({"turbo_peak_trailing": turbo_exit_evidence}
+                                   if turbo_exit_evidence else {}),
                             },
                             close_fee=close_fee,
                             position_id=position_id,

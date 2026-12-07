@@ -147,6 +147,28 @@ class OrderAuditTrail:
         )
 
     @classmethod
+    def record_exit_trigger(
+        cls,
+        *,
+        symbol: str,
+        side: str,
+        reason: str,
+        position_uid: str,
+        data: Dict[str, Any],
+        account: Any = None,
+    ) -> None:
+        """Persist structured exit-trigger evidence for later trade review."""
+        trigger_id = f"exit:{position_uid}:{int(time.time() * 1000)}"
+        cls.record_stage(
+            stage="EXIT_TRIGGER",
+            symbol=symbol,
+            side=side,
+            signal_id=trigger_id,
+            data={"reason": reason, **data},
+            account=account,
+        )
+
+    @classmethod
     def record_entry_gate_eval(
         cls,
         symbol: str,
