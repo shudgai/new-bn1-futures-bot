@@ -1,4 +1,4 @@
-"""Tests for the live 5% Net ROE peak-minus-7pp lock."""
+"""Tests for the 10/20 Net ROE floor policy."""
 
 import time
 import pytest
@@ -26,9 +26,9 @@ def _make_pos(side="LONG", entry=100.0, qty=10.0, leverage=10.0, uid="uid_1", fu
     }
 
 
-def test_net_roe_below_5_does_not_arm():
+def test_net_roe_below_10_does_not_arm():
     pos = _make_pos(side="LONG", entry=100.0, qty=10.0, leverage=10.0, uid="u1")
-    # +0.3% price -> ~3% gross ROE (< 5% net ROE)
+    # +0.3% price -> ~3% gross ROE (< 10% net ROE)
     should_exit, reason, meta = evaluate_net_roe_profit_lock(pos, 100.3)
     assert should_exit is False
     assert reason is None
@@ -36,24 +36,25 @@ def test_net_roe_below_5_does_not_arm():
     assert meta["profit_lock_floor"] is None
 
 
-def test_net_roe_stage1_5pct_arms_floor_0_and_exits_at_0():
+def test_net_roe_stage1_10pct_arms_floor_4():
     pos = _make_pos(side="LONG", entry=100.0, qty=10.0, leverage=10.0, uid="u2")
-    # +1.0% price -> ~10% gross, ~8-9% net ROE -> arms
-    # Find a price around +0.7% (~7% gross, ~5-6% net ROE)
-    should_exit, _, meta = evaluate_net_roe_profit_lock(pos, 100.7)
+    # +1.5% price -> ~15% gross ROE -> crosses the +10% net threshold.
+    should_exit, _, meta = evaluate_net_roe_profit_lock(pos, 101.5)
     assert should_exit is False
     assert meta["profit_lock_active"] is True
     assert meta["profit_lock_stage"] == 1
-    assert meta["profit_lock_floor"] == 0.0
+    assert meta["profit_lock_floor"] == pytest.approx(
+        max(4.0, 4.0 + (meta["peak_net_roe"] - 10.0) * 0.8), abs=0.2,
+    )
     peak_before = meta["peak_net_roe"]
 
-    # Pullback to +0.4% (still > 0% net ROE) -> hold, peak must not decrease
-    should_exit2, _, meta2 = evaluate_net_roe_profit_lock(pos, 100.4)
+    # Pullback remains above the locked floor; peak must not decrease.
+    should_exit2, _, meta2 = evaluate_net_roe_profit_lock(pos, 101.2)
     assert should_exit2 is False
     assert meta2["peak_net_roe"] == peak_before
 
-    # Pullback to entry (net ROE < 0% due to fees) -> triggers exit
-    should_exit3, reason3, meta3 = evaluate_net_roe_profit_lock(pos, 100.0)
+    # Pullback below the locked floor triggers the policy helper.
+    should_exit3, reason3, meta3 = evaluate_net_roe_profit_lock(pos, 100.8)
     assert should_exit3 is True
     assert reason3 == "EXIT_BY_NET_ROE_PROFIT_LOCK"
     assert meta3["peak_net_roe"] == peak_before
@@ -62,10 +63,11 @@ def test_net_roe_stage1_5pct_arms_floor_0_and_exits_at_0():
 @pytest.mark.parametrize(
     "peak_target,expected_floor",
     [
-        (10.0, 3.0),
-        (13.0, 6.0),
+        (10.0, 4.0),
+        (13.0, 6.4),
         (15.0, 8.0),
-        (20.0, 13.0),
+        (20.0, 12.0),
+        (25.0, 17.0),
     ],
 )
 def test_net_roe_stage2_trailing_floors(peak_target, expected_floor):
@@ -75,12 +77,12 @@ def test_net_roe_stage2_trailing_floors(peak_target, expected_floor):
         "profit_lock_active": True,
         "peak_net_roe": peak_target,
         "profit_lock_floor": expected_floor,
-        "profit_lock_stage": int(peak_target // 5),
-        "profit_lock_version": "NET_ROE_5_5_2_V3",
+        "profit_lock_stage": 1 if peak_target < 20 else 2,
+        "profit_lock_version": "NET_ROE_10_20_4_12_V1",
     }
     # Current price gives ~peak_target - 1% (above floor) -> hold
     should_exit, _, meta = evaluate_net_roe_profit_lock(pos, 100.0 + (peak_target - 1.0) / 10.0)
-    assert meta["profit_lock_stage"] == int(peak_target // 5)
+    assert meta["profit_lock_stage"] == (1 if peak_target < 20 else 2)
     assert pytest.approx(meta["profit_lock_floor"], abs=1e-6) == expected_floor
     assert should_exit is False
 
@@ -112,8 +114,9 @@ def test_startup_policy_config_values():
     cfg = POSITION_EXIT_POLICY_CONFIG
     assert cfg["policy"] == "1M_MIDLINE_REVERSAL_OR_HTF_STRUCTURE_OR_NET_ROE_LOCK"
     assert cfg["ordinary_exit_1m_enabled"] is True
-    assert cfg["profit_lock_start_net_roe"] == 5
-    assert cfg["profit_lock_initial_floor_net_roe"] == 0
-    assert cfg["profit_lock_trailing_start_peak_net_roe"] == 5
-    assert cfg["profit_lock_trailing_drawdown_percentage_points"] == 7
-    assert cfg["profit_lock_evaluation"] == "EVERY_LIVE_QUOTE"
+    assert cfg["profit_lock_start_net_roe"] == 10
+    assert cfg["profit_lock_initial_floor_net_roe"] == 4
+    assert cfg["profit_lock_trailing_start_peak_net_roe"] == 20
+    assert cfg["profit_lock_trailing_drawdown_percentage_points"] == 8
+    assert cfg["profit_lock_trailing_atr_multiple_5m"] == 2.0
+    assert cfg["profit_lock_evaluation"] == "5M_CLOSED_BAR_AND_LIVE_QUOTE"

@@ -1599,6 +1599,16 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
         # policy is normalized by this position's initial margin, never equity.
         update_net_roi_profit_lock_state(position, state['peak_price'], position.get('side'))
         net_lock_state = update_net_roi_profit_lock_state(position, price, position.get('side'))
+        from core.services.exits.staged_profit_lock import (
+            evaluate_net_roi_staged_profit_lock,
+            last_closed_5m_lock_reference,
+        )
+        lock_reference = last_closed_5m_lock_reference(snapshot) or {}
+        net_lock_hit, _, net_lock_state = evaluate_net_roi_staged_profit_lock(
+            position, price, position.get('side'),
+            confirmation_price=lock_reference.get('close'),
+            atr_5m=lock_reference.get('atr'),
+        )
         peak_gross_pnl = float(gross_state['peak_gross_pnl'])
         current_gross_pnl = float(gross_state['current_gross_pnl'])
         locked_gross_pnl = float(gross_state['locked_gross_pnl'])
@@ -1743,12 +1753,13 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
                 and state.get('pending') == HARD_REASON):
             return dict(action='FULL_CLOSE', type=HARD_REASON, reason=HARD_REASON,
                         trigger=state.get('trigger') or 'INITIAL_ATR', price=price)
-        if state.get('pending') == 'EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK':
+        if (state.get('pending') == 'EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK'
+                and net_lock_hit):
             return dict(
                 action='FULL_CLOSE',
                 type='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
                 reason='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
-                trigger=state.get('trigger') or 'NET_ROE_PEAK_MINUS_7PP',
+                trigger=state.get('trigger') or 'NET_ROE_5M_CLOSE_FLOOR_CONFIRMATION',
                 price=price,
                 peak_net_roi=net_lock_state['peak_net_roi'],
                 locked_roi_floor=net_lock_state['locked_roi_floor'],
@@ -1757,17 +1768,12 @@ def evaluate_peak_trailing(position, price, snapshot, atr=0., *, fee=0.0005, sli
         if state.get('pending') == 'EXIT_BY_GROSS_STAGED_PROFIT_LOCK':
             state.pop('pending', None)
             state.pop('trigger', None)
-        if (
-            net_lock_state
-            and net_lock_state['peak_net_roi'] >= 5.0
-            and net_lock_state['current_net_roi']
-            <= net_lock_state['locked_roi_floor'] + 1e-7
-        ):
+        if net_lock_hit:
             state.update(pending='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
-                         trigger='NET_ROE_PEAK_MINUS_7PP')
+                         trigger='NET_ROE_5M_CLOSE_FLOOR_CONFIRMATION')
             return dict(action='FULL_CLOSE', type='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
                         reason='EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK',
-                        trigger='NET_ROE_PEAK_MINUS_7PP', price=price,
+                        trigger='NET_ROE_5M_CLOSE_FLOOR_CONFIRMATION', price=price,
                         peak_net_roi=net_lock_state['peak_net_roi'],
                         locked_roi_floor=net_lock_state['locked_roi_floor'],
                         current_net_roi=net_lock_state['current_net_roi'])

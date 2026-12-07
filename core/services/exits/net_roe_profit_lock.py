@@ -1,4 +1,4 @@
-"""Shared 5/5/2 net-ROE lock used by scan-time and final-exit validation."""
+"""Shared staged net-ROE lock used by scan-time and final-exit validation."""
 from dataclasses import dataclass
 import math
 from typing import Optional, Tuple, Dict, Any
@@ -6,11 +6,12 @@ from typing import Optional, Tuple, Dict, Any
 
 @dataclass(frozen=True)
 class NetRoeLockConfig:
-    """Net-ROE lock starts at 5% and trails its peak by 7 percentage points."""
-    tier1_start: float = 5.0
-    tier1_floor: float = 0.0
-    tier2_start: float = 5.0
-    tier2_giveback: float = 7.0
+    """Arm at +10%, lock +4%, then rise to +12% at a +20% peak."""
+    tier1_start: float = 10.0
+    tier1_floor: float = 4.0
+    tier2_start: float = 20.0
+    tier2_floor: float = 12.0
+    tier2_giveback: float = 8.0
 
 
 DEFAULT_LOCK_CONFIG = NetRoeLockConfig()
@@ -31,16 +32,23 @@ def should_arm_breakeven_lock(peak_net_roe_pct, favorable_move_atr):
 def tiered_net_roe_floor(
     peak_net_roe_pct: float,
     config: Optional[NetRoeLockConfig] = None,
+    trailing_giveback_pct: Optional[float] = None,
 ) -> Tuple[Optional[float], int]:
-    """Return the monotonic 5/5/2-policy floor and its five-point stage."""
+    """Return +4% at a +10% peak, +12% at +20%, then trail by 8 points."""
     try:
         cfg = config or DEFAULT_LOCK_CONFIG
         peak = float(peak_net_roe_pct)
         if not math.isfinite(peak) or peak < cfg.tier1_start:
             return None, 0
-        return max(cfg.tier1_floor, peak - cfg.tier2_giveback), int(
-            math.floor(peak / 5.0)
+        if peak < cfg.tier2_start:
+            span = cfg.tier2_start - cfg.tier1_start
+            floor_span = cfg.tier2_floor - cfg.tier1_floor
+            return cfg.tier1_floor + (peak - cfg.tier1_start) * floor_span / span, 1
+        giveback = max(
+            cfg.tier2_giveback,
+            float(trailing_giveback_pct or 0.0),
         )
+        return max(cfg.tier2_floor, peak - giveback), 2
     except (TypeError, ValueError, OverflowError):
         return None, 0
 
@@ -113,8 +121,9 @@ def evaluate_net_roe_profit_lock(
     config: Optional[NetRoeLockConfig] = None,
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
     """
-    單筆持倉之新 Net ROE 動態鎖利：
-    - Peak Net ROE 達 5% 啟動，保護底線為 max(0, peak - 7 個百分點)。
+    單筆持倉之 Net ROE 動態鎖利：
+    - Peak Net ROE 達 10% 啟動，底線由 +4% 緩升至峰值 +20% 時的 +12%。
+      峰值超過 +20% 後，底線以峰值減 8 個百分點追蹤。
     - Peak Net ROE 單調遞增，不隨回落或重啟歸零；新 position_uid 獨立計算。
     """
     import time
@@ -144,7 +153,7 @@ def evaluate_net_roe_profit_lock(
     same_position = isinstance(state, dict) and state.get("position_uid") == pos_uid
     same_rule = (
         same_position
-        and state.get("profit_lock_version") == "NET_ROE_5_5_2_V3"
+        and state.get("profit_lock_version") == "NET_ROE_10_20_4_12_V1"
     )
     if not same_position:
         state = {
@@ -153,7 +162,7 @@ def evaluate_net_roe_profit_lock(
             "peak_net_roe": current_roe,
             "profit_lock_floor": None,
             "profit_lock_stage": 0,
-            "profit_lock_version": "NET_ROE_5_5_2_V3",
+            "profit_lock_version": "NET_ROE_10_20_4_12_V1",
         }
         position["net_roe_profit_lock_state"] = state
 
@@ -169,8 +178,9 @@ def evaluate_net_roe_profit_lock(
 
     if peak_roe >= cfg.tier1_start:
         active = True
-        stage = max(stage, int(math.floor(peak_roe / 5.0)))
-        floor = max(cfg.tier1_floor, peak_roe - cfg.tier2_giveback)
+        candidate_floor, candidate_stage = tiered_net_roe_floor(peak_roe, cfg)
+        stage = max(stage, candidate_stage)
+        floor = candidate_floor
     else:
         floor = prev_floor
 
@@ -185,7 +195,7 @@ def evaluate_net_roe_profit_lock(
         "profit_lock_floor": floor,
         "profit_lock_stage": stage,
         "last_profit_lock_update": now_ts,
-        "profit_lock_version": "NET_ROE_5_5_2_V3",
+        "profit_lock_version": "NET_ROE_10_20_4_12_V1",
     })
     position["profit_lock_active"] = active
     position["peak_net_roe"] = peak_roe
@@ -200,7 +210,7 @@ def evaluate_net_roe_profit_lock(
         "current_net_roe": current_roe,
         "profit_lock_floor": floor,
         "profit_lock_stage": stage,
-        "profit_lock_version": "NET_ROE_5_5_2_V3",
+        "profit_lock_version": "NET_ROE_10_20_4_12_V1",
     }
     if active and floor is not None and has_reached_net_roe_floor(current_roe, floor):
         return True, "EXIT_BY_NET_ROE_PROFIT_LOCK", meta

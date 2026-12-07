@@ -48,14 +48,18 @@ def _verified_mtf_exit_authority(
 
 
 def _verified_net_roe_lock_exit(
-    position: Mapping[str, Any], reason: str, quote: float,
+    position: Mapping[str, Any], reason: str, quote: float, frame: Any = None,
 ) -> bool:
     from core.services.exits.staged_profit_lock import (
         evaluate_net_roi_staged_profit_lock,
+        last_closed_5m_lock_reference,
     )
 
+    lock_reference = last_closed_5m_lock_reference(frame) or {}
     should_exit, verified_reason, _ = evaluate_net_roi_staged_profit_lock(
         dict(position), quote, str(position.get("side") or "").upper(),
+        confirmation_price=lock_reference.get("close"),
+        atr_5m=lock_reference.get("atr"),
     )
     return bool(should_exit and verified_reason == reason)
 
@@ -104,7 +108,7 @@ def swing_exit_authorization(
         )
 
     if normalized == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
-        if _verified_net_roe_lock_exit(position, reason, quote):
+        if _verified_net_roe_lock_exit(position, reason, quote, frame):
             return True, "VERIFIED_NET_ROI_PROFIT_LOCK_FLOOR"
         return False, "BLOCKED_UNVERIFIED_NET_ROI_PROFIT_LOCK_FLOOR"
 
@@ -635,7 +639,7 @@ class UltimateExitGatekeeper:
 
         if normalized_reason == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK":
             return _verified_net_roe_lock_exit(
-                position, reason, exit_price,
+                position, reason, exit_price, frame,
             )
 
         if normalized_reason == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":

@@ -375,21 +375,24 @@ def test_net_roi_lock_curve_on_initial_margin():
             "locked_roi_floor": 0.0,
         },
     }
-    # At price 101.5, net ROE is about 6.95%; the live floor is peak minus 3pp.
+    # Below +10% peak Net ROE, the staged floor remains unarmed.
     hit1, reason1, state1 = evaluate_net_roi_staged_profit_lock(pos, current_price=101.5, side="LONG")
     assert hit1 is False
     assert reason1 is None
     assert 5.0 <= state1["peak_net_roi"] < 10.0
-    assert state1["locked_roi_floor"] == pytest.approx(state1["peak_net_roi"] - 3.0)
+    assert state1["locked_roi_floor"] == 0.0
 
-    # At price 102.6 -> gross_pnl = 26.0 -> ~12.49% Net ROI -> floor = peak - 3.0%
+    # At price 102.6 the floor rises smoothly from +4% toward +12%.
     hit2, _, state2 = evaluate_net_roi_staged_profit_lock(pos, current_price=102.6, side="LONG")
     assert hit2 is False
     assert state2["peak_net_roi"] >= 10.0
-    assert abs(state2["locked_roi_floor"] - (state2["peak_net_roi"] - 3.0)) < 1e-6
+    expected_floor = 4.0 + (state2["peak_net_roi"] - 10.0) * 0.8
+    assert state2["locked_roi_floor"] == pytest.approx(expected_floor)
 
-    # Pullback below locked floor triggers exit
-    hit3, reason3, _ = evaluate_net_roi_staged_profit_lock(pos, current_price=101.8, side="LONG")
+    # A closed 5m candle and the current quote must both remain below the floor.
+    hit3, reason3, _ = evaluate_net_roi_staged_profit_lock(
+        pos, current_price=101.2, side="LONG", confirmation_price=101.2,
+    )
     assert hit3 is True
     assert reason3 == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"
 

@@ -15,7 +15,10 @@ import pandas as pd
 
 from core.models.trading_types import IntentType, PositionSnapshot, Side, TradeIntent
 from core.gates.kc_room_policy import minimum_kc_half_channel_room_ratio
-from core.services.exits.staged_profit_lock import evaluate_net_roi_staged_profit_lock
+from core.services.exits.staged_profit_lock import (
+    evaluate_net_roi_staged_profit_lock,
+    last_closed_5m_lock_reference,
+)
 
 logger = logging.getLogger("strategy.kc_ma_meme")
 
@@ -83,7 +86,9 @@ def _true_pivot_and_midline_turn(
         return False
 
 
-def _evaluate_net_roe_lock(position: PositionSnapshot, price: float) -> Optional[str]:
+def _evaluate_net_roe_lock(
+    position: PositionSnapshot, price: float, frame: Any = None,
+) -> Optional[str]:
     position_data = position.to_dict()
     extra = position_data.get("extra", {})
     position_data["position_uid"] = (
@@ -96,8 +101,11 @@ def _evaluate_net_roe_lock(position: PositionSnapshot, price: float) -> Optional
     )
     if position.margin > 0:
         position_data["initial_margin"] = position.margin
+    lock_reference = last_closed_5m_lock_reference(frame) or {}
     triggered, reason, _ = evaluate_net_roi_staged_profit_lock(
         position_data, price, position.side.value,
+        confirmation_price=lock_reference.get("close"),
+        atr_5m=lock_reference.get("atr"),
     )
     position.extra.update(position_data.get("extra", {}))
     for key in (
@@ -644,7 +652,7 @@ class KCMaOIStrategy:
                         indicators=indicator_meta,
                     )
 
-                lock_reason = _evaluate_net_roe_lock(current_position, live_quote)
+                lock_reason = _evaluate_net_roe_lock(current_position, live_quote, df)
                 if lock_reason:
                     indicator_meta["exit_class"] = "PROFIT_LOCK"
                     indicator_meta["decision_json"] = self._create_decision_json(
@@ -739,30 +747,6 @@ class KCMaOIStrategy:
                             reason=reason_msg, indicators=indicator_meta,
                         )
 
-                if peak_gross_roi_pct >= (5.0 - 1e-7):
-                    lock_step = int((peak_gross_roi_pct - 5.0 + 1e-7) // 2.0) + 1
-                    locked_roi_pct = round(2.0 + (lock_step - 1) * 2.0, 2)
-                    locked_usdt = round(locked_roi_pct * account_balance / 100.0, 2)
-                    current_position.extra["profit_lock_active"] = True
-                    current_position.extra["locked_roi_pct"] = locked_roi_pct
-                    current_position.extra["locked_gross_pnl"] = locked_usdt
-                    current_position.extra["profit_lock_step"] = lock_step
-
-                    drawdown_from_peak_pct = peak_gross_roi_pct - gross_roi_pct
-                    if (gross_roi_pct <= locked_roi_pct or drawdown_from_peak_pct >= 3.0) and pivot_midline_exit:
-                        reason_msg = f"TRUE_PIVOT_MIDLINE_REVERSAL 階梯鎖利平倉 (浮盈跌破第{lock_step}階保底線 +{locked_roi_pct:.2f}%/{locked_usdt:.2f}U 或自峰值回撤達 {drawdown_from_peak_pct:.2f}% >= 3.0%，落袋並反向評估)"
-                        dec = self._create_decision_json("CLOSE_LONG", 0.90, kc_pos_ratio_long, reason_msg)
-                        indicator_meta["decision_json"] = dec
-                        return TradeIntent(
-                            intent_type=IntentType.CLOSE_ALL,
-                            symbol=symbol,
-                            side=Side.LONG,
-                            price=live_quote,
-                            close_ratio=1.0,
-                            reason=reason_msg,
-                            indicators=indicator_meta,
-                        )
-
                 # 【防陰跌緩降（紅紅綠）＋下軌洗盤針豁免】
                 drift_exit, wick_delay, drift_reason = self._evaluate_drift_and_wick_delay(
                     Side.LONG, df, entry_price, price, candle_body, upper_wick, lower_wick,
@@ -790,7 +774,7 @@ class KCMaOIStrategy:
                         price=live_quote, close_ratio=1.0, reason=drift_reason, indicators=indicator_meta,
                     )
 
-                # 【未達鎖利門檻前（gross_roi_pct < 5.0%）拔除中途保本砍單】：
+                # 【淨 ROE 峰值未達 +10% 前不啟動階梯鎖利】：
                 # 嚴禁因回踩開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
 
                 # 普通反轉只走 P3；外軌觸碰、影線或 MA3 抖動不得繞過中軌確認。
@@ -831,7 +815,7 @@ class KCMaOIStrategy:
                 # (2) 收盤實質跌破中軌與 MA5（Close < KC_mid 且 Close < MA5）
                 # (3) KC 上軌明確轉向向下（KC_upper[t] < KC_upper[t-1]）
                 # (4) MA5 向下拐頭與實體紅 K（MA5[t] < MA5[t-1] 且 Close < Open）
-                lock_reason = _evaluate_net_roe_lock(current_position, live_quote)
+                lock_reason = _evaluate_net_roe_lock(current_position, live_quote, df)
                 if lock_reason:
                     indicator_meta["exit_class"] = "PROFIT_LOCK"
                     indicator_meta["decision_json"] = self._create_decision_json(
@@ -1057,30 +1041,6 @@ class KCMaOIStrategy:
                             reason=reason_msg, indicators=indicator_meta,
                         )
 
-                if peak_gross_roi_pct >= (5.0 - 1e-7):
-                    lock_step = int((peak_gross_roi_pct - 5.0 + 1e-7) // 2.0) + 1
-                    locked_roi_pct = round(2.0 + (lock_step - 1) * 2.0, 2)
-                    locked_usdt = round(locked_roi_pct * account_balance / 100.0, 2)
-                    current_position.extra["profit_lock_active"] = True
-                    current_position.extra["locked_roi_pct"] = locked_roi_pct
-                    current_position.extra["locked_gross_pnl"] = locked_usdt
-                    current_position.extra["profit_lock_step"] = lock_step
-
-                    drawdown_from_peak_pct = peak_gross_roi_pct - gross_roi_pct
-                    if (gross_roi_pct <= locked_roi_pct or drawdown_from_peak_pct >= 3.0) and pivot_midline_exit:
-                        reason_msg = f"TRUE_PIVOT_MIDLINE_REVERSAL 階梯鎖利平倉 (浮盈跌破第{lock_step}階保底線 +{locked_roi_pct:.2f}%/{locked_usdt:.2f}U 或自峰值回撤達 {drawdown_from_peak_pct:.2f}% >= 3.0%，落袋並反向評估)"
-                        dec = self._create_decision_json("CLOSE_SHORT", 0.90, kc_pos_ratio_short, reason_msg)
-                        indicator_meta["decision_json"] = dec
-                        return TradeIntent(
-                            intent_type=IntentType.CLOSE_ALL,
-                            symbol=symbol,
-                            side=Side.SHORT,
-                            price=live_quote,
-                            close_ratio=1.0,
-                            reason=reason_msg,
-                            indicators=indicator_meta,
-                        )
-
                 # 【防陽漲緩升（綠綠紅）＋上軌洗盤針豁免】
                 drift_exit, wick_delay, drift_reason = self._evaluate_drift_and_wick_delay(
                     Side.SHORT, df, entry_price, price, candle_body, upper_wick, lower_wick,
@@ -1108,7 +1068,7 @@ class KCMaOIStrategy:
                         price=live_quote, close_ratio=1.0, reason=drift_reason, indicators=indicator_meta,
                     )
 
-                # 【未達鎖利門檻前（gross_roi_pct < 5.0%）拔除中途保本砍單】：
+                # 【淨 ROE 峰值未達 +10% 前不啟動階梯鎖利】：
                 # 嚴禁因回彈開倉價或成本線平倉，正常回踩測試進場成本區一律抱單不平！
 
                 # 普通反轉只走 P3；外軌觸碰、影線或 MA5 V 型不得繞過中軌確認。

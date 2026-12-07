@@ -20,9 +20,9 @@ TIER2_RETAIN_RATIO = 0.85
 EXIT_REASON_TIER1 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER1"
 EXIT_REASON_TIER2 = "EXIT_BY_STAGED_PROFIT_LOCK_TIER2"
 EXIT_REASON_SCHEME1 = "EXIT_BY_SCHEME1_PROFIT_LOCK_MA3_MA15"
-NET_ROI_LOCK_START_PCT = 5.0
-NET_ROI_LOCK_GIVEBACK_PCT = 7.0
-NET_ROI_LOCK_RULE = "NET_ROE_PEAK_MINUS_7PP_FROM_5PP_V3"
+NET_ROI_LOCK_START_PCT = 10.0
+NET_ROI_LOCK_GIVEBACK_PCT = 8.0
+NET_ROI_LOCK_RULE = "NET_ROE_10_20_4_12_V1"
 
 
 def check_exit_conditions(
@@ -213,6 +213,8 @@ def update_net_roi_profit_lock_state(
     position: Dict[str, Any],
     current_price: float,
     side: Optional[str] = None,
+    *,
+    atr_5m: Optional[float] = None,
 ) -> Optional[Dict[str, float]]:
     """Update a monotonic, initial-margin-normalized net-ROI lock watermark."""
     if not isinstance(position, dict):
@@ -275,17 +277,32 @@ def update_net_roi_profit_lock_state(
             if math.isclose(peak_roi, boundary, rel_tol=0.0, abs_tol=1e-9):
                 peak_roi = boundary
                 break
+        trailing_giveback = float(state.get("trailing_giveback_roe_pct") or 0.0) if same_rule else 0.0
+        try:
+            atr_value = float(atr_5m) if atr_5m is not None else 0.0
+            if (
+                trailing_giveback <= 0.0
+                and peak_roi >= NET_ROI_LOCK_START_PCT
+                and math.isfinite(atr_value) and atr_value > 0
+            ):
+                trailing_giveback = (
+                    atr_value / entry * leverage * 100.0 * 2.0
+                )
+        except (TypeError, ValueError, OverflowError):
+            trailing_giveback = 0.0
         previous_floor = float(state.get("locked_roi_floor") or 0.0) if same_rule else 0.0
-        candidate_floor = (
-            max(0.0, peak_roi - NET_ROI_LOCK_GIVEBACK_PCT)
-            if peak_roi >= NET_ROI_LOCK_START_PCT else 0.0
+        from core.services.exits.net_roe_profit_lock import tiered_net_roe_floor
+        calculated_floor, _ = tiered_net_roe_floor(
+            peak_roi, trailing_giveback_pct=trailing_giveback,
         )
+        candidate_floor = calculated_floor if calculated_floor is not None else 0.0
         locked_floor = max(previous_floor, candidate_floor)
         state.update(
             rule=NET_ROI_LOCK_RULE,
             position_uid=position_uid,
             peak_net_roi=peak_roi,
             locked_roi_floor=locked_floor,
+            trailing_giveback_roe_pct=trailing_giveback,
             current_net_roi=current_roi,
             current_net_pnl=net_pnl,
             total_costs=total_costs,
@@ -295,6 +312,7 @@ def update_net_roi_profit_lock_state(
             position_uid=position_uid,
             peak_net_roi=peak_roi,
             locked_roi_floor=locked_floor,
+            trailing_giveback_roe_pct=trailing_giveback,
             current_net_roi=current_roi,
             current_net_pnl=net_pnl,
             net_roi_profit_lock_state=state,
@@ -304,6 +322,7 @@ def update_net_roi_profit_lock_state(
             position_uid=position_uid,
             peak_net_roi=peak_roi,
             locked_roi_floor=locked_floor,
+            trailing_giveback_roe_pct=trailing_giveback,
             current_net_roi=current_roi,
             current_net_pnl=net_pnl,
             initial_margin=initial_margin,
@@ -313,6 +332,7 @@ def update_net_roi_profit_lock_state(
         return {
             "peak_net_roi": peak_roi,
             "locked_roi_floor": locked_floor,
+            "trailing_giveback_roe_pct": trailing_giveback,
             "current_net_roi": current_roi,
             "current_net_pnl": net_pnl,
             "total_costs": total_costs,
@@ -326,15 +346,29 @@ def evaluate_net_roi_staged_profit_lock(
     position: Dict[str, Any],
     current_price: float,
     side: Optional[str] = None,
+    *,
+    confirmation_price: Optional[float] = None,
+    atr_5m: Optional[float] = None,
 ) -> Tuple[bool, Optional[str], Dict[str, float]]:
-    """Evaluate the Step 4 net-ROI lock after updating its persistent watermark."""
-    state = update_net_roi_profit_lock_state(position, current_price, side)
+    """Evaluate the lock only after a closed higher-timeframe bar confirms it."""
+    state = update_net_roi_profit_lock_state(
+        position, current_price, side, atr_5m=atr_5m,
+    )
     if state is None:
         return False, None, {}
+    closed_roe = None
+    if confirmation_price is not None:
+        _, closed_roe, _, _ = calculate_staged_net_pnl_and_roe(
+            position, confirmation_price, side,
+        )
     hit = (
-        state["peak_net_roi"] >= NET_ROI_LOCK_START_PCT
+        confirmation_price is not None
+        and closed_roe is not None
+        and state["peak_net_roi"] >= NET_ROI_LOCK_START_PCT
         and state["current_net_roi"] <= state["locked_roi_floor"] + 1e-7
+        and closed_roe <= state["locked_roi_floor"] + 1e-7
     )
+    state["confirmation_net_roi"] = closed_roe
     return (
         hit,
         "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK" if hit else None,
@@ -342,14 +376,55 @@ def evaluate_net_roi_staged_profit_lock(
     )
 
 
+def last_closed_5m_lock_reference(frame: Any) -> Optional[Dict[str, float]]:
+    """Extract verified completed 5m close/ATR; unknown timeframe fails closed."""
+    try:
+        import pandas as pd
+        from core.services.candle_data import closed_entry_candles
+
+        source = frame
+        if isinstance(frame, dict):
+            source = frame.get("df_5m")
+            if source is None:
+                source = frame.get("frame_5m")
+            if source is None:
+                source = frame.get("raw_df")
+        if not isinstance(source, pd.DataFrame):
+            return None
+        frame_5m = source.attrs.get("df_5m")
+        if not isinstance(frame_5m, pd.DataFrame):
+            interval = source.attrs.get("timeframe_ms")
+            timeframe = str(source.attrs.get("timeframe") or "").lower()
+            if interval not in (300_000, 300) and timeframe not in ("5m", "5min", "300s"):
+                return None
+            frame_5m = source
+        closed = closed_entry_candles(frame_5m)
+        if closed.empty or "close" not in closed.columns or "atr" not in closed.columns:
+            return None
+        row = closed.iloc[-1]
+        close, atr = float(row["close"]), float(row["atr"])
+        if not all(math.isfinite(value) and value > 0 for value in (close, atr)):
+            return None
+        return {"close": close, "atr": atr}
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def last_closed_5m_close(frame: Any) -> Optional[float]:
+    """Extract the verified completed 5m close, if available."""
+    reference = last_closed_5m_lock_reference(frame)
+    return reference.get("close") if reference else None
+
+
 def calculate_stage2_revised_floor_roe(peak_roe: float) -> Tuple[int, Optional[float]]:
-    """Compatibility adapter for the active 5/5/2 net-ROE lock."""
+    """Compatibility adapter for the shared 10/20/4/12 net-ROE lock."""
     try:
         peak = float(peak_roe)
-        if not math.isfinite(peak) or peak < NET_ROI_LOCK_START_PCT - 1e-9:
+        if not math.isfinite(peak):
             return 0, None
-        level = math.floor(peak / 5.0)
-        return int(level), max(0.0, peak - NET_ROI_LOCK_GIVEBACK_PCT)
+        from core.services.exits.net_roe_profit_lock import tiered_net_roe_floor
+        floor, level = tiered_net_roe_floor(peak)
+        return level, floor
     except (TypeError, ValueError, OverflowError):
         return 0, None
 

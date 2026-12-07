@@ -604,8 +604,8 @@ def paper_exit_reason(
             ):
                 return "EXIT_BY_FROZEN_1_5_ATR_HARD_STOP"
 
-        # An armed net-ROE floor is position-level protection, evaluated on
-        # every live quote and independent of an otherwise-aligned HTF trend.
+        # An armed floor exits only when a completed 5m close and the live
+        # quote both remain beyond it.
         lock_reason = paper_staged_profit_lock(
             position, frame, current_price=live_quote,
         )
@@ -641,7 +641,7 @@ def paper_exit_reason(
 def paper_staged_profit_lock(
     position: dict, frame: Any, current_price: Any = None,
 ) -> Optional[str]:
-    """Update and evaluate the position's net-ROE floor on every live quote."""
+    """Update the live peak and require a completed 5m close to confirm exit."""
     try:
         if not isinstance(position, dict):
             return None
@@ -651,14 +651,16 @@ def paper_staged_profit_lock(
         extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
         payload = dict(extra)
         payload.update({key: value for key, value in position.items() if key != "extra"})
-        from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state, evaluate_net_roi_staged_profit_lock
+        from core.services.exits.staged_profit_lock import (
+            evaluate_net_roi_staged_profit_lock,
+            last_closed_5m_lock_reference,
+        )
 
-        # Use the same live quote for both the peak watermark and floor check.
-        # Waiting for a 5m close can erase the lock before it is evaluated.
-        update_net_roi_profit_lock_state(payload, quote, str(payload.get("side") or "").upper())
-
+        lock_reference = last_closed_5m_lock_reference(frame) or {}
         hit, reason, _meta = evaluate_net_roi_staged_profit_lock(
             payload, quote, side=str(payload.get("side") or "").upper(),
+            confirmation_price=lock_reference.get("close"),
+            atr_5m=lock_reference.get("atr"),
         )
         state_keys = (
             "position_uid", "initial_margin", "entry_fee", "peak_net_roi", "locked_roi_floor",

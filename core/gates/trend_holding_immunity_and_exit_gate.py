@@ -83,142 +83,29 @@ class TrendHoldingAndExitManager:
         position['highest_price'] = highest_p
         position['lowest_price'] = lowest_p
 
-        # ──【第一道出場：高檔利潤動態回撤止盈 (Dynamic Ratchet Profit Lock)】──
-        # 規格：
-        # 1. 若 Peak Profit >= 2.5 ATR (或 ROE >= 25%)：允許最大回撤 25% (保留 75% 峰值利潤)。
-        # 2. 若 Peak Profit >= 1.5 ATR (或 ROE >= 12%)：允許最大回撤 35% (保留 65% 峰值利潤)。
-        # 3. 若 Peak Profit >= 1.0 ATR (或 ROE >= 8%)：利潤保本移損，鎖定 entry_price ± 0.05%。
-        leverage = float(position.get('leverage') or 5.0)
-        margin_roe_pct = peak_roe_pct * leverage # 槓桿 ROE
-        curr_margin_roe_pct = curr_roe_pct * leverage
-
-        has_tier2_ratchet = (peak_profit_atr >= 2.5 or margin_roe_pct >= 0.25)
-        has_tier1_ratchet = (peak_profit_atr >= 1.5 or margin_roe_pct >= 0.12)
-        has_breakeven_lock = (peak_profit_atr >= 1.0 or margin_roe_pct >= 0.08)
-
-        qty = float(position.get('qty', 0.0))
-
-        # ★ 優先對齊統一階梯鎖利引擎 (Staged Profit Lock Engine)
-        staged_state = position.get("staged_profit_lock_state") or {}
-        if staged_state.get("armed") and staged_state.get("trigger_price"):
-            st_trig = float(staged_state["trigger_price"])
-            st_usdt = float(position.get("locked_profit_usdt") or staged_state.get("lock_floor_net_pnl") or 0.0)
-            if st_trig > 0:
-                position['active_stop_price'] = st_trig
-                position['breakeven_price'] = st_trig
-                position['locked_profit_usdt'] = round(st_usdt, 2)
-                position['locked_phase'] = int(staged_state.get("stage", 1))
-                position['channel_profit_protection'] = {
-                    'locked_net': round(st_usdt, 2),
-                    'breakeven_price': st_trig,
-                    'armed': True,
-                    'status': 'ARMED_STAGED_PROFIT_LOCK',
-                    'phase': int(staged_state.get("stage", 1)),
-                }
-                if (side == 'LONG' and p <= st_trig) or (side == 'SHORT' and p >= st_trig):
-                    return True, "EXIT_BY_STAGED_PROFIT_LOCK", {
-                        'tier': f"STAGE_{staged_state.get('stage', 1)}",
-                        'lock_price': st_trig,
-                        'trigger_price': p,
-                        'locked_usdt': st_usdt,
-                    }
-
-        if has_tier2_ratchet:
-            max_allowed_giveback = 0.25
-            floor_profit_atr = peak_profit_atr * (1.0 - max_allowed_giveback)
-            lock_price = (entry_p + floor_profit_atr * atr_5m) if side == 'LONG' else (entry_p - floor_profit_atr * atr_5m)
-            if peak_roe_pct >= 0.10:
-                lock_price_roe = entry_p * (1.0 + peak_roe_pct * 0.8) if side == 'LONG' else entry_p * (1.0 - peak_roe_pct * 0.8)
-                lock_price = max(lock_price, lock_price_roe) if side == 'LONG' else min(lock_price, lock_price_roe)
-            lock_price = round(lock_price, 8)
-            locked_net = abs(lock_price - entry_p) * qty
-            giveback_ratio = (peak_profit_atr - curr_profit_atr) / peak_profit_atr if peak_profit_atr > 0 else 0.0
-
-            position['active_stop_price'] = lock_price
-            position['breakeven_price'] = lock_price
-            position['locked_profit_usdt'] = round(locked_net, 4)
-            position['locked_phase'] = 2
-            position['channel_profit_protection'] = {
-                'locked_net': round(locked_net, 4),
-                'breakeven_price': lock_price,
-                'armed': True,
-                'status': 'ARMED',
-                'peak_profit_atr': round(peak_profit_atr, 2),
-                'curr_profit_atr': round(curr_profit_atr, 2),
-                'giveback_ratio': round(giveback_ratio, 4),
-            }
-            if (side == 'LONG' and p <= lock_price) or (side == 'SHORT' and p >= lock_price):
-                return True, "EXIT_BY_RATCHET_PROFIT_LOCK", {
-                    'tier': 'TIER2_PEAK_2.5ATR',
-                    'peak_profit_atr': peak_profit_atr,
-                    'curr_profit_atr': curr_profit_atr,
-                    'giveback_ratio': giveback_ratio,
-                    'lock_price': lock_price,
-                    'trigger_price': p,
-                }
-
-        elif has_tier1_ratchet:
-            max_allowed_giveback = 0.35
-            floor_profit_atr = peak_profit_atr * (1.0 - max_allowed_giveback)
-            lock_price = (entry_p + floor_profit_atr * atr_5m) if side == 'LONG' else (entry_p - floor_profit_atr * atr_5m)
-            lock_price = round(lock_price, 8)
-            locked_net = abs(lock_price - entry_p) * qty
-            giveback_ratio = (peak_profit_atr - curr_profit_atr) / peak_profit_atr if peak_profit_atr > 0 else 0.0
-
-            position['active_stop_price'] = lock_price
-            position['breakeven_price'] = lock_price
-            position['locked_profit_usdt'] = round(locked_net, 4)
-            position['locked_phase'] = 1
-            position['channel_profit_protection'] = {
-                'locked_net': round(locked_net, 4),
-                'breakeven_price': lock_price,
-                'armed': True,
-                'status': 'ARMED_TIER1_35PCT_GIVEBACK',
-                'peak_profit_atr': round(peak_profit_atr, 2),
-                'curr_profit_atr': round(curr_profit_atr, 2),
-                'giveback_ratio': round(giveback_ratio, 4),
-            }
-            if (side == 'LONG' and p <= lock_price) or (side == 'SHORT' and p >= lock_price):
-                return True, "EXIT_BY_RATCHET_PROFIT_LOCK", {
-                    'tier': 'TIER1_PEAK_1.5ATR',
-                    'peak_profit_atr': peak_profit_atr,
-                    'curr_profit_atr': curr_profit_atr,
-                    'giveback_ratio': giveback_ratio,
-                    'lock_price': lock_price,
-                    'trigger_price': p,
-                }
-
-        elif has_breakeven_lock:
-            # 確保保本僅在價格真正回抽至開倉成本線 (Entry Price ± 0.05%) 時才觸發
-            be_price = (entry_p * 1.0005) if side == 'LONG' else (entry_p * 0.9995)
-            be_price = round(be_price, 8)
-            position['active_stop_price'] = be_price
-            position['breakeven_price'] = be_price
-            position['locked_profit_usdt'] = round(abs(be_price - entry_p) * qty, 4)
-            position['locked_phase'] = 0
-            position['channel_profit_protection'] = {
-                'locked_net': 0.0,
-                'breakeven_price': be_price,
-                'armed': True,
-                'status': 'ARMED_BREAKEVEN_ENTRY_PRICE',
-                'peak_profit_atr': round(peak_profit_atr, 2),
-            }
-            if (side == 'LONG' and p <= be_price) or (side == 'SHORT' and p >= be_price):
-                return True, "EXIT_BY_BREAKEVEN_LOCK", {
-                    'entry_price': entry_p,
-                    'trigger_price': p,
-                    'be_price': be_price,
-                }
-        else:
-            position['locked_profit_usdt'] = 0.0
-            position['locked_phase'] = 0
-            position['channel_profit_protection'] = {
-                'locked_net': 0.0,
-                'breakeven_price': None,
-                'armed': False,
-                'status': 'WAIT_TRIGGER',
-                'peak_profit_atr': round(peak_profit_atr, 2),
-                'target_profit_atr': 1.5,
+        # One shared net-ROE ladder owns profit-lock exits for both directions.
+        from core.services.exits.staged_profit_lock import (
+            evaluate_net_roi_staged_profit_lock,
+            last_closed_5m_lock_reference,
+        )
+        lock_reference = last_closed_5m_lock_reference(df_5m) or {}
+        lock_hit, lock_reason, lock_state = evaluate_net_roi_staged_profit_lock(
+            position, p, side,
+            confirmation_price=lock_reference.get('close'),
+            atr_5m=lock_reference.get('atr'),
+        )
+        position['channel_profit_protection'] = {
+            'armed': lock_state.get('locked_roi_floor', 0.0) > 0.0,
+            'status': 'ARMED_NET_ROE_LOCK' if lock_state.get('locked_roi_floor', 0.0) > 0.0 else 'WAIT_TRIGGER',
+            'peak_net_roe': lock_state.get('peak_net_roi'),
+            'current_net_roe': lock_state.get('current_net_roi'),
+            'locked_net_roe_floor': lock_state.get('locked_roi_floor'),
+        }
+        if lock_hit:
+            return True, lock_reason or 'EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK', {
+                'peak_net_roe': lock_state.get('peak_net_roi'),
+                'current_net_roe': lock_state.get('current_net_roi'),
+                'locked_roi_floor': lock_state.get('locked_roi_floor'),
             }
 
         # 取得 15M 指標

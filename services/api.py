@@ -535,7 +535,7 @@ def positions_with_triggers():
         )
         merged["locked_profit_usdt"] = margin * locked_floor / 100.0
         merged["locked_roi_pct"] = locked_floor
-        merged["locked_phase"] = max(0, int((float(net_lock_state.get("peak_net_roi") or 0.0) - 5.0) // 2.5) + 1) if locked_floor > 0 else 0
+        merged["locked_phase"] = (2 if float(net_lock_state.get("peak_net_roi") or 0.0) >= 20.0 else 1) if locked_floor > 0 else 0
         merged["trailing_profit_lock_armed"] = locked_floor > 0
         gross_lock_state = pos.get("gross_profit_lock_state", {}) or {}
         merged["gross_profit_lock_state"] = gross_lock_state
@@ -601,7 +601,7 @@ def positions_with_triggers():
                     net_lock_state = update_net_roi_profit_lock_state(pos_dict, current_price, side_str) or {}
                     floor = float(net_lock_state.get("locked_roi_floor") or 0.0)
                     display_lbl = f"淨 ROE 峰值 {net_lock_state.get('peak_net_roi', 0.0):.2f}% / 底線 {floor:.2f}%" if floor > 0 else "未啟動"
-                    lock_phase = max(0, int((float(net_lock_state.get("peak_net_roi") or 0.0) - 5.0) // 2.5) + 1) if floor > 0 else 0
+                    lock_phase = (2 if float(net_lock_state.get("peak_net_roi") or 0.0) >= 20.0 else 1) if floor > 0 else 0
 
                     result.append({
                         "symbol": symbol,

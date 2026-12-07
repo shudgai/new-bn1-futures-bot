@@ -441,10 +441,13 @@ class ExitGate:
         if math.isfinite(executable_quote) and executable_quote > 0:
             from core.services.exits.staged_profit_lock import (
                 evaluate_net_roi_staged_profit_lock,
+                last_closed_5m_lock_reference,
             )
-
+            lock_reference = last_closed_5m_lock_reference(frame) or {}
             lock_hit, lock_reason, lock_details = evaluate_net_roi_staged_profit_lock(
                 pos, executable_quote, position_side,
+                confirmation_price=lock_reference.get("close"),
+                atr_5m=lock_reference.get("atr"),
             )
             if lock_hit:
                 return True, str(lock_reason), lock_details

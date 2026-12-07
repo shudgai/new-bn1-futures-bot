@@ -1240,7 +1240,7 @@
                             }
                         }
                         
-                        // 1. 取得階梯鎖利價位 (未達 +5% 鎖利門檻前拔除保本線，不顯示誤導的保本砍單線)
+                        // 1. 取得鎖利價位 (淨 ROE 峰值未達 +10% 前不顯示鎖利線)
                         const netLock = pos.net_roi_profit_lock_state || {};
                         const lockedAmt = parseFloat(pos.locked_profit_usdt || 0);
                         const lockedRoi = parseFloat(pos.locked_roi_pct || 0);
@@ -1764,7 +1764,7 @@
                     }
                     const gross = pos.gross_profit_lock_state;
                     const net = pos.net_roi_profit_lock_state || {};
-                    if (net.rule) return Number(net.locked_roi_floor || 0) > 0 ? pos.profit_lock_display_label : '未啟動（淨 ROE 未達 +5%）';
+                    if (net.rule) return Number(net.locked_roi_floor || 0) > 0 ? pos.profit_lock_display_label : '未啟動（淨 ROE 峰值未達 +10%）';
                     if (gross && gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '狀態不一致，待確認';
                     if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const state = pos.staged_profit_lock_state || {};
@@ -1777,7 +1777,8 @@
                     if (!pos) return '';
                     const net = pos.net_roi_profit_lock_state || {};
                     if (net.rule) {
-                        return `淨 ROE 峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}%；鎖利底線 +${Number(net.locked_roi_floor || 0).toFixed(2)}%；目前淨 ROE ${Number(net.current_net_roi || 0).toFixed(2)}%；回吐 3 個百分點，於反向 5 分鐘收線確認`;
+                        const giveback = Number(net.trailing_giveback_roe_pct || 8);
+                        return `淨 ROE 峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}%；鎖利底線 +${Number(net.locked_roi_floor || 0).toFixed(2)}%；目前淨 ROE ${Number(net.current_net_roi || 0).toFixed(2)}%；峰值 +10% 鎖 +4%，+10% 至 +20% 線性升至 +12%；其後回吐緩衝為 ${giveback.toFixed(2)} 個 ROE 百分點（至少 8 點或 2×5m ATR）。須 5m 收線與最新報價都觸線才出場，底線只升不降。`;
                     }
                     const gross = pos.gross_profit_lock_state || {};
                     if (gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '鎖利狀態與計算數值不一致，無法確認實際出場條件';
@@ -1794,7 +1795,7 @@
                 },
                 getProfitLockCondition(pos) {
                     const net = pos && pos.net_roi_profit_lock_state;
-                    if (net && net.rule) return '鎖利條件：淨 ROE 峰值達 +5% 啟動；鎖利底線隨峰值更新為峰值減 3 個百分點；每 +2.5 個百分點為一個顯示階段；反向 5 分鐘 K 線收線確認觸及底線才執行平倉。';
+                    if (net && net.rule) return '鎖利條件：淨 ROE 峰值達 +10% 啟動並鎖住 +4%；峰值 +10% 至 +20% 時，底線線性升至 +12%；峰值高於 +20% 後，容許回吐=max(8 個 ROE 百分點, 2×已收線 5m ATR 換算 ROE)，底線不得低於 +12%。必須最近已收線 5m 收盤及最新報價都觸及底線才出場；底線只升不降。';
                     const state = pos && pos.gross_profit_lock_state;
                     const keys = ['start_threshold_pct', 'fee_buffer_pct', 'step_size_pct', 'breath_space_pct'];
                     if (!state || keys.some(key => state[key] == null || !Number.isFinite(Number(state[key])) || Number(state[key]) <= 0)) {
