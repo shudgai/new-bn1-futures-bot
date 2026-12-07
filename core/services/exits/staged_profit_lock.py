@@ -273,6 +273,26 @@ def update_net_roi_profit_lock_state(
             float(state.get("peak_net_roi") or 0.0) if same_position else 0.0,
             current_roi,
         )
+        # Keep the per-position favorable-price watermark as a migration source.
+        # A ruleset version change must not erase a peak already reached by this trade.
+        if same_position:
+            peak_price_keys = (
+                ("peak_price", "highest_price")
+                if pos_side == "LONG"
+                else ("trough_price", "lowest_price")
+            )
+            for key in peak_price_keys:
+                try:
+                    favorable_price = float(position.get(key) or extra.get(key) or 0.0)
+                    if math.isfinite(favorable_price) and favorable_price > 0:
+                        _, favorable_roe, _, _ = calculate_staged_net_pnl_and_roe(
+                            position, favorable_price, pos_side,
+                        )
+                        if math.isfinite(favorable_roe):
+                            peak_roi = max(peak_roi, favorable_roe)
+                        break
+                except (TypeError, ValueError, OverflowError):
+                    continue
         for boundary in (NET_ROI_LOCK_START_PCT,):
             if math.isclose(peak_roi, boundary, rel_tol=0.0, abs_tol=1e-9):
                 peak_roi = boundary

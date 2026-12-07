@@ -115,3 +115,26 @@ def test_fixed_five_point_giveback_and_floor_only_rises():
     )
     assert state["trailing_giveback_roe_pct"] == pytest.approx(5.0)
     assert state["locked_roi_floor"] == pytest.approx(35.0)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_rule_upgrade_recovers_peak_from_position_favorable_price(side):
+    position = _position(side)
+    position["peak_net_roi"] = 9.0
+    position["peak_price" if side == "LONG" else "trough_price"] = (
+        103.2 if side == "LONG" else 96.8
+    )
+    position["net_roi_profit_lock_state"] = {
+        "rule": "NET_ROE_10_20_4_12_V1",
+        "position_uid": position["position_uid"],
+        "peak_net_roi": 9.0,
+        "locked_roi_floor": 0.0,
+    }
+    current = 101.8 if side == "LONG" else 98.2
+
+    _, _, state = evaluate_net_roi_staged_profit_lock(
+        position, current, side, confirmation_price=current,
+    )
+
+    assert state["peak_net_roi"] > 15.0
+    assert state["locked_roi_floor"] == pytest.approx(10.0)

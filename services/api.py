@@ -525,17 +525,31 @@ def positions_with_triggers():
             pos, current_price, merged.get("side"),
         ) or {}
         pos["net_roi_profit_lock_state"] = net_lock_state
+        # Keep the flattened fields the chart consumes aligned with the shared
+        # lock state; older persisted values can otherwise mask a live lock.
+        peak_net_roi = float(net_lock_state.get("peak_net_roi") or 0.0)
+        current_net_roi = float(net_lock_state.get("current_net_roi") or 0.0)
+        pos["peak_net_roi"] = peak_net_roi
+        pos["locked_roi_floor"] = float(net_lock_state.get("locked_roi_floor") or 0.0)
+        pos["current_net_roi"] = current_net_roi
+        pos["net_roi_locked_floor"] = pos["locked_roi_floor"]
         meta["net_roi_profit_lock_state"] = net_lock_state
         merged["net_roi_profit_lock_state"] = net_lock_state
         locked_floor = float(net_lock_state.get("locked_roi_floor") or 0.0)
         margin = float(net_lock_state.get("initial_margin") or 0.0)
+        merged["peak_net_roi"] = peak_net_roi
+        merged["current_net_roi"] = current_net_roi
+        merged["locked_roi_floor"] = locked_floor
+        merged["net_roi_locked_floor"] = locked_floor
+        merged["trailing_giveback_roe_pct"] = float(
+            net_lock_state.get("trailing_giveback_roe_pct") or 0.0
+        )
         merged["profit_lock_display_label"] = (
             f"淨 ROE 峰值 {net_lock_state.get('peak_net_roi', 0.0):.2f}% / "
             f"底線 {locked_floor:.2f}%" if locked_floor > 0 else "未啟動"
         )
         merged["locked_profit_usdt"] = margin * locked_floor / 100.0
         merged["locked_roi_pct"] = locked_floor
-        peak_net_roi = float(net_lock_state.get("peak_net_roi") or 0.0)
         merged["locked_phase"] = max(1, int((peak_net_roi - 10.0) // 5.0) + 1) if locked_floor > 0 else 0
         merged["trailing_profit_lock_armed"] = locked_floor > 0
         gross_lock_state = pos.get("gross_profit_lock_state", {}) or {}
@@ -948,8 +962,8 @@ async def startup_event():
         "min_completed_held_bars_timeframe=%s htf_lock=%s "
         "disaster_exits=%s net_roe_profit_lock=%s "
         "profit_lock_start_net_roe=%s profit_lock_initial_floor_net_roe=%s "
-        "profit_lock_trailing_start_peak_net_roe=%s "
-        "profit_lock_trailing_drawdown_percentage_points=%s",
+        "profit_lock_stage_interval_net_roe=%s profit_lock_floor_increment_net_roe=%s "
+        "profit_lock_fixed_giveback_percentage_points=%s",
         cfg["policy"],
         "DISABLED" if price_atr_stop_disabled({}) else "ENABLED",
         cfg["ordinary_kc_reversal"],
@@ -963,8 +977,9 @@ async def startup_event():
         cfg["net_roe_profit_lock"],
         cfg["profit_lock_start_net_roe"],
         cfg["profit_lock_initial_floor_net_roe"],
-        cfg["profit_lock_trailing_start_peak_net_roe"],
-        cfg["profit_lock_trailing_drawdown_percentage_points"],
+        cfg["profit_lock_stage_interval_net_roe"],
+        cfg["profit_lock_floor_increment_net_roe"],
+        cfg["profit_lock_fixed_giveback_percentage_points"],
     )
     logger.warning(
         "ENTRY_REVERSAL_POLICY authority=KC_OUTER_TURN_THEN_MA5_MA15_CROSS "

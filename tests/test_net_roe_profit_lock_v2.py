@@ -115,8 +115,8 @@ def test_startup_policy_config_values():
     assert cfg["policy"] == "1M_MIDLINE_REVERSAL_OR_HTF_STRUCTURE_OR_NET_ROE_LOCK"
     assert cfg["ordinary_exit_1m_enabled"] is True
     assert cfg["profit_lock_start_net_roe"] == 10
-    assert cfg["profit_lock_initial_floor_net_roe"] == 4
-    assert cfg["profit_lock_trailing_start_peak_net_roe"] == 20
-    assert cfg["profit_lock_trailing_drawdown_percentage_points"] == 8
-    assert cfg["profit_lock_trailing_atr_multiple_5m"] == 2.0
+    assert cfg["profit_lock_initial_floor_net_roe"] == 5
+    assert cfg["profit_lock_stage_interval_net_roe"] == 5
+    assert cfg["profit_lock_floor_increment_net_roe"] == 5
+    assert cfg["profit_lock_fixed_giveback_percentage_points"] == 5
     assert cfg["profit_lock_evaluation"] == "5M_CLOSED_BAR_AND_LIVE_QUOTE"
