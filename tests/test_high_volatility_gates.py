@@ -319,3 +319,32 @@ def test_same_side_cooldown_uses_exit_type_and_sixty_or_one_eighty_seconds(
 
     assert passed is False
     assert reason == expected_reason
+
+
+def test_waterfall_cooldown_exception_is_limited_to_post_close_continuation():
+    account = SimpleNamespace(
+        last_closed_at={"CAP/USDT": time.time() - 10.0},
+        last_closed_side={"CAP/USDT": "LONG"},
+        trades=[{
+            "symbol": "CAP/USDT",
+            "action": "CLOSE_LONG",
+            "status": "CLOSED",
+            "pnl": 1.0,
+            "reason": "EXIT_BY_EXTREME_WATERFALL",
+        }],
+    )
+
+    regular_passed, regular_reason = entry_contract.pre_flight_safety_check(
+        None, quote=100.0, side="LONG", decision_type="TRIGGER_A_KC_BREAKOUT",
+        account=account, symbol="CAP/USDT",
+    )
+    continuation_passed, continuation_reason = entry_contract.pre_flight_safety_check(
+        None, quote=100.0, side="LONG", decision_type="TRIGGER_C_CONTINUATION",
+        entry_phase="POST_CLOSE_CONTINUATION_ENTRY",
+        account=account, symbol="CAP/USDT",
+    )
+
+    assert regular_passed is False
+    assert regular_reason == "BLOCKED_BY_COOLDOWN_SAME_SIDE"
+    assert continuation_passed is False
+    assert continuation_reason != "BLOCKED_BY_COOLDOWN_SAME_SIDE"

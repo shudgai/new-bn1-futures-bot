@@ -1601,14 +1601,15 @@ def evaluate_post_close_continuation(frame, quote, symbol, account, diagnostics=
             return None
 
         # Resume a still-valid wave on the first confirmed post-close candle.
-        # The websocket circuit-breaker owns its mandatory cooldown; routine,
-        # profit-lock, and manual closes may use this structural re-entry lane.
+        # Emergency exits can use this lane only after a fresh, aligned candle;
+        # account-level and higher-timeframe gates still run before submission.
         close_reason = str(latest_trade.get('reason') or latest_trade.get('exit_reason') or '').upper()
         emergency_cooldown = any(token in close_reason for token in (
             'WS_SPIKE_CIRCUIT_BREAKER', 'SPIKE_CIRCUIT_BREAKER',
             'VIOLENT_SPIKE', 'EXIT_BY_EXTREME_WATERFALL',
         ))
-        if not emergency_cooldown and len(closed) >= 12:
+        if (len(closed) >= 12
+                and (not emergency_cooldown or 'EXIT_BY_EXTREME_WATERFALL' in close_reason)):
             try:
                 close_bar_start = math.floor(close_id / 60000.0) * 60000.0
                 bar_no = int(round((previous_stamp - close_bar_start) / 60000.0))
@@ -3338,10 +3339,25 @@ def pre_flight_safety_check(
             except Exception:
                 cooldown_period = 180.0
 
-            if now_ts - last_closed_ts < cooldown_period and last_side == side:
+            is_post_close_continuation = (
+                decision_type == 'TRIGGER_C_CONTINUATION'
+                and entry_phase == 'POST_CLOSE_CONTINUATION_ENTRY'
+                and last_side == side
+                and any(
+                    'EXIT_BY_EXTREME_WATERFALL' in str(
+                        trade.get('reason') or trade.get('exit_reason') or ''
+                    ).upper()
+                    for trade in getattr(account, 'trades', [])
+                    if trade.get('symbol') == symbol
+                    and trade.get('action') in ('CLOSE_LONG', 'CLOSE_SHORT')
+                    and trade.get('status') == 'CLOSED'
+                )
+            )
+            if (now_ts - last_closed_ts < cooldown_period
+                    and last_side == side and not is_post_close_continuation):
                 return False, "BLOCKED_BY_COOLDOWN_SAME_SIDE"
             churn_problem = (
-                None if is_true_pivot_entry else same_side_anti_churn_problem(
+                None if is_true_pivot_entry or is_post_close_continuation else same_side_anti_churn_problem(
                     account, symbol, frame, side, quote,
                 )
             )

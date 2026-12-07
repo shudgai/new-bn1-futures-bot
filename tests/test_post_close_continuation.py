@@ -10,6 +10,7 @@ from core.engine import TradingEngine
 from core.services.entry_contract import (
     evaluate_continuation_entry,
     evaluate_entry_contract,
+    evaluate_post_close_continuation,
     entry_direction_problem,
 )
 from core.services import entry_contract
@@ -123,6 +124,7 @@ def short_live_frame(*, confirmed_breakout=True):
 def close_account(
     frame, *, side="LONG", symbol="CAP/USDT",
     status="CLOSED", close_offset_ms=1_000,
+    reason="Channel Swing PROFIT_PROTECTION test",
 ):
     stamp = float(frame.iloc[-1]["timestamp"])
     close_id = stamp - 60_000 - close_offset_ms
@@ -135,9 +137,29 @@ def close_account(
             "side": side,
             "status": status,
             "price": 97.1 if side == "SHORT" else 103.0,
-            "reason": "Channel Swing PROFIT_PROTECTION test",
+            "reason": reason,
         }],
     ), close_id
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_extreme_waterfall_can_resume_on_first_confirmed_same_side_bar(side):
+    frame = live_frame() if side == "LONG" else short_live_frame()
+    quote = 103.1 if side == "LONG" else 96.9
+    account, _ = close_account(
+        frame,
+        side=side,
+        reason="EXIT_BY_EXTREME_WATERFALL",
+    )
+
+    decision = evaluate_post_close_continuation(
+        frame, quote, "CAP/USDT", account,
+    )
+
+    assert decision is not None
+    assert decision["side"] == side
+    assert decision["reason"] == f"POST_CLOSE_{side}_TREND_CONTINUATION_REENTRY"
+    assert decision["post_close_bars_after_close"] == 1
 
 
 def test_post_close_long_reclaim_without_completed_rail_break_is_rejected():
