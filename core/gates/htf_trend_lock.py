@@ -679,7 +679,13 @@ def evaluate_htf_only_entry(
         is_lobster = lobster_5m_policy_enabled(symbol or attrs.get("symbol"))
     except ImportError:
         is_lobster = False
-    if is_lobster:
+    if (
+        is_lobster
+        and not isinstance(resolved_5m, pd.DataFrame)
+        and not isinstance(attrs.get("htf_trend_summary"), dict)
+    ):
+        return None, "BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE", {}
+    if is_lobster and isinstance(resolved_5m, pd.DataFrame) and isinstance(resolved_15m, pd.DataFrame):
         from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_entry
         side, reason, evidence = evaluate_lobster_5m_trend_entry(
             resolved_5m,

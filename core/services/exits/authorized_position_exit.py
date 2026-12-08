@@ -218,7 +218,96 @@ def htf_cycle_exit_block_reason(
     position: Mapping[str, Any], frame: Any, *,
     frame_5m: Any = None, frame_15m: Any = None,
 ) -> str | None:
-    """HTF direction may not veto an independently triggered position exit."""
+    """Block ordinary HTF pivot exits while a macro cycle still supports the position.
+
+    This is a hold veto, not an independent exit authority. Emergency exits are
+    handled outside this function.
+    """
+    position_data = (
+        position.to_dict()
+        if callable(getattr(position, "to_dict", None))
+        else position if isinstance(position, dict)
+        else dict(getattr(position, "__dict__", {}) or {})
+    )
+    side = str((position_data or {}).get("side") or "").upper()
+    if side not in {"LONG", "SHORT"}:
+        return None
+
+    attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+    if not isinstance(attrs, dict):
+        attrs = {}
+    resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
+    resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
+    summary = attrs.get("htf_trend_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+
+    supporting = False
+    candidates = (
+        summary.get("5m"),
+        summary.get("15m"),
+        resolved_5m,
+        resolved_15m,
+    )
+    flat_snapshots = (
+        (summary.get("5m"),)
+        if isinstance(summary.get("5m"), (dict, Mapping))
+        else (resolved_5m,)
+    )
+    for snapshot in flat_snapshots:
+        if isinstance(snapshot, dict):
+            try:
+                if float(snapshot.get("mid", snapshot.get("kc_middle", 0))) == float(
+                    snapshot.get("prev_mid", snapshot.get("prev_kc_middle", 0))
+                ):
+                    return None
+            except (TypeError, ValueError, OverflowError):
+                pass
+        elif hasattr(snapshot, "iloc") and getattr(snapshot, "empty", True) is False:
+            try:
+                closed = snapshot.iloc[-2:]
+                if len(closed) >= 2:
+                    mid = float(closed.iloc[-1].get("kc_middle"))
+                    prev_mid = float(closed.iloc[-2].get("kc_middle"))
+                    if mid == prev_mid:
+                        return None
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+                pass
+    for snapshot in candidates:
+        if hasattr(snapshot, "iloc") and getattr(snapshot, "empty", True) is False:
+            try:
+                snapshot = snapshot.iloc[-2:].to_dict("records")
+                if len(snapshot) >= 2:
+                    prev = snapshot[-2]
+                    current = snapshot[-1]
+                    snapshot = {
+                        "mid": current.get("kc_middle"),
+                        "prev_mid": prev.get("kc_middle"),
+                    }
+                else:
+                    continue
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+                continue
+        if not isinstance(snapshot, (dict, Mapping)):
+            continue
+        try:
+            mid = snapshot.get("mid") or snapshot.get("kc_middle")
+            prev = snapshot.get("prev_mid") or snapshot.get("prev_kc_middle")
+            mid_v = float(mid)
+            prev_v = float(prev)
+            if not (math.isfinite(mid_v) and math.isfinite(prev_v)):
+                continue
+            if side == "LONG" and mid_v > prev_v:
+                supporting = True
+                break
+            if side == "SHORT" and mid_v < prev_v:
+                supporting = True
+                break
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+
+    if supporting:
+        return "VETO_EXIT_HTF_CYCLE_UNCHANGED"
     return None
 
 

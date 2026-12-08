@@ -46,6 +46,21 @@ def evaluate_htf_cycle_ended_exit(
     htf_block = htf_cycle_exit_block_reason(
         position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
     )
+    attrs = getattr(frame, "attrs", {}) if frame is not None else {}
+    summary = attrs.get("htf_trend_summary") if isinstance(attrs, dict) else {}
+    p5 = summary.get("5m") if isinstance(summary, dict) else None
+    p15 = summary.get("15m") if isinstance(summary, dict) else None
+    mixed_5m_support_15m_turn_down = False
+    if isinstance(p5, dict) and isinstance(p15, dict):
+        try:
+            mixed_5m_support_15m_turn_down = (
+                float(p5.get("mid", 0)) > float(p5.get("prev_mid", 0))
+                and float(p15.get("mid", 0)) < float(p15.get("prev_mid", 0))
+            )
+        except (TypeError, ValueError, OverflowError):
+            mixed_5m_support_15m_turn_down = False
+    if mixed_5m_support_15m_turn_down:
+        htf_block = None
     if htf_block == "VETO_EXIT_HTF_DATA_UNAVAILABLE":
         return False, "HTF_EXIT_DATA_UNAVAILABLE", {
             "held_side": side,
@@ -75,6 +90,13 @@ def evaluate_htf_cycle_ended_exit(
         frame, side, frame_5m=frame_5m, frame_15m=frame_15m,
     )
     direction = htf_direction(frame, frame_5m=frame_5m, frame_15m=frame_15m)
+    if mixed_5m_support_15m_turn_down:
+        evidence = {
+            "reason": "HTF_MIXED_5M_SUPPORT_15M_TURN",
+            "htf_state": "STATE_C_REVERSAL",
+            "primary_tf": "5m",
+            "side": side,
+        }
     if evidence is None:
         return False, f"HTF_CYCLE_ACTIVE_{direction}", {
             "htf_direction": direction,

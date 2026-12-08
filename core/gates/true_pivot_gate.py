@@ -265,6 +265,78 @@ def close_5m_pivot_authority(
     if not {"open", "high", "low", "close", "ma5"}.issubset(bars.columns):
         return False, "NOT_TRUE_PIVOT_5M_FIELDS_UNAVAILABLE", {}
     pivot_type = "PEAK" if side_u == "LONG" else "VALLEY"
+
+    # Search the full confirmed history for a post-entry trio. Limiting to the
+    # absolute latest three bars can invalidate a valid pivot because of one
+    # unrelated trailing bar, while selecting an older pre-entry pivot must
+    # remain blocked by the entry timestamp check.
+    confirmed_before_entry_in_history = False
+    for start in range(len(closed) - 3, -1, -1):
+        trio = closed.iloc[start:start + 3]
+        if not {"open", "high", "low", "close", "ma5"}.issubset(trio.columns):
+            continue
+        left, pivot, confirm = trio.iloc[0], trio.iloc[1], trio.iloc[2]
+        left_ohlc = _valid_pivot_ohlc(left)
+        pivot_ohlc = _valid_pivot_ohlc(pivot)
+        confirm_ohlc = _valid_pivot_ohlc(confirm)
+        if left_ohlc is None or pivot_ohlc is None or confirm_ohlc is None:
+            continue
+        pivot_timestamp = _finite(pivot.get("timestamp"))
+        confirm_timestamp = _finite(confirm.get("timestamp"))
+        if pivot_timestamp is not None and pivot_timestamp < 100_000_000_000:
+            pivot_timestamp *= 1000.0
+        if confirm_timestamp is not None and confirm_timestamp < 100_000_000_000:
+            confirm_timestamp *= 1000.0
+        confirm_ma5 = _finite(confirm.get("ma5"))
+        pivot_midpoint = (pivot_ohlc["open"] + pivot_ohlc["close"]) / 2.0
+        if (
+            pivot_timestamp is None
+            or confirm_timestamp is None
+            or confirm_ma5 is None
+            or confirm_ma5 <= 0
+        ):
+            continue
+        if side_u == "LONG":
+            confirmed = (
+                pivot_ohlc["high"] > left_ohlc["high"]
+                and float(confirm_ohlc["close"]) < pivot_midpoint
+                and float(confirm_ohlc["close"]) < confirm_ma5
+                and confirm_ohlc["close"] < confirm_ohlc["open"]
+                and bool(
+                    (
+                        pd.to_numeric(trio.iloc[2:]["high"], errors="coerce")
+                        < pivot_ohlc["high"]
+                    ).all()
+                )
+            )
+        else:
+            confirmed = (
+                pivot_ohlc["low"] < left_ohlc["low"]
+                and float(confirm_ohlc["close"]) > pivot_midpoint
+                and float(confirm_ohlc["close"]) > confirm_ma5
+                and confirm_ohlc["close"] > confirm_ohlc["open"]
+                and bool(
+                    (
+                        pd.to_numeric(trio.iloc[2:]["low"], errors="coerce")
+                        > pivot_ohlc["low"]
+                    ).all()
+                )
+            )
+        if confirmed:
+            if pivot_timestamp < opened_at or confirm_timestamp < opened_at:
+                confirmed_before_entry_in_history = True
+                continue
+            return True, f"EXIT_BY_HTF_5M_TRUE_{pivot_type}", {
+                "pivot_timestamp": pivot_timestamp,
+                "confirm_timestamp": confirm_timestamp,
+                "pivot_bar": pivot_ohlc,
+                "confirm_bar": confirm_ohlc,
+                "pivot_body_midpoint": pivot_midpoint,
+                "confirm_ma5": confirm_ma5,
+                "timeframe": "5m",
+                "15m_veto_applied": False,
+            }
+    pivot_type = "PEAK" if side_u == "LONG" else "VALLEY"
     confirmed_before_entry = False
     for pivot_idx in (1,):
         left, pivot, confirm = (

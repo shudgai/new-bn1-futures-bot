@@ -624,6 +624,16 @@ def lobster_close_authority_problem(
             return "BLOCKED_LOBSTER_EXIT_NOT_AUTHORIZED"
         except (TypeError, ValueError, OverflowError, AttributeError):
             return "BLOCKED_LOBSTER_DISASTER_STOP_DATA_INVALID"
+    if reason_upper == "EXIT_BY_NET_ROE_PROFIT_LOCK":
+        try:
+            authorized_reason, data_problem, _evidence = evaluate_lobster_independent_exit_risk(
+                position, frame_1m, frame_5m, float(current_price),
+            )
+            if data_problem is None and authorized_reason == reason:
+                return None
+            return "BLOCKED_LOBSTER_NET_ROE_LOCK_NOT_AUTHORIZED"
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            return "BLOCKED_LOBSTER_NET_ROE_LOCK_NOT_AUTHORIZED"
     from core.services.exits.hard_stop_service import (
         is_account_or_market_circuit_breaker_reason,
     )
@@ -681,11 +691,15 @@ def lobster_close_authority_problem(
 def evaluate_lobster_independent_exit_risk(
     position, frame_1m, frame_5m, executable_price: float,
 ):
-    """Return only the configured hard-stop and catastrophic waterfall exits."""
+    """Return independent hard-stop, catastrophe, and Net-ROE profit-lock exits."""
     try:
         from core.services.candle_data import closed_entry_candles
 
-        data = position.to_dict() if callable(getattr(position, "to_dict", None)) else dict(position)
+        data = (
+            position.to_dict()
+            if callable(getattr(position, "to_dict", None))
+            else position if isinstance(position, dict) else dict(position)
+        )
         extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
         side = str(data.get("side") or "").upper()
         entry = float(data.get("entry_price") or 0.0)
@@ -730,6 +744,18 @@ def evaluate_lobster_independent_exit_risk(
                         "candle_body": abs(close - op), "atr": atr,
                         "close": close, "kc_upper": upper, "kc_lower": lower,
                     }
-        return None, None, {}
+
+        try:
+            from core.services.exits.net_roe_profit_lock import evaluate_net_roe_profit_lock
+
+            lock_hit, lock_reason, lock = evaluate_net_roe_profit_lock(
+                data, price, side,
+            )
+            evidence = {"lock": lock}
+            if lock_hit and lock_reason == "EXIT_BY_NET_ROE_PROFIT_LOCK":
+                return lock_reason, None, evidence
+            return None, None, evidence
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return None, None, {}
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
         return None, "BLOCKED_LOBSTER_RISK_DATA_INVALID", {}

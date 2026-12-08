@@ -621,7 +621,20 @@ def paper_exit_reason(
             htf_cycle_exit_block_reason,
         )
         htf_block = htf_cycle_exit_block_reason(position, frame)
-        if htf_block is not None:
+        mixed_5m_support_15m_turn_down = False
+        summary = getattr(frame, "attrs", {}).get("htf_trend_summary")
+        if isinstance(summary, dict):
+            p5 = summary.get("5m")
+            p15 = summary.get("15m")
+            if isinstance(p5, dict) and isinstance(p15, dict):
+                try:
+                    mixed_5m_support_15m_turn_down = (
+                        float(p5.get("mid", 0)) > float(p5.get("prev_mid", 0))
+                        and float(p15.get("mid", 0)) < float(p15.get("prev_mid", 0))
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    mixed_5m_support_15m_turn_down = False
+        if htf_block is not None and not mixed_5m_support_15m_turn_down:
             return None
 
         from core.gates.true_pivot_gate import close_5m_pivot_authority

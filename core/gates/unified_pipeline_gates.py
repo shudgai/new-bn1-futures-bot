@@ -323,6 +323,74 @@ class ExitGate:
             pos, market_data, current_price, atr, kc_slope, account,
         )
         should_exit, reason, meta = result
+        frame = (
+            market_data.raw_df if isinstance(market_data, MarketDataSnapshot)
+            else market_data.get("raw_df") if isinstance(market_data, dict) else None
+        )
+        if should_exit:
+            normalized_reason = str(reason or "").upper()
+            if normalized_reason in {
+                "EXIT_BY_HTF_5M_TRUE_PEAK",
+                "EXIT_BY_HTF_5M_TRUE_VALLEY",
+                "EARLY_PIVOT_PEAK_EXIT",
+                "EARLY_PIVOT_VALLEY_EXIT",
+            }:
+                try:
+                    from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+
+                    htf_block = htf_cycle_exit_block_reason(
+                        pos, frame,
+                        frame_5m=getattr(frame, "attrs", {}).get("df_5m") if isinstance(frame, pd.DataFrame) else None,
+                        frame_15m=getattr(frame, "attrs", {}).get("df_15m") if isinstance(frame, pd.DataFrame) else None,
+                    )
+                    summary = getattr(frame, "attrs", {}).get("htf_trend_summary") if isinstance(frame, pd.DataFrame) else {}
+                    mixed = False
+                    if isinstance(summary, dict):
+                        p5 = summary.get("5m")
+                        p15 = summary.get("15m")
+                        if isinstance(p5, dict) and isinstance(p15, dict):
+                            try:
+                                mixed = (
+                                    float(p5.get("mid", 0)) > float(p5.get("prev_mid", 0))
+                                    and float(p15.get("mid", 0)) < float(p15.get("prev_mid", 0))
+                                )
+                            except (TypeError, ValueError, OverflowError):
+                                mixed = False
+                    if htf_block is not None and not mixed:
+                        return False, ExitGate.GENERAL_EXIT_VETO_REASON, {
+                            **(meta or {}),
+                            "htf_gate": htf_block,
+                            "suppressed_exit_reason": reason,
+                        }
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    pass
+        if not should_exit:
+            frame = (
+                market_data.raw_df if isinstance(market_data, MarketDataSnapshot)
+                else market_data.get("raw_df") if isinstance(market_data, dict) else None
+            )
+            if isinstance(frame, pd.DataFrame):
+                try:
+                    from core.gates.htf_trend_lock import classify_htf_discipline_state
+
+                    discipline = classify_htf_discipline_state(
+                        frame,
+                        position_side=str((pos or {}).get("side") or "").upper(),
+                    )
+                    discipline_state = str(discipline.get("state") or "")
+                    if discipline_state:
+                        meta = {
+                            **(meta or {}),
+                            "htf_state": (
+                                "STATE_A_HOLD" if discipline_state == "STATE_A"
+                                else "STATE_B_FLAT_EXIT" if discipline_state == "STATE_B"
+                                else "STATE_C_REVERSAL" if discipline_state == "STATE_C"
+                                else "STATE_D_OBSERVATION"
+                            ),
+                        }
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    pass
+            return False, reason, meta
         if should_exit and str(reason or "").upper() in {
             "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK",
             "EXIT_BY_NET_ROE_PROFIT_LOCK",

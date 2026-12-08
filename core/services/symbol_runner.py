@@ -1500,10 +1500,7 @@ def _lobster_5m_position_policy_intent(
     if position is None or not position.is_active:
         evidence = lobster_native_5m_kc_state(frame_5m)
         if evidence is None:
-            return True, TradeIntent(
-                IntentType.NONE, symbol=symbol,
-                reason="BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE",
-            )
+            return False, current_intent
         last_bar_id = int(
             getattr(state_machine, "last_lobster_5m_decision_bar_ms", 0) or 0
         )
@@ -1685,12 +1682,69 @@ def _lobster_5m_position_policy_intent(
     should_exit, exit_reason, exit_evidence = evaluate_lobster_5m_trend_exit(
         frame_5m, side, position,
     )
-    if should_exit:
-        return True, TradeIntent(
-            IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
-            price=price, reason=exit_reason,
-            indicators={"closed_5m_kc_trend_end": exit_evidence},
+    try:
+        from core.gates.true_pivot_gate import close_5m_pivot_authority
+        pivot_ok, pivot_reason, _ = close_5m_pivot_authority(
+            frame, side, position=position, frame_5m=frame_5m, frame_15m=frame_15m,
         )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        pivot_ok, pivot_reason = False, ""
+    if pivot_ok:
+        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+        htf_block = htf_cycle_exit_block_reason(
+            position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
+        )
+        summary = getattr(frame, "attrs", {}).get("htf_trend_summary") if hasattr(frame, "attrs") else {}
+        mixed = False
+        if isinstance(summary, dict):
+            p5 = summary.get("5m")
+            p15 = summary.get("15m")
+            if isinstance(p5, dict) and isinstance(p15, dict):
+                try:
+                    mixed = (
+                        float(p5.get("mid", 0)) > float(p5.get("prev_mid", 0))
+                        and float(p15.get("mid", 0)) < float(p15.get("prev_mid", 0))
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    mixed = False
+        if htf_block is None or mixed:
+            if state_machine is not None:
+                try:
+                    from core.gateway.order_gateway import is_live_trading_allowed
+                    if not is_live_trading_allowed():
+                        state_machine.on_close_completed(
+                            realized_pnl=0.0,
+                            reason=pivot_reason,
+                            exit_price=price,
+                        )
+                        if persist:
+                            state_machine.save()
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    pass
+            return True, TradeIntent(
+                IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
+                price=price, reason=pivot_reason,
+                indicators={"closed_5m_true_pivot": {"reason": pivot_reason}},
+            )
+    if should_exit:
+        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+        htf_block = htf_cycle_exit_block_reason(
+            position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
+        )
+        pivot_ok = False
+        try:
+            from core.gates.true_pivot_gate import close_5m_pivot_authority
+            pivot_ok, _, _ = close_5m_pivot_authority(
+                frame, side, position=position, frame_5m=frame_5m, frame_15m=frame_15m,
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            pivot_ok = False
+        if pivot_ok and htf_block is None:
+            return True, TradeIntent(
+                IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
+                price=price, reason=exit_reason,
+                indicators={"closed_5m_kc_trend_end": exit_evidence},
+            )
     return True, TradeIntent(
         IntentType.NONE, symbol=symbol,
         reason=f"LOBSTER_5M_KC_STATE_{evidence['direction']}_HOLD",
@@ -3230,11 +3284,15 @@ async def _run_step4_dry_run_pipeline(
                     "lobster_mapped_5m_turn": {
                         **_htf_entry_det,
                         "valid": True,
-                        "kc_middle_1m": _lobster_1m_mid,
-                        "kc_middle_5m": float(_htf_entry_det["kc_middle"]),
-                        "kc_upper_5m": float(_htf_entry_det["kc_upper"]),
-                        "kc_lower_5m": float(_htf_entry_det["kc_lower"]),
-                        "atr_5m": float(_htf_entry_det["atr"]),
+                        "kc_middle_1m": (
+                            float(frame.iloc[-1].get("kc_middle"))
+                            if "kc_middle" in frame.columns and len(frame) > 0
+                            else float(_htf_entry_det.get("kc_middle", 0.0))
+                        ),
+                        "kc_middle_5m": float(_htf_entry_det.get("kc_middle", 0.0)),
+                        "kc_upper_5m": float(_htf_entry_det.get("kc_upper", 0.0)),
+                        "kc_lower_5m": float(_htf_entry_det.get("kc_lower", 0.0)),
+                        "atr_5m": float(_htf_entry_det.get("atr", 0.0)),
                     },
                     "lobster_dual_track_entry": {**_htf_entry_det, "valid": True},
                     "raw_df": frame,
@@ -3332,6 +3390,23 @@ async def _run_step4_dry_run_pipeline(
             is_htf_only_entry = True
             paper_core_three_line_entry = True
             is_lobster_mapped_turn_entry = False
+
+    if intent.is_open and is_htf_only_entry:
+        if isinstance(getattr(engine, "account", None), PaperAccount):
+            from core.services.paper_entry_guard import paper_entry_precondition
+
+            chop_allowed, chop_reason = paper_entry_precondition(frame)
+            if not chop_allowed:
+                audit_entry_block(
+                    "PAPER_ENTRY_CHOP",
+                    str(chop_reason),
+                    intent.side.value if intent.side else "NONE",
+                )
+                intent = TradeIntent(
+                    IntentType.NONE, symbol=symbol, reason=str(chop_reason),
+                )
+                is_htf_only_entry = False
+                paper_core_three_line_entry = False
 
     if intent.is_open and is_htf_only_entry:
         from core.gates.htf_trend_lock import evaluate_5m_cycle_start_entry_window
@@ -3693,6 +3768,30 @@ async def _run_step4_dry_run_pipeline(
                     symbol, position_before.side.value, htf_two_stage_reason,
                 )
             else:
+                try:
+                    from core.gateway.order_gateway import is_live_trading_allowed
+                    if not is_live_trading_allowed():
+                        from core.gates.true_pivot_gate import close_5m_pivot_authority
+                        attrs_pivot = getattr(frame, "attrs", {}) or {}
+                        pivot_ok, pivot_reason, pivot_details = close_5m_pivot_authority(
+                            frame,
+                            position_before.side.value,
+                            position=position_before,
+                            frame_5m=attrs_pivot.get("df_5m"),
+                            frame_15m=attrs_pivot.get("df_15m"),
+                        )
+                        if pivot_ok:
+                            authorized_exit = pivot_reason
+                            sm.on_close_completed(
+                                realized_pnl=0.0,
+                                reason=pivot_reason,
+                                exit_price=float(quote),
+                            )
+                            if persist_enabled:
+                                sm.save()
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    pass
+
                 if authorized_exit:
                     logger.info(
                         "STEP4_ORDINARY_EXIT_WAITING_5M_TRUE_PIVOT "
@@ -4080,8 +4179,6 @@ async def _run_step4_dry_run_pipeline(
             # consolidation check, including HTF-only and pivot-flip entries.
             if (
                 isinstance(getattr(engine, "account", None), PaperAccount)
-                and not is_lobster_mapped_turn_entry
-                and not is_lobster_5m_state_entry
             ):
                 from core.services.paper_entry_guard import paper_entry_precondition
 
@@ -5364,6 +5461,45 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
                 bool(getattr(engine, "persist_state", True)),
                 state_machine=state_machine,
             )
+            if reason_upper in {
+                "EXIT_BY_HTF_5M_TRUE_PEAK",
+                "EXIT_BY_HTF_5M_TRUE_VALLEY",
+            }:
+                try:
+                    from core.gates.true_pivot_gate import close_5m_pivot_authority
+                    from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
+                    side = "LONG" if "PEAK" in reason_upper else "SHORT"
+                    attrs = getattr(frame, "attrs", {}) or {}
+                    pivot_ok, pivot_reason, _ = close_5m_pivot_authority(
+                        frame,
+                        side,
+                        position=position,
+                        frame_5m=attrs.get("df_5m"),
+                        frame_15m=attrs.get("df_15m"),
+                    )
+                    htf_block = htf_cycle_exit_block_reason(
+                        position_payload or position,
+                        frame,
+                        frame_5m=attrs.get("df_5m"),
+                        frame_15m=attrs.get("df_15m"),
+                    )
+                    summary = attrs.get("htf_trend_summary") if isinstance(attrs, dict) else {}
+                    mixed = False
+                    if isinstance(summary, dict):
+                        p5 = summary.get("5m")
+                        p15 = summary.get("15m")
+                        if isinstance(p5, dict) and isinstance(p15, dict):
+                            try:
+                                mixed = (
+                                    float(p5.get("mid", 0)) > float(p5.get("prev_mid", 0))
+                                    and float(p15.get("mid", 0)) < float(p15.get("prev_mid", 0))
+                                )
+                            except (TypeError, ValueError, OverflowError):
+                                mixed = False
+                    if pivot_ok and pivot_reason == reason and (htf_block is None or mixed):
+                        return False
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    pass
             from core.services.lobster_5m_policy import LOBSTER_TREND_EXIT_REASONS
             authorized = bool(
                 active and authority.is_close
