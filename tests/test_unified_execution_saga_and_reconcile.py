@@ -21,6 +21,7 @@ from core.services.unified_execution_saga import (
     SQLiteCASConflictError,
     SQLiteExecutionStore,
     UnifiedExecutionCoordinator,
+    _sync_paper_account_open,
     reconcile_three_way_startup,
 )
 
@@ -42,6 +43,80 @@ def _empty_paper_account() -> PaperAccount:
     acct.reconciliation_required = False
     acct.manual_review_reason = ""
     return acct
+
+
+def test_step4_paper_sync_preserves_actual_open_timestamp_for_exits_and_charts():
+    import math
+    import pandas as pd
+
+    from core.services.exits.abnormal_candle_exit import live_adverse_waterfall_evidence
+    from core.services.exits.authorized_position_exit import strategy_exit_bar_block_reason
+    from core.services.symbol_runner import _repair_step4_account_open_timestamp
+
+    account = _empty_paper_account()
+    now_ms = time.time() * 1000
+    bar_ms = math.floor(now_ms / 60_000) * 60_000
+    opened_ms = int(now_ms - 5_000)
+    _sync_paper_account_open(
+        account,
+        "龙虾/USDT",
+        side="LONG",
+        entry_price=100.0,
+        qty=2.0,
+        leverage=5.0,
+        margin=40.0,
+        position_uid="position-open-time-1",
+        open_timestamp_ms=opened_ms,
+        persist=False,
+    )
+
+    position = account.positions["龙虾/USDT"]
+    metadata = account.position_meta["龙虾/USDT"]
+    assert position["open_timestamp_ms"] == opened_ms
+    assert position["open_timestamp"] == opened_ms / 1000.0
+    assert metadata["open_timestamp_ms"] == opened_ms
+    assert strategy_exit_bar_block_reason(position, metadata) != "VETO_EXIT_OPEN_TIME_INVALID"
+
+    position.pop("open_timestamp_ms")
+    position.pop("open_timestamp")
+    metadata.pop("open_timestamp_ms")
+    metadata.pop("open_timestamp")
+    state_machine = PositionStateMachine(symbol="龍蝦/USDT", cooldown_bars_config=0)
+    state_machine.position_uid = "position-open-time-1"
+    state_machine.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=2.0,
+        leverage=5.0,
+        margin=40.0,
+        timestamp_ms=opened_ms,
+        extra={"position_uid": "position-open-time-1"},
+    )
+    assert _repair_step4_account_open_timestamp(
+        state_machine, account, "龍蝦/USDT", persist=False,
+    )
+    assert position["open_timestamp_ms"] == opened_ms
+    assert metadata["open_timestamp"] == opened_ms / 1000.0
+
+    frame = pd.DataFrame([
+        {
+            "timestamp": bar_ms - 60_000, "open": 100.0, "high": 101.0,
+            "low": 99.0, "close": 100.0, "atr": 2.0, "kc_middle": 99.0,
+            "is_closed": True,
+        },
+        {
+            "timestamp": bar_ms, "open": 100.0, "high": 100.0,
+            "low": 95.9, "close": 96.0, "atr": 99.0, "kc_middle": math.nan,
+            "is_closed": False,
+        },
+    ])
+    frame.attrs.update(
+        timeframe_ms=60_000,
+        snapshot_ms=now_ms,
+        live_kc_middle=99.0,
+        live_kc_middle_bar_timestamp=bar_ms,
+    )
+    assert live_adverse_waterfall_evidence(position, frame, 96.0) is not None
 
 
 def test_sqlite_cas_conflict_and_idempotent_transaction(tmp_path):
@@ -236,19 +311,21 @@ def test_net_roi_profit_lock_tiers_and_monotonic_floor():
         "entry_fee": 0.0,
         "extra": {},
     }
-    # Peak +6% -> floor +2%
+    # Peak +6% net ROE stays below the current +10% arming threshold.
     hit1, _, st1 = evaluate_net_roi_staged_profit_lock(pos, 101.4, side="LONG")
     assert hit1 is False
-    assert st1["locked_roi_floor"] == pytest.approx(2.0)
+    assert st1["locked_roi_floor"] == pytest.approx(0.0)
 
-    # Peak +13% -> floor +10%
+    # Peak +13% net ROE arms the +5% floor.
     hit2, _, st2 = evaluate_net_roi_staged_profit_lock(pos, 102.8, side="LONG")
     assert hit2 is False
     assert st2["peak_net_roi"] >= 12.0
-    assert st2["locked_roi_floor"] >= 9.0
+    assert st2["locked_roi_floor"] >= 5.0
 
-    # Retrace below locked floor -> triggers PROFIT_LOCK
-    hit3, reason3, _ = evaluate_net_roi_staged_profit_lock(pos, 101.8, side="LONG")
+    # Retrace through the floor on a confirmed close triggers PROFIT_LOCK.
+    hit3, reason3, _ = evaluate_net_roi_staged_profit_lock(
+        pos, 101.0, side="LONG", confirmation_price=101.0,
+    )
     assert hit3 is True
     assert reason3 == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"
 

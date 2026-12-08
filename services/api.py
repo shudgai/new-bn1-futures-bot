@@ -46,7 +46,9 @@ from core.config import (
     get_effective_slot_count,
 )
 from core.engine import engine
-from core.symbol_aliases import is_lobster_symbol, to_binance_usdm_symbol
+from core.symbol_aliases import (
+    is_lobster_symbol, to_binance_usdm_symbol, to_canonical_display_symbol,
+)
 from core.paper_account import PaperAccount, get_taipei_now_str
 from core.trade_history_analysis import TradeHistoryAnalyzer
 from services.ma3_pivot_analysis import analyze_ma3_pivots
@@ -103,6 +105,75 @@ def _paper_account_tracker():
     return tracker
 
 
+def _step4_position_has_confirmed_open_ledger(symbol: str, state_machine: Any) -> bool:
+    """Expose Step4-only positions only when the paper ledger confirms the fill."""
+    position = getattr(state_machine, "current_position", None)
+    if (
+        position is None
+        or not getattr(position, "is_active", False)
+        or str(getattr(getattr(state_machine, "status", None), "value", "")).upper()
+        != "OPEN"
+    ):
+        return False
+    extra = getattr(position, "extra", None)
+    extra = extra if isinstance(extra, dict) else {}
+    uid = str(
+        getattr(state_machine, "position_uid", "")
+        or extra.get("position_uid") or extra.get("position_id") or ""
+    )
+    side = str(getattr(position.side, "value", position.side) or "").upper()
+    try:
+        qty = abs(float(position.qty))
+        entry_price = float(position.entry_price)
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return False
+    if (
+        not uid or side not in ("LONG", "SHORT")
+        or not all(math.isfinite(value) and value > 0 for value in (qty, entry_price))
+    ):
+        return False
+
+    try:
+        records = _paper_account_tracker().get_open_position_records()
+    except Exception:
+        return False
+    matches = []
+    canonical = to_canonical_display_symbol(symbol)
+    for record in records:
+        record_symbol = to_canonical_display_symbol(str(getattr(record, "symbol", "") or ""))
+        record_uid = str(
+            getattr(record, "position_uid", None)
+            or getattr(record, "position_id", None) or ""
+        )
+        record_extra = getattr(record, "extra", None)
+        record_extra = record_extra if isinstance(record_extra, dict) else {}
+        partial_close = (
+            str(getattr(record, "record_type", "")).upper() == "CLOSE"
+            and str(record_extra.get("action", "")).upper() == "CLOSE_PARTIAL"
+        )
+        snapshot = record_extra.get("position_snapshot") if partial_close else None
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        record_type = "OPEN" if partial_close and snapshot else str(
+            getattr(record, "record_type", "")
+        ).upper()
+        try:
+            record_qty = abs(float(snapshot.get("qty", 0.0) if partial_close else getattr(record, "qty", 0.0)))
+            record_entry = float(snapshot.get("entry_price", 0.0) if partial_close else getattr(record, "entry_price", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if (
+            record_symbol == canonical
+            and record_uid == uid
+            and record_type == "OPEN"
+            and str(getattr(record, "execution_status", "CONFIRMED")).upper() == "CONFIRMED"
+            and str(snapshot.get("side", getattr(record, "side", "")) if partial_close else getattr(record, "side", "")).upper() == side
+            and math.isclose(record_qty, qty, rel_tol=1e-8, abs_tol=1e-8)
+            and math.isclose(record_entry, entry_price, rel_tol=1e-8, abs_tol=1e-10)
+        ):
+            matches.append(record)
+    return len(matches) == 1
+
+
 def _account_balance_snapshot() -> dict:
     """Read the balance ledger used by the active execution path.
 
@@ -115,10 +186,10 @@ def _account_balance_snapshot() -> dict:
         tracker = _paper_account_tracker()
         wallet = float(tracker.current_balance)
         reserved_margin = 0.0
-        for sm in _step4_state_machines().values():
-            pos = getattr(sm, "current_position", None)
-            if pos is None or not getattr(pos, "is_active", False):
+        for symbol, sm in _step4_state_machines().items():
+            if not _step4_position_has_confirmed_open_ledger(symbol, sm):
                 continue
+            pos = getattr(sm, "current_position", None)
             leverage = max(float(getattr(pos, "leverage", 5.0) or 5.0), 1.0)
             reserved_margin += float(pos.entry_price) * float(pos.qty) / leverage
         return {
@@ -347,7 +418,7 @@ def visible_symbols():
     """Include persisted Step 4 positions as well as account positions."""
     step4_symbols = [
         symbol for symbol, sm in _step4_state_machines().items()
-        if getattr(sm, "current_position", None) is not None
+        if _step4_position_has_confirmed_open_ledger(symbol, sm)
     ]
     return list(dict.fromkeys([
         *DEFAULT_SYMBOLS,
@@ -461,7 +532,11 @@ def current_unrealized_pnl() -> float:
     account_symbols = set(engine.account.positions)
     for symbol, sm in _step4_state_machines().items():
         pos = getattr(sm, "current_position", None)
-        if pos is None or symbol in account_symbols or not getattr(pos, "is_active", False):
+        if (
+            symbol in account_symbols
+            or not _step4_position_has_confirmed_open_ledger(symbol, sm)
+            or pos is None
+        ):
             continue
         price = _position_current_price(
             symbol, {"entry_price": pos.entry_price}, visible_tickers(),
@@ -484,7 +559,11 @@ def estimated_net_unrealized_pnl() -> float:
     account_symbols = set(engine.account.positions)
     for symbol, sm in _step4_state_machines().items():
         pos = getattr(sm, "current_position", None)
-        if pos is None or symbol in account_symbols or not getattr(pos, "is_active", False):
+        if (
+            symbol in account_symbols
+            or not _step4_position_has_confirmed_open_ledger(symbol, sm)
+            or pos is None
+        ):
             continue
         price = _position_current_price(
             symbol, {"entry_price": pos.entry_price}, visible_tickers(),
@@ -504,10 +583,26 @@ def positions_with_triggers():
     tickers = visible_tickers()
     for symbol, pos in engine.account.positions.items():
         merged = dict(pos)
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster_5m_policy = lobster_5m_policy_enabled(symbol)
+        merged["lobster_5m_policy"] = lobster_5m_policy
         merged["trigger"] = engine.position_triggers.get(symbol, {"active": False, "reasons": []})
         
         # 確保前端能拿到最新的鎖利狀態 (從 meta 中還原，避免被 API refresh 覆蓋)
         meta = engine.account.position_meta.get(symbol, {})
+        if lobster_5m_policy:
+            for key in (
+                "tp", "atr_tp", "take_profit_price", "profit_lock_display_sl",
+                "active_trailing_stop", "native_trailing_tier",
+                "is_breakeven_moved", "profit_lock_usdt_armed",
+            ):
+                meta.pop(key, None)
+            original_sl = float(
+                pos.get("initial_sl") or meta.get("initial_sl")
+                or pos.get("sl") or 0.0
+            )
+            merged["sl"] = original_sl
+            merged["tp"] = 0.0
         if "channel_profit_protection" in meta:
             merged["channel_profit_protection"] = meta["channel_profit_protection"]
         
@@ -520,10 +615,22 @@ def positions_with_triggers():
         merged["estimated_net_unrealized_pnl"] = net_pnl
 
         # 即時計算 ROI 階梯鎖利。API 與執行引擎共用同一狀態，避免 UI 顯示過期階數。
-        from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
-        net_lock_state = update_net_roi_profit_lock_state(
-            pos, current_price, merged.get("side"),
-        ) or {}
+        if lobster_5m_policy:
+            net_lock_state = {}
+            for key in (
+                "net_roi_profit_lock_state", "gross_profit_lock_state",
+                "staged_profit_lock_state", "profit_lock_display_label",
+                "locked_profit_usdt", "locked_roi_floor", "locked_roi_pct",
+                "trailing_profit_lock_armed", "profit_lock_usdt_armed",
+                "fixed_profit_lock_ladder", "channel_profit_protection",
+            ):
+                pos.pop(key, None)
+                merged.pop(key, None)
+        else:
+            from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
+            net_lock_state = update_net_roi_profit_lock_state(
+                pos, current_price, merged.get("side"),
+            ) or {}
         pos["net_roi_profit_lock_state"] = net_lock_state
         # Keep the flattened fields the chart consumes aligned with the shared
         # lock state; older persisted values can otherwise mask a live lock.
@@ -566,11 +673,15 @@ def positions_with_triggers():
         )
         
         # --- 止損止盈 ---
-        merged["sl"] = float(merged.get("sl") or meta.get("sl") or meta.get("active_stop_price") or meta.get("defense_line") or 0.0)
-        merged["tp"] = float(merged.get("tp") or meta.get("tp") or 0.0)
+        if lobster_5m_policy:
+            merged["sl"] = original_sl
+            merged["tp"] = 0.0
+        else:
+            merged["sl"] = float(merged.get("sl") or meta.get("sl") or meta.get("active_stop_price") or meta.get("defense_line") or 0.0)
+            merged["tp"] = float(merged.get("tp") or meta.get("tp") or 0.0)
 
         # --- ★ ATR 固定雙軌線（由 profit_protection_service 寫回 position）---
-        merged["atr_tp"] = float(merged.get("atr_tp") or meta.get("atr_tp") or 0.0)
+        merged["atr_tp"] = 0.0 if lobster_5m_policy else float(merged.get("atr_tp") or meta.get("atr_tp") or 0.0)
         merged["atr_sl"] = float(merged.get("atr_sl") or meta.get("atr_sl") or 0.0)
 
 
@@ -585,7 +696,10 @@ def positions_with_triggers():
     step4_sms = _step4_state_machines()
     if isinstance(step4_sms, dict):
         for symbol, sm in step4_sms.items():
-            if symbol not in account_symbols and getattr(sm, "current_position", None):
+            if (
+                symbol not in account_symbols
+                and _step4_position_has_confirmed_open_ledger(symbol, sm)
+            ):
                 if getattr(sm, "status", None) and getattr(sm.status, "value", None) == "OPEN":
                     pos = sm.current_position
                     if float(getattr(pos, "qty", 0.0) or 0.0) <= 0 or float(getattr(pos, "entry_price", 0.0) or 0.0) <= 0:
@@ -613,7 +727,12 @@ def positions_with_triggers():
                     }
                     _, estimated_net_pnl = _position_pnl(pos_dict, current_price)
                     from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
-                    net_lock_state = update_net_roi_profit_lock_state(pos_dict, current_price, side_str) or {}
+                    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+                    lobster_5m_policy = lobster_5m_policy_enabled(symbol)
+                    net_lock_state = (
+                        {} if lobster_5m_policy else
+                        update_net_roi_profit_lock_state(pos_dict, current_price, side_str) or {}
+                    )
                     floor = float(net_lock_state.get("locked_roi_floor") or 0.0)
                     display_lbl = f"淨 ROE 峰值 {net_lock_state.get('peak_net_roi', 0.0):.2f}% / 底線 {floor:.2f}%" if floor > 0 else "未啟動"
                     peak_net_roi = float(net_lock_state.get("peak_net_roi") or 0.0)
@@ -621,6 +740,7 @@ def positions_with_triggers():
 
                     result.append({
                         "symbol": symbol,
+                        "lobster_5m_policy": lobster_5m_policy,
                         "side": side_str,
                         "entry_price": pos.entry_price,
                         "qty": pos.qty,
@@ -807,7 +927,7 @@ def all_historical_trades():
 
     for symbol, sm in _step4_state_machines().items():
         pos = getattr(sm, "current_position", None)
-        if pos is None or not getattr(pos, "is_active", False):
+        if pos is None or not _step4_position_has_confirmed_open_ledger(symbol, sm):
             continue
         side = str(getattr(pos.side, "value", pos.side)).upper()
         open_ts = int(getattr(pos, "open_timestamp_ms", 0) or 0)
@@ -954,8 +1074,10 @@ async def startup_event():
     from core.services.exits.htf_only_exit import POSITION_EXIT_POLICY_CONFIG
     from core.services.strategies.unified_entry_strategy import trend_continuation_reentry_ready
     cfg = POSITION_EXIT_POLICY_CONFIG
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    lobster_8006_enabled = lobster_5m_policy_enabled("龙虾/USDT")
     logger.warning(
-        "POSITION_EXIT_POLICY=%s scope=EXISTING_AND_NEW "
+        "POSITION_EXIT_POLICY=%s scope=%s "
         "price_atr_stops=%s ordinary_kc_reversal=%s "
         "exit_decision_timeframe=%s exit_confirmation=%s "
         "ordinary_exit_1m_enabled=%s meme_holding_timeframe=%s "
@@ -965,6 +1087,7 @@ async def startup_event():
         "profit_lock_stage_interval_net_roe=%s profit_lock_floor_increment_net_roe=%s "
         "profit_lock_fixed_giveback_percentage_points=%s",
         cfg["policy"],
+        "OTHER_SYMBOLS_ONLY" if lobster_8006_enabled else "EXISTING_AND_NEW",
         "DISABLED" if price_atr_stop_disabled({}) else "ENABLED",
         cfg["ordinary_kc_reversal"],
         cfg["exit_decision_timeframe"],
@@ -981,6 +1104,16 @@ async def startup_event():
         cfg["profit_lock_floor_increment_net_roe"],
         cfg["profit_lock_fixed_giveback_percentage_points"],
     )
+    if lobster_8006_enabled:
+        logger.warning(
+            "LOBSTER_5M_POLICY symbol=龙虾/USDT service_port=8006 "
+            "entry=THREE_CLOSED_1M_ROLLING_MAPPED_5M_KC_MIDS_AND_1M_STRUCTURE "
+            "15M_DIRECTIONAL_VETO=DISABLED doji_wick_filter=TURN_ALIGNED_WITHIN_0.5_ATR "
+            "exit=CLOSED_1M_ROLLING_MAPPED_5M_MIDLINE_DIRECTION_REVERSAL "
+            "close_ratio=1.0 close_in_flight=ENABLED reduceOnly=ENABLED "
+            "other_strategy_exits=DISABLED partial_tp=DISABLED profit_lock=DISABLED "
+            "initial_hard_stop=RETAINED reentry=same_side_cooldown_opposite_side_confirmed"
+        )
     logger.warning(
         "ENTRY_REVERSAL_POLICY authority=KC_OUTER_TURN_THEN_MA5_MA15_CROSS "
         "pivot_lookback=10_CLOSED_1M cross_age=0_TO_3_CLOSED_BARS "
@@ -1711,6 +1844,28 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             else "DOWN" if kc_slope is not None and kc_slope < 0
             else "FLAT" if kc_slope == 0 else "UNKNOWN"
         )
+        mapped_5m_by_index = {}
+        if timeframe == "1m":
+            try:
+                from core.services.mapped_5m_kc import rolling_mapped_5m_kc_midline
+                frame_5m = (
+                    getattr(engine, "_macro_trend_frame_5m", {}) or {}
+                ).get(symbol)
+                if frame_5m is None or frame_5m.empty:
+                    frame_5m = await asyncio.wait_for(
+                        fetch_chart_klines(
+                            engine.exchange, symbol, timeframe="5m", limit=100,
+                            keep_live=True, max_retries=1,
+                        ),
+                        timeout=4.0,
+                    )
+                    if frame_5m is not None and not frame_5m.empty:
+                        frame_5m = engine.strategy.compute_indicators(frame_5m.copy())
+                mapped_values = rolling_mapped_5m_kc_midline(df, frame_5m)
+                if len(mapped_values) == len(df):
+                    mapped_5m_by_index = dict(zip(df.index, mapped_values))
+            except Exception as exc:
+                logger.warning("CHART_MAPPED_5M_KC_UNAVAILABLE symbol=%s error=%s", symbol, exc)
         trade_markers = {}
         # 1. 彙整所有成交事件（包括 paper_trades.jsonl 中的歷史開平倉）
         marker_events = []
@@ -1844,7 +1999,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
         if isinstance(step4_sms, dict) and symbol in step4_sms:
             cur_sm = step4_sms[symbol]
             position = getattr(cur_sm, "current_position", None)
-            if getattr(cur_sm, "is_active", False) and position is not None:
+            if _step4_position_has_confirmed_open_ledger(symbol, cur_sm):
                 to_dict = getattr(position, "to_dict", None)
                 active_positions.append(to_dict() if callable(to_dict) else position)
 
@@ -2138,6 +2293,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "atr": None if pd.isna(indicators.loc[index, 'atr']) else indicators.loc[index, 'atr'],
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
+                "kc_middle_5m_mapped": mapped_5m_by_index.get(index),
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],
                 "trade_markers": trade_markers.get(index, []),
                 "chop_markers": chop_markers.get(index, []),

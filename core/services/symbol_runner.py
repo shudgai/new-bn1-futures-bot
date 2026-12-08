@@ -1467,21 +1467,105 @@ def _update_step4_turbo_peak_trailing(
 def _lobster_5m_position_policy_intent(
     engine: Any, symbol: str, position: Any, frame: Any, quote: float,
     current_intent: Any, persist: bool, state_machine: Any = None,
+    quote_timestamp: Any = None, amount_usdt: float = 0.0,
 ) -> tuple[bool, Any]:
-    """LOBSTER exits only on a closed 1m sample of the rolling 5m KC midline turn."""
-    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-    if not lobster_5m_policy_enabled(symbol) or position is None or not position.is_active:
+    """Drive Lobster entries and ordinary exits solely from native closed 5m KC state."""
+    from core.services.lobster_5m_policy import (
+        evaluate_lobster_5m_trend_entry,
+        evaluate_lobster_5m_trend_exit,
+        lobster_5m_policy_enabled,
+        lobster_native_5m_kc_state,
+    )
+    if not lobster_5m_policy_enabled(symbol):
         return False, current_intent
 
-    from core.models.trading_types import IntentType, TradeIntent
+    from core.models.trading_types import IntentType, Side, TradeIntent
+    attrs = getattr(frame, "attrs", {}) or {}
+    account = getattr(engine, "account", None)
+    frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+    frame_15m = attrs.get("df_15m") if isinstance(attrs, dict) else None
+    if frame_5m is None:
+        for owner in (account, engine):
+            cached = getattr(owner, "_macro_trend_frame_5m", {}) if owner is not None else {}
+            if isinstance(cached, dict) and cached.get(symbol) is not None:
+                frame_5m = cached[symbol]
+                break
+    if frame_15m is None:
+        for owner in (account, engine):
+            cached = getattr(owner, "_macro_trend_frame_15m", {}) if owner is not None else {}
+            if isinstance(cached, dict) and cached.get(symbol) is not None:
+                frame_15m = cached[symbol]
+                break
+
+    if position is None or not position.is_active:
+        evidence = lobster_native_5m_kc_state(frame_5m)
+        if evidence is None:
+            return True, TradeIntent(
+                IntentType.NONE, symbol=symbol,
+                reason="BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE",
+            )
+        last_bar_id = int(
+            getattr(state_machine, "last_lobster_5m_decision_bar_ms", 0) or 0
+        )
+        if evidence["bar_id"] <= last_bar_id:
+            return True, TradeIntent(
+                IntentType.NONE, symbol=symbol,
+                reason="LOBSTER_5M_KC_BAR_ALREADY_EVALUATED",
+                indicators={"lobster_5m_state": evidence},
+            )
+        if state_machine is not None:
+            state_machine.last_lobster_5m_decision_bar_ms = evidence["bar_id"]
+            if persist:
+                state_machine.save()
+        side, entry_reason, entry_evidence = evaluate_lobster_5m_trend_entry(
+            frame_5m, frame_15m, quote,
+            quote_timestamp=quote_timestamp,
+        )
+        if side is None:
+            return True, TradeIntent(
+                IntentType.NONE, symbol=symbol, reason=entry_reason,
+                indicators={"lobster_5m_state": entry_evidence},
+            )
+        side_enum = Side(side)
+        return True, TradeIntent(
+            intent_type=(
+                IntentType.OPEN_LONG if side_enum == Side.LONG
+                else IntentType.OPEN_SHORT
+            ),
+            symbol=symbol,
+            side=side_enum,
+            price=float(quote),
+            amount_usdt=float(amount_usdt),
+            reason=entry_reason,
+            indicators={"lobster_5m_state": entry_evidence},
+            extra={
+                "entry_type": "LOBSTER_5M_KC_STATE_MACHINE",
+                "entry_authority": "LOBSTER_5M_KC_STATE_MACHINE",
+                "lobster_5m_state_entry": {
+                    **entry_evidence, "valid": True,
+                },
+                "closed_bar_timestamp": evidence["bar_id"],
+                "channel_confirmation_bar_id": evidence["bar_id"],
+                "raw_df": frame,
+                "frame_5m": frame_5m,
+                "frame_15m": frame_15m,
+                "current_price": float(quote),
+                "quote_timestamp": quote_timestamp,
+            },
+        )
+
     from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
     reason = str(getattr(current_intent, "reason", "") or "")
     reason_upper = reason.upper()
-    is_hard_stop_intent = any(token in reason_upper for token in (
-        "HARD_STOP", "INITIAL_STOP", "STOP_LOSS",
-    ))
-    if current_intent.is_close and is_hard_stop_intent:
-        if POSITION_HARD_STOPS_ENABLED:
+    if current_intent.is_close and any(token in reason_upper for token in (
+        "HARD_STOP", "INITIAL_STOP", "STOP_LOSS", "CIRCUIT_BREAKER",
+        "BLACK_SWAN", "CATASTROPHIC", "LIQUIDATION",
+    )):
+        if POSITION_HARD_STOPS_ENABLED or any(
+            token in reason_upper for token in (
+                "CIRCUIT_BREAKER", "BLACK_SWAN", "CATASTROPHIC", "LIQUIDATION",
+            )
+        ):
             return True, current_intent
         logger.info(
             "STEP4_POSITION_STOP_DISABLED symbol=%s side=%s reason=%s",
@@ -1493,8 +1577,8 @@ def _lobster_5m_position_policy_intent(
 
     side = str(position.side.value)
     price = float(quote)
-    # Migrate positions from the former partial/BE/trailing-lock policy: the
-    # persisted initial stop is the only position stop retained for LOBSTER.
+    # Remove legacy position stops; account and market circuit breakers remain
+    # independent of this strategy exit path.
     extra = position.extra if isinstance(position.extra, dict) else {}
     try:
         original_stop = float(extra.get("initial_sl") or 0.0)
@@ -1509,6 +1593,8 @@ def _lobster_5m_position_policy_intent(
         "partial_tp_done", "partial_tp_skipped_min_notional", "partial_tp_reason",
         "partial_tp_breakeven_stop", "partial_tp_closed_qty", "partial_tp_fill_price",
         "profit_lock_floor", "trailing_stop_price", "peak_profit_lock_price",
+        "net_roe_profit_lock_state", "profit_lock_active", "peak_net_roe",
+        "profit_lock_stage", "last_profit_lock_update", "locked_roi_floor",
     )
     legacy_state = any(key in extra and extra.get(key) not in (None, False, 0, "") for key in legacy_keys)
     try:
@@ -1528,8 +1614,9 @@ def _lobster_5m_position_policy_intent(
         if original_stop_valid:
             position.stop_loss_price = original_stop
         else:
-            # A legacy break-even/trailing stop is not the original hard stop.
             position.stop_loss_price = 0.0
+            for key in ("initial_sl", "initial_risk", "atr_sl", "sl", "stop_loss"):
+                extra.pop(key, None)
         for key in legacy_keys:
             extra.pop(key, None)
         position.extra = extra
@@ -1550,9 +1637,6 @@ def _lobster_5m_position_policy_intent(
                     if original_stop_valid:
                         account_position["sl"] = original_stop
                         account_position["stop_loss_price"] = original_stop
-            if hasattr(account, "save_state"):
-                try:
-                    account.save_state()
                     elif not POSITION_HARD_STOPS_ENABLED:
                         for key in (
                             "sl", "stop_loss", "stop_loss_price",
@@ -1561,6 +1645,9 @@ def _lobster_5m_position_policy_intent(
                             account_position.pop(key, None)
                         account_position["sl"] = 0.0
                         account_position["stop_loss_price"] = 0.0
+            if hasattr(account, "save_state"):
+                try:
+                    account.save_state()
                 except Exception:
                     logger.exception("LOBSTER_PARTIAL_STATE_MIGRATION_FAILED symbol=%s", symbol)
         if persist and state_machine is not None:
@@ -1578,39 +1665,36 @@ def _lobster_5m_position_policy_intent(
             ),
         )
 
-    frame_5m = (getattr(frame, "attrs", {}) or {}).get("df_5m")
-    if frame_5m is None:
-        account = getattr(engine, "account", None)
-        frame_5m = (getattr(account, "_macro_trend_frame_5m", {}) or {}).get(symbol)
-    from core.services.lobster_5m_policy import lobster_closed_5m_kc_evidence
-    slope_evidence = lobster_closed_5m_kc_evidence(frame_5m)
-    opened_ms = float(getattr(position, "open_timestamp_ms", 0) or 0)
-    if opened_ms <= 0:
-        opened_seconds = float(getattr(position, "open_timestamp", 0) or 0)
-        opened_ms = opened_seconds * 1000.0 if 0 < opened_seconds < 1e11 else opened_seconds
-    # Require one complete 5m candle after entry before evaluating the trend turn.
-    entry_bar_id = int(opened_ms // 300_000) * 300_000 if opened_ms > 0 else 0
-    eligible = bool(
-        slope_evidence
-        and entry_bar_id > 0
-        and slope_evidence["bar_id"] >= entry_bar_id + 300_000
+    from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
+    risk_reason, _, risk_evidence = evaluate_lobster_independent_exit_risk(
+        position, frame, frame_5m, price,
     )
-    reversed_for_position = eligible and (
-        slope_evidence["turn_down"] if side == "LONG" else slope_evidence["turn_up"]
-    )
-    if reversed_for_position:
+    if risk_reason:
         return True, TradeIntent(
             IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
-            price=price, reason="EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
-            indicators={"closed_5m_kc_midline_reversal": slope_evidence},
+            price=price, reason=risk_reason,
+            indicators={"lobster_independent_exit_risk": risk_evidence},
         )
 
-    direction = (
-        slope_evidence["direction"] if eligible else "UNAVAILABLE_OR_PRE_ENTRY"
+    evidence = lobster_native_5m_kc_state(frame_5m)
+    if evidence is None:
+        return True, TradeIntent(
+            IntentType.NONE, symbol=symbol,
+            reason="BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE",
+        )
+    should_exit, exit_reason, exit_evidence = evaluate_lobster_5m_trend_exit(
+        frame_5m, side, position,
     )
+    if should_exit:
+        return True, TradeIntent(
+            IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
+            price=price, reason=exit_reason,
+            indicators={"closed_5m_kc_trend_end": exit_evidence},
+        )
     return True, TradeIntent(
         IntentType.NONE, symbol=symbol,
-        reason=f"LOBSTER_WAIT_CLOSED_1M_MAPPED_5M_MIDLINE_{direction}",
+        reason=f"LOBSTER_5M_KC_STATE_{evidence['direction']}_HOLD",
+        indicators={"lobster_5m_state": evidence},
     )
 
 
@@ -1676,7 +1760,7 @@ def _kc2bar_candidates(frame, symbol, quote):
         code = f"KC_2BAR_CONFIRM_{side}"
         decision = evaluate_entry_contract(
             frame,
-            price=execution_price,
+            price=quote,
             code=code,
             symbol=symbol,
         )
@@ -1733,93 +1817,9 @@ def _kc2bar_candidates(frame, symbol, quote):
     return candidates
 
 
-def _filter_authorities_by_kc_direction(authorities, frame):
-    """Remove entry authorities opposed to the latest verified closed KC slope."""
-    from core.services.candle_data import closed_entry_candles
-
-    if (
-        frame is None
-        or frame.empty
-        or not frame.attrs.get("entry_finality_verified")
-        or frame.attrs.get("timeframe_ms") not in (60_000, 180_000)
-    ):
-        return authorities, None
-    try:
-        closed = closed_entry_candles(frame)
-        if len(closed) < 2 or "kc_middle" not in closed:
-            return authorities, None
-        previous = float(closed.iloc[-2]["kc_middle"])
-        current = float(closed.iloc[-1]["kc_middle"])
-        if not math.isfinite(previous) or not math.isfinite(current):
-            return authorities, None
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return authorities, None
-
-    from core.gates.breakout_continuation_entry_gate import (
-        INSTANT_BREAKOUT_INSIDE,
-        INSTANT_BURST_BREAKOUT,
-        CONFIRMED_2BAR_BREAKOUT,
-        CONTINUATION_OUTSIDE_KC,
-    )
-    immediate_breakouts = [
-        item for item in authorities
-        if (
-            item.get("authority") == "KEY_LEVEL_DIP_SNIPER"
-            or (
-                item.get("authority") == "WILD_SWING"
-                and (
-                    item.get("signal", {}).get("structure_confirmation")
-                    in {
-                        INSTANT_BREAKOUT_INSIDE,
-                        INSTANT_BURST_BREAKOUT,
-                        CONFIRMED_2BAR_BREAKOUT,
-                        CONTINUATION_OUTSIDE_KC,
-                        "MEME_PEAK_HUNTER",
-                        "DIP_SNIPER",
-                        "MA_CROSSOVER",
-                        "MID_LINE_BREAKDOWN",
-                        "MID_LINE_BREAKOUT",
-                        "BREAKOUT",
-                        "CONTINUATION",
-                        "BREAK_STRONG",
-                        "BREAK_CONFIRM",
-                        "BREAK_CONFIRM_OPP",
-                        "BREAK_STRONG_ADD",
-                        "BREAK_SINGLE",
-                        "EMA_CROSS",
-                        "EMA_CROSS_DELAYED",
-                        "EMA_CROSS_FLIP",
-                    }
-                    or item.get("signal", {}).get("entry_source")
-                    in {
-                        "BREAK_STRONG",
-                        "BREAK_CONFIRM",
-                        "BREAK_CONFIRM_OPP",
-                        "BREAK_STRONG_ADD",
-                        "BREAK_SINGLE",
-                        "EMA_CROSS",
-                        "EMA_CROSS_DELAYED",
-                        "EMA_CROSS_FLIP",
-                    }
-                )
-            )
-        )
-    ]
-
-    # Flat/unknown KC is not permission to choose a side. Keep the existing
-    # conflict veto in that case; a directional closed KC can resolve only
-    # the authority that points against it.
-    if current > previous:
-        allowed_side = "LONG"
-    elif current < previous:
-        allowed_side = "SHORT"
-    else:
-        return authorities, None
-    filtered = [
-        item for item in authorities
-        if item.get("side") == allowed_side or item in immediate_breakouts
-    ]
-    return filtered, allowed_side
+def _filter_authorities_by_kc_direction(authorities, _frame):
+    """Keep candidates intact; opposite authorities require explicit arbitration."""
+    return authorities, None
 
 
 def _dispatch_wait_outbox(authority, symbol):
@@ -1859,8 +1859,7 @@ def _fresh_wait_quote(engine, symbol):
 
 
 def _observe_wait_entry(
-    engine, symbol, frame, quote, position_open, *,
-    five_minute_kc_rising=False, five_minute_kc_falling=False,
+    engine, symbol, frame, quote, position_open,
 ):
     from core.config import PAPER_TRADING
     from core.services.candle_data import closed_entry_candles
@@ -1908,8 +1907,11 @@ def _observe_wait_entry(
         quote_fresh=quote_fresh,
         position_open=position_open,
         authoritative_position_state=position_state_verified,
-        five_minute_kc_rising=five_minute_kc_rising,
-        five_minute_kc_falling=five_minute_kc_falling,
+        position_flat_timestamp_ms=(
+            getattr(account, "last_closed_at", {}).get(symbol)
+            if isinstance(getattr(account, "last_closed_at", None), dict)
+            else None
+        ),
     )
     signal_bar = (
         closed.iloc[-1].get("timestamp")
@@ -2010,34 +2012,10 @@ async def _run_wait_authorities(
         )
         return False
 
-    htf_summary = (getattr(frame, "attrs", {}) or {}).get("htf_trend_summary", {})
-    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-    if lobster_5m_policy_enabled(symbol):
-        five_minute_kc_rising, five_minute_kc_falling = (
-            authority.mapped_5m_midline_direction(closed.to_dict("records"))
-        )
-    else:
-        five_minute_pair = htf_summary.get("5m") if isinstance(htf_summary, dict) else None
-        try:
-            five_minute_kc_rising = bool(
-                isinstance(five_minute_pair, dict)
-                and float(five_minute_pair["mid"]) > float(five_minute_pair["prev_mid"])
-            )
-            five_minute_kc_falling = bool(
-                isinstance(five_minute_pair, dict)
-                and float(five_minute_pair["mid"]) < float(five_minute_pair["prev_mid"])
-            )
-        except (KeyError, TypeError, ValueError, OverflowError):
-            five_minute_kc_rising = False
-            five_minute_kc_falling = False
     wait_candidate = _observe_wait_entry(
         engine, symbol, entry_frame, quote, position_open=False,
-        five_minute_kc_rising=five_minute_kc_rising,
-        five_minute_kc_falling=five_minute_kc_falling,
     )
     _dispatch_wait_outbox(authority, symbol)
-    if position_was_open:
-        return False
 
     current_quote = _fresh_wait_quote(engine, symbol)
     if current_quote is None:
@@ -2180,6 +2158,13 @@ async def _submit_wait_entry(engine, symbol, frame, candidate):
 
 
 async def _submit_kc2bar_entry(engine, symbol, frame, candidate):
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    if lobster_5m_policy_enabled(symbol):
+        logger.warning(
+            "KC2BAR_ENTRY_SUBMISSION_BLOCKED symbol=%s reason=LOBSTER_5M_STATE_MACHINE_ONLY",
+            symbol,
+        )
+        return False
     authority = engine.wait_entry_authority
     trigger_id = str(candidate.get("trigger_id") or "")
     client_order_id = "KC2BAR" + trigger_id[:30]
@@ -2408,14 +2393,21 @@ async def _submit_claimed_authority(
     return False
 
 
-async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: float) -> None:
+async def _run_step4_dry_run_pipeline(
+    engine, symbol: str, frame: Any, quote: float,
+    *, _allow_lobster_immediate_flip: bool = True,
+) -> None:
     """Step 4 Dry-Run: Feed real-time data to KCMaOiMemeStrategy and update PositionStateMachine."""
-    if frame is None or getattr(frame, "empty", True) or len(frame) < 20:
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    lobster_policy_active = lobster_5m_policy_enabled(symbol)
+    if frame is None or getattr(frame, "empty", True) or len(frame) < (1 if lobster_policy_active else 20):
         return
 
     from core.services.candle_data import closed_entry_candles
     decision_frame = closed_entry_candles(frame)
-    if decision_frame.empty or len(decision_frame) < 20:
+    if decision_frame.empty or (
+        not lobster_policy_active and len(decision_frame) < 20
+    ):
         return
 
     from core.models.trading_types import (
@@ -2748,10 +2740,19 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     )
     from core.services.lobster_5m_policy import lobster_5m_policy_enabled
     if lobster_5m_policy_enabled(symbol):
-        # Lobster never bypasses the same-1m-bar lock or configured cooldown
-        # for a pivot flip. last_exit_candle_ts stores that candle's open time.
-        same_bar_pivot_flip = False
-        if _lobster_same_bar_exit_lock(symbol, sm, current_bar_open_ms):
+        # A normal, confirmed 5m reversal may flip on the same closed 1m bar,
+        # but only after the opposite closed-bar entry funnel passes. Stops
+        # and other exits keep the same-bar lock.
+        same_bar_normal_5m_flip = bool(
+            last_closed_ts > 0
+            and (last_closed_ts // 60_000 == now_ms // 60_000 or now_ms - last_closed_ts <= 120_000)
+            and str(getattr(sm, "last_closed_reason", "") or "").upper() in {
+                "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+                "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+            }
+        )
+        same_bar_pivot_flip = same_bar_normal_5m_flip
+        if _lobster_same_bar_exit_lock(symbol, sm, current_bar_open_ms) and not same_bar_normal_5m_flip:
             logger.info(
                 "STEP4_POST_EXIT_SAME_BAR_BLOCK symbol=%s reason=LOBSTER_SAME_1M_BAR_LOCK",
                 symbol,
@@ -2978,7 +2979,25 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 getattr(engine, "account", None), persist_enabled,
             )
 
-        if same_entry_bar:
+        lobster_same_bar_hard_stop = False
+        if same_entry_bar and lobster_5m_policy_enabled(symbol):
+            from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+            stop_price = float(getattr(pos_now, "stop_loss_price", 0.0) or 0.0)
+            lobster_same_bar_hard_stop = POSITION_HARD_STOPS_ENABLED and stop_price > 0 and (
+                (pos_now.side == Side.LONG and float(quote) <= stop_price)
+                or (pos_now.side == Side.SHORT and float(quote) >= stop_price)
+            )
+            if not lobster_same_bar_hard_stop:
+                logger.info(
+                    "LOBSTER_SAME_1M_ENTRY_CANDLE_EXIT_LOCK symbol=%s side=%s entry_bar_ms=%s current_bar_ms=%s",
+                    symbol,
+                    pos_now.side.value,
+                    (pos_now.extra or {}).get("entry_candle_open_time_ms"),
+                    current_bar_open_ms,
+                )
+                return
+
+        if same_entry_bar and not lobster_same_bar_hard_stop:
             same_bar_exit_reason = (
                 "TURBO_PEAK_TRAILING_EXIT"
                 if turbo_exit_evidence else
@@ -3053,59 +3072,75 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             if _c15 is not None:
                 _attrs_now["df_15m"] = _c15
 
-        # Sample the currently forming 5m KC mid only at each verified 1m
-        # close. The persistent WAIT authority deduplicates bars and retains
-        # the turn sequence across process restarts.
-        try:
-            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-            if lobster_5m_policy_enabled(symbol):
-                from core.services.candle_data import closed_entry_candles
-                one_minute_closed = closed_entry_candles(frame)
-                five_minute = _attrs_now.get("df_5m")
-                if len(one_minute_closed) and five_minute is not None and not five_minute.empty:
-                    one = one_minute_closed.iloc[-1]
-                    five = five_minute.iloc[-1]
-                    one_id = int(float(one["timestamp"]))
-                    five_id = int(float(five["timestamp"]))
-                    if one_id < 1_000_000_000_000:
-                        one_id *= 1000
-                    if five_id < 1_000_000_000_000:
-                        five_id *= 1000
-                    mapped_raw = one.get("mapped_5m_kc_middle")
-                    mapped_mid = float(mapped_raw) if mapped_raw is not None else 0.0
-                    if 0 <= one_id - five_id < 300_000 and mapped_mid > 0:
-                        authority = getattr(engine, "wait_entry_authority", None)
-                        if authority is not None:
-                            turn = authority.observe_lobster_mapped_5m_midline(
-                                symbol, one_id, mapped_mid,
-                            )
-                            turn.update({
-                                "close_1m": float(one["close"]),
-                                "kc_middle_1m": float(one.get("kc_middle", 0) or 0),
-                                "kc_middle_5m": mapped_mid,
-                                "kc_upper_5m": float(five.get("kc_upper", 0) or 0),
-                                "kc_lower_5m": float(five.get("kc_lower", 0) or 0),
-                                "atr_5m": float(five.get("atr", 0) or 0),
-                            })
-                            _attrs_now["lobster_mapped_5m_turn"] = turn
-        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as _mapped_turn_err:
-            logger.debug("LOBSTER_MAPPED_5M_TURN_SAMPLE_INVALID symbol=%s error=%s", symbol, _mapped_turn_err)
-
-    intent = strategy.evaluate(strategy_input=inp)
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    lobster_enabled = lobster_5m_policy_enabled(symbol)
+    intent = (
+        TradeIntent(IntentType.NONE, symbol=symbol, reason="LOBSTER_5M_STATE_MACHINE_ONLY")
+        if lobster_enabled else strategy.evaluate(strategy_input=inp)
+    )
+    _entry_quote_timestamps = getattr(engine, "_channel_entry_quote_times", {})
+    _entry_quote_timestamp = (
+        _entry_quote_timestamps.get(symbol)
+        if isinstance(_entry_quote_timestamps, dict) else None
+    )
+    if _entry_quote_timestamp is None and isinstance(_entry_quote_timestamps, dict):
+        _entry_quote_timestamp = _entry_quote_timestamps.get(
+            to_binance_usdm_symbol(symbol),
+        )
     lobster_policy_active, lobster_policy_intent = _lobster_5m_position_policy_intent(
         engine, symbol, position_before, frame, float(quote), intent,
         persist_enabled, state_machine=sm,
+        quote_timestamp=_entry_quote_timestamp,
+        amount_usdt=dynamic_notional,
     )
     paper_core_three_line_entry = False
     paper_core_signal = None
     is_pivot_flip_signal = False
     is_htf_only_entry = False
     is_lobster_mapped_turn_entry = False
-    _entry_quote_timestamp = None
+    is_lobster_5m_state_entry = False
+    post_exit_5m_long_evidence = None
+
+    if position_before is None and not lobster_policy_active:
+        try:
+            from core.services.post_exit_reentry_guard import (
+                evaluate_post_short_close_5m_long_gate,
+            )
+
+            _entry_attrs = getattr(frame, "attrs", {}) or {}
+            _short_to_long_ok, _, _short_to_long_details = (
+                evaluate_post_short_close_5m_long_gate(
+                    closed_side=getattr(sm, "last_closed_side", None),
+                    exit_reason=getattr(sm, "last_closed_reason", ""),
+                    exit_timestamp_ms=getattr(sm, "last_closed_timestamp_ms", 0),
+                    exit_5m_bar_ms=getattr(sm, "last_exit_5m_bar_ms", 0),
+                    frame_1m=frame,
+                    frame_5m=_entry_attrs.get("df_5m"),
+                    quote=quote,
+                )
+            )
+            if _short_to_long_ok:
+                post_exit_5m_long_evidence = {
+                    **_short_to_long_details,
+                    "exit_side": "SHORT",
+                    "exit_reason": str(getattr(sm, "last_closed_reason", "") or ""),
+                    "exit_timestamp_ms": int(
+                        getattr(sm, "last_closed_timestamp_ms", 0) or 0
+                    ),
+                    "exit_5m_bar_ms": int(
+                        getattr(sm, "last_exit_5m_bar_ms", 0) or 0
+                    ),
+                }
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            post_exit_5m_long_evidence = None
 
     if lobster_policy_active:
         intent = lobster_policy_intent
-    elif position_before is None:
+        is_lobster_5m_state_entry = bool(
+            intent.is_open
+            and (getattr(intent, "extra", None) or {}).get("lobster_5m_state_entry", {}).get("valid")
+        )
+    elif position_before is None and not lobster_policy_active:
         # ── [HTF-ONLY ENTRY] 全面停用 1m/3m 小週期開倉（含 1m strategy / 1m三線 / 1m破位 / 1m反轉 / 3m雙向引擎）──
         # 僅在大週期 (5m/15m) 趨勢開始或明確確立時才允許開倉
         from core.gates.htf_trend_lock import evaluate_htf_only_entry
@@ -3117,55 +3152,17 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             if isinstance(_entry_quote_timestamps, dict) else None
         )
         if _entry_quote_timestamp is None and isinstance(_entry_quote_timestamps, dict):
-            try:
-                from core.symbol_aliases import to_binance_usdm_symbol
-                _entry_quote_timestamp = _entry_quote_timestamps.get(
-                    to_binance_usdm_symbol(symbol),
-                )
-            except Exception:
-                _entry_quote_timestamp = None
-        from core.services.lobster_5m_policy import (
-            evaluate_lobster_5m_dual_track_entry,
-            lobster_5m_policy_enabled,
+            _entry_quote_timestamp = _entry_quote_timestamps.get(
+                to_binance_usdm_symbol(symbol),
+            )
+        _htf_side, _htf_entry_reason, _htf_entry_det = evaluate_htf_only_entry(
+            frame,
+            frame_5m=_attrs_entry.get("df_5m"),
+            frame_15m=_attrs_entry.get("df_15m"),
+            quote=float(quote),
+            quote_timestamp=_entry_quote_timestamp,
+            symbol=symbol,
         )
-        if lobster_5m_policy_enabled(symbol):
-            _htf_side, _htf_entry_reason, _htf_entry_det = (
-                evaluate_lobster_5m_dual_track_entry(
-                    frame,
-                    _attrs_entry.get("df_5m"),
-                    _attrs_entry.get("df_15m"),
-                    float(quote),
-                    quote_timestamp=_entry_quote_timestamp,
-                    reentry_count=int(getattr(sm, "re_entry_count_in_wave", 0) or 0),
-                    current_trend_id=str(getattr(sm, "wave_id", "") or ""),
-                )
-            )
-            if _htf_side in ("LONG", "SHORT") and isinstance(_attrs_entry, dict):
-                try:
-                    from core.services.candle_data import closed_entry_candles
-                    _closed_1m_for_lobster = closed_entry_candles(frame)
-                    _lobster_1m_mid = float(_closed_1m_for_lobster.iloc[-1]["kc_middle"])
-                except (KeyError, TypeError, ValueError, OverflowError, IndexError):
-                    _lobster_1m_mid = 0.0
-                _attrs_entry["lobster_dual_track_entry"] = {
-                    **_htf_entry_det, "valid": True,
-                }
-            if _htf_side is None:
-                audit_entry_block(
-                    "LOBSTER_DUAL_TRACK",
-                    str(_htf_entry_reason or "BLOCKED_LOBSTER_NO_DUAL_TRACK_SETUP"),
-                    "NONE",
-                    entry_details=_htf_entry_det,
-                )
-        else:
-            _htf_side, _htf_entry_reason, _htf_entry_det = evaluate_htf_only_entry(
-                frame,
-                frame_5m=_attrs_entry.get("df_5m"),
-                frame_15m=_attrs_entry.get("df_15m"),
-                quote=float(quote),
-                quote_timestamp=_entry_quote_timestamp,
-                symbol=symbol,
-            )
         if _htf_side in ("LONG", "SHORT"):
             # 1m 濾網：開多時 1m 紅K或 1m 中軌向下禁止開多；開空時 1m 綠K或 1m 中軌向上禁止開空
             _ltf_block_reason = None
@@ -3186,7 +3183,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             except Exception:
                 pass
 
-            if _ltf_block_reason and not lobster_5m_policy_enabled(symbol):
+            if (
+                _ltf_block_reason
+                and not lobster_5m_policy_enabled(symbol)
+                and post_exit_5m_long_evidence is None
+            ):
                 logger.info(
                     "🛡️ [HTF_ONLY_ENTRY_BLOCKED_BY_1M_FILTER] symbol=%s side=%s reason=%s quote=%.6f",
                     symbol,
@@ -3261,6 +3262,104 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 _htf_side or "NONE",
                 entry_details=_htf_entry_det,
             )
+
+    if position_before is None and not lobster_policy_active and post_exit_5m_long_evidence is not None:
+        if not (intent.is_open and intent.side == Side.LONG):
+            from core.gates.htf_trend_lock import evaluate_htf_only_entry
+
+            _attrs_entry = getattr(frame, "attrs", {}) or {}
+            _fallback_side, _fallback_reason, _fallback_details = (
+                evaluate_htf_only_entry(
+                    frame,
+                    frame_5m=_attrs_entry.get("df_5m"),
+                    frame_15m=_attrs_entry.get("df_15m"),
+                    quote=float(quote),
+                    quote_timestamp=_entry_quote_timestamp,
+                    symbol=symbol,
+                )
+            )
+            if _fallback_side != "LONG":
+                logger.info(
+                    "POST_SHORT_5M_LONG_HTF_GATE_BLOCKED symbol=%s reason=%s",
+                    symbol, _fallback_reason,
+                )
+                intent = TradeIntent(
+                    IntentType.NONE,
+                    symbol=symbol,
+                    reason=str(_fallback_reason or "BLOCKED_POST_SHORT_5M_LONG_HTF_GATE"),
+                    indicators=dict(getattr(intent, "indicators", {}) or {}),
+                )
+            else:
+                intent = TradeIntent(
+                    intent_type=IntentType.OPEN_LONG,
+                    symbol=symbol,
+                    side=Side.LONG,
+                    price=quote,
+                    amount_usdt=dynamic_notional,
+                    indicators={
+                        **dict(getattr(intent, "indicators", {}) or {}),
+                        "htf_only_entry": _fallback_details,
+                    },
+                    reason=f"HTF_POST_EXIT_SHORT_TO_LONG_5M:{_fallback_reason}",
+                    extra={
+                        "entry_type": "HTF_ONLY_ENTRY",
+                        "entry_authority": "HTF_ONLY",
+                        "htf_only": True,
+                        "raw_df": frame,
+                        "frame_5m": _attrs_entry.get("df_5m"),
+                        "frame_15m": _attrs_entry.get("df_15m"),
+                        "current_price": float(quote),
+                        "quote_timestamp": _entry_quote_timestamp,
+                        "closed_bar_timestamp": post_exit_5m_long_evidence["bar_5m_ms"],
+                        "channel_confirmation_bar_id": post_exit_5m_long_evidence["bar_5m_ms"],
+                    },
+                )
+                is_htf_only_entry = True
+                paper_core_three_line_entry = True
+                is_lobster_mapped_turn_entry = False
+
+        if intent.is_open and intent.side == Side.LONG:
+            intent.extra = dict(getattr(intent, "extra", {}) or {})
+            intent.extra.update({
+                "post_exit_5m_short_to_long": post_exit_5m_long_evidence,
+                "closed_bar_timestamp": post_exit_5m_long_evidence["bar_5m_ms"],
+                "channel_confirmation_bar_id": post_exit_5m_long_evidence["bar_5m_ms"],
+                "raw_df": frame,
+                "frame_5m": (getattr(frame, "attrs", {}) or {}).get("df_5m"),
+                "frame_15m": (getattr(frame, "attrs", {}) or {}).get("df_15m"),
+                "quote_timestamp": _entry_quote_timestamp,
+            })
+            is_htf_only_entry = True
+            paper_core_three_line_entry = True
+            is_lobster_mapped_turn_entry = False
+
+    if intent.is_open and is_htf_only_entry:
+        from core.gates.htf_trend_lock import evaluate_5m_cycle_start_entry_window
+
+        _entry_attrs = getattr(frame, "attrs", {}) or {}
+        _window_ok, _window_reason, _window_details = (
+            evaluate_5m_cycle_start_entry_window(
+                frame,
+                _entry_attrs.get("df_5m"),
+                side=intent.side.value if intent.side else "",
+                quote_timestamp=_entry_quote_timestamp,
+            )
+        )
+        if not _window_ok:
+            audit_entry_block(
+                "HTF_5M_ENTRY_WINDOW",
+                _window_reason,
+                intent.side.value if intent.side else "NONE",
+                entry_details=_window_details,
+            )
+            intent = TradeIntent(
+                IntentType.NONE, symbol=symbol, reason=_window_reason,
+                indicators={"5m_entry_window": _window_details},
+            )
+            is_htf_only_entry = False
+            paper_core_three_line_entry = False
+            is_lobster_mapped_turn_entry = False
+
     if intent.is_open:
         audit_entry_signal(
             intent.side.value if intent.side else "NONE",
@@ -3274,7 +3373,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
     if (
         is_paper_account and intent.is_open and not is_pivot_flip_signal
-        and not is_lobster_mapped_turn_entry
+        and not is_lobster_mapped_turn_entry and not is_lobster_5m_state_entry
     ):
         # ── [HTF_REGIME_GATE] 大週期三態分類一票否決（CHOP/逆勢/天花板追多/地板追空）──
         try:
@@ -3656,10 +3755,44 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
     # Closed-candle signal, live-quote execution: recheck the selected KC room at
     # the actual submission price so a valid close cannot become a late chase.
     if intent.is_open:
-        # HTF-only entries use a separate signal route, but must still pass the
-        # same live 1m MA5/MA15 direction alignment as every other entry.
         from core.services.entry_contract import entry_candle_color_problem
-        candle_color_problem = entry_candle_color_problem(
+        _lobster_signal_for_color = (intent.extra or {}).get("lobster_5m_state_entry", {})
+        _lobster_closed_entry_valid = False
+        if (
+            is_lobster_5m_state_entry
+            and isinstance(_lobster_signal_for_color, dict)
+            and _lobster_signal_for_color.get("valid") is True
+            and _lobster_signal_for_color.get("side") == intent.side.value
+        ):
+            from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_entry
+            _entry_attrs = getattr(frame, "attrs", {}) or {}
+            _frame_5m = _entry_attrs.get("df_5m") if isinstance(_entry_attrs, dict) else None
+            _frame_15m = _entry_attrs.get("df_15m") if isinstance(_entry_attrs, dict) else None
+            if _frame_5m is None:
+                _frame_5m = (getattr(engine.account, "_macro_trend_frame_5m", {}) or {}).get(symbol)
+            if _frame_15m is None:
+                _frame_15m = (getattr(engine.account, "_macro_trend_frame_15m", {}) or {}).get(symbol)
+            _verified_side, _verified_reason, _verified_lobster = evaluate_lobster_5m_trend_entry(
+                _frame_5m, _frame_15m, float(quote),
+                quote_timestamp=_entry_quote_timestamp,
+            )
+            _lobster_closed_entry_valid = bool(
+                _verified_side == intent.side.value
+                and _verified_lobster.get("bar_id") == _lobster_signal_for_color.get("bar_id")
+            )
+            if not _lobster_closed_entry_valid:
+                audit_entry_block(
+                    "LOBSTER_FINAL_5M_STATE_REVALIDATION",
+                    str(_verified_reason or "BLOCKED_LOBSTER_SIGNAL_CHANGED"),
+                    intent.side.value,
+                    entry_details=_verified_lobster,
+                )
+                return
+            _verified_lobster["valid"] = True
+            intent.extra = dict(intent.extra or {})
+            intent.extra["lobster_5m_state_entry"] = _verified_lobster
+            frame.attrs["lobster_5m_state_entry"] = _verified_lobster
+        candle_color_problem = None if _lobster_closed_entry_valid else entry_candle_color_problem(
             frame, quote, intent.side.value if intent.side else "", symbol=symbol,
         )
         if candle_color_problem:
@@ -3684,6 +3817,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             isinstance(getattr(engine, "account", None), PaperAccount)
             and intent.side == Side.SHORT
             and not is_htf_only_entry
+            and not is_lobster_5m_state_entry
         ):
             from core.services.paper_entry_guard import paper_short_entry_problem
 
@@ -3701,8 +3835,9 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
         )
         from core.services.ma5_entry_slope import quote_adjusted_entry_mas
 
-        live_mas = quote_adjusted_entry_mas(frame, quote)
-        if live_mas is None and not is_lobster_mapped_turn_entry:
+        lobster_5m_active = is_lobster_mapped_turn_entry or lobster_5m_policy_enabled(symbol)
+        live_mas = None if lobster_5m_active else quote_adjusted_entry_mas(frame, quote)
+        if live_mas is None and not lobster_5m_active:
             ma_alignment_problem = "BLOCKED_LIVE_MA5_MA15_DATA_INVALID"
             log_entry_gate(
                 engine, symbol, intent.side.value if intent.side else "NONE",
@@ -3716,7 +3851,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             )
             return
         live_ma5, previous_ma5, live_ma15 = live_mas or (0.0, 0.0, 0.0)
-        if is_lobster_mapped_turn_entry:
+        if lobster_5m_active:
             ma_alignment_problem = None
         elif intent.side == Side.LONG and live_ma5 <= live_ma15:
             ma_alignment_problem = "BLOCKED_LONG_MA5_NOT_ABOVE_MA15"
@@ -3737,7 +3872,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 ma_alignment_problem, live_ma5, live_ma15,
             )
             return
-        if is_lobster_mapped_turn_entry:
+        if lobster_5m_active:
             direction_valid = True
         elif paper_core_three_line_entry:
             # The HTF signal may authorize a setup, but cannot override the
@@ -3779,21 +3914,20 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             0.25,
         ))
         half_width = kc_upper - kc_mid
-        if is_lobster_mapped_turn_entry:
+        if is_lobster_5m_state_entry:
+            quote_valid = math.isfinite(float(quote)) and float(quote) > 0
+            room_ratio = -1.0
+        elif is_lobster_mapped_turn_entry:
             turn = (intent.extra or {}).get("lobster_mapped_5m_turn", {})
             try:
                 entry_price = float(quote)
-                mid_1m = float(turn["kc_middle_1m"])
                 mid_5m = float(turn["kc_middle_5m"])
-                upper_5m = float(turn["kc_upper_5m"])
-                lower_5m = float(turn["kc_lower_5m"])
-                atr_5m = float(turn["atr_5m"])
-                extension = max(0.0, entry_price - upper_5m) if intent.side == Side.LONG else max(0.0, lower_5m - entry_price)
+                if not math.isfinite(entry_price) or not math.isfinite(mid_5m):
+                    raise ValueError("INVALID_5M_MIDLINE_QUOTE")
                 quote_valid = (
-                    atr_5m > 0 and extension <= 0.5 * atr_5m
-                    and (entry_price > mid_1m and entry_price > mid_5m
-                         if intent.side == Side.LONG
-                         else entry_price < mid_1m and entry_price < mid_5m)
+                    entry_price > mid_5m
+                    if intent.side == Side.LONG
+                    else entry_price < mid_5m
                 )
             except (KeyError, TypeError, ValueError, OverflowError):
                 quote_valid = False
@@ -3944,7 +4078,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
             # Every automatic Paper entry must pass the shared closed-candle
             # consolidation check, including HTF-only and pivot-flip entries.
-            if isinstance(getattr(engine, "account", None), PaperAccount) and not is_lobster_mapped_turn_entry:
+            if (
+                isinstance(getattr(engine, "account", None), PaperAccount)
+                and not is_lobster_mapped_turn_entry
+                and not is_lobster_5m_state_entry
+            ):
                 from core.services.paper_entry_guard import paper_entry_precondition
 
                 chop_allowed, chop_reason = paper_entry_precondition(frame)
@@ -3970,14 +4108,14 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 _last_side_text in {"LONG", "SHORT"} and intent.side is not None
                 and _last_side_text != intent.side.value and 0 <= _flip_age_ms <= 600_000
                 and any(k in _last_reason_text for k in (
-                    "EXIT_BY_HTF_5M_MIDLINE_REVERSAL", "EXIT_BY_HTF_CYCLE_END",
-                    "NORMAL_TREND_REVERSAL", "TREND_REVERSAL",
+                    "EXIT_BY_HTF_5M_MIDLINE_REVERSAL", "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                    "EXIT_BY_HTF_CYCLE_END", "NORMAL_TREND_REVERSAL", "TREND_REVERSAL",
                 )) and not any(k in _last_reason_text for k in (
                     "WATERFALL", "CIRCUIT", "HARD_STOP", "STOP_LOSS",
                     "LIQUIDATION", "ABNORMAL", "SPIKE", "EXTREME",
                 ))
             )
-            if not is_pivot_flip_intent:
+            if not is_pivot_flip_intent and not is_lobster_5m_state_entry:
                 if isinstance(getattr(engine, "account", None), PaperAccount) and not is_htf_only_entry and not post_exit_fast_flip_candidate:
                     from core.services.paper_dual_trend_policy import paper_entry_problem
                     trend_problem = paper_entry_problem(
@@ -4077,7 +4215,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                                     getattr(sm, "last_closed_side", None)) or ""
                         ).upper()
                     )
-                    post_exit_fast_flip_candidate = _pe_ok and _pe_reason == "PERMIT_POST_EXIT_FAST_FLIP"
+                    post_exit_fast_flip_candidate = _pe_ok and _pe_reason in {
+                        "PERMIT_POST_EXIT_FAST_FLIP",
+                        "PERMIT_POST_EXIT_5M_SHORT_TO_LONG",
+                        "PERMIT_LOBSTER_5M_REVERSAL_FLIP",
+                    }
                 except Exception as _pe_err:
                     audit_entry_block(
                         "POST_EXIT_REENTRY",
@@ -4157,6 +4299,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 and last_closed_side in ("LONG", "SHORT")
                 and last_closed_side != intent.side.value
                 and passed_at_least_one_bar
+                and not any(token in last_closed_reason_str.upper() for token in (
+                    "WATERFALL", "CIRCUIT", "HARD_STOP", "STOP_LOSS",
+                    "LIQUIDATION", "ABNORMAL", "SPIKE", "EXTREME",
+                    "BREACH", "EMERGENCY", "ENTRY_ENGULF_MIDLINE_STOP",
+                ))
             )
 
             # PROFIT_LOCK 與同波段順勢 Re-Entry 檢查（MAX_REENTRY_PER_WAVE = 2，同根禁止接回）
@@ -4164,11 +4311,13 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             is_profit_lock_reentry = (
                 is_last_profit_lock
                 and last_closed_side == intent.side.value
+                and not is_lobster_5m_state_entry
             )
             is_same_wave_reentry = (
                 last_closed_side in ("LONG", "SHORT")
                 and last_closed_side == intent.side.value
                 and not is_pivot_flip_intent
+                and not is_lobster_5m_state_entry
             )
             if is_profit_lock_reentry or is_same_wave_reentry:
                 if not passed_at_least_one_bar:
@@ -4201,7 +4350,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             if getattr(sm, "wave_trade_count", 0) >= 2 and not (
                 is_profit_lock_reentry or is_pivot_flip_intent
                 or lobster_htf_reversal_bypass or lobster_mapped_turn_reversal
-                or post_exit_fast_flip_candidate
+                or post_exit_fast_flip_candidate or is_lobster_5m_state_entry
             ):
                 logger.info("🛡️ [LOCK] symbol=%s 本波段已滿2單 (count=%d)，等待大週期轉向", symbol, sm.wave_trade_count)
                 audit_entry_block(
@@ -4212,7 +4361,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 return
 
             # 鐵律 2: 上一筆止損平倉後進入有限冷卻與 HTF 確認解鎖機制（Phase 4）
-            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS" and not (lobster_htf_reversal_bypass or lobster_mapped_turn_reversal):
+            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS" and not (
+                lobster_htf_reversal_bypass or lobster_mapped_turn_reversal
+                or is_lobster_5m_state_entry
+            ):
                 from core.services.exits.htf_only_exit import evaluate_sl_lock_unlock
                 sl_unlocked, sl_unlock_reason = evaluate_sl_lock_unlock(
                     sm, frame, now_ms=now_ms, persist=persist_enabled,
@@ -4239,7 +4391,10 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
 
             is_reversal_exit_reason = (
                 last_closed_reason_str == "EXIT_BY_HTF_CYCLE_END"
-                or last_closed_reason_str == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+                or last_closed_reason_str in {
+                    "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+                    "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                }
                 or "TRUE_PIVOT_MIDLINE_REVERSAL" in last_closed_reason_str
             )
             is_new_core_cycle_after_exit = (
@@ -4259,6 +4414,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 and getattr(sm, "last_exit_price", 0.0) > 0
                 and not paper_core_three_line_entry
                 and not post_exit_same_side_authorized
+                and not is_lobster_5m_state_entry
             ):
                 last_ep = sm.last_exit_price
                 if intent.side == Side.LONG:
@@ -4307,7 +4463,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
             # 鐵律 4: 防盤中未收盤 K 線逆勢大陰/大陽線 (以已收盤 df.iloc[-2] 為基準，未收盤大逆向一票否決)
             unclosed_open = float(unclosed_live_row.get("open", quote))
             live_atr = float(closed_row.get("atr", 0.0))
-            if live_atr > 0:
+            if live_atr > 0 and not is_lobster_5m_state_entry:
                 if intent.side == Side.LONG and (unclosed_open - quote) >= 0.6 * live_atr and quote < unclosed_open:
                     logger.info("🛡️ [VETO] symbol=%s 當前盤中出現逆勢大陰線，一票否決開多", symbol)
                     audit_entry_block(
@@ -4326,8 +4482,12 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     return
 
             canonical_symbol = to_canonical_display_symbol(symbol)
-            # A fresh same-side post-exit signal with confirmed 5M/15M support
-            # may bypass lifecycle cooldown, but not the same-bar or wave limits.
+            if is_lobster_5m_state_entry and sm.status != PositionStatus.CIRCUIT_BREAKER:
+                sm.cooldown_remaining_bars = 0
+                if sm.status == PositionStatus.COOLDOWN:
+                    sm.status = PositionStatus.NONE
+            # A level-triggered 5m state may bypass ordinary lifecycle cooldown,
+            # but never an active circuit breaker.
             if sm.cooldown_remaining_bars > 0 and not (
                 same_bar_pivot_flip
                 and intent.side != getattr(sm, "last_closed_side", None)
@@ -4386,7 +4546,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 intent.side.value if intent.side else "",
                 current_pos_amt,
                 allow_opposite_waterfall_reversal=was_waterfall,
-                allow_opposite_confirmed_reversal=(lobster_htf_reversal_bypass or lobster_mapped_turn_reversal or post_exit_fast_flip_candidate),
+                allow_opposite_confirmed_reversal=(
+                    lobster_htf_reversal_bypass or lobster_mapped_turn_reversal
+                    or post_exit_fast_flip_candidate or same_bar_pivot_flip
+                    or is_lobster_5m_state_entry
+                ),
             )
             if guard_ok and was_waterfall:
                 sm._last_exit_was_waterfall = False
@@ -4436,6 +4600,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     or lobster_htf_reversal_bypass
                     or lobster_mapped_turn_reversal
                     or post_exit_same_side_authorized
+                    or is_lobster_5m_state_entry
                 ):
                     allowed_at_submit, submit_block_reason = sm.can_open(intent.side)
                     if not allowed_at_submit:
@@ -4545,6 +4710,11 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "lobster_trend_id": lobster_trend_id or None,
                         "lobster_signal_id": lobster_signal.get("signal_id") if lobster_trend_id else None,
                         "lobster_entry_track": lobster_signal.get("entry_track") if lobster_trend_id else None,
+                        "lobster_entry_candle_color": lobster_signal.get("candle_color") if lobster_trend_id else None,
+                        "lobster_entry_candle_open": lobster_signal.get("candle_open") if lobster_trend_id else None,
+                        "lobster_entry_candle_close": lobster_signal.get("candle_close") if lobster_trend_id else None,
+                        "lobster_entry_candle_high": lobster_signal.get("candle_high") if lobster_trend_id else None,
+                        "lobster_entry_candle_low": lobster_signal.get("candle_low") if lobster_trend_id else None,
                         # ── [TICK_HARD_STOP] 開倉時計算結構防守位 ──
                         "stop_structure_price": __import__(
                             "core.services.exits.tick_hard_stop", fromlist=["compute_stop_structure_price"]
@@ -4692,6 +4862,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     "EMERGENCY",
                     "CIRCUIT_BREAKER",
                     "WATERFALL",
+                    "PEAK_PROFIT_LOCK",
                 )
             )
             guard_ok, guard_reason = exec_guard.can_close(
@@ -4720,14 +4891,16 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                     or "BREAKEVEN_STOP" in reason_upper
                     or "MANUAL" in reason_upper
                     or "TURBO_PEAK_TRAILING_EXIT" in reason_upper
+                    or "PEAK_PROFIT_LOCK" in reason_upper
                 )
                 is_partial_take_profit = (
                     intent.intent_type == IntentType.CLOSE_PARTIAL
                     and reason_upper == "LOBSTER_PARTIAL_TAKE_PROFIT_50"
                 )
-                is_5m_midline_reversal = (
-                    reason_upper == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
-                )
+                is_5m_midline_reversal = reason_upper in {
+                    "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+                    "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                }
                 is_tp_or_sl = any(k in reason_upper for k in ("TAKE_PROFIT", "STOP_LOSS", "PROFIT_LOCK"))
                 is_staged_lock = is_profit_lock_reason(intent.reason) or intent.reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
                 is_emergency = (
@@ -4812,6 +4985,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                 "EXIT_BY_HTF_TWO_STAGE_REVERSAL",
                 "EXIT_BY_HTF_5M_TRUE_",
                 "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+                "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
             ))
             if (
                 is_5m_trend_exit
@@ -5083,6 +5257,7 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         "STATE_C_REVERSAL", "DUAL_TREND_REVERSAL", "TREND_REVERSAL",
                         "HTF_CYCLE_END_REVERSAL", "REVERSAL_TO_LONG", "REVERSAL_TO_SHORT",
                         "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+                        "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
                     ))
                     if _is_trend_reversal_exit:
                         sm.cooldown_remaining_bars = 0
@@ -5093,11 +5268,74 @@ async def _run_step4_dry_run_pipeline(engine, symbol: str, frame: Any, quote: fl
                         )
                     if close_in_progress is not None:
                         close_in_progress.discard(close_symbol_key)
+                    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+                    if (
+                        _allow_lobster_immediate_flip
+                        and _is_trend_reversal_exit
+                        and closed_side in ("LONG", "SHORT")
+                        and lobster_5m_policy_enabled(symbol)
+                    ):
+                        logger.info(
+                            "LOBSTER_5M_STATE_REEVALUATE_AFTER_CLOSE symbol=%s closed=%s bar=%s",
+                            symbol, closed_side,
+                            (intent.indicators.get("closed_5m_kc_trend_end") or {}).get("bar_id"),
+                        )
+                        await _run_step4_dry_run_pipeline(
+                            engine, symbol, frame, quote,
+                            _allow_lobster_immediate_flip=False,
+                        )
 
 
 def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=None):
-    """Block ordinary closes until a post-entry 5m true peak/valley is confirmed."""
+    """Enforce the native 5m trend exit authority and entry-bar safety lock."""
     try:
+        if position is None:
+            state_machines = getattr(engine, "_step4_state_machines", {})
+            state_machine = (
+                state_machines.get(symbol) if isinstance(state_machines, dict) else None
+            )
+            position = getattr(state_machine, "current_position", None)
+            if position is None:
+                account = getattr(engine, "account", None)
+                positions = getattr(account, "positions", {})
+                position = positions.get(symbol) if isinstance(positions, dict) else None
+        position_payload = (
+            position.to_dict() if callable(getattr(position, "to_dict", None))
+            else position if isinstance(position, dict) else None
+        )
+        reason_upper = str(reason or "").upper()
+        from core.services.exits.hard_stop_service import (
+            is_account_or_market_circuit_breaker_reason,
+        )
+        is_lobster_safety_exit = reason_upper in {
+            "EXIT_INITIAL_ATR_HARD_STOP",
+            "EXIT_BY_INITIAL_HARD_STOP",
+            "HARD_STOP_LOSS",
+            "CIRCUIT_BREAKER_HARD_SL",
+            "EXIT_BY_LOBSTER_2ATR_CIRCUIT_BREAKER",
+            "EXIT_BY_LOBSTER_3ATR_BLACK_SWAN_CIRCUIT_BREAKER",
+        } or "CIRCUIT_BREAKER" in reason_upper
+        is_emergency_exit = (
+            is_account_or_market_circuit_breaker_reason(reason_upper)
+            or is_lobster_safety_exit
+        )
+        if (
+            not is_emergency_exit
+            and "MANUAL" not in reason_upper
+            and "手動" not in str(reason or "")
+        ):
+            from core.services.exits.entry_candle_exit_lock import (
+                is_entry_macro_candle_exit_locked,
+            )
+            if is_entry_macro_candle_exit_locked(
+                position_payload, time.time() * 1000.0,
+            ):
+                logger.info(
+                    "STEP4_5M_ENTRY_BAR_EXIT_LOCK symbol=%s side=%s reason=%s",
+                    symbol, held_side, reason,
+                )
+                return True
+
         # The 8006 LOBSTER policy has a stricter single exit authority than the
         # shared pivot gate. Revalidate it here as well, so secondary close
         # callers cannot bypass the mapped-midline turn rule.
@@ -5126,12 +5364,26 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
                 bool(getattr(engine, "persist_state", True)),
                 state_machine=state_machine,
             )
+            from core.services.lobster_5m_policy import LOBSTER_TREND_EXIT_REASONS
             authorized = bool(
                 active and authority.is_close
-                and str(authority.reason or "").upper() == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+                and str(authority.reason or "").upper() in LOBSTER_TREND_EXIT_REASONS
             )
-            if authorized and reason_upper == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
+            if authorized and reason_upper in LOBSTER_TREND_EXIT_REASONS:
                 return False
+            if reason_upper in {
+                "EXIT_BY_LOBSTER_PEAK_PROFIT_LOCK",
+                "EXIT_BY_LOBSTER_ENTRY_ENGULF_MIDLINE_STOP",
+                "EXIT_BY_LOBSTER_2ATR_CIRCUIT_BREAKER",
+                "EXIT_BY_LOBSTER_3ATR_BLACK_SWAN_CIRCUIT_BREAKER",
+            }:
+                from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
+                frame_5m = (getattr(frame, "attrs", {}) or {}).get("df_5m")
+                checked_reason, data_problem, _ = evaluate_lobster_independent_exit_risk(
+                    position, frame, frame_5m, quote,
+                )
+                if not data_problem and checked_reason == reason:
+                    return False
             logger.info(
                 "LOBSTER_CLOSE_AUTHORITY_VETO symbol=%s held_side=%s requested=%s authority=%s",
                 symbol, held_side, reason, authority.reason if active else "POLICY_DISABLED",
@@ -5146,6 +5398,7 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
         if str(reason or "").upper() in {
             "LOBSTER_PARTIAL_TAKE_PROFIT_50",
             "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+            "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
         }:
             return False
         if position is None:
@@ -5288,6 +5541,8 @@ async def _process_wild_swing_symbol(
         engine.account._step4_close_in_progress = engine._step4_close_in_progress
 
     from core.services.execution_manager import ExecutionManager
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    lobster_state_machine_only = lobster_5m_policy_enabled(symbol)
     position_before = symbol in getattr(engine.account, "positions", {})
     paper_position_before = (
         position_before
@@ -5302,22 +5557,41 @@ async def _process_wild_swing_symbol(
         if not isinstance(held_symbols, set):
             held_symbols = engine.account._kc_midline_hold_this_cycle = set()
         held_symbols.discard(symbol)
-    await ExecutionManager.process_symbol_pipeline(
-        symbol=symbol,
-        engine_or_account=engine,
-        klines_df=frame,
-        quote=quote,
-        frame_15m=frame_15m,
-        frame_5m=frame_5m,
-    )
+    if not lobster_state_machine_only:
+        await ExecutionManager.process_symbol_pipeline(
+            symbol=symbol,
+            engine_or_account=engine,
+            klines_df=frame,
+            quote=quote,
+            frame_15m=frame_15m,
+            frame_5m=frame_5m,
+        )
+    else:
+        logger.info(
+            "LOBSTER_LEGACY_EXECUTION_PIPELINE_DISABLED symbol=%s authority=STEP4_NATIVE_5M_STATE",
+            symbol,
+        )
 
     wait_entry_submitted = False
-    from core.config import ENTRY_SUBMISSION_ENABLED, PAPER_TRADING
-    if (
+    from core.config import (
+        ENTRY_SUBMISSION_ENABLED,
+        PAPER_TRADING,
+        TRADING_ENABLED,
+    )
+    from core.testnet_account import BinanceTestnetAccount
+    wait_account = getattr(engine, "account", None)
+    paper_wait_enabled = (
         PAPER_TRADING
         and ENTRY_SUBMISSION_ENABLED
-        and isinstance(getattr(engine, "account", None), PaperAccount)
-    ):
+        and isinstance(wait_account, PaperAccount)
+    )
+    testnet_wait_enabled = (
+        TRADING_ENABLED
+        and ENTRY_SUBMISSION_ENABLED
+        and isinstance(wait_account, BinanceTestnetAccount)
+        and not wait_account._is_live_mainnet()
+    )
+    if paper_wait_enabled or testnet_wait_enabled:
         wait_entry_submitted = await _run_wait_authorities(
             engine,
             symbol,
@@ -5326,7 +5600,7 @@ async def _process_wild_swing_symbol(
             daily_halt,
             exit_only,
             position_before,
-            include_kc2bar=False,
+            include_kc2bar=not lobster_state_machine_only,
         )
     if wait_entry_submitted:
         return [], []

@@ -431,6 +431,111 @@ class OrderGateway:
                 # 防滑點保護 (Slippage Check)
                 intent_extra = getattr(intent, "extra", {}) or {}
                 effective_price = current_price if (current_price and current_price > 0) else intent_extra.get("quote_price")
+                post_exit_5m_context = intent_extra.get("post_exit_5m_short_to_long")
+                if (
+                    intent_extra.get("htf_only") is True
+                    or str(intent_extra.get("entry_authority") or "").upper() == "HTF_ONLY"
+                ):
+                    from core.gates.htf_trend_lock import (
+                        evaluate_5m_cycle_start_entry_window,
+                    )
+
+                    allowed, block_reason, _ = evaluate_5m_cycle_start_entry_window(
+                        intent_extra.get("raw_df"),
+                        intent_extra.get("frame_5m"),
+                        side=intent.side.value if intent.side else "",
+                        quote_timestamp=intent_extra.get("quote_timestamp"),
+                    )
+                    if not allowed:
+                        reason = block_reason or "BLOCKED_5M_ENTRY_WINDOW_INVALID"
+                        logger.warning(
+                            "ORDER_GATE_5M_ENTRY_WINDOW_BLOCKED symbol=%s side=%s reason=%s",
+                            intent.symbol, intent.side.value if intent.side else "", reason,
+                        )
+                        return OrderResult(
+                            success=False, order_id="", symbol=intent.symbol,
+                            side=intent.side.value if intent.side else "",
+                            order_type="MARKET", qty=0.0, status="REJECTED",
+                            message=reason,
+                        )
+                if isinstance(post_exit_5m_context, dict):
+                    if intent.side != Side.LONG:
+                        reason = "BLOCKED_POST_EXIT_5M_SHORT_TO_LONG_INVALID_SIDE"
+                        return OrderResult(
+                            success=False, order_id="", symbol=intent.symbol,
+                            side=intent.side.value if intent.side else "",
+                            order_type="MARKET", qty=0.0, status="REJECTED",
+                            message=reason,
+                        )
+                    from core.services.post_exit_reentry_guard import (
+                        evaluate_post_short_close_5m_long_gate,
+                    )
+
+                    allowed, block_reason, current_evidence = (
+                        evaluate_post_short_close_5m_long_gate(
+                            closed_side=post_exit_5m_context.get("exit_side"),
+                            exit_reason=post_exit_5m_context.get("exit_reason"),
+                            exit_timestamp_ms=post_exit_5m_context.get("exit_timestamp_ms"),
+                            exit_5m_bar_ms=post_exit_5m_context.get("exit_5m_bar_ms"),
+                            frame_1m=intent_extra.get("raw_df"),
+                            frame_5m=intent_extra.get("frame_5m"),
+                            quote=effective_price or intent.price,
+                        )
+                    )
+                    try:
+                        signal_bar_ms = float(post_exit_5m_context.get("bar_5m_ms"))
+                        current_bar_ms = float(current_evidence.get("bar_5m_ms", 0.0))
+                    except (TypeError, ValueError, OverflowError):
+                        allowed = False
+                        signal_bar_ms = current_bar_ms = 0.0
+                    if not allowed or current_bar_ms < signal_bar_ms:
+                        reason = block_reason or "BLOCKED_POST_EXIT_5M_SIGNAL_STALE"
+                        logger.warning(
+                            "ORDER_GATE_POST_EXIT_5M_RECHECK_BLOCKED symbol=%s side=%s reason=%s",
+                            intent.symbol, intent.side.value if intent.side else "", reason,
+                        )
+                        return OrderResult(
+                            success=False, order_id="", symbol=intent.symbol,
+                            side=intent.side.value if intent.side else "",
+                            order_type="MARKET", qty=0.0, status="REJECTED",
+                            message=reason,
+                        )
+                from core.services.lobster_5m_policy import (
+                    evaluate_lobster_5m_trend_entry,
+                    lobster_5m_policy_enabled,
+                )
+                if lobster_5m_policy_enabled(intent.symbol) and not (
+                    intent_extra.get("manual_entry") is True
+                    or "MANUAL" in str(intent.reason or "").upper()
+                ):
+                    supplied = intent_extra.get("lobster_5m_state_entry")
+                    frame_5m = intent_extra.get("frame_5m")
+                    frame_15m = intent_extra.get("frame_15m")
+                    try:
+                        authorized_side, block_reason, verified = evaluate_lobster_5m_trend_entry(
+                            frame_5m, frame_15m,
+                            float(effective_price or intent.price or 0.0),
+                            quote_timestamp=intent_extra.get("quote_timestamp"),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        authorized_side, block_reason, verified = None, "BLOCKED_LOBSTER_FINAL_RECHECK_INVALID", {}
+                    if not (
+                        isinstance(supplied, dict)
+                        and supplied.get("valid") is True
+                        and authorized_side == (intent.side.value if intent.side else "")
+                        and verified.get("bar_id") == supplied.get("bar_id")
+                    ):
+                        logger.warning(
+                            "ORDER_GATE_LOBSTER_FINAL_VETO symbol=%s side=%s reason=%s",
+                            intent.symbol, intent.side.value if intent.side else "NONE",
+                            block_reason or "BLOCKED_LOBSTER_SIGNAL_CHANGED",
+                        )
+                        return OrderResult(
+                            success=False, order_id="", symbol=intent.symbol,
+                            side=intent.side.value if intent.side else "",
+                            order_type="MARKET", qty=0.0, status="REJECTED",
+                            message=block_reason or "BLOCKED_LOBSTER_SIGNAL_CHANGED",
+                        )
                 if effective_price and effective_price > 0 and intent.price > 0:
                     slippage = abs(effective_price - intent.price) / intent.price
                     if slippage > self.slippage_tolerance_pct:
@@ -598,7 +703,29 @@ class OrderGateway:
                     return result
 
                 elif intent.intent_type == IntentType.CLOSE_PARTIAL:
-                    close_qty = position.qty * min(1.0, max(0.01, intent.close_ratio))
+                    close_qty = float(
+                        (getattr(intent, "extra", {}) or {}).get("close_qty")
+                        or position.qty * min(1.0, max(0.01, intent.close_ratio))
+                    )
+                    if not math.isfinite(close_qty) or close_qty <= 0 or close_qty >= position.qty:
+                        return OrderResult(
+                            success=False, order_id="", symbol=intent.symbol,
+                            side=close_side, order_type="MARKET", qty=0.0,
+                            status="REJECTED", message="INVALID_PARTIAL_CLOSE_QUANTITY",
+                        )
+                    if self.exchange is not None:
+                        try:
+                            from core.services.order_sizing import validate_partial_close_qty
+                            close_qty = validate_partial_close_qty(
+                                self.exchange, intent.symbol, position.qty,
+                                close_qty, price=effective_price,
+                            )
+                        except (ValueError, TypeError, KeyError) as exc:
+                            return OrderResult(
+                                success=False, order_id="", symbol=intent.symbol,
+                                side=close_side, order_type="MARKET", qty=0.0,
+                                status="REJECTED", message=str(exc),
+                            )
                     res = await self.place_order(
                         symbol=intent.symbol,
                         side=close_side,

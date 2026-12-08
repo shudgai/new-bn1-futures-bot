@@ -911,6 +911,16 @@ def _is_profit_lock_reason(reason: str) -> bool:
 def _verified_profit_lock_details(position, quote):
     """Refresh net-ROE watermark without authorizing an intrabar lock exit."""
     try:
+        from core.services.exits.net_roe_profit_lock import evaluate_net_roe_profit_lock
+        should_exit, reason, lock = evaluate_net_roe_profit_lock(
+            position, float(quote), str((position or {}).get('side') or '').upper(),
+        )
+        if should_exit and reason == 'EXIT_BY_NET_ROE_PROFIT_LOCK':
+            return {
+                'lock_type': 'NET_ROE_5_POINT_STAGES_V2',
+                'floor_net_roe_pct': lock.get('profit_lock_floor'),
+                'current_net_roe_pct': lock.get('current_net_roe'),
+            }
         from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
         update_net_roi_profit_lock_state(
             position, float(quote), str((position or {}).get('side') or '').upper(),
@@ -1802,12 +1812,30 @@ class HoldingProtectionExitGate:
             print(reject_msg, flush=True)
             return False, reason, details
 
+        if (
+            clean_reason.startswith('EXIT_BY_CONFIRMED_TRUE_')
+            or clean_reason in ('EXIT_BY_CONFIRMED_TRUE_VALLEY', 'EXIT_BY_CONFIRMED_TRUE_PEAK')
+        ):
+            confirmed_pivot, _, pivot_info = has_confirmed_true_pivot(position, frame, quote)
+            if not confirmed_pivot:
+                if (
+                    side == 'SHORT'
+                    and quote is not None
+                    and frame is not None
+                    and not frame.empty
+                    and float(frame.iloc[-1].get('kc_middle', 0.0) or 0.0) > float(quote)
+                ):
+                    return _reject(reason='HEALTHY_PULLBACK_BELOW_MID')
+                return _reject(reason='VETO_HOLDING_UNTIL_TRUE_PIVOT')
+            details.update(pivot_info)
+
         hard_exit = is_account_or_market_circuit_breaker_reason(clean_reason)
         if clean_reason in _ENTRY_ONLY_CHOP_REASONS:
             return _reject(reason=HOLDING_THROUGH_CHOP_REJECT)
 
         is_safety_exit = is_safety_exit_reason(clean_reason)
         if (not is_safety_exit and not is_p3_candidate and 'MANUAL' not in clean_reason.upper()
+                and not _is_profit_lock_reason(clean_reason)
                 and 'GROSS_STAGED_PROFIT_LOCK' not in clean_reason.upper()):
             kc_hold = kc_midline_exit_hold_evidence(frame, side)
             details.update(kc_midline_hold_evidence=kc_hold)
@@ -2212,6 +2240,14 @@ class HoldingProtectionExitGate:
             last_closed_above = _last_closed_close_at_or_above_kc_middle(frame)
             if last_closed_above is True:
                 return _reject(reason="VETO_CLOSE_ABOVE_KC_MIDDLE_HOLDING_PROTECTION")
+
+        if (
+            clean_reason.startswith('EXIT_BY_CONFIRMED_TRUE_')
+            or clean_reason in ('EXIT_BY_CONFIRMED_TRUE_VALLEY', 'EXIT_BY_CONFIRMED_TRUE_PEAK')
+        ):
+            confirmed_pivot, _, _ = has_confirmed_true_pivot(position, frame, quote)
+            if not confirmed_pivot:
+                return _reject(reason='VETO_HOLDING_UNTIL_TRUE_PIVOT')
 
         if (clean_reason == 'THREE_POINT_PIVOT'
                 or clean_reason.startswith('HYBRID_DYNAMIC')

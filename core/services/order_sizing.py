@@ -70,3 +70,72 @@ def calculate_order_qty(exchange, symbol, margin, leverage, price, *, market_ord
     if minimum is not None and notional < positive(minimum):
         raise ValueError('[ORDER_SIZE] Below minimum notional')
     return float(quantity)
+
+
+def calculate_partial_close_qty(exchange, symbol, position_qty, ratio=0.5, price=None):
+    """Floor a partial close to market LOT_SIZE and preserve a valid remainder."""
+    from decimal import ROUND_DOWN
+
+    qty = positive(position_qty)
+    fraction = positive(ratio)
+    if fraction >= 1:
+        raise ValueError('[ORDER_SIZE] Partial close ratio must be below one')
+    exchange_symbol = to_binance_usdm_symbol(symbol)
+    if exchange is None or not hasattr(exchange, 'market'):
+        raise ValueError('[ORDER_SIZE] Exchange market metadata unavailable')
+    market = exchange.market(exchange_symbol)
+    filters = {item['filterType']: item for item in market.get('info', {}).get('filters', [])}
+    rule = filters.get('MARKET_LOT_SIZE') or filters.get('LOT_SIZE')
+    if not rule:
+        raise ValueError('[ORDER_SIZE] Missing market quantity filter')
+    step = positive(rule['stepSize'])
+    minimum = positive(rule['minQty'])
+    maximum = positive(rule['maxQty'])
+    target = (qty * fraction / step).to_integral_value(rounding=ROUND_DOWN) * step
+    if hasattr(exchange, 'amount_to_precision'):
+        target = positive(exchange.amount_to_precision(exchange_symbol, str(target)))
+    remainder = qty - target
+    if (
+        target < minimum or target > maximum or target % step != 0
+        or remainder < minimum or remainder % step != 0
+    ):
+        raise ValueError('[ORDER_SIZE] Partial close or remaining position violates market LOT_SIZE')
+    min_notional = filters.get('MIN_NOTIONAL', {}).get('notional')
+    if min_notional is not None and price is not None:
+        reference_price = positive(price)
+        if target * reference_price < positive(min_notional) or remainder * reference_price < positive(min_notional):
+            raise ValueError('[ORDER_SIZE] Partial close or remaining position below minimum notional')
+    return float(target)
+
+
+def validate_partial_close_qty(exchange, symbol, position_qty, close_qty, price=None):
+    """Validate a caller-specified reduce quantity and its remaining position."""
+    from decimal import ROUND_DOWN
+
+    total = positive(position_qty)
+    target = positive(close_qty)
+    if target >= total:
+        raise ValueError('[ORDER_SIZE] Partial close must leave a position')
+    if exchange is None or not hasattr(exchange, 'market'):
+        return float(target)
+    market_symbol = to_binance_usdm_symbol(symbol)
+    market = exchange.market(market_symbol)
+    filters = {item['filterType']: item for item in market.get('info', {}).get('filters', [])}
+    rule = filters.get('MARKET_LOT_SIZE') or filters.get('LOT_SIZE')
+    if not rule:
+        raise ValueError('[ORDER_SIZE] Missing market quantity filter')
+    step, minimum, maximum = (positive(rule[key]) for key in ('stepSize', 'minQty', 'maxQty'))
+    if hasattr(exchange, 'amount_to_precision'):
+        target = positive(exchange.amount_to_precision(market_symbol, str(target)))
+    remainder = total - target
+    if (
+        target < minimum or target > maximum or target % step != 0
+        or remainder < minimum or remainder % step != 0
+    ):
+        raise ValueError('[ORDER_SIZE] Partial close or remaining position violates market LOT_SIZE')
+    minimum_notional = filters.get('MIN_NOTIONAL', {}).get('notional')
+    if minimum_notional is not None and price is not None:
+        px = positive(price)
+        if target * px < positive(minimum_notional) or remainder * px < positive(minimum_notional):
+            raise ValueError('[ORDER_SIZE] Partial close or remaining position below minimum notional')
+    return float(target)

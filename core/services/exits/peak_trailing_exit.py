@@ -109,7 +109,7 @@ BREATH_SPACE_ROI_PCT = 3.0
 STEP_SIZE_ROI_PCT = 5.0
 START_THRESHOLD_ROI_PCT = 8.0
 logger.info(
-    "PEAK_TRAILING_ROI_LADDER_CONFIG fee_buffer_pct=%.1f breath_space_pct=%.1f "
+    "PEAK_TRAILING_ROI_LADDER_MODULE_CONFIG fee_buffer_pct=%.1f breath_space_pct=%.1f "
     "step_size_pct=%.1f start_threshold_pct=%.1f",
     FEE_BUFFER_ROI_PCT, BREATH_SPACE_ROI_PCT,
     STEP_SIZE_ROI_PCT, START_THRESHOLD_ROI_PCT,

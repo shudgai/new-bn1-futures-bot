@@ -2032,6 +2032,13 @@ class ExecutionManager:
         """
         單一幣種的標準流水線處理循環 (Thread-safe, Single-Pipeline)
         """
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(symbol):
+            return {
+                "status": "BLOCKED_LEGACY_LOBSTER_PIPELINE",
+                "symbol": symbol,
+                "reason": "LOBSTER_5M_STATE_MACHINE_ONLY",
+            }
         if hasattr(engine_or_account, "positions"):
             account = engine_or_account
         else:
@@ -7899,14 +7906,20 @@ class ExecutionManager:
                 frames = getattr(account, "_channel_exit_frames", {})
                 if isinstance(frames, dict):
                     entry_frame = frames.get(symbol)
-            lobster_dual_track_authorized = False
+            lobster_5m_state_authorized = False
             if not manual_entry:
                 from core.services.lobster_5m_policy import (
-                    evaluate_lobster_5m_dual_track_entry,
+                    evaluate_lobster_5m_trend_entry,
                     lobster_5m_policy_enabled,
                 )
-                supplied_lobster_signal = (meta or {}).get("lobster_dual_track_entry")
-                if lobster_5m_policy_enabled(symbol) and isinstance(supplied_lobster_signal, dict):
+                supplied_lobster_signal = (meta or {}).get("lobster_5m_state_entry")
+                if lobster_5m_policy_enabled(symbol):
+                    if (
+                        not isinstance(supplied_lobster_signal, dict)
+                        or supplied_lobster_signal.get("valid") is not True
+                    ):
+                        cls._last_open_error[symbol] = "BLOCKED_LOBSTER_STRATEGY_AUTHORITY_REQUIRED"
+                        return False
                     frame_5m = (meta or {}).get("frame_5m")
                     frame_15m = (meta or {}).get("frame_15m")
                     if not isinstance(frame_5m, pd.DataFrame):
@@ -7914,33 +7927,32 @@ class ExecutionManager:
                     if not isinstance(frame_15m, pd.DataFrame):
                         frame_15m = (getattr(account, "_macro_trend_frame_15m", {}) or {}).get(symbol)
                     try:
-                        verified_side, _, verified_signal = evaluate_lobster_5m_dual_track_entry(
-                            entry_frame, frame_5m, frame_15m, float(price),
+                        verified_side, _, verified_signal = evaluate_lobster_5m_trend_entry(
+                            frame_5m, frame_15m, float(price),
                             quote_timestamp=(meta or {}).get("quote_timestamp"),
-                            reentry_count=int(supplied_lobster_signal.get("reentry_count", 0) or 0),
-                            current_trend_id=str(supplied_lobster_signal.get("trend_id") or ""),
                         )
                     except (TypeError, ValueError, OverflowError):
                         verified_side, verified_signal = None, {}
-                    lobster_dual_track_authorized = bool(
+                    lobster_5m_state_authorized = bool(
                         verified_side == str(side).upper()
-                        and verified_signal.get("signal_id") == supplied_lobster_signal.get("signal_id")
+                        and verified_signal.get("bar_id") == supplied_lobster_signal.get("bar_id")
                     )
-                    if lobster_dual_track_authorized and isinstance(entry_frame, pd.DataFrame):
-                        entry_frame.attrs["lobster_dual_track_entry"] = {
-                            **verified_signal, "valid": True,
-                        }
+                    if lobster_5m_state_authorized and isinstance(entry_frame, pd.DataFrame):
+                        verified_signal = {**verified_signal, "valid": True}
+                        if isinstance(meta, dict):
+                            meta["lobster_5m_state_entry"] = verified_signal
+                        entry_frame.attrs["lobster_5m_state_entry"] = verified_signal
                         entry_frame.attrs["df_5m"] = frame_5m
                         entry_frame.attrs["df_15m"] = frame_15m
-                    elif not lobster_dual_track_authorized:
-                        cls._last_open_error[symbol] = "BLOCKED_LOBSTER_FINAL_DUAL_TRACK_REVALIDATION"
+                    elif not lobster_5m_state_authorized:
+                        cls._last_open_error[symbol] = "BLOCKED_LOBSTER_FINAL_5M_STATE_REVALIDATION"
                         return False
             # Candle color is a hard execution invariant, including manual
             # entry routes. Never let a quote that flipped across the open
             # override the current live OHLC candle's opposing color.
             from core.services.entry_contract import entry_candle_color_problem
 
-            candle_color_problem = entry_candle_color_problem(
+            candle_color_problem = None if lobster_5m_state_authorized else entry_candle_color_problem(
                 entry_frame, price, str(side).upper(), symbol=symbol,
             )
             if candle_color_problem:
@@ -7950,7 +7962,7 @@ class ExecutionManager:
                     symbol, side, candle_color_problem,
                 )
                 return False
-            if not manual_entry and not lobster_dual_track_authorized:
+            if not manual_entry and not lobster_5m_state_authorized:
                 from core.gates.true_pivot_gate import entry_pivot_authority
 
                 _tp_ok, _tp_code, _tp_details = entry_pivot_authority(
@@ -8026,10 +8038,10 @@ class ExecutionManager:
                         "authority": "KC_OUTER_PIVOT_TURN",
                         "entry_phase": entry_phase,
                     }
-                elif lobster_dual_track_authorized:
+                elif lobster_5m_state_authorized:
                     cross_ok = True
-                    cross_reason = "PERMIT_LOBSTER_DUAL_TRACK_FINAL_REVALIDATION"
-                    cross_details = {"signal_id": supplied_lobster_signal.get("signal_id")}
+                    cross_reason = "PERMIT_LOBSTER_5M_STATE_FINAL_REVALIDATION"
+                    cross_details = {"bar_id": supplied_lobster_signal.get("bar_id")}
                 else:
                     from core.gates.ma5_ma15_cross_entry_gate import (
                         evaluate_pending_retest_entry,
@@ -8077,7 +8089,7 @@ class ExecutionManager:
                         symbol, side, cross_reason,
                     )
                     return False
-            structure_problem = None if lobster_dual_track_authorized else automatic_entry_kc_structure_problem(
+            structure_problem = None if lobster_5m_state_authorized else automatic_entry_kc_structure_problem(
                 side, entry_frame, meta, reason,
                 account=account, symbol=symbol,
             )
@@ -8096,7 +8108,7 @@ class ExecutionManager:
                 or (meta or {}).get("entry_method_authority") in (MEME_GATE_ENTRY, EARLY_BASE_BREAKOUT)
             )
             # 妖幣純 1m 級別極速進場若無配置 15m frame，豁免 15m MTF 檢查，避免未知資料錯誤攔截
-            if not manual_entry and not wait_authority and not lobster_dual_track_authorized and not (is_meme_entry_method and frame_15m is None):
+            if not manual_entry and not wait_authority and not lobster_5m_state_authorized and not (is_meme_entry_method and frame_15m is None):
                 from core.services.mtf_kc_state_machine import (
                     _detect_ltf_outer_band_turn_state,
                     _has_ltf_outer_band_valley_or_peak_turn,
@@ -8418,6 +8430,7 @@ class ExecutionManager:
                 "pv_flip_watch_state": (meta or {}).get("pv_flip_watch_state"),
                 "frame_5m": (meta or {}).get("frame_5m"),
                 "frame_15m": (meta or {}).get("frame_15m"),
+                "lobster_5m_state_entry": (meta or {}).get("lobster_5m_state_entry"),
                 "mtf_pending_candidate": (meta or {}).get("mtf_pending_candidate"),
                 "entry_type": (
                     (meta or {}).get("entry_type")
@@ -8496,6 +8509,7 @@ class ExecutionManager:
                 and "kc_middle" in frame.columns
                 and len(frame) >= 2
                 and not pv_flip_verified_exec
+                and not lobster_5m_state_authorized
             ):
                 eval_kc_mid = float(eval_f_row.get("kc_middle", 0.0))
                 prev_kc_mid = float(prev_eval_f_row.get("kc_middle", eval_kc_mid))

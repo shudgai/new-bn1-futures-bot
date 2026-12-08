@@ -1561,6 +1561,31 @@ def validate_exit_at_execution(
 
     from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
     normalized_close_reason = str(close_reason or "").strip().upper()
+    from core.services.exits.hard_stop_service import (
+        is_account_or_market_circuit_breaker_reason,
+    )
+    if not is_account_or_market_circuit_breaker_reason(normalized_close_reason):
+        from core.services.exits.entry_candle_exit_lock import (
+            is_entry_macro_candle_exit_locked,
+        )
+
+        position_timing = dict(position)
+        if not any(position_timing.get(key) for key in (
+            "open_timestamp_ms", "open_timestamp", "entry_timestamp",
+            "entry_kline_open_time",
+        )):
+            position_timing["open_timestamp"] = metadata.get("open_timestamp")
+            position_timing["entry_kline_open_time"] = metadata.get(
+                "entry_kline_open_time",
+            )
+        frame_attrs = getattr(frame, "attrs", {}) or {}
+        current_timestamp = frame_attrs.get("snapshot_ms") or time.time() * 1000.0
+        if is_entry_macro_candle_exit_locked(position_timing, current_timestamp):
+            return False, "VETO_HOLD_UNTIL_5M_ENTRY_BAR_END", {
+                "exit_type": "BLOCKED",
+                "reason": "ENTRY_5M_CANDLE_NOT_CLOSED",
+            }
+
     if normalized_close_reason in {
         "EXIT_BY_HTF_5M_TRUE_PEAK", "EXIT_BY_HTF_5M_TRUE_VALLEY",
     }:

@@ -925,7 +925,7 @@ def revalidate_entry_method(
     if final_submission:
         from core.services.entry_contract import entry_candle_color_problem
 
-        color_problem = entry_candle_color_problem(frame, quote, side)
+        color_problem = entry_candle_color_problem(frame, quote, side, symbol=symbol)
         if color_problem:
             return False, color_problem
     if method == MTF_KC_STATE_MACHINE:

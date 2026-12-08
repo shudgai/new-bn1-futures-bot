@@ -846,6 +846,12 @@ def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_
         "core.services.symbol_runner._heal_stale_step4_position",
         lambda *_args, **_kwargs: False,
     )
+    lock_updates = []
+    monkeypatch.setattr(
+        "core.services.symbol_runner._update_step4_net_lock",
+        lambda *_args, **_kwargs: lock_updates.append(True),
+    )
+    from core.services.wait_entry_authority import WaitEntryAuthority
 
     df = _make_1m_df()
     entry_bar_ms = int(df.iloc[-1]["timestamp"])
@@ -871,6 +877,8 @@ def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_
     )
     account = object.__new__(PaperAccount)
     account.balance = 100.0
+    account.logs = []
+    account.save_state = lambda: None
     account.positions = {}
     account._step4_entry_in_progress = set()
     account._step4_close_in_progress = set()
@@ -882,6 +890,9 @@ def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_
         open_interest_changes={},
         execution_exchange=None,
         _step4_state_machines={"龙虾/USDT": sm},
+        wait_entry_authority=WaitEntryAuthority(
+            state_path=tmp_path / "wait_entry_state.json",
+        ),
         _paper_tracker=PaperAccountTracker(
             log_file_path=str(tmp_path / "paper_trades.jsonl"),
             auto_resume=False,
@@ -894,6 +905,7 @@ def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position is not None
     assert sm.current_position.extra["position_id"] == "same-bar-position"
+    assert lock_updates == []
 
     df.at[df.index[-1], "timestamp"] = entry_bar_ms + 60_000
     df.attrs["htf_trend_summary"] = {
@@ -910,7 +922,7 @@ def test_step4_same_entry_bar_blocks_htf_exit_and_initial_stop(monkeypatch, tmp_
             reason="STOP_LOSS_INITIAL_PRICE",
         ),
     )
-    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙蝦/USDT", df, 99.75))
+    asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", df, 99.75))
     assert sm.status == PositionStatus.OPEN
     assert sm.current_position is not None
 

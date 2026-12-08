@@ -476,13 +476,23 @@ class LocalAIAdvisor:
                         action = "OPEN_SHORT"
                         reason = "大週期熊市，單根 K 棒實體跌破 MA15 且動能向下，授權開空！"
 
+            _cycle_default = f"5M={kc_mid_slope} | HTF={macro_trend}"
+            _candle_default = f"candle_body_vs_midband={candle_body_vs_midband}"
+            _risk_default = (
+                f"pos={position_status} cooldown={bool(cooldown_active)} "
+                f"bars_since_close={bars_since_last_close}"
+            )
             return {
                 "macro_trend": "BULLISH" if is_bull else "BEARISH",
                 "status_label": status_label,
                 "position_state": position_status,
+                "cycle_status": _cycle_default,
+                "candle_position": _candle_default,
+                "risk_check": _risk_default,
                 "ma3_slope": ma3_slope,
                 "action": action,
                 "reason": reason,
+                "summary": reason,
             }
 
         system_content = get_qwen_trading_engine_prompt()
@@ -543,14 +553,35 @@ class LocalAIAdvisor:
             content = message.get("content") or message.get("reasoning_content", "")
             parsed = self._extract_json(content)
             sig_type = str(parsed.get("signal_type") or parsed.get("entry_type") or "NONE")
-            action = str(parsed.get("action", "HOLD")).upper()
+            allowed_actions = {
+                "OPEN_LONG", "OPEN_SHORT",
+                "CLOSE_LONG", "CLOSE_SHORT",
+                "CLOSE_LONG_AND_OPEN_SHORT", "CLOSE_SHORT_AND_OPEN_LONG",
+                "HOLD",
+            }
+            raw_action = str(parsed.get("action", "HOLD")).upper().strip()
+            action = raw_action if raw_action in allowed_actions else "HOLD"
             exit_trigger_reason = str(parsed.get("exit_trigger_reason", ""))
             is_waterfall_or_surge = bool(parsed.get("is_waterfall_or_surge", False)) or ("貫穿" in exit_trigger_reason)
             re_entry_triggered = bool(parsed.get("re_entry_triggered", False))
             if re_entry_triggered and action in ("OPEN_LONG", "OPEN_SHORT"):
                 self._wave_re_entry_counts[symbol] = current_re_entry_count + 1
             is_reverse_action = action in ("CLOSE_LONG_AND_OPEN_SHORT", "CLOSE_SHORT_AND_OPEN_LONG")
-            reason = str(parsed.get("reason", "") or exit_trigger_reason)[:300]
+            reason = str(
+                parsed.get("reason") or parsed.get("summary") or exit_trigger_reason or ""
+            )[:300]
+            cycle_status = str(
+                parsed.get("cycle_status")
+                or f"5M={parsed.get('five_minute_midline', kc_mid_slope)} | 15M={parsed.get('fifteen_minute_midline', macro_trend)}"
+            )
+            candle_position = str(
+                parsed.get("candle_position")
+                or f"setup={parsed.get('entry_setup', sig_type)} color={parsed.get('candle_color', 'UNKNOWN')} pos={candle_body_vs_midband}"
+            )
+            risk_check = str(
+                parsed.get("risk_check")
+                or f"pos={parsed.get('position_state', position_status)} code={parsed.get('reason_code', 'NONE')} cooldown={bool(cooldown_active)}"
+            )
 
             # 單根 K 線動作鎖 (last_action_candle_ts) 與平倉後 2 根 K 線同向冷卻期
             if candle_ts is not None and action != "HOLD" and not is_waterfall_or_surge and not is_reverse_action:
@@ -571,15 +602,27 @@ class LocalAIAdvisor:
 
             if candle_ts is not None and action != "HOLD":
                 self.last_action_candle_ts[symbol] = candle_ts
-                if action in ("CLOSE_LONG", "CLOSE_SHORT"):
+                if action in (
+                    "CLOSE_LONG", "CLOSE_SHORT",
+                    "CLOSE_LONG_AND_OPEN_SHORT", "CLOSE_SHORT_AND_OPEN_LONG",
+                ):
                     self._last_close_candle_ts[symbol] = candle_ts
-                    self._last_closed_side[symbol] = "LONG" if action == "CLOSE_LONG" else "SHORT"
+                    self._last_closed_side[symbol] = "LONG" if action.startswith("CLOSE_LONG") else "SHORT"
 
             return {
                 "macro_trend": str(parsed.get("macro_trend", macro_trend)),
                 "htf_trend": str(parsed.get("htf_trend", macro_trend)),
                 "status_label": str(parsed.get("status_label", status_label)),
                 "position_state": str(parsed.get("position_state", position_status)),
+                "five_minute_midline": str(parsed.get("five_minute_midline", kc_mid_slope)),
+                "fifteen_minute_midline": str(parsed.get("fifteen_minute_midline", macro_trend)),
+                "candle_color": str(parsed.get("candle_color", "UNKNOWN")),
+                "entry_setup": str(parsed.get("entry_setup", sig_type)),
+                "cycle_status": cycle_status,
+                "candle_position": candle_position,
+                "risk_check": risk_check,
+                "reason_code": str(parsed.get("reason_code", "NONE")),
+                "close_ratio": float(parsed.get("close_ratio", 1.0) or 1.0),
                 "is_waterfall_or_surge": is_waterfall_or_surge,
                 "is_wick_washout_delay": bool(parsed.get("is_wick_washout_delay", False)),
                 "price_vs_dual_lines": str(parsed.get("price_vs_dual_lines", "BETWEEN")),
@@ -596,15 +639,20 @@ class LocalAIAdvisor:
                 "signal_type": sig_type,
                 "confidence": int(parsed.get("confidence", 0) if str(parsed.get("confidence", "")).isdigit() else 0),
                 "reason": reason,
+                "summary": reason,
             }
         except Exception as exc:
             return {
                 "macro_trend": macro_trend,
                 "status_label": status_label,
                 "position_state": position_status,
+                "cycle_status": f"5M={kc_mid_slope} | HTF={macro_trend}",
+                "candle_position": f"candle_body_vs_midband={candle_body_vs_midband}",
+                "risk_check": f"pos={position_status} fallback={type(exc).__name__}",
                 "ma3_slope": ma3_slope,
                 "action": "HOLD",
                 "reason": f"AI fallback ({type(exc).__name__}): 保持觀望，維持強勢通道續抱",
+                "summary": f"AI fallback ({type(exc).__name__}): 保持觀望，維持強勢通道續抱",
             }
 
     @staticmethod

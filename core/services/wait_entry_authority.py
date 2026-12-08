@@ -31,11 +31,14 @@ class WaitSymbolState:
     setup_atr: Optional[float] = None
     last_live_bar_id: Optional[int] = None
     restart_blocked_live_bar_id: Optional[int] = None
+    cold_start_pending: bool = False
+    restart_bullish_confirmation_count: int = 0
     frozen_live_atr: Optional[float] = None
     position_active: bool = False
     rebuild_after_fill: bool = False
     suspended: bool = False
     diagnostic: Optional[str] = None
+    mapped_5m_midline_samples: Optional[list[dict[str, float]]] = None
 
 
 class WaitEntryAuthority:
@@ -263,8 +266,12 @@ class WaitEntryAuthority:
 
     @staticmethod
     def _symbol_key(symbol: str) -> str:
-        from core.symbol_aliases import is_lobster_symbol
-        return "龙虾/USDT" if is_lobster_symbol(symbol) else symbol
+        from core.symbol_aliases import is_cap_symbol, is_lobster_symbol
+        if is_lobster_symbol(symbol):
+            return "龙虾/USDT"
+        if is_cap_symbol(symbol):
+            return "CAP/USDT"
+        return symbol
 
     @staticmethod
     def canonical_symbol(symbol: str) -> str:
@@ -317,25 +324,6 @@ class WaitEntryAuthority:
     def _is_doji(candle: Mapping[str, float]) -> bool:
         return is_entry_doji(SimpleNamespace(**candle))
 
-    @classmethod
-    def _quote_adjusted_ma5_ma15(
-        cls, closed_candles: Sequence[Mapping[str, Any]], quote: Any,
-    ) -> tuple[Optional[float], Optional[float]]:
-        """Calculate live 1m SMA5/SMA15 using the current authoritative quote."""
-        live_quote = cls._number(quote)
-        if live_quote is None or live_quote <= 0 or not closed_candles:
-            return None, None
-        latest = closed_candles[-1]
-        close = cls._number(latest.get("close"))
-        ma5 = cls._number(latest.get("ma5"))
-        ma15 = cls._number(latest.get("ma15"))
-        if any(value is None or value <= 0 for value in (close, ma5, ma15)):
-            return None, None
-        return (
-            ma5 + (live_quote - close) / 5.0,
-            ma15 + (live_quote - close) / 15.0,
-        )
-
     @staticmethod
     def _trigger_id(symbol: str, side: str, live_bar_id: int, setup_bar_id: int) -> str:
         identity = f"{symbol}|{side}|{live_bar_id}|{setup_bar_id}"
@@ -351,6 +339,7 @@ class WaitEntryAuthority:
         quote_fresh: bool,
         position_open: bool,
         authoritative_position_state: bool,
+        position_flat_timestamp_ms: Any = None,
     ) -> dict[str, Any]:
         """Observe one snapshot; an initial snapshot only establishes a baseline."""
         with self._lock:
@@ -360,9 +349,19 @@ class WaitEntryAuthority:
             requested_symbol = symbol
             symbol = self._symbol_key(symbol)
             if not closed_candles:
+                state = self._state(symbol)
+                state.suspended = True
+                state.diagnostic = "WAIT_DATA_SUSPENDED"
+                self._set_state(symbol, state)
+                self._save()
                 return {"status": "WAIT_INVALID_MARKET_DATA"}
             latest = self._candle(closed_candles[-1])
             if latest is None or closed_candles[-1].get("is_closed") is False:
+                state = self._state(symbol)
+                state.suspended = True
+                state.diagnostic = "WAIT_DATA_SUSPENDED"
+                self._set_state(symbol, state)
+                self._save()
                 return {"status": "WAIT_INVALID_MARKET_DATA"}
             state = self._state(symbol)
             latest_id = int(latest["timestamp"])
@@ -392,36 +391,55 @@ class WaitEntryAuthority:
                 self._save()
                 return {"status": state.diagnostic}
 
-            if state.position_active:
-                state = WaitSymbolState(
-                    last_closed_bar_id=latest_id,
-                    diagnostic="WAIT_REBUILD_AFTER_FLAT",
-                )
-                self._set_state(symbol, state)
-                self._save()
-                return {"status": state.diagnostic}
-            if state.rebuild_after_fill:
-                state = WaitSymbolState(
-                    last_closed_bar_id=latest_id,
-                    diagnostic="WAIT_REBUILD_AFTER_FLAT",
-                )
-                self._set_state(symbol, state)
-                self._save()
-                return {"status": state.diagnostic}
+            rebuilt_after_flat = False
+            if state.position_active or state.rebuild_after_fill:
+                flat_ms = self._number(position_flat_timestamp_ms)
+                if flat_ms is not None and flat_ms > 0:
+                    if flat_ms < 1e11 and latest_id >= 1e11:
+                        flat_ms *= 1000.0
+                    first_eligible_bar = (
+                        math.ceil(flat_ms / TIMEFRAME_MS) * TIMEFRAME_MS
+                    )
+                    baseline_id = int(first_eligible_bar - TIMEFRAME_MS)
+                    state = WaitSymbolState(
+                        last_closed_bar_id=baseline_id,
+                        diagnostic="WAIT_REBUILD_AFTER_FLAT",
+                    )
+                    rebuilt_after_flat = True
+                    if latest_id <= baseline_id:
+                        self._set_state(symbol, state)
+                        self._save()
+                        return {"status": state.diagnostic}
+                else:
+                    state = WaitSymbolState(
+                        last_closed_bar_id=latest_id,
+                        last_live_bar_id=live_id,
+                        frozen_live_atr=latest["atr"],
+                        diagnostic="WAIT_REBUILD_AFTER_FLAT",
+                    )
+                    self._set_state(symbol, state)
+                    self._save()
+                    return {"status": state.diagnostic}
 
-            if first_observation and state.last_closed_bar_id is not None:
+            if (
+                first_observation
+                and state.last_closed_bar_id is not None
+                and not rebuilt_after_flat
+            ):
                 state.last_closed_bar_id = latest_id
                 state.last_live_bar_id = live_id
                 state.restart_blocked_live_bar_id = live_id
                 state.frozen_live_atr = latest["atr"]
                 state.suspended = False
-                state.diagnostic = "WAIT_RESTART_BASELINE"
+                state.diagnostic = "WAIT_RESTART_LIVE_BAR_SKIPPED"
                 self._set_state(symbol, state)
                 self._save()
                 return {"status": state.diagnostic}
 
             if state.last_closed_bar_id is None:
                 state.last_closed_bar_id = latest_id
+                state.last_live_bar_id = live_id
+                state.cold_start_pending = False
                 state.diagnostic = "WAIT_BASELINE_ESTABLISHED"
                 self._set_state(symbol, state)
                 self._save()
@@ -478,48 +496,13 @@ class WaitEntryAuthority:
                 directional_big = body >= BIG_BODY_MIN * preceding["atr"]
                 missed_live_trigger = False
                 transition = None
-                try:
-                    current_ma5 = self._number(closed_candles[-1].get("ma5"))
-                    current_ma15 = self._number(closed_candles[-1].get("ma15"))
-                except (AttributeError, TypeError):
-                    current_ma5 = current_ma15 = None
-                long_ma_aligned = bool(
-                    current_ma5 is not None
-                    and current_ma15 is not None
-                    and current_ma5 > current_ma15
-                )
-                short_ma_aligned = bool(
-                    current_ma5 is not None
-                    and current_ma15 is not None
-                    and current_ma5 < current_ma15
-                )
-                if (
-                    (state.active_side == "LONG" and not long_ma_aligned)
-                    or (state.active_side == "SHORT" and not short_ma_aligned)
-                ):
-                    invalidated_side = state.active_side
-                    state.active_side = None
-                    state.setup_bar_id = None
-                    state.setup_atr = None
-                    state.diagnostic = "WAIT_SETUP_INVALIDATED_MA5_MA15_DIRECTION"
-                    self._append_event(
-                        "SETUP_INVALIDATED_MA5_MA15_DIRECTION",
-                        symbol,
-                        f"{latest_id}:{invalidated_side}",
-                        {
-                            "bar_id": latest_id,
-                            "side": invalidated_side,
-                            "ma5": current_ma5,
-                            "ma15": current_ma15,
-                        },
-                    )
                 if state.active_side is None:
-                    if color == "RED" and long_ma_aligned:
+                    if color == "RED":
                         state.active_side = "LONG"
                         state.setup_bar_id = latest_id
                         state.setup_atr = preceding["atr"]
                         transition = "SETUP_CREATED"
-                    elif color == "GREEN" and short_ma_aligned:
+                    elif color == "GREEN":
                         state.active_side = "SHORT"
                         state.setup_bar_id = latest_id
                         state.setup_atr = preceding["atr"]
@@ -577,23 +560,6 @@ class WaitEntryAuthority:
                 self._save()
                 return {"status": state.diagnostic or "WAIT_DATA_SUSPENDED"}
 
-            if first_observation:
-                state.diagnostic = "WAIT_RESTART_BASELINE"
-                self._set_state(symbol, state)
-                self._save()
-                return {"status": state.diagnostic}
-
-            if state.restart_blocked_live_bar_id == live_id:
-                state.diagnostic = "WAIT_RESTART_BASELINE"
-                self._set_state(symbol, state)
-                self._save()
-                return {"status": state.diagnostic}
-            if (
-                state.restart_blocked_live_bar_id is not None
-                and live_id != state.restart_blocked_live_bar_id
-            ):
-                state.restart_blocked_live_bar_id = None
-
             if state.suspended:
                 self._set_state(symbol, state)
                 self._save()
@@ -621,25 +587,33 @@ class WaitEntryAuthority:
                 self._save()
                 return {"status": state.diagnostic}
 
-            if state.last_live_bar_id != live_id:
-                state.last_live_bar_id = live_id
-                state.frozen_live_atr = latest["atr"]
-            fixed_atr = state.frozen_live_atr
-            latest_ma5, latest_ma15 = self._quote_adjusted_ma5_ma15(
-                closed_candles, quote,
-            )
-            if (
-                latest_ma5 is None
-                or latest_ma15 is None
-                or latest_ma5 <= 0
-                or latest_ma15 <= 0
-                or (state.active_side == "LONG" and latest_ma5 <= latest_ma15)
-                or (state.active_side == "SHORT" and latest_ma5 >= latest_ma15)
-            ):
-                state.diagnostic = "WAIT_MA5_MA15_DIRECTION_OPPOSES_ENTRY"
+            if state.restart_blocked_live_bar_id == live_id:
+                state.diagnostic = "WAIT_RESTART_LIVE_BAR_SKIPPED"
                 self._set_state(symbol, state)
                 self._save()
                 return {"status": state.diagnostic}
+            if (
+                state.restart_blocked_live_bar_id is not None
+                and live_id > state.restart_blocked_live_bar_id
+            ):
+                state.restart_blocked_live_bar_id = None
+            if state.last_live_bar_id != live_id:
+                state.last_live_bar_id = live_id
+                state.frozen_live_atr = latest["atr"]
+                for trigger_id, claim in self._data["claims"].items():
+                    if (
+                        claim.get("symbol") == symbol
+                        and claim.get("status") == "AVAILABLE"
+                        and claim.get("live_bar_id") != live_id
+                    ):
+                        claim["status"] = "EXPIRED_LIVE_BAR"
+                        self._append_event(
+                            "TRIGGER_EXPIRED_LIVE_BAR",
+                            symbol,
+                            trigger_id,
+                            {"trigger_id": trigger_id, "live_bar_id": live_id},
+                        )
+            fixed_atr = state.frozen_live_atr
             directional_body = (
                 float(quote) - live["open"]
                 if state.active_side == "LONG"
@@ -732,6 +706,13 @@ class WaitEntryAuthority:
         with self._lock:
             claim = self._data["claims"].get(trigger_id)
             if not isinstance(claim, dict) or claim.get("status") != "AVAILABLE":
+                return False
+            state = self._state(claim["symbol"])
+            if (
+                state.active_side != claim.get("side")
+                or state.setup_bar_id != claim.get("setup_bar_id")
+                or state.last_live_bar_id != claim.get("live_bar_id")
+            ):
                 return False
             if any(
                 item.get("symbol") == claim.get("symbol")
@@ -879,7 +860,8 @@ class WaitEntryAuthority:
         with self._lock:
             valid = [
                 item for item in authorities
-                if item.get("side") in {"LONG", "SHORT"}
+                if item.get("authority") in {"WAIT", "KC2BAR"}
+                and item.get("side") in {"LONG", "SHORT"}
                 and isinstance(item.get("trigger_id"), str)
                 and item.get("trigger_id")
             ]
@@ -1085,15 +1067,15 @@ class WaitEntryAuthority:
         """Fail closed on opposite sides; same-side authority may submit once."""
         valid = [
             dict(item) for item in authorities
-            if item.get("side") in {"LONG", "SHORT"}
+            if item.get("authority") in {"WAIT", "KC2BAR"}
+            and item.get("side") in {"LONG", "SHORT"}
         ]
         sides = {item["side"] for item in valid}
         if len(sides) > 1:
             return {"status": "BLOCKED_OPPOSITE_AUTHORITIES"}
         if not valid:
             return {"status": "NO_AUTHORITY"}
-        # KC2BAR remains the existing producer when both authorities agree.
-        priority = {"KC2BAR": 0, "WAIT": 1, "WILD_SWING": 2}
+        priority = {"KC2BAR": 0, "WAIT": 1}
         valid.sort(key=lambda item: (
             priority.get(str(item.get("authority") or ""), 3),
             str(item.get("authority") or ""),

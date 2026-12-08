@@ -54,7 +54,7 @@ def test_flash_gap(build, side):
     sut, old_be, old_dd = build(p, ex)
 
     # Act: pre-entry High=150/Low=50 must not contaminate either extreme.
-    sut.tick(100+3*sign, 1, 30, 1, historical_high=150, historical_low=50)
+    sut.tick_with_valuation(100+3*sign, 1, 30, 1, historical_high=150, historical_low=50)
     assert p.stage == 3
     assert p.stop_price == 100+2*sign
     assert p.highest_since_entry == (103 if sign == 1 else 100)
@@ -63,13 +63,13 @@ def test_flash_gap(build, side):
     assert placed(ex, "PARTIAL_TP")[0][3:] == (5.0, True)
 
     # ATR expansion and lower R must never loosen the stop or downgrade stage.
-    sut.tick(100+2*sign, 8, 20, 1)
+    sut.tick_with_valuation(100+2*sign, 8, 20, 1)
     assert p.stage == 3
     assert p.stop_price == 100+2*sign
     # Restart using serialized state, not the original in-memory object.
     restored = PositionState(**json.loads(json.dumps(p.snapshot())))
     resumed, be2, dd2 = build(restored, ex)
-    resumed.tick(100+2*sign, 8, 20, 1)
+    resumed.tick_with_valuation(100+2*sign, 8, 20, 1)
     assert restored.stage == 3
     assert restored.stop_price == 100+2*sign
     assert len(placed(ex, "PARTIAL_TP")) == 1
@@ -89,13 +89,13 @@ def test_fake_breakout(build, side):
     sut, old_be, old_dd = build(p, ex)
     # Act: 1R is deliberately independent from injected net PNL.
     for bar in range(1, 5):
-        sut.tick(100+sign, 1, 7.5, bar)
-        sut.tick(100+sign, 1, 7.5, bar)  # duplicate quote is NOT another bar
+        sut.tick_with_valuation(100+sign, 1, 7.5, bar)
+        sut.tick_with_valuation(100+sign, 1, 7.5, bar)  # duplicate quote is NOT another bar
         assert p.stage == 2
         assert p.stop_price == 100+1.5*sign
         assert p.bars_without_new_extreme == bar
         assert not placed(ex)
-    sut.tick(100+sign, 1, 7.5, 5)
+    sut.tick_with_valuation(100+sign, 1, 7.5, 5)
     # Assert
     assert p.stage == 2
     assert p.stop_price == 100+1.5*sign
@@ -121,14 +121,14 @@ def test_order_black_hole(build, fault):
     resumed, be2, dd2 = build(p, ex)
     ex.position_timeout = True  # 故障注入：重連後第一次查詢也逾時。
     resumed.reconcile()
-    resumed.tick(103, 1, 30, 1)
+    resumed.tick_native(103, 1, 1)
     resumed.submit_stop()
     assert p.status == "RECONCILE"
     assert len(placed(ex)) == 1
     ex.position_timeout = False
     resumed.reconcile()
     resumed.reconcile()
-    resumed.tick(103, 1, 30, 2)
+    resumed.tick_native(103, 1, 2)
     # Assert: no duplicate STOP, TP, close or restoration order.
     assert p.status == "CLOSED"
     assert p.qty == 0
@@ -148,16 +148,16 @@ def test_micro_chop(build, fault):
     ex.place_order("existing-tp", "PARTIAL_TP", 5)
     p.tp_order_id = "existing-tp"
     sut, old_be, old_dd = build(p, ex)
-    sut.tick(101, 1, 7.5001, 5)
+    sut.tick_with_valuation(101, 1, 7.5001, 5)
     assert not placed(ex, "MARKET_EXIT")  # just below 25% does not trigger
     ex.cancel_fault = fault  # 故障注入：撤單逾時，含 TP 搶先成交競態。
     # Act: same bar, exact 25% giveback.
-    sut.tick(101, 1, 7.5, 5)
+    sut.tick_with_valuation(101, 1, 7.5, 5)
     if fault:
         assert p.status == "RECONCILE"
         assert not placed(ex, "MARKET_EXIT")
         before = len(placed(ex))
-        sut.tick(101, 1, 7.5, 5)
+        sut.tick_with_valuation(101, 1, 7.5, 5)
         sut.submit_stop()
         ex.ambiguous_orders = True
         sut.reconcile()
@@ -169,7 +169,7 @@ def test_micro_chop(build, fault):
             assert p.status == "RECONCILE"  # TP still OPEN is not safe
             ex.cancel_order("existing-tp")  # delayed authoritative cancellation
         sut.reconcile()
-        sut.tick(101, 1, 7.5, 5)
+        sut.tick_with_valuation(101, 1, 7.5, 5)
     # Assert: only close remaining quantity, after TP is terminal.
     assert p.status == "CLOSED"
     assert ex.qty == 0
@@ -211,19 +211,19 @@ def test_stage_upgrade_and_trailing(build, option, side):
     sut, old_be, old_dd = build(p, ex, option)
     trigger = params["partial_tp_r"]
     # Act / Assert: below threshold, exact boundary, then 3R.
-    sut.tick(100+sign*(trigger-0.01), 0.5, 2.5, 1)
+    sut.tick_with_valuation(100+sign*(trigger-0.01), 0.5, 2.5, 1)
     assert p.stage == 1
     assert p.stop_price == p.initial_stop
     assert not placed(ex)
     price = 100+sign*trigger
-    sut.tick(price, 0.5, 3.0, 1)
+    sut.tick_with_valuation(price, 0.5, 3.0, 1)
     assert p.stage == 2
     expected = price-sign*params["atr_multipliers"][2]*0.5
     assert p.stop_price == pytest.approx(expected)
     assert len(placed(ex, "PARTIAL_TP")) == 1
     assert placed(ex, "PARTIAL_TP")[0][3:] == (5, True)
     assert p.partial_tp_sent and not p.is_partial_tp_executed
-    sut.tick(100+3*sign, 0.5, 10, 1)
+    sut.tick_with_valuation(100+3*sign, 0.5, 10, 1)
     assert p.stage == 3
     assert p.stop_price == pytest.approx(100+2.5*sign)
     assert len(placed(ex, "PARTIAL_TP")) == 1
@@ -241,11 +241,11 @@ def test_stage_monotonicity(build, option, side):
     ex = MockExchange()
     sut, old_be, old_dd = build(p, ex, option)
     # Act
-    sut.tick(100+2*sign, 0.5, 10, 1)
+    sut.tick_with_valuation(100+2*sign, 0.5, 10, 1)
     before = p.stop_price
     assert p.stage == 2
     for price, atr in [(100+0.5*sign, 4), (100+0.25*sign, 8)]:
-        sut.tick(price, atr, 7.5, 1)
+        sut.tick_with_valuation(price, atr, 7.5, 1)
         # Assert: lower R and expanding ATR cannot loosen protection.
         assert p.stage == 2
         assert p.stop_price == before
@@ -258,12 +258,12 @@ def test_stage_monotonicity(build, option, side):
 @pytest.mark.parametrize("option", ["A", "B"])
 def test_legacy_suppression(build, option):
     # ASSUMPTION: Using Option A/B parameters, selected explicitly by pytest.
-    # Arrange: R and injected net PNL are independent inputs.
+    # Arrange: R and explicitly injected contract valuation are independent inputs.
     p, ex = PositionState(), MockExchange()
     sut, old_be, old_dd = build(p, ex, option)
     # Act: old activation, old drawdown, even old 0.5U floor.
     for price, net in [(100.5, 2.5), (100.6, 3.0), (100.4, 2.0), (100.1, 0.5)]:
-        sut.tick(price, 1, net, 1)
+        sut.tick_with_valuation(price, 1, net, 1)
         # Assert: Stage 1 keeps initial stop; no legacy order.
         assert p.stage == 1
         assert p.stop_price == p.initial_stop

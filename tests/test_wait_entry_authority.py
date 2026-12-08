@@ -7,8 +7,17 @@ from core.services.wait_entry_authority import WaitEntryAuthority
 
 def _candle(
     timestamp, opening=100.0, closing=100.0, *, atr=2.0, span=1.0,
-    is_closed=True,
+    is_closed=True, **indicators,
 ):
+    if closing < opening:
+        indicators.setdefault("ma5", opening + 0.1)
+        indicators.setdefault("ma15", opening)
+    elif closing > opening:
+        indicators.setdefault("ma5", opening - 0.1)
+        indicators.setdefault("ma15", opening)
+    else:
+        indicators.setdefault("ma5", opening)
+        indicators.setdefault("ma15", opening)
     return {
         "timestamp": timestamp,
         "open": opening,
@@ -17,12 +26,14 @@ def _candle(
         "close": closing,
         "atr": atr,
         "is_closed": is_closed,
+        **indicators,
     }
 
 
 def _observe(
     authority, symbol, closed, live, quote,
     *, position_open=False, authoritative_position_state=True, quote_fresh=True,
+    position_flat_timestamp_ms=None,
 ):
     return authority.observe(
         symbol,
@@ -32,6 +43,7 @@ def _observe(
         quote_fresh=quote_fresh,
         position_open=position_open,
         authoritative_position_state=authoritative_position_state,
+        position_flat_timestamp_ms=position_flat_timestamp_ms,
     )
 
 
@@ -59,6 +71,8 @@ def test_four_symbol_direction_paths_trigger_on_live_big_body(
         100.0,
         99.6 if setup_color == "RED" else 100.4,
     )
+    setup["ma5"] = 99.0 if side == "LONG" else 101.0
+    setup["ma15"] = 100.0
     live = _candle(180_000, 100.0, 100.2, span=2.4, is_closed=False)
     candidate = _observe(
         authority, symbol, [baseline, setup], live,
@@ -225,7 +239,7 @@ def test_small_refresh_and_bridge_do_not_flip_active_wait(tmp_path):
     _observe(authority, "CAP/USDT", [c0], _candle(120_000, is_closed=False), 100)
     setup = _candle(120_000, 100, 99.6)
     _observe(authority, "CAP/USDT", [c0, setup], _candle(180_000, is_closed=False), 100)
-    bridge = _candle(180_000, 99.6, 99.8)
+    bridge = _candle(180_000, 99.6, 99.8, ma5=100.1, ma15=100.0)
     _observe(
         authority, "CAP/USDT", [c0, setup, bridge],
         _candle(240_000, is_closed=False), 99.8,
@@ -259,7 +273,7 @@ def test_cap_red_setup_green_bridge_live_big_green_opens_long(tmp_path):
         live_after_setup, 100.0,
     )["status"] == "WAIT_LIVE_TRIGGER"
 
-    bridge = _candle(180_000, 99.6, 99.8)
+    bridge = _candle(180_000, 99.6, 99.8, ma5=100.1, ma15=100.0)
     live_after_bridge = _candle(
         240_000, 100.0, 100.0, span=2.4, is_closed=False,
     )
@@ -285,7 +299,7 @@ def test_doji_and_opposite_big_keep_existing_wait_without_refresh(tmp_path):
         authority, "CAP/USDT", [c0, setup],
         _candle(180_000, is_closed=False), 100,
     )
-    doji = _candle(180_000, 99.8, 99.82, span=1.0)
+    doji = _candle(180_000, 99.8, 99.82, span=1.0, ma5=100.1, ma15=100.0)
     _observe(
         authority, "CAP/USDT", [c0, setup, doji],
         _candle(240_000, is_closed=False), 99.82,
@@ -333,6 +347,7 @@ def test_same_direction_big_doji_keeps_wait_without_missed_trigger(
 
     big_doji = _candle(
         180_000, big_open, big_close, atr=2.0, span=12.0,
+        ma5=100.3 if side == "LONG" else 99.9, ma15=100.0,
     )
     result = _observe(
         authority, "CAP/USDT", [baseline, setup, big_doji],
@@ -355,7 +370,7 @@ def test_completed_big_trigger_without_live_observation_is_not_backfilled(tmp_pa
         authority, "CAP/USDT", [c0, setup],
         _candle(180_000, is_closed=False), 100,
     )
-    completed_big = _candle(180_000, 100, 101.0, span=2.4)
+    completed_big = _candle(180_000, 100, 101.0, span=2.4, ma5=100.1, ma15=100.0)
     result = _observe(
         authority, "CAP/USDT", [setup, completed_big],
         _candle(240_000, is_closed=False), 101.0,
@@ -385,10 +400,39 @@ def test_restart_preserves_wait_but_does_not_replay_live_trigger(tmp_path):
     restarted = WaitEntryAuthority(path)
     assert _observe(
         restarted, "LOBSTER/USDT", [c0, setup], live, 101.0,
-    )["status"] == "WAIT_RESTART_BASELINE"
-    assert _observe(
-        restarted, "LOBSTER/USDT", [c0, setup], live, 101.0,
-    )["status"] == "WAIT_RESTART_BASELINE"
+    )["status"] == "WAIT_RESTART_LIVE_BAR_SKIPPED"
+    saved = json.loads(path.read_text())["symbols"][
+        WaitEntryAuthority.canonical_symbol("LOBSTER/USDT")
+    ]
+    assert saved["active_side"] == "LONG"
+    assert saved["setup_bar_id"] == 120_000
+    assert saved["restart_blocked_live_bar_id"] == 180_000
+
+    completed = _candle(180_000, 100.0, 101.0, span=2.4)
+    resumed = _observe(
+        restarted, "LOBSTER/USDT", [setup, completed],
+        _candle(240_000, 100.0, 100.2, span=2.4, is_closed=False), 101.0,
+    )
+    assert resumed["status"] == "MISSED_LIVE_TRIGGER"
+
+
+def test_wait_does_not_require_ma_or_kc_direction_qualification(tmp_path):
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    baseline = _candle(60_000)
+    _observe(
+        authority, "CAP/USDT", [baseline],
+        _candle(120_000, is_closed=False), 100.0,
+    )
+    setup = _candle(
+        120_000, 100.0, 99.6,
+        ma5=90.0, ma15=110.0, kc_middle=1000.0,
+    )
+    result = _observe(
+        authority, "CAP/USDT", [baseline, setup],
+        _candle(180_000, 100.0, 100.2, span=2.4, is_closed=False), 101.0,
+    )
+    assert result["status"] == "TRIGGER_AVAILABLE"
+    assert result["side"] == "LONG"
 
 
 def test_restart_quarantines_bound_order_claim_for_reconciliation(tmp_path):
@@ -453,7 +497,7 @@ def test_inflight_claim_blocks_a_second_live_bar_for_same_symbol(tmp_path):
     first = _observe(authority, "CAP/USDT", [baseline, setup], live, 101.0)
     assert authority.claim(first["trigger_id"])
 
-    bridge = _candle(180_000, 99.6, 99.8)
+    bridge = _candle(180_000, 99.6, 99.8, ma5=100.1, ma15=100.0)
     next_live = _candle(240_000, 100.0, 100.2, span=2.4, is_closed=False)
     second = _observe(
         authority, "CAP/USDT", [setup, bridge], next_live, 101.0,
@@ -562,6 +606,34 @@ def test_partial_fill_with_position_consumes_wait_and_position_close_rebuilds(tm
     symbol_key = WaitEntryAuthority.canonical_symbol("LOBSTER/USDT")
     state = json.loads((tmp_path / "wait.json").read_text())["symbols"][symbol_key]
     assert state["active_side"] is None
+
+
+def test_flat_rebuild_uses_only_bars_started_after_authoritative_close(tmp_path):
+    authority = WaitEntryAuthority(tmp_path / "wait.json")
+    during_position = [_candle(60_000), _candle(120_000)]
+    live_during_position = _candle(180_000, is_closed=False)
+    held = _observe(
+        authority, "LOBSTER/USDT", during_position,
+        live_during_position, 100.0, position_open=True,
+    )
+    assert held["status"] == "WAIT_POSITION_OPEN"
+
+    post_flat_setup = _candle(180_000, 100.0, 99.6)
+    post_flat_live = _candle(
+        240_000, 100.0, 100.2, span=2.4, is_closed=False,
+    )
+    candidate = _observe(
+        authority,
+        "LOBSTER/USDT",
+        [_candle(120_000), post_flat_setup],
+        post_flat_live,
+        101.0,
+        position_flat_timestamp_ms=180_000,
+    )
+
+    assert candidate["status"] == "TRIGGER_AVAILABLE"
+    assert candidate["side"] == "LONG"
+    assert candidate["setup_bar_id"] == 180_000
 
 
 def test_gap_and_stale_data_suspend_wait(tmp_path):

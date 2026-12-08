@@ -70,7 +70,7 @@ RED_EYE_REQUIRE_PRODUCTION=1 RED_EYE_FACTORY=my_package.red_eye_adapter:create_s
 # 正式補充故障與接線（16 passed）
 .venv/bin/python -m pytest -q tests/test_staged_risk_implementation.py
 
-# 未修改的舊適配器行為斷言，明確選用 legacy factory（6 passed）
+# 舊適配器相容的兩項行為斷言，明確選用 legacy factory（2 passed）
 .venv/bin/python tools/run_red_eye_legacy_baseline.py
 
 # 原參考模型（20 passed；執行前移除 RED_EYE_FACTORY／RED_EYE_REQUIRE_PRODUCTION）
@@ -81,9 +81,9 @@ RED_EYE_REQUIRE_PRODUCTION=1 RED_EYE_FACTORY=my_package.red_eye_adapter:create_s
 正常部分成交對帳、20 個並發 tick、任務取消、Flat 孤兒掛單處理、獨占租約與 JSON 重啟。
 兩個舊帳戶回歸（reduce-only 手動平倉、部分平倉）亦通過。
 
-`test_red_eye_production_adapter.py` 的 6 個既有斷言描述的是舊版行為；
-現在不能用新 factory 執行它們並解讀為新策略回歸。上面的 baseline 工具明確選用舊 factory，
-未更改測試檔或斷言。新 factory 的可信度改由補充測試直接追蹤正式主循環驗證。
+`test_red_eye_production_adapter.py` 同時包含 staged runtime 與 legacy adapter 斷言；
+不可把整個檔案綁定到 legacy factory。baseline 工具只選出兩個仍適用於舊 factory 的案例，
+新 factory 的可信度則由正式契約及補充測試驗證。
 
 另記錄既有失敗：`test_initialize_restores_exchange_stop_for_position_opened_in_local_mode`
 預期 triggerPrice=98.0、實際99.0；以 fe8b72bc 原始 TestnetAccount 也重現，未修改原規則或斷言。

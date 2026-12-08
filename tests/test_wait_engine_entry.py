@@ -197,11 +197,13 @@ def _claimed_trigger(authority, symbol="CAP/USDT", side="LONG"):
     first = {
         "timestamp": 60_000, "open": 100.0, "high": 100.5, "low": 99.5,
         "close": 100.0, "atr": 2.0, "is_closed": True,
+        "ma5": 100.2 if side == "LONG" else 99.8, "ma15": 100.0,
     }
     setup = {
         "timestamp": 120_000, "open": 100.0,
         "high": max(100.2, 100.5 if side == "SHORT" else 100.2), "low": 99.4,
         "close": 99.6 if side == "LONG" else 100.4, "atr": 2.0,
+        "ma5": 100.5 if side == "LONG" else 99.5, "ma15": 100.0,
         "is_closed": True,
     }
     live = {
@@ -462,7 +464,7 @@ def test_startup_does_not_recover_wait_position_with_quantity_mismatch(tmp_path)
     assert state_machine.current_position is None
 
 
-def test_wait_entry_uses_shared_submit_lock_and_98_percent_wallet_cap(tmp_path):
+def test_wait_entry_uses_shared_submit_lock_and_half_wallet_cap(tmp_path):
     authority = WaitEntryAuthority(tmp_path / "wait.json")
     engine = _engine(authority)
     trigger = _claimed_trigger(authority)
@@ -489,11 +491,11 @@ def test_wait_entry_uses_shared_submit_lock_and_98_percent_wallet_cap(tmp_path):
     submitted = engine.account.calls[0]
     from core.config import TAKER_FEE_RATE
     expected_amount = min(
-        200.0 * 0.98,
+        200.0 * 0.50,
         (180.0 / (1.0 + 5.0 * TAKER_FEE_RATE)) * 0.95,
     )
     assert submitted["amount_usdt"] == pytest.approx(expected_amount)
-    assert submitted["amount_usdt"] <= 200.0 * 0.98
+    assert submitted["amount_usdt"] <= 200.0 * 0.50
     assert submitted["entry_context"]["source"] == "WAIT_1M"
     assert submitted["entry_context"]["entry_authority"] == "WAIT"
     assert submitted["entry_context"]["is_manual"] is False
@@ -572,8 +574,10 @@ def test_runner_reaches_wait_order_authority_for_all_symbol_directions(
     tmp_path, monkeypatch, symbol, side,
 ):
     from core import config
+    from core.models.trading_types import PositionStateMachine
 
     monkeypatch.setattr(config, "PAPER_TRADING", True)
+    monkeypatch.setattr(PositionStateMachine, "load_from_file", classmethod(lambda cls, *_args, **_kwargs: None))
     authority = WaitEntryAuthority(tmp_path / f"wait_{symbol}_{side}.json")
     engine = _engine(authority)
     from core.models.paper_account_tracker import PaperAccountTracker
@@ -583,22 +587,28 @@ def test_runner_reaches_wait_order_authority_for_all_symbol_directions(
         auto_resume=False,
     )
     engine._step4_state_machines = {}
+    live_bar_id = int(time.time() * 1000 // 60_000) * 60_000
+    baseline_bar_id = live_bar_id - 120_000
+    setup_bar_id = live_bar_id - 60_000
     baseline = {
-        "timestamp": 1_020_000, "open": 100.0, "high": 100.5,
+        "timestamp": baseline_bar_id, "open": 100.0, "high": 100.5,
         "low": 99.5, "close": 100.0, "atr": 2.0, "is_closed": True,
+        "ma5": 100.2 if side == "LONG" else 99.8, "ma15": 100.0,
     }
     setup = {
-        "timestamp": 1_080_000, "open": 100.0,
+        "timestamp": setup_bar_id, "open": 100.0,
         "high": 100.6 if side == "SHORT" else 100.2,
         "low": 99.8 if side == "SHORT" else 99.4,
         "close": 100.4 if side == "SHORT" else 99.6,
         "atr": 2.0, "is_closed": True,
+        "ma5": 100.5 if side == "LONG" else 99.5, "ma15": 100.0,
     }
     live = {
-        "timestamp": 1_140_000, "open": 100.0,
+        "timestamp": live_bar_id, "open": 100.0,
         "high": 100.2 if side == "SHORT" else 101.2,
         "low": 98.8 if side == "SHORT" else 99.8,
         "close": 100.0, "atr": 2.0, "is_closed": False,
+        "ma5": setup["ma5"], "ma15": setup["ma15"],
     }
     assert authority.observe(
         symbol,
@@ -735,7 +745,7 @@ def test_wait_engine_quarantines_other_unknown_claims_before_account_submit(tmp_
     )
 
 
-def test_kc2bar_engine_entry_uses_durable_claim_and_shared_capital_limit(tmp_path):
+def test_kc2bar_engine_entry_uses_durable_claim_and_half_wallet_cap(tmp_path):
     authority = WaitEntryAuthority(tmp_path / "wait.json")
     engine = _engine(authority)
     signal = {
@@ -785,10 +795,10 @@ def test_kc2bar_engine_entry_uses_durable_claim_and_shared_capital_limit(tmp_pat
     submitted = engine.account.calls[0]
     from core.config import TAKER_FEE_RATE
     expected_amount = min(
-        200.0 * 0.98,
+        200.0 * 0.50,
         (180.0 / (1.0 + 5.0 * TAKER_FEE_RATE)) * 0.95,
     )
     assert submitted["amount_usdt"] == pytest.approx(expected_amount)
-    assert submitted["amount_usdt"] <= 200.0 * 0.98
+    assert submitted["amount_usdt"] <= 200.0 * 0.50
     assert submitted["entry_context"]["source"] == "KC2BAR_1M"
     assert submitted["entry_context"]["entry_authority"] == "KC2BAR"

@@ -442,10 +442,10 @@
                                         <span style="font-size: 10px; opacity: 0.7;"> ✕平倉</span>
                                     </div>
                                     <div style="margin-top: 6px; font-size: 11px; font-weight: 700; text-align: center; border-radius: 4px; padding: 4px; background: rgba(0,0,0,0.03); color: var(--text);">
-                                        <span style="color: #991b1b; margin-right: 8px;">1.5 ATR SL: {{ pos.atr_sl ? formatPrice(pos.atr_sl) : '計算中...' }}</span>
-                                        <span style="color: #065f46;">2.0 ATR TP: {{ pos.atr_tp ? formatPrice(pos.atr_tp) : '計算中...' }}</span>
+                                        <span style="color: #991b1b; margin-right: 8px;">初始硬止損: {{ pos.sl ? formatPrice(pos.sl) : '未設定' }}</span>
+                                        <span v-if="!pos.lobster_5m_policy" style="color: #065f46;">2.0 ATR TP: {{ pos.atr_tp ? formatPrice(pos.atr_tp) : '計算中...' }}</span>
                                     </div>
-                                    <div style="margin-top: 5px; text-align: center;">
+                                    <div v-if="!pos.lobster_5m_policy" style="margin-top: 5px; text-align: center;">
                                         <span :class="['locked-profit-badge', getLockedProfitAmount(pos) === 0 ? 'zero' : '']" style="font-size: 11px; padding: 2px 8px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center;" :title="getLockedProfitStatusTitle(pos)">
                                             🔒 鎖利防線: 
                                             <span style="font-weight: 800; margin-left: 4px;">
@@ -453,7 +453,7 @@
                                             </span>
                                         </span>
                                     </div>
-                                    <div style="margin-top: 5px; font-size: 11px; color: var(--text); white-space: normal;">
+                                    <div v-if="!pos.lobster_5m_policy" style="margin-top: 5px; font-size: 11px; color: var(--text); white-space: normal;">
                                         {{ getProfitLockCondition(pos) }}
                                     </div>
                                 </td>
@@ -669,7 +669,7 @@
                                 {{ { chop: '盤整中 (圖表型態)', bull: '趨勢運行中 (多空雙向監控)', bear: '趨勢運行中 (多空雙向監控)', range: '盤整型態 (圖表提示)', wait: '趨勢資料不足 (等待更新)' }[(chartModal.states[symbol] || {}).ckTrend || 'wait'] }}
                             </span>
                         </span>
-                        <div class="chart-macro-trends" :title="'直接讀取交易所原生 5M／15M K 線與 KC EMA20 中軌，只比較最近兩根已收線中軌。黑線是 1M KC，紅線是 1M MA15，方向可與大週期不同。此為圖表提示，不取代交易 Gate。'">
+                        <div class="chart-macro-trends" :title="'黑線是以每根 1M 收盤滾動映射的 5M KC EMA20 中軌；紅線是 1M MA15。斜率與交易 Gate 共用同一映射序列。'">
                             <span v-for="tf in ['5m', '15m']" :key="tf"
                                   class="chart-macro-trend"
                                   :class="['market-mode-' + getMacroTrendClass((chartModal.states[symbol] || {})['htf' + tf]), { stale: (chartModal.states[symbol] || {})['htf' + tf]?.stale }]">
@@ -1120,7 +1120,7 @@
                         if (d.ma15 !== null) ma15.push({ time: d.time, value: d.ma15 });
 
                         if (d.kc_upper !== null) kcUpper.push({ time: d.time, value: d.kc_upper });
-                        if (d.kc_middle !== null) kcMiddle.push({ time: d.time, value: d.kc_middle });
+                        if (d.kc_middle_5m_mapped !== null && d.kc_middle_5m_mapped !== undefined) kcMiddle.push({ time: d.time, value: d.kc_middle_5m_mapped });
                         if (d.kc_lower !== null) kcLower.push({ time: d.time, value: d.kc_lower });
                         const positionGroups = {};
                         [...(d.trade_markers || [])]

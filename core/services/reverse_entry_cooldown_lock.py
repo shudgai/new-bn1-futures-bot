@@ -32,7 +32,7 @@ def check_reverse_cooldown_lock(
     last_reason = str(last_closed_trade.get('reason') or '').upper()
     if (
         bool(last_closed_trade.get('allow_flip'))
-        or any(k in last_reason for k in ('PIVOT', 'PEAK', 'VALLEY', 'REVERSAL', 'FLIP', 'WATERFALL', 'CROSS'))
+        or any(k in last_reason for k in ('PIVOT', 'PEAK', 'VALLEY', 'REVERSAL', 'FLIP', 'WATERFALL', 'CROSS', '2BAR_BREAK'))
     ):
         return target_action, None
 

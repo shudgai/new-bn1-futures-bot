@@ -679,6 +679,7 @@ def post_close_reentry_problem(
             (
                 context[key]
                 for key in (
+                    "closed_bar_timestamp",
                     "entry_method_bar_id",
                     "channel_confirmation_bar_id",
                     "candidate_bar_id",
@@ -704,17 +705,70 @@ def post_close_reentry_problem(
     if signal_bar_start_ms + interval_ms <= close_ms:
         return "BLOCKED_POST_CLOSE_SIGNAL_NOT_NEW"
 
-    frames_15m = getattr(account, "_macro_trend_frame_15m", {})
-    if frame_15m is None and isinstance(frames_15m, dict):
-        frame_15m = frames_15m.get(symbol)
-    trend = evaluate_closed_15m_kc_trend(frame_15m)
-    expected_trend = {"LONG": "BULLISH", "SHORT": "BEARISH"}.get(
-        str(side or "").upper()
-    )
-    if not trend.get("valid") or expected_trend is None:
-        return "BLOCKED_POST_CLOSE_15M_TREND_INVALID"
-    if trend.get("direction") != expected_trend:
-        return "BLOCKED_POST_CLOSE_15M_TREND_MISMATCH"
+    post_short_5m_context = context.get("post_exit_5m_short_to_long")
+    post_short_5m_confirmed = False
+    if isinstance(post_short_5m_context, dict):
+        if str(side or "").upper() != "LONG":
+            return "BLOCKED_POST_CLOSE_5M_SHORT_TO_LONG_INVALID_SIDE"
+        last_trade = getattr(account, "last_closed_trades", {}).get(symbol, {})
+        last_closed_sides = getattr(account, "last_closed_side", {})
+        closed_side = (
+            last_trade.get("side")
+            if isinstance(last_trade, dict) and last_trade.get("side")
+            else last_closed_sides.get(symbol) if isinstance(last_closed_sides, dict)
+            else None
+        )
+        exit_reason = (
+            last_trade.get("reason")
+            if isinstance(last_trade, dict) and last_trade.get("reason")
+            else post_short_5m_context.get("exit_reason")
+        )
+        exit_timestamp_ms = (
+            last_trade.get("timestamp_ms")
+            or last_trade.get("id")
+            or getattr(account, "last_closed_at", {}).get(symbol)
+        )
+        frames_5m = getattr(account, "_macro_trend_frame_5m", {})
+        frame_5m = context.get("frame_5m")
+        if frame_5m is None and isinstance(frames_5m, dict):
+            frame_5m = frames_5m.get(symbol)
+        from core.services.post_exit_reentry_guard import (
+            evaluate_post_short_close_5m_long_gate,
+        )
+
+        confirmed, confirmation_reason, confirmation = (
+            evaluate_post_short_close_5m_long_gate(
+                closed_side=closed_side,
+                exit_reason=exit_reason,
+                exit_timestamp_ms=exit_timestamp_ms,
+                exit_5m_bar_ms=post_short_5m_context.get("exit_5m_bar_ms"),
+                frame_1m=frame,
+                frame_5m=frame_5m,
+                quote=context.get("entry_gate_quote", context.get("current_price", 0.0)),
+            )
+        )
+        try:
+            confirmed = confirmed and float(confirmation.get("bar_5m_ms", 0.0)) >= float(
+                post_short_5m_context.get("bar_5m_ms", 0.0)
+            )
+        except (TypeError, ValueError, OverflowError):
+            confirmed = False
+        if not confirmed:
+            return f"BLOCKED_POST_CLOSE_5M_SHORT_TO_LONG:{confirmation_reason}"
+        post_short_5m_confirmed = True
+
+    if not post_short_5m_confirmed:
+        frames_15m = getattr(account, "_macro_trend_frame_15m", {})
+        if frame_15m is None and isinstance(frames_15m, dict):
+            frame_15m = frames_15m.get(symbol)
+        trend = evaluate_closed_15m_kc_trend(frame_15m)
+        expected_trend = {"LONG": "BULLISH", "SHORT": "BEARISH"}.get(
+            str(side or "").upper()
+        )
+        if not trend.get("valid") or expected_trend is None:
+            return "BLOCKED_POST_CLOSE_15M_TREND_INVALID"
+        if trend.get("direction") != expected_trend:
+            return "BLOCKED_POST_CLOSE_15M_TREND_MISMATCH"
 
     from core.services.market_consolidation_filter import evaluate_market_blacklist
 
@@ -1242,6 +1296,18 @@ def entry_candle_color_problem(frame, quote, side, symbol=None):
         live_candle = SimpleNamespace(
             open=opening, high=high, low=low, close=live_close,
         )
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        scoped_policy = lobster_5m_policy_enabled(symbol)
+        lobster_entry = attrs.get("lobster_dual_track_entry")
+        if (
+            scoped_policy and isinstance(lobster_entry, dict)
+            and lobster_entry.get("valid") is True
+            and str(lobster_entry.get("side") or "").upper() == side
+        ):
+            # The 8006 LOBSTER authority has already rebuilt this setup from
+            # closed candles; red pullbacks may open LONG and green rejections
+            # may open SHORT when the 5m/15m gates authorize them.
+            return None
         # Treat either the live OHLC close or submission quote showing the
         # opposite candle color as a veto. The quote may briefly flip across
         # the open while the exchange OHLC snapshot is still green (or red);
@@ -1250,8 +1316,6 @@ def entry_candle_color_problem(frame, quote, side, symbol=None):
             return 'BLOCKED_LONG_ON_BEARISH_CANDLE'
         if side == 'SHORT' and max(live_close, close) > opening:
             return 'BLOCKED_SHORT_ON_BULLISH_CANDLE'
-        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-        scoped_policy = lobster_5m_policy_enabled(symbol)
         if scoped_policy:
             strong_trend_context = _strong_trend_doji_context(
                 frame, close, side, candle=bar, symbol=symbol,

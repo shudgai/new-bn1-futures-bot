@@ -18,6 +18,7 @@ import pytest
 
 from core.gates.htf_regime_gate import evaluate_htf_regime_entry_gate
 from core.gates.htf_trend_lock import summarize_htf_frames
+from core.gates.htf_trend_lock import evaluate_5m_cycle_start_entry_window
 from core.models.paper_account_tracker import PaperAccountTracker
 from core.models.trading_types import IntentType, PositionStateMachine, PositionStatus, Side, TradeIntent
 from core.paper_account import PaperAccount
@@ -172,6 +173,53 @@ def test_htf_entry_uses_closed_5m_alignment_when_15m_is_not_opposing(side):
     assert not _is_htf_early_turn_aligned(pairs, side)
 
 
+@pytest.mark.parametrize(
+    ("side", "previous_mid", "current_mid", "regime"),
+    [
+        ("LONG", 100.0, 99.0, "BULLISH"),
+        ("SHORT", 100.0, 101.0, "BEARISH"),
+    ],
+)
+def test_htf_entry_rejects_side_opposed_to_closed_5m_even_with_lobster_regime(
+    monkeypatch, side, previous_mid, current_mid, regime,
+):
+    import core.gates.htf_regime_gate as regime_gate
+    import core.gates.htf_trend_lock as trend_gate
+    import core.services.lobster_5m_policy as lobster_policy
+
+    frame = pd.DataFrame()
+    frame.attrs["symbol"] = "龙虾/USDT"
+    pairs = {
+        "5m": {
+            "prev_mid": previous_mid,
+            "mid": current_mid,
+            "prev_ma5": 100.0,
+            "ma5": 100.0,
+            "ma15": 100.0,
+        },
+        "15m": {
+            "prev_mid": 100.0,
+            "mid": 101.0 if side == "LONG" else 99.0,
+            "ma5": 100.0,
+            "ma15": 100.0,
+        },
+    }
+    monkeypatch.setattr(lobster_policy, "lobster_5m_policy_enabled", lambda _: True)
+    monkeypatch.setattr(
+        regime_gate, "classify_htf_three_state",
+        lambda *args, **kwargs: (regime, "TEST_REGIME", {}),
+    )
+    monkeypatch.setattr(trend_gate, "_resolve_pairs", lambda *args, **kwargs: pairs)
+
+    allowed, reason, details = trend_gate.validate_htf_entry_trend(
+        frame, side, frame_5m=object(), frame_15m=object(), symbol="龙虾/USDT",
+    )
+
+    assert allowed is False
+    assert reason == "BLOCKED_HTF_PRIMARY_5M_DIRECTION_MISMATCH"
+    assert details["expected_direction"] == ("UPTREND" if side == "LONG" else "DOWNTREND")
+
+
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_htf_only_entry_authorizes_first_5m_turn_with_neutral_15m(monkeypatch, side):
     import core.gates.htf_regime_gate as regime_gate
@@ -262,6 +310,111 @@ def test_htf_regime_gate_fail_closed_on_unknown():
     )
     assert allowed is False
     assert "大週期資料不足" in reason
+
+
+def test_5m_entry_window_requires_first_live_1m_after_closed_5m():
+    next_5m_start = 1_700_000_100_000
+    frame_1m = pd.DataFrame([
+        {
+            "timestamp": next_5m_start - 60_000,
+            "open": 100.0, "high": 100.2, "low": 99.8, "close": 100.1,
+            "is_closed": True,
+        },
+        {
+            "timestamp": next_5m_start,
+            "open": 100.1, "high": 100.3, "low": 100.0, "close": 100.2,
+            "is_closed": False,
+        },
+    ])
+    frame_1m.attrs["timeframe_ms"] = 60_000
+    frame_5m = pd.DataFrame([
+        {
+            "timestamp": next_5m_start - 600_000,
+            "open": 99.0, "high": 100.0, "low": 98.0, "close": 99.5,
+            "ma5": 99.2, "ma15": 99.0, "kc_middle": 99.0,
+            "kc_upper": 101.0, "kc_lower": 97.0, "atr": 0.4,
+            "is_closed": True,
+        },
+        {
+            "timestamp": next_5m_start - 300_000,
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+            "ma5": 100.2, "ma15": 100.0, "kc_middle": 100.0,
+            "kc_upper": 102.0, "kc_lower": 98.0, "atr": 0.4,
+            "is_closed": True,
+        },
+    ])
+    frame_5m.attrs["timeframe_ms"] = 300_000
+
+    allowed, reason, evidence = evaluate_5m_cycle_start_entry_window(
+        frame_1m, frame_5m, side="LONG",
+        quote_timestamp=next_5m_start + 30_000,
+    )
+    assert allowed is True
+    assert reason == "PERMIT_5M_CYCLE_START_ENTRY"
+    assert evidence["entry_5m_bar_ms"] == next_5m_start
+
+    allowed, reason, _ = evaluate_5m_cycle_start_entry_window(
+        frame_1m, frame_5m, side="SHORT",
+        quote_timestamp=next_5m_start + 30_000,
+    )
+    assert allowed is False
+    assert reason == "BLOCKED_5M_DIRECTION_MISMATCH"
+
+    frame_1m.loc[1, "timestamp"] = next_5m_start + 60_000
+    allowed, reason, _ = evaluate_5m_cycle_start_entry_window(
+        frame_1m, frame_5m, side="LONG",
+        quote_timestamp=next_5m_start + 60_000,
+    )
+    assert allowed is False
+    assert reason == "BLOCKED_5M_ENTRY_NOT_FIRST_1M_BAR"
+
+    frame_5m.loc[1, "kc_middle"] = 98.0
+    allowed, reason, _ = evaluate_5m_cycle_start_entry_window(
+        frame_1m.assign(timestamp=[next_5m_start - 60_000, next_5m_start]),
+        frame_5m, side="LONG",
+        quote_timestamp=next_5m_start + 30_000,
+    )
+    assert allowed is False
+    assert reason == "BLOCKED_5M_DIRECTION_MISMATCH"
+    allowed, reason, _ = evaluate_5m_cycle_start_entry_window(
+        frame_1m.assign(timestamp=[next_5m_start - 60_000, next_5m_start]),
+        frame_5m, side="SHORT",
+        quote_timestamp=next_5m_start + 30_000,
+    )
+    assert allowed is True
+    assert reason == "PERMIT_5M_CYCLE_START_ENTRY"
+
+
+def test_htf_exit_can_first_run_after_the_entry_5m_bar_closes():
+    entry_bar = 1_700_000_100_000
+    frame_5m = pd.DataFrame([
+        {
+            "timestamp": entry_bar - 300_000,
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+            "ma5": 100.5, "ma15": 100.4, "kc_middle": 100.0,
+            "kc_upper": 102.0, "kc_lower": 98.0, "is_closed": True,
+        },
+        {
+            "timestamp": entry_bar,
+            "open": 100.0, "high": 100.5, "low": 98.0, "close": 98.5,
+            "ma5": 99.5, "ma15": 100.2, "kc_middle": 99.0,
+            "kc_upper": 101.0, "kc_lower": 97.0, "is_closed": True,
+        },
+    ])
+    frame_5m.attrs["timeframe_ms"] = 300_000
+    position = {
+        "side": "LONG",
+        "open_timestamp_ms": entry_bar + 10_000,
+    }
+
+    from core.services.exits.htf_only_exit import evaluate_htf_only_ordinary_exit
+
+    allowed, reason, details = evaluate_htf_only_ordinary_exit(
+        position, None, frame_5m=frame_5m,
+    )
+    assert allowed is True
+    assert reason == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+    assert details["p5_reversed"] is True
 
 
 def test_ltf_only_cannot_open_when_htf_chop_or_missing(monkeypatch, tmp_path):

@@ -4,6 +4,7 @@ import asyncio
 import time
 import pandas as pd
 import pytest
+from types import SimpleNamespace
 from core.gates.htf_trend_lock import summarize_htf_frames
 from core.models.trading_types import IntentType, PositionStatus, Side, TradeIntent
 from core.services.symbol_runner import _run_step4_dry_run_pipeline
@@ -11,6 +12,7 @@ from core.services.symbol_runner import _run_step4_dry_run_pipeline
 
 class FakeEngine:
     def __init__(self):
+        self.account = SimpleNamespace(log=lambda *_args, **_kwargs: None)
         self.funding_rates = {}
         self.open_interest_changes = {}
         self.execution_exchange = None
@@ -18,6 +20,17 @@ class FakeEngine:
         self._channel_entry_quote_times = {
             "龙虾/USDT": int(time.time() * 1000),
         }
+
+
+@pytest.fixture(autouse=True)
+def isolate_paper_trade_log(monkeypatch, tmp_path):
+    import core.models.paper_account_tracker as paper_tracker
+
+    monkeypatch.setattr(
+        paper_tracker,
+        "resolve_log_file_path",
+        lambda _path: str(tmp_path / "paper_trades.jsonl"),
+    )
 
 
 def _patch_confirmed_long_trigger(monkeypatch):
@@ -91,7 +104,7 @@ def _make_bullish_frame(n: int = 50) -> pd.DataFrame:
         })
     df = pd.DataFrame(rows)
     live_open = float(df.iloc[-1]["open"])
-    df.loc[df.index[-1], "close"] = live_open - 0.01
+    df.loc[df.index[-1], "close"] = live_open + 0.01
     df.loc[df.index[-1], "high"] = live_open + 0.02
     df.loc[df.index[-1], "low"] = live_open - 0.02
     df["ma3"] = df["close"].rolling(3, min_periods=1).mean()
@@ -147,8 +160,12 @@ def test_step4_pipeline_open_dry_run(monkeypatch):
     assert sm.current_position.extra.get("stop_loss_order_id") is None
 
 
-def test_htf_candidate_does_not_override_a_held_one_minute_strategy(monkeypatch):
+def test_5m_state_machine_opens_when_one_minute_strategy_has_no_signal(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
+    monkeypatch.setattr(
+        "core.gates.htf_trend_lock.evaluate_htf_only_entry",
+        lambda *_args, **_kwargs: (None, "NO_HTF_SETUP", {}),
+    )
     monkeypatch.setattr(
         "core.strategies.kc_ma_oi_meme_strategy.KCMaOIStrategy.evaluate",
         lambda self, strategy_input=None, **kw: TradeIntent(
@@ -163,8 +180,13 @@ def test_htf_candidate_does_not_override_a_held_one_minute_strategy(monkeypatch)
     asyncio.run(_run_step4_dry_run_pipeline(engine, "龙虾/USDT", frame, quote))
 
     sm = engine._step4_state_machines["龙虾/USDT"]
-    assert sm.status == PositionStatus.NONE
-    assert sm.current_position is None
+    assert sm.status == PositionStatus.OPEN
+    assert sm.current_position is not None
+    assert sm.current_position.side == Side.LONG
+    assert (
+        sm.last_lobster_5m_decision_bar_ms
+        == int(frame.attrs["df_5m"].iloc[-1]["timestamp"])
+    )
 
 
 def test_concurrent_step4_open_intents_create_only_one_position(monkeypatch):

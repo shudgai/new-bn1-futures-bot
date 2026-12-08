@@ -9,6 +9,7 @@ from core.services.exits.entry_candle_exit_lock import (
     entry_candle_exit_allowed,
     initialize_synced_position_state,
     is_entry_candle_exit_locked,
+    is_entry_macro_candle_exit_locked,
 )
 
 
@@ -23,6 +24,40 @@ def test_entry_candle_lock_stays_until_the_next_minute():
 
     assert is_entry_candle_exit_locked(position, entry_bar + 59_999)
     assert not is_entry_candle_exit_locked(position, entry_bar + 60_000)
+
+
+def test_macro_entry_bar_blocks_ordinary_and_profit_exits_until_5m_close():
+    entry_bar = current_candle_open_ms(1_700_000_000_000) // 300_000 * 300_000
+    position = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "open_timestamp_ms": entry_bar + 10_000,
+    }
+
+    assert is_entry_macro_candle_exit_locked(position, entry_bar + 299_999)
+    for reason in ("EXIT_BY_HTF_5M_MIDLINE_REVERSAL", "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"):
+        assert not entry_candle_exit_allowed(
+            position, 101.0, entry_bar + 299_999, reason,
+        )
+
+    assert not is_entry_macro_candle_exit_locked(position, entry_bar + 300_000)
+    assert entry_candle_exit_allowed(
+        position, 101.0, entry_bar + 300_000, "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+    )
+
+
+def test_macro_entry_bar_keeps_account_and_market_emergency_exits():
+    entry_bar = current_candle_open_ms(1_700_000_000_000)
+    position = {
+        "side": "SHORT",
+        "entry_price": 100.0,
+        "open_timestamp_ms": entry_bar + 10_000,
+    }
+
+    for reason in ("ACCOUNT_CIRCUIT_BREAKER", "EXIT_BY_EXTREME_WATERFALL"):
+        assert entry_candle_exit_allowed(
+            position, 110.0, entry_bar + 10_000, reason,
+        )
 
 
 def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
@@ -47,7 +82,7 @@ def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
     )
 
     frame.at[0, "is_closed"] = True
-    assert entry_candle_exit_allowed(
+    assert not entry_candle_exit_allowed(
         position,
         101.5,
         entry_bar + 61_000,
@@ -109,7 +144,7 @@ def test_entry_candle_allows_protective_and_manual_exits(side):
     assert entry_candle_exit_allowed(
         position, 101.5, bar_open + 60_000, "ACCOUNT_CIRCUIT_BREAKER",
     )
-    assert entry_candle_exit_allowed(
+    assert not entry_candle_exit_allowed(
         position, 101.5, bar_open + 60_000, "HARD_STOP_LOSS",
     )
     assert entry_candle_exit_allowed(

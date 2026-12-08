@@ -1025,7 +1025,7 @@ async def validate_account_entry(account, symbol, side, context):
             )
             if not meme_gate.can_execute:
                 raise ValueError("[FORBIDDEN_ENTRY] " + meme_gate.reason)
-    if method in ENTRY_METHODS:
+    if method in ENTRY_METHODS and context.get("entry_authority") != "WAIT":
         firewall_authority = (
             "KC_OUTER_PIVOT" if method in (KC_OUTER_PIVOT_REVERSAL, THREE_BAR_PIVOT_REVERSAL) else method
         )
@@ -1524,66 +1524,6 @@ async def validate_account_entry(account, symbol, side, context):
         latest_atr = finite_bar_id(closed.iloc[-1]["atr"])
         if latest_atr is None or latest_atr <= 0:
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_ATR_INVALID")
-        # WAIT proves a fresh trigger, but it does not override the shared
-        # higher-timeframe regime or the user's 1m MA5/MA15 direction rule.
-        # Requiring every 5m, 15m and 1m KC slope to point the same way, plus
-        # requiring price to already cross the 1m middle line, duplicated and
-        # delayed the entry filters beyond the shared regime policy.
-        attrs = getattr(fresh_frame, "attrs", {})
-        attrs = attrs if isinstance(attrs, dict) else {}
-        frame_5m = attrs.get("df_5m")
-        frame_15m = attrs.get("df_15m")
-        if frame_5m is None:
-            frame_5m = (getattr(account, "_macro_trend_frame_5m", {}) or {}).get(symbol)
-        if frame_15m is None:
-            frame_15m = (getattr(account, "_macro_trend_frame_15m", {}) or {}).get(symbol)
-        from core.gates.htf_regime_gate import evaluate_htf_regime_entry_gate
-
-        htf_allowed, htf_reason, _htf_details = evaluate_htf_regime_entry_gate(
-            side=side,
-            df_15m=frame_15m,
-            df_5m=frame_5m,
-            df_1m=fresh_frame,
-            current_price=quote,
-            symbol=symbol,
-            current_price_timestamp=attrs.get("snapshot_ms"),
-        )
-        if not htf_allowed:
-            raise ValueError(
-                "[FORBIDDEN_ENTRY] WAIT_HTF_REGIME_VETO: " + str(htf_reason)
-            )
-
-        try:
-            current_closed = closed.iloc[-1]
-            current_ma5 = float(current_closed["ma5"])
-            current_ma15 = float(current_closed["ma15"])
-        except (KeyError, TypeError, ValueError, OverflowError, IndexError) as exc:
-            raise ValueError(
-                "[FORBIDDEN_ENTRY] WAIT_1M_MA5_MA15_DIRECTION_UNAVAILABLE"
-            ) from exc
-        direction_values = (current_ma5, current_ma15)
-        if not all(math.isfinite(value) and value > 0 for value in direction_values):
-            raise ValueError("[FORBIDDEN_ENTRY] WAIT_1M_MA5_MA15_DIRECTION_INVALID")
-        if side == "LONG" and current_ma5 <= current_ma15:
-            raise ValueError(
-                "[FORBIDDEN_ENTRY] WAIT_1M_MA5_NOT_ABOVE_MA15_FOR_LONG"
-            )
-        if side == "SHORT" and current_ma5 >= current_ma15:
-            raise ValueError(
-                "[FORBIDDEN_ENTRY] WAIT_1M_MA5_NOT_BELOW_MA15_FOR_SHORT"
-            )
-
-        require_macro_candle_structure(
-            fresh_frame,
-            side,
-            quote,
-            symbol,
-            entry_pattern="CONTINUATION",
-            structure_confirmation="MTF_KC_DIRECTIONAL_ENTRY",
-            structure_confirmed=True,
-            ignore_directional_entry_kc_location=True,
-            strict=True,
-        )
         logger.info(
             "WAIT_ENTRY_FIREWALL_PASS symbol=%s side=%s trigger=%s",
             symbol, side, trigger_id,

@@ -42,6 +42,13 @@ POSITION_EXIT_POLICY_CONFIG: Dict[str, Any] = {
 
 def log_position_exit_policy_startup() -> None:
     """Emit startup log reflecting actual HTF-ONLY exit configuration."""
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    if lobster_5m_policy_enabled("龙虾/USDT"):
+        logger.info(
+            "POSITION_EXIT_POLICY_GENERIC scope=OTHER_SYMBOLS "
+            "lobster_8006_override=SEE_LOBSTER_5M_POLICY_LOG"
+        )
+        return
     cfg = POSITION_EXIT_POLICY_CONFIG
     logger.info(
         "POSITION_EXIT_POLICY=%s exit_decision_timeframe=%s exit_confirmation=%s "
@@ -156,15 +163,23 @@ def evaluate_htf_only_ordinary_exit(
         return False, "HTF_EXIT_BLOCKED_5M_NOT_REVERSED", {"p15_supports": p15_supports, "p5_reversed": False}
 
     # Only a completed 5m candle after the actual fill can end this position.
-    opened = (position or {}).get("open_timestamp") or (position or {}).get("entry_timestamp")
+    opened = (
+        (position or {}).get("open_timestamp_ms")
+        or (position or {}).get("open_timestamp")
+        or (position or {}).get("entry_timestamp")
+    )
     if opened is not None and p5.get("timestamp") is not None:
         try:
             opened_ms = float(opened)
             if opened_ms < 1e11:
                 opened_ms *= 1000.0
-            if float(p5["timestamp"]) <= opened_ms:
+            entry_5m_bar_ms = math.floor(opened_ms / 300_000.0) * 300_000.0
+            bar_ms = float(p5["timestamp"])
+            if bar_ms < 1e11:
+                bar_ms *= 1000.0
+            if bar_ms < entry_5m_bar_ms:
                 return False, "HTF_EXIT_BLOCKED_PRE_ENTRY_CANDLE", {
-                    "5m_bar_timestamp": p5["timestamp"], "open_timestamp_ms": opened_ms,
+                    "5m_bar_timestamp": bar_ms, "open_timestamp_ms": opened_ms,
                 }
         except (TypeError, ValueError, OverflowError):
             return False, "HTF_EXIT_BLOCKED_INVALID_ENTRY_TIME", {}

@@ -86,12 +86,7 @@ def test_metadata_policy_blocks_numeric_aliases_at_final_boundary(side, reason, 
         {"position_loss_policy": NEW_POSITION_LOSS_POLICY}, close_reason=reason,
     )
     assert not allowed
-    expected = (
-        "BLOCKED_MEME_STRATEGY_DISASTER_DISABLED"
-        if reason in {"HARD_STOP_LOSS", "EXIT_INITIAL_ATR_HARD_STOP"}
-        else expected_code
-    )
-    assert code == expected
+    assert code == expected_code
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])

@@ -109,6 +109,7 @@ def is_entry_macro_candle_exit_locked(
     """
     opened = _timestamp_ms(
         position.get("entry_kline_open_time")
+        or position.get("open_timestamp_ms")
         or position.get("open_timestamp")
         or position.get("entry_timestamp")
     )
@@ -158,9 +159,11 @@ def entry_candle_exit_allowed(
     from core.services.exits.hard_stop_service import (
         is_account_or_market_circuit_breaker_reason,
     )
-    if is_account_or_market_circuit_breaker_reason(reason) or any(
-        token in reason for token in ("NET_ROE", "PROFIT_LOCK", "STAGED_PROFIT_LOCK")
-    ):
+    if is_account_or_market_circuit_breaker_reason(reason):
+        return True
+    if is_entry_macro_candle_exit_locked(position, timestamp_ms):
+        return False
+    if any(token in reason for token in ("NET_ROE", "PROFIT_LOCK", "STAGED_PROFIT_LOCK")):
         return True
     one_minute_locked = is_entry_candle_exit_locked(
         position, timestamp_ms, frame=frame,

@@ -354,6 +354,21 @@ class ProductionAdapter(LegacyProductionAdapter):
             raise ProductionCapabilityMissing(
                 "STAGED_VALUATION_REQUIRED: core could not value the active position")
 
+    def tick_with_valuation(
+        self, price: float, atr: float, net_pnl: float, bar: int,
+        historical_high: float = 100, historical_low: float = 100,
+    ) -> None:
+        """Run production decisions with an explicitly injected contract valuation."""
+        value = float(net_pnl)
+        if not math.isfinite(value):
+            raise ValueError("Test valuation must be finite")
+        original_valuation = self.runtime.valuation
+        self.runtime.valuation = lambda _position, _price: value
+        try:
+            self.tick_native(price, atr, bar, historical_high, historical_low)
+        finally:
+            self.runtime.valuation = original_valuation
+
     def submit_stop(self) -> None:
         try:
             asyncio.run(self.risk_engine.update_stop_loss())

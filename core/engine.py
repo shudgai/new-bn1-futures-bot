@@ -1070,6 +1070,9 @@ class TradingEngine:
                     # 原生模式：僅監控異常孤兒情況（有倉無任何保護）
                     if ENABLE_TRAILING_SL:
                         for symbol, position in list(self.account.positions.items()):
+                            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+                            if lobster_5m_policy_enabled(symbol):
+                                continue
                             meta = self.account.position_meta.get(symbol, {})
                             has_local_sl = meta.get("sl", 0.0) > 0
                             has_native_trailing = meta.get("native_trailing_tier", 0) > 0
@@ -1544,6 +1547,57 @@ class TradingEngine:
         step4_match = isinstance(step4_sms, dict) and any(
             to_canonical_display_symbol(str(s)) == canonical_sym for s in step4_sms
         )
+        from core.services.lobster_5m_policy import (
+            evaluate_lobster_independent_exit_risk,
+            lobster_5m_policy_enabled,
+        )
+        if lobster_5m_policy_enabled(symbol):
+            from core.services.symbol_runner import execute_step4_live_waterfall_exit
+            if step4_match:
+                return await execute_step4_live_waterfall_exit(
+                    self, symbol, float(price), quote_ms,
+                )
+            positions = getattr(self.account, "positions", {})
+            pos = positions.get(canonical_sym) or positions.get(symbol)
+            if not isinstance(pos, dict):
+                return False
+            frames = getattr(self, "_channel_exit_frames", {})
+            frame = frames.get(canonical_sym) if isinstance(frames, dict) else None
+            if frame is None and isinstance(frames, dict):
+                frame = frames.get(symbol)
+            frame_5m_cache = getattr(self.account, "_macro_trend_frame_5m", {})
+            frame_5m = frame_5m_cache.get(symbol) if isinstance(frame_5m_cache, dict) else None
+            if frame_5m is None and isinstance(frame_5m_cache, dict):
+                frame_5m = frame_5m_cache.get(canonical_sym)
+            side = str(pos.get("side") or "").upper()
+            try:
+                stop = float(
+                    pos.get("stop_loss_price")
+                    or pos.get("initial_sl")
+                    or pos.get("sl")
+                    or 0.0
+                )
+            except (TypeError, ValueError, OverflowError):
+                stop = 0.0
+            stop_hit = stop > 0 and (
+                (side == "LONG" and price <= stop)
+                or (side == "SHORT" and price >= stop)
+            )
+            risk_reason = "EXIT_INITIAL_ATR_HARD_STOP" if stop_hit else None
+            if risk_reason is None:
+                risk_reason, _, _ = evaluate_lobster_independent_exit_risk(
+                    pos, frame, frame_5m, float(price),
+                )
+            if not risk_reason:
+                return False
+            from core.services.execution_manager import ExecutionManager
+            return await ExecutionManager.close_position(
+                self.account, canonical_sym, float(price), risk_reason,
+                meta={
+                    "raw_df": frame, "frame_5m": frame_5m,
+                    "is_bar_closed": False,
+                },
+            )
         if step4_match:
             from core.services.symbol_runner import execute_step4_live_waterfall_exit
             return await execute_step4_live_waterfall_exit(
@@ -2595,7 +2649,7 @@ class TradingEngine:
         fee_safe_available = (
             available / (1.0 + leverage * TAKER_FEE_RATE)
         ) * 0.95
-        return min(wallet * 0.98, fee_safe_available)
+        return min(wallet * 0.50, fee_safe_available)
 
     def _wait_quote_snapshot(self, symbol):
         aliases = [symbol]
@@ -2666,6 +2720,14 @@ class TradingEngine:
             return opened
 
     async def _place_structured_entry_locked(self, symbol, signal, live_price, channel_snapshot=None):
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(symbol):
+            log_entry_gate(
+                self, symbol, signal.get("side"), "EXECUTION",
+                "BLOCKED_LOBSTER_5M_STATE_MACHINE_ONLY",
+                signal.get("candidate_bar_id"),
+            )
+            return False
         from core.config import is_entry_disabled
         if is_entry_disabled(symbol):
             return False
@@ -2985,7 +3047,7 @@ class TradingEngine:
                     )
             from core.services.entry_contract import entry_candle_color_problem
             candle_color_problem = entry_candle_color_problem(
-                snapshot['frame'], price, side,
+                snapshot['frame'], price, side, symbol=symbol,
             )
             if candle_color_problem:
                 log_entry_gate(
@@ -3241,14 +3303,21 @@ class TradingEngine:
         mode_name: str, meta_dict: dict = None, entry_mode: str = "CHANNEL_SWING",
     ) -> bool:
         """5M+15M 雙週期共振開倉授權直通執行通道 (Force Direct Order Execution)"""
+        entry_metadata = meta_dict if isinstance(meta_dict, dict) else {}
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        is_wait_authority = entry_metadata.get("entry_authority") == "WAIT"
+        if lobster_5m_policy_enabled(symbol) and not is_wait_authority:
+            self.account.log(
+                f"LOBSTER_ENTRY_BLOCKED_LEGACY_DUAL_TF symbol={symbol}",
+                "WARNING",
+            )
+            return False
         from core.config import (
             DRY_RUN,
             ENTRY_SUBMISSION_ENABLED,
             PAPER_TRADING,
             TRADING_ENABLED,
         )
-        entry_metadata = meta_dict if isinstance(meta_dict, dict) else {}
-        is_wait_authority = entry_metadata.get("entry_authority") == "WAIT"
         paper_wait_enabled = bool(
             is_wait_authority
             and PAPER_TRADING

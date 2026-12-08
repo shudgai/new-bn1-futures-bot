@@ -19,7 +19,7 @@ from core.services.math_execution_gate import validate_exit_math
 SYMBOLS = ["龙虾/USDT", "CAP/USDT", "1000PEPE/USDT"]
 
 
-def scenario(side, symbol, monkeypatch, body=3):
+def scenario(side, symbol, monkeypatch, body=4):
     now = math.floor(time.time() / 60) * 60
     monkeypatch.setattr(time, "time", lambda: now + 30)
     sign = 1 if side == "LONG" else -1
@@ -39,7 +39,7 @@ def scenario(side, symbol, monkeypatch, body=3):
 
 @pytest.mark.parametrize("symbol", SYMBOLS)
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-@pytest.mark.parametrize("body,allowed", [(2.999999, False), (3, True), (3.000001, True)])
+@pytest.mark.parametrize("body,allowed", [(3.999999, False), (4, True), (4.000001, True)])
 def test_inclusive_waterfall_uses_previous_atr_not_live_or_entry_price(
     symbol, side, body, allowed, monkeypatch,
 ):
@@ -63,7 +63,7 @@ def test_inclusive_waterfall_uses_previous_atr_not_live_or_entry_price(
 def test_verified_live_waterfall_bypasses_cost_shield_and_closed_bar_wait(
     symbol, side, reason, monkeypatch,
 ):
-    pos, frame, quote = scenario(side, symbol, monkeypatch, body=3)
+    pos, frame, quote = scenario(side, symbol, monkeypatch, body=4)
     pos["entry_price"] = quote
     frame.attrs["macro_trend"] = "BULLISH" if side == "LONG" else "BEARISH"
     market_data = {
@@ -83,7 +83,7 @@ def test_verified_live_waterfall_bypasses_cost_shield_and_closed_bar_wait(
 
     assert verdict.verdict == "ALLOW"
     assert verdict.code == "EXIT_BY_EXTREME_WATERFALL"
-    assert verdict.evidence["body"] == 3
+    assert verdict.evidence["body"] == 4
     assert verdict.evidence["kc_middle"] == 100
     assert UltimateExitGatekeeper.can_execute_exit(
         symbol, pos, {}, reason, quote, frame=frame, is_bar_closed=False,
@@ -189,7 +189,7 @@ def test_real_full_partial_boundaries_and_main_obey_shared_authority(
     from core.testnet_account import BinanceTestnetAccount
     from test_testnet_account import FakeTestnetExchange
 
-    pos, frame, quote = scenario(side, symbol, monkeypatch, body=3 if waterfall else 1)
+    pos, frame, quote = scenario(side, symbol, monkeypatch, body=4 if waterfall else 1)
     if account_type == "paper":
         monkeypatch.setattr("core.paper_account.STATE_FILE", str(tmp_path / "paper.json"))
         account = PaperAccount()
@@ -221,7 +221,7 @@ def test_live_waterfall_closes_inside_cost_shield_before_bar_close(
     from core.testnet_account import BinanceTestnetAccount
     from test_testnet_account import FakeTestnetExchange
 
-    pos, frame, quote = scenario(side, symbol, monkeypatch, body=3)
+    pos, frame, quote = scenario(side, symbol, monkeypatch, body=4)
     pos["entry_price"] = quote
     if account_type == "paper":
         monkeypatch.setattr("core.paper_account.STATE_FILE", str(tmp_path / "paper.json"))

@@ -8,6 +8,7 @@
 5. 持倉屏蔽小週期平倉邏輯
 """
 import math
+import time
 import pytest
 import pandas as pd
 
@@ -16,6 +17,7 @@ from core.gates.htf_regime_gate import (
     evaluate_htf_regime_entry_gate,
     is_htf_holding_lock_active,
 )
+from core.gates.htf_trend_lock import evaluate_htf_only_entry
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -257,6 +259,105 @@ class TestHoldingLock:
         should_block, reason = is_htf_holding_lock_active("LONG", df)
         assert should_block, f"期望多頭趨勢下屏蔽平多訊號，實得: {reason}"
         assert "阻擋平多" in reason
+
+
+@pytest.mark.parametrize(
+    ("side", "midline_samples", "close", "mid_1m", "mid_5m", "upper", "lower", "atr"),
+    [
+        ("LONG", [99.0, 100.0, 101.0], 101.2, 100.5, 100.8, 105.0, 96.0, 2.0),
+        ("SHORT", [101.0, 100.0, 99.0], 98.8, 99.5, 99.2, 104.0, 95.0, 2.0),
+    ],
+)
+def test_lobster_mapped_turn_ignores_opposing_15m_and_allows_symmetric_entry(
+    side, midline_samples, close, mid_1m, mid_5m, upper, lower, atr, monkeypatch,
+):
+    from core.indicators.dual_timeframe_provider import DualTimeframeProvider
+
+    monkeypatch.setattr(
+        DualTimeframeProvider,
+        "get_15m_trend",
+        classmethod(lambda cls, frame: {
+            "15m_big_trend": "RANGE",
+            "15m_kc_trend": "RANGE",
+        }),
+    )
+    previous_mid = mid_5m - 0.5 if side == "LONG" else mid_5m + 0.5
+    five = pd.DataFrame([
+        {"timestamp": 1_800_000_000_000 + i * 300_000, "close": previous_mid,
+         "kc_middle": previous_mid, "kc_upper": upper, "kc_lower": lower,
+         "atr": atr, "is_closed": True}
+        for i in range(2)
+    ] + [
+        {"timestamp": 1_800_000_600_000, "close": mid_5m + (1 if side == "LONG" else -1),
+         "kc_middle": mid_5m, "kc_upper": upper, "kc_lower": lower,
+         "atr": atr, "is_closed": True}
+    ])
+    five.attrs["timeframe_ms"] = 300_000
+    fifteen = pd.DataFrame([
+        {"timestamp": 1_800_000_000_000 + i * 900_000, "close": 90.0,
+         "kc_middle": 100.0 + i, "ema20": 100.0 + i, "ma5": 100.0 + i,
+         "ma15": 100.0 + i, "ema40": 101.0 - i, "kc_upper": 110.0,
+         "kc_lower": 90.0, "atr": atr, "is_closed": True}
+        for i in range(2)
+    ])
+    fifteen.attrs["timeframe_ms"] = 900_000
+    one = pd.DataFrame([{"timestamp": 1_800_000_660_000, "close": close,
+                         "kc_middle": mid_1m, "is_closed": True}])
+    one.attrs.update({
+        "timeframe_ms": 60_000,
+        "lobster_mapped_5m_turn": {
+            "valid": True,
+            "direction": side,
+            "turn_age_1m_bars": 2,
+            "samples": [
+                {"bar_id": 1, "mid": value} for value in midline_samples
+            ],
+            "close_1m": close,
+            "kc_middle_1m": mid_1m,
+            "kc_middle_5m": mid_5m,
+            "kc_upper_5m": upper,
+            "kc_lower_5m": lower,
+            "atr_5m": atr,
+        },
+    })
+
+    allowed, reason, details = evaluate_htf_regime_entry_gate(
+        side, fifteen, five, one, current_price=close, symbol="LOBSTER/USDT",
+        current_price_timestamp=time.time(),
+    )
+    assert allowed, reason
+    expected_direction = "UP" if side == "LONG" else "DOWN"
+    assert details["lobster_5m_state"]["direction"] == expected_direction
+
+
+@pytest.mark.parametrize(
+    ("side", "close", "mid_1m", "mid_5m", "upper", "lower"),
+    [("LONG", 101.2, 100.5, 100.8, 105.0, 96.0),
+     ("SHORT", 98.8, 99.5, 99.2, 104.0, 95.0)],
+)
+def test_legacy_mapped_turn_cannot_authorize_without_native_5m_state(
+    side, close, mid_1m, mid_5m, upper, lower,
+):
+    one = pd.DataFrame([{"timestamp": 1_800_000_660_000, "close": close}])
+    one.attrs.update({
+        "symbol": "LOBSTER/USDT",
+        "timeframe_ms": 60_000,
+        "snapshot_ms": time.time() * 1000,
+        "lobster_mapped_5m_turn": {
+            "valid": True, "direction": side, "turn_age_1m_bars": 2,
+            "close_1m": close, "kc_middle_1m": mid_1m,
+            "kc_middle_5m": mid_5m, "kc_upper_5m": upper,
+            "kc_lower_5m": lower, "atr_5m": 2.0,
+        },
+    })
+    result_side, reason, _ = evaluate_htf_only_entry(
+        one,
+        quote=close,
+        quote_timestamp=time.time(),
+        symbol="LOBSTER/USDT",
+    )
+    assert result_side is None
+    assert reason == "BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE"
 
     def test_short_holding_bearish_blocks_ltf(self):
         """持有空單，大週期仍 BEARISH → 屏蔽小週期平倉訊號（鏡像）"""

@@ -397,6 +397,11 @@ async def run_staged_position(account: Any, symbol: str, frame: Any, price: floa
     if runtime is None:
         account.log(f"STAGED_RUNTIME_MISSING: {symbol}; legacy fallback disabled", "ERROR")
         return
+    if runtime.engine.position.status == "CLOSED":
+        # Authoritative reconciliation may close the exchange position while
+        # the durable runtime remains registered. A later quote must not try
+        # to value or advance that terminal position again.
+        return
     if runtime.engine.position.status == "RECONCILE":
         # Quotes never resolve UNKNOWN or authorize another order. Recovery is
         # an explicit reconciliation cycle (e.g. account refresh/reconnect).

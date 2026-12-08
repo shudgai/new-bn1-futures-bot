@@ -157,87 +157,67 @@ def _target_meme_closed_1m_inputs(
     return values, ""
 
 
+def _lobster_quote_freshness_problem(quote_timestamp: Any) -> Optional[str]:
+    """Keep a fresh execution quote requirement without imposing MA filters."""
+    try:
+        quote_ts = float(quote_timestamp)
+        if quote_ts > 1e11:
+            quote_ts /= 1000.0
+        age = time.time() - quote_ts
+    except (TypeError, ValueError, OverflowError):
+        return "LOBSTER_PEPE_QUOTE_TIMESTAMP_UNAVAILABLE"
+    if (
+        not math.isfinite(age)
+        or not -QUOTE_CLOCK_SKEW_TOLERANCE_SECONDS <= age <= 5.0
+    ):
+        return "LOBSTER_PEPE_STALE_QUOTE"
+    return None
+
+
 def _lobster_htf_regime(
     df_15m: Any, df_5m: Any, df_1m: Any,
 ) -> Tuple[str, str, Dict[str, Any]]:
-    """Lobster-only EMA20/KC regime based exclusively on confirmed 15m/5m bars."""
+    """Expose the same native closed-5m KC direction used by Lobster entries."""
     attrs = getattr(df_1m, "attrs", {})
-    if not isinstance(attrs, dict):
-        attrs = {}
-    frame_15m = df_15m if df_15m is not None else attrs.get("df_15m")
-    frame_5m = df_5m if df_5m is not None else attrs.get("df_5m")
+    frame_5m = (
+        df_5m if df_5m is not None
+        else attrs.get("df_5m") if isinstance(attrs, dict)
+        else None
+    )
     try:
         from core.services.candle_data import closed_entry_candles
-        closed_15m = closed_entry_candles(frame_15m)
+        from core.services.lobster_5m_policy import lobster_native_5m_kc_state
+        evidence = lobster_native_5m_kc_state(frame_5m)
+        if evidence is None:
+            return "UNKNOWN", "LOBSTER_5M_KC_STATE_UNAVAILABLE", {}
         closed_5m = closed_entry_candles(frame_5m)
-    except Exception:
-        return "UNKNOWN", "LOBSTER_HTF_CLOSED_DATA_UNAVAILABLE", {}
-    if len(closed_15m) < 2 or len(closed_5m) < 2:
-        return "UNKNOWN", "LOBSTER_HTF_CLOSED_DATA_UNAVAILABLE", {}
-
-    previous_15m, current_15m = closed_15m.iloc[-2], closed_15m.iloc[-1]
-    previous_5m, current_5m = closed_5m.iloc[-2], closed_5m.iloc[-1]
-    close_15m = _finite_row_value(current_15m, ("close",))
-    open_15m = _finite_row_value(current_15m, ("open",))
-    high_15m = _finite_row_value(current_15m, ("high",))
-    low_15m = _finite_row_value(current_15m, ("low",))
-    ema20_now = _finite_row_value(current_15m, ("ema20", "ema_20"))
-    ema20_prev = _finite_row_value(previous_15m, ("ema20", "ema_20"))
-    kc15_now = _finite_row_value(current_15m, ("kc_middle", "ema_20", "ema20"))
-    kc15_prev = _finite_row_value(previous_15m, ("kc_middle", "ema_20", "ema20"))
-    kc5_now = _finite_row_value(current_5m, ("kc_middle", "ema_20", "ema20"))
-    kc5_prev = _finite_row_value(previous_5m, ("kc_middle", "ema_20", "ema20"))
-    close_5m = _finite_row_value(current_5m, ("close",))
-    upper = _finite_row_value(current_15m, ("kc_upper",))
-    lower = _finite_row_value(current_15m, ("kc_lower",))
-    atr = _finite_row_value(current_15m, ("atr",))
-    ema20_slope = (
-        ema20_now - ema20_prev
-        if ema20_now is not None and ema20_prev is not None else None
+        if closed_5m.empty:
+            return "UNKNOWN", "LOBSTER_5M_KC_STATE_UNAVAILABLE", {}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return "UNKNOWN", "LOBSTER_5M_KC_STATE_INVALID", {}
+    direction = evidence["direction"]
+    state = (
+        "BULLISH" if direction == "UP"
+        else "BEARISH" if direction == "DOWN"
+        else "NEUTRAL"
     )
-    if ema20_slope is not None and not math.isfinite(ema20_slope):
-        ema20_slope = None
-
+    current = closed_5m.iloc[-1]
     details: Dict[str, Any] = {
-        "15m_closed_close": close_15m,
-        "15m_closed_open": open_15m,
-        "15m_closed_high": high_15m,
-        "15m_closed_low": low_15m,
-        "15m_ema20": ema20_now,
-        "15m_ema20_prev": ema20_prev,
-        "15m_ema20_slope": ema20_slope,
-        "5m_kc_middle": kc5_now,
-        "5m_kc_middle_prev": kc5_prev,
-        "5m_gate_dir": "UNKNOWN",
-        "kc_middle": kc15_now if kc15_now is not None else 0.0,
-        "kc_upper": upper if upper is not None else 0.0,
-        "kc_lower": lower if lower is not None else 0.0,
-        "atr": atr if atr is not None else 0.0,
+        **evidence,
+        "5m_gate_dir": state,
+        "kc_middle": evidence["kc_middle"],
+        "kc_upper": _finite_row_value(current, ("kc_upper",)),
+        "kc_lower": _finite_row_value(current, ("kc_lower",)),
+        "atr": _finite_row_value(current, ("atr",)),
+        "close": _finite_row_value(current, ("close",)),
+        "open": _finite_row_value(current, ("open",)),
     }
-
-    kc5_valid = (
-        close_5m is not None and math.isfinite(close_5m) and close_5m > 0
-        and kc5_now is not None and math.isfinite(kc5_now) and kc5_now > 0
-        and kc5_prev is not None and math.isfinite(kc5_prev) and kc5_prev > 0
-    )
-    kc5_eps = 1e-12 * max(1.0, abs(kc5_prev)) if kc5_valid else 0.0
-    if kc5_valid and kc5_now > kc5_prev + kc5_eps and close_5m > kc5_now:
-        details["5m_gate_dir"] = "BULLISH"
-        state, reason = "BULLISH", "LOBSTER_5M_KC_MIDDLE_UP"
-    elif kc5_valid and kc5_now < kc5_prev - kc5_eps and close_5m < kc5_now:
-        details["5m_gate_dir"] = "BEARISH"
-        state, reason = "BEARISH", "LOBSTER_5M_KC_MIDDLE_DOWN"
-    else:
-        details["5m_gate_dir"] = "NEUTRAL"
-        state, reason = "NEUTRAL", (
-            "LOBSTER_5M_KC_DATA_INVALID" if not kc5_valid else "LOBSTER_5M_KC_FLAT_OR_DIVERGENT"
-        )
+    reason = f"LOBSTER_5M_KC_STATE_{direction}"
 
     logger.info(
-        "HTF_REGIME symbol=龙虾/USDT 15m_closed_close=%s 15m_EMA20=%s "
-        "15m_EMA20_slope=%s 5m_gate_dir=%s HTF_REGIME=%s BLOCK_REASON=%s",
-        details["15m_closed_close"], details["15m_ema20"],
-        details["15m_ema20_slope"], details["5m_gate_dir"], state,
+        "HTF_REGIME symbol=龙虾/USDT native_5m_bar=%s 5m_gate_dir=%s "
+        "HTF_REGIME=%s BLOCK_REASON=%s",
+        evidence["bar_id"], details["5m_gate_dir"], state,
         "NONE" if state in {"BULLISH", "BEARISH"} else reason,
     )
     return state, reason, details
@@ -268,8 +248,8 @@ def classify_htf_three_state(
         attrs = getattr(df_1m, "attrs", {})
         resolved_symbol = attrs.get("symbol") if isinstance(attrs, dict) else None
     try:
-        from core.symbol_aliases import is_lobster_symbol
-        if is_lobster_symbol(resolved_symbol):
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(resolved_symbol):
             return _lobster_htf_regime(df_15m, df_5m, df_1m)
     except ImportError:
         pass
@@ -425,18 +405,47 @@ def evaluate_htf_regime_entry_gate(
     details["htf_state_reason"] = state_reason
     try:
         from core.symbol_aliases import is_lobster_symbol, normalize_symbol
-        lobster = is_lobster_symbol(symbol)
-        target_meme = lobster or normalize_symbol(symbol) in {
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster = lobster_5m_policy_enabled(symbol)
+        target_meme = is_lobster_symbol(symbol) or normalize_symbol(symbol) in {
             "1000PEPE/USDT", "1000PEPE/USDT:USDT", "1000PEPEUSDT",
         }
     except ImportError:
         lobster = False
         target_meme = False
 
+    if lobster:
+        attrs = getattr(df_1m, "attrs", {})
+        frame_5m = (
+            df_5m if df_5m is not None
+            else attrs.get("df_5m") if isinstance(attrs, dict)
+            else None
+        )
+        frame_15m = (
+            df_15m if df_15m is not None
+            else attrs.get("df_15m") if isinstance(attrs, dict)
+            else None
+        )
+        from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_entry
+        authorized_side, entry_reason, entry_evidence = (
+            evaluate_lobster_5m_trend_entry(
+                frame_5m,
+                frame_15m,
+                current_price,
+                quote_timestamp=current_price_timestamp,
+            )
+        )
+        details["lobster_5m_state"] = entry_evidence
+        if authorized_side is None:
+            return False, entry_reason, details
+        if authorized_side != side:
+            details["authorized_side"] = authorized_side
+            return False, "BLOCKED_LOBSTER_5M_KC_DIRECTION_MISMATCH", details
+        return True, entry_reason, details
+
     early_turn_aligned = False
     if lobster and state == "NEUTRAL":
-        # Closed 5m alignment may lead while 15m is neutral, but an explicitly
-        # opposing 15m KC/MA structure still blocks entry.
+        # LOBSTER direction is determined by the 5m KC structure only.
         try:
             from core.gates.htf_trend_lock import (
                 _is_htf_early_turn_aligned,
@@ -448,9 +457,54 @@ def evaluate_htf_regime_entry_gate(
             early_turn_aligned = False
     details["early_turn_aligned"] = early_turn_aligned
 
+    frame_attrs = getattr(df_1m, "attrs", {})
+    mapped_turn = frame_attrs.get("lobster_mapped_5m_turn", {}) if isinstance(frame_attrs, dict) else {}
+    if lobster:
+        try:
+            from core.services.mapped_5m_kc import lobster_mapped_5m_entry_evidence
+            computed = lobster_mapped_5m_entry_evidence(df_1m, current_price, side=side)
+            if computed is not None:
+                mapped_turn = computed
+                if isinstance(frame_attrs, dict):
+                    frame_attrs["lobster_mapped_5m_turn"] = computed
+        except Exception:
+            mapped_turn = {}
+    mapped_turn_valid = bool(
+        lobster and isinstance(mapped_turn, dict)
+        and mapped_turn.get("valid") is True
+        and str(mapped_turn.get("direction") or "").upper() == side
+    )
+    if mapped_turn_valid:
+        state = "BULLISH" if side == "LONG" else "BEARISH"
+        details.update({"htf_state": state, "lobster_mapped_5m_turn": mapped_turn})
+        try:
+            mapped_close = float(mapped_turn["close_1m"])
+            mapped_mid_1m = float(mapped_turn["kc_middle_1m"])
+            mapped_mid_5m = float(mapped_turn["kc_middle_5m"])
+            mapped_upper = float(mapped_turn["kc_upper_5m"])
+            mapped_lower = float(mapped_turn["kc_lower_5m"])
+            mapped_atr = float(mapped_turn["atr_5m"])
+            mapped_extension = max(0.0, mapped_close - mapped_upper) if side == "LONG" else max(0.0, mapped_lower - mapped_close)
+            mapped_turn_valid = bool(
+                current_price > 0 and mapped_atr > 0
+                and (mapped_close > mapped_mid_1m and mapped_close > mapped_mid_5m if side == "LONG"
+                     else mapped_close < mapped_mid_1m and mapped_close < mapped_mid_5m)
+                and (current_price > mapped_mid_1m and current_price > mapped_mid_5m if side == "LONG"
+                     else current_price < mapped_mid_1m and current_price < mapped_mid_5m)
+                and mapped_extension <= 0.5 * mapped_atr
+            )
+            details["lobster_mapped_extension_5m_atr"] = mapped_extension / mapped_atr if mapped_atr else None
+        except (KeyError, TypeError, ValueError, OverflowError):
+            mapped_turn_valid = False
+
     target_meme_inputs: Optional[Dict[str, float]] = None
+    if lobster:
+        quote_problem = _lobster_quote_freshness_problem(current_price_timestamp)
+        if quote_problem:
+            details["block_reason"] = quote_problem
+            return False, quote_problem, details
     # ── CHOP → 禁止所有開倉 ──
-    if state == "CHOP" or (state == "NEUTRAL" and not early_turn_aligned):
+    if not mapped_turn_valid and (state == "CHOP" or (state == "NEUTRAL" and not early_turn_aligned)):
         prefix = "大週期中性等待" if state == "NEUTRAL" else "大週期震盪/糾結"
         reason = f"[禁開: {prefix}] {state_reason}"
         if lobster:
@@ -465,14 +519,14 @@ def evaluate_htf_regime_entry_gate(
         logger.info("🚫 HTF_REGIME_GATE VETO side=%s reason=%s", side, reason)
         return False, reason, details
 
-    if state == "UNKNOWN":
+    if state == "UNKNOWN" and not mapped_turn_valid:
         # HTF-Only 模式：大週期資料不足時嚴格 Fail-Closed，禁止小週期偷開倉
         reason = f"[禁開: 大週期資料不足] {state_reason}"
         logger.info("🚫 HTF_REGIME_GATE VETO side=%s reason=%s", side, reason)
         return False, reason, details
 
     # ── 順勢鐵律：BULLISH 禁開空，BEARISH 禁開多 ──
-    if state == "BULLISH" and side == "SHORT":
+    if state == "BULLISH" and side == "SHORT" and not mapped_turn_valid:
         reason = f"[禁開: 大週期多頭趨勢，禁止開空] {state_reason}"
         if lobster:
             logger.info(
@@ -486,7 +540,7 @@ def evaluate_htf_regime_entry_gate(
         logger.info("🚫 HTF_REGIME_GATE VETO side=SHORT on BULLISH state")
         return False, reason, details
 
-    if state == "BEARISH" and side == "LONG":
+    if state == "BEARISH" and side == "LONG" and not mapped_turn_valid:
         reason = f"[禁開: 大週期空頭趨勢，禁止開多] {state_reason}"
         if lobster:
             logger.info(
@@ -500,7 +554,7 @@ def evaluate_htf_regime_entry_gate(
         logger.info("🚫 HTF_REGIME_GATE VETO side=LONG on BEARISH state")
         return False, reason, details
 
-    if target_meme:
+    if target_meme and not mapped_turn_valid:
         target_meme_inputs, input_reason = _target_meme_closed_1m_inputs(
             df_1m, side, current_price, current_price_timestamp,
         )
@@ -554,7 +608,7 @@ def evaluate_htf_regime_entry_gate(
                 lobster_breakout_ok = bool(
                     target_meme_inputs is not None
                     and target_meme_inputs["extension_atr"] > 0
-                )
+                ) or mapped_turn_valid
                 breakout_extension = (
                     target_meme_inputs["extension_atr"] * target_meme_inputs["atr"]
                     if lobster_breakout_ok and target_meme_inputs is not None else 0.0

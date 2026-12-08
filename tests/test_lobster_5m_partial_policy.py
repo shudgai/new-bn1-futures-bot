@@ -7,7 +7,6 @@ import pytest
 from core.models.trading_types import PositionStateMachine, Side
 from core.services.entry_contract import entry_candle_color_problem
 from core.services.mapped_5m_kc import rolling_mapped_5m_kc_midline
-from core.services.wait_entry_authority import WaitEntryAuthority
 
 
 def _frame(rows, timeframe_ms):
@@ -156,7 +155,7 @@ def test_lobster_ignores_waterfall_candidate_without_closed_5m_reversal(side, mo
 
     assert active
     assert intent.intent_type == IntentType.NONE
-    assert intent.reason == "LOBSTER_WAIT_CLOSED_1M_MAPPED_5M_MIDLINE_UNAVAILABLE_OR_PRE_ENTRY"
+    assert intent.reason == "BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE"
 
 
 @pytest.mark.parametrize("side", [Side.LONG, Side.SHORT])
@@ -259,8 +258,8 @@ def test_lobster_never_closes_on_v_reversal_while_mapped_midline_holds(
     [
         (Side.LONG, [99.0, 100.0, 99.0], "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"),
         (Side.SHORT, [101.0, 100.0, 101.0], "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"),
-        (Side.LONG, [99.0, 100.0, 101.0], "LOBSTER_WAIT_CLOSED_1M_MAPPED_5M_MIDLINE_UP"),
-        (Side.SHORT, [101.0, 100.0, 99.0], "LOBSTER_WAIT_CLOSED_1M_MAPPED_5M_MIDLINE_DOWN"),
+        (Side.LONG, [99.0, 100.0, 101.0], "LOBSTER_5M_KC_STATE_UP_HOLD"),
+        (Side.SHORT, [101.0, 100.0, 99.0], "LOBSTER_5M_KC_STATE_DOWN_HOLD"),
     ],
 )
 def test_lobster_only_full_closes_when_mapped_midline_reverses(
@@ -274,7 +273,15 @@ def test_lobster_only_full_closes_when_mapped_midline_reverses(
     start = (1_800_000_000_000 // 300_000) * 300_000
     frame = _frame([_bar(start, 100.0)], 60_000)
     frame.attrs["df_5m"] = _frame([
-        _bar(start - 300_000 + i * 300_000, mid)
+        _bar(
+            start - 300_000 + i * 300_000,
+            mid,
+            close=(
+                mid - 0.5 if (side == Side.LONG and i == 2 and "REVERSAL" in expected)
+                else mid + 0.5 if (side == Side.SHORT and i == 2 and "REVERSAL" in expected)
+                else mid
+            ),
+        )
         for i, mid in enumerate(mids)
     ], 300_000)
     position = SimpleNamespace(
@@ -355,16 +362,29 @@ def test_partial_close_does_not_start_post_exit_reentry_cooldown():
     ) is None
 
 
-def test_mapped_reversal_opens_fresh_opposite_signal_without_15m_or_new_5m_bar():
+def test_mapped_reversal_opens_fresh_opposite_signal_without_15m_or_new_5m_bar(monkeypatch):
+    import core.config
     from core.services.post_exit_reentry_guard import evaluate_post_exit_5m_reentry_gate
 
-    exit_ms = 1_800_000_000_000
-    frame_1m = _frame([_bar(exit_ms + 60_000, 100.5, close=101.0)], 60_000)
-    frame_1m.attrs["lobster_mapped_5m_turn"] = {
-        "valid": True, "direction": "LONG", "turn_age_1m_bars": 2,
-        "close_1m": 101.0, "kc_middle_1m": 100.5,
-        "kc_middle_5m": 100.7, "kc_upper_5m": 105.0,
-        "kc_lower_5m": 95.0, "atr_5m": 2.0,
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    now_ms = int(time.time() * 1000)
+    exit_ms = (now_ms // 60_000) * 60_000 - 120_000
+    frame_1m = _frame([
+        {**_bar(exit_ms, 100.5, close=100.2), "open": 100.4},
+        {**_bar(exit_ms + 60_000, 100.5, close=101.2), "open": 100.3, "atr": 1.0, "volume": 100.0},
+    ], 60_000)
+    frame_1m.attrs["df_5m"] = _frame([
+        _bar(exit_ms - 600_000, 101.0, atr=1.0),
+        _bar(exit_ms - 300_000, 100.5, atr=1.0),
+        _bar(exit_ms, 100.7, close=101.1, atr=1.0),
+    ], 300_000)
+    frame_1m.attrs["df_15m"] = _frame([
+        _bar(exit_ms - 900_000, 100.5, atr=1.0),
+        _bar(exit_ms, 100.5, atr=1.0),
+    ], 900_000)
+    frame_1m.attrs["lobster_dual_track_entry"] = {
+        "valid": True, "side": "LONG", "entry_track": "BREAKOUT",
+        "kc_middle": 100.7, "kc_upper": 105.0, "kc_lower": 95.0, "atr": 1.0,
     }
     state = SimpleNamespace(
         last_closed_side=Side.SHORT,
@@ -374,15 +394,16 @@ def test_mapped_reversal_opens_fresh_opposite_signal_without_15m_or_new_5m_bar()
         last_closed_reason="EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
     )
 
-    allowed, reason, _ = evaluate_post_exit_5m_reentry_gate(
-        state_machine=state, target_side="LONG", symbol="LOBSTER/USDT", quote=101.0, frame_1m=frame_1m,
-        frame_5m=None, frame_15m=None,
+    allowed, reason, details = evaluate_post_exit_5m_reentry_gate(
+        state_machine=state, target_side="LONG", symbol="LOBSTER/USDT", quote=101.2, frame_1m=frame_1m,
+        frame_5m=frame_1m.attrs["df_5m"], frame_15m=frame_1m.attrs["df_15m"],
         current_1m_bar_ms=exit_ms + 60_000,
         signal_bar_ms=exit_ms + 60_000,
     )
 
     assert allowed
-    assert reason == "PERMIT_LOBSTER_MAPPED_TURN_REVERSAL"
+    assert reason == "PERMIT_LOBSTER_5M_STATE_FLIP"
+    assert details["lobster_5m_state"]["direction"] == "UP"
 
 
 @pytest.mark.parametrize("side", ["SHORT", "LONG"])
@@ -445,46 +466,14 @@ def test_lobster_same_side_reentry_observes_cooldown(side):
 
 
 @pytest.mark.parametrize(
-    "rising,falling,expected",
-    [(True, False, "LONG"), (False, True, "SHORT")],
-)
-def test_restart_baseline_releases_both_directions(rising, falling, expected):
-    closed = [
-        {"timestamp": 60_000, "open": 100, "high": 101, "low": 99,
-         "close": 101 if expected == "LONG" else 99, "atr": 1,
-         "kc_middle": 100, "is_closed": True},
-        {"timestamp": 120_000, "open": 100, "high": 101, "low": 99,
-         "close": 101 if expected == "LONG" else 99, "atr": 1,
-         "kc_middle": 100, "is_closed": True},
-    ]
-    assert WaitEntryAuthority._restart_baseline_direction(
-        closed, rising, falling,
-    ) == expected
-
-
-@pytest.mark.parametrize(
-    "previous,current,expected",
-    [(100.0, 100.1, (True, False)), (100.1, 100.0, (False, True))],
-)
-def test_lobster_restart_baseline_direction_uses_rolling_mapped_midline(
-    previous, current, expected,
-):
-    closed = [
-        {"mapped_5m_kc_middle": previous},
-        {"mapped_5m_kc_middle": current},
-    ]
-    assert WaitEntryAuthority.mapped_5m_midline_direction(closed) == expected
-
-
-@pytest.mark.parametrize(
     "side,mids,should_close",
     [
         (Side.LONG, [99.0, 100.0, 99.0], True),
         (Side.LONG, [99.0, 100.0, 101.0], False),
-        (Side.LONG, [100.0, 100.0, 100.0], False),
+        (Side.LONG, [100.0, 100.0, 100.0], True),
         (Side.SHORT, [101.0, 100.0, 101.0], True),
         (Side.SHORT, [101.0, 100.0, 99.0], False),
-        (Side.SHORT, [100.0, 100.0, 100.0], False),
+        (Side.SHORT, [100.0, 100.0, 100.0], True),
     ],
 )
 def test_lobster_active_exit_uses_closed_native_5m_midline_turn_only(
@@ -497,7 +486,15 @@ def test_lobster_active_exit_uses_closed_native_5m_midline_turn_only(
     base = (1_700_000_000_000 // 300_000) * 300_000
     frame_1m = _frame([_bar(base, 100.0)], 60_000)
     frame_1m.attrs["df_5m"] = _frame([
-        _bar(base - 300_000 + i * 300_000, mid)
+        _bar(
+            base - 300_000 + i * 300_000,
+            mid,
+            close=(
+                mid - 0.5 if (side == Side.LONG and i == 2 and should_close)
+                else mid + 0.5 if (side == Side.SHORT and i == 2 and should_close)
+                else mid
+            ),
+        )
         for i, mid in enumerate(mids)
     ], 300_000)
     position = SimpleNamespace(
@@ -576,7 +573,7 @@ def test_lobster_exit_ignores_unclosed_mapped_sample(side, previous, current, mo
     "side,initial_stop,breakeven_stop",
     [(Side.LONG, 95.0, 99.9), (Side.SHORT, 105.0, 100.1)],
 )
-def test_lobster_policy_clears_legacy_partial_and_restores_hard_stop(
+def test_lobster_policy_clears_legacy_partial_without_reintroducing_disabled_stops(
     side, initial_stop, breakeven_stop, monkeypatch,
 ):
     import core.config
@@ -607,17 +604,17 @@ def test_lobster_policy_clears_legacy_partial_and_restores_hard_stop(
     )
     assert active and intent.intent_type == IntentType.NONE
     assert "partial_tp_done" not in position.extra
-    assert position.stop_loss_price == initial_stop
-    assert account_position["sl"] == initial_stop
+    assert position.stop_loss_price == 0.0
+    assert account_position["sl"] == 0.0
     assert account.save_count == 1 and state_machine.save_count == 1
 
 
 @pytest.mark.parametrize(
     "side,mids,expected",
     [
-        ("LONG", [99.0, 100.0, 101.0], "BLOCKED_LOBSTER_M5_MIDLINE_DIRECTION_UNCHANGED"),
+        ("LONG", [99.0, 100.0, 101.0], "BLOCKED_LOBSTER_5M_TREND_CONTINUES"),
         ("LONG", [99.0, 100.0, 99.0], None),
-        ("SHORT", [101.0, 100.0, 99.0], "BLOCKED_LOBSTER_M5_MIDLINE_DIRECTION_UNCHANGED"),
+        ("SHORT", [101.0, 100.0, 99.0], "BLOCKED_LOBSTER_5M_TREND_CONTINUES"),
         ("SHORT", [101.0, 100.0, 101.0], None),
     ],
 )
@@ -631,7 +628,15 @@ def test_lobster_final_close_authority_requires_post_entry_mapped_midline_turn(
     start = (1_800_000_000_000 // 300_000) * 300_000
     frame = _frame([_bar(start, 100.0)], 60_000)
     frame_5m = _frame([
-        _bar(start - 300_000 + i * 300_000, mid)
+        _bar(
+            start - 300_000 + i * 300_000,
+            mid,
+            close=(
+                mid - 0.5 if (side == "LONG" and i == 2 and expected is None)
+                else mid + 0.5 if (side == "SHORT" and i == 2 and expected is None)
+                else mid
+            ),
+        )
         for i, mid in enumerate(mids)
     ], 300_000)
     position = {"side": side, "open_timestamp_ms": start}
@@ -650,9 +655,11 @@ def test_lobster_final_close_authority_blocks_other_automatic_exits_and_keeps_ha
     assert lobster_close_authority_problem(
         "龙虾/USDT", "LONG", "MTF_KC_STATE_MACHINE_UPTREND_REVERSAL_EXIT",
         None,
-    ) == "BLOCKED_LOBSTER_CLOSE_REQUIRES_5M_MIDLINE_REVERSAL"
+    ) == "BLOCKED_LOBSTER_CLOSE_REQUIRES_5M_TREND_STATE"
     assert lobster_close_authority_problem(
         "龙虾/USDT", "LONG", "EXIT_INITIAL_ATR_HARD_STOP", None,
+        position={"side": "LONG", "stop_loss_price": 99.0},
+        current_price=98.0,
     ) is None
 
 

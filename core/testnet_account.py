@@ -3540,11 +3540,22 @@ class BinanceTestnetAccount:
         if _guard_frame is None:
             _guard_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
 
+        from core.services.lobster_5m_policy import (
+            lobster_5m_policy_enabled,
+            lobster_5m_state_entry_authorized,
+        )
+        _lobster_verified_entry = bool(
+            lobster_5m_policy_enabled(symbol)
+            and lobster_5m_state_entry_authorized(
+                (entry_context or {}).get("meta"), side,
+            )
+        )
+
         from core.services.entry_contract import (
             automatic_entry_kc_structure_problem,
             post_close_reentry_problem,
         )
-        structure_problem = automatic_entry_kc_structure_problem(
+        structure_problem = None if _lobster_verified_entry else automatic_entry_kc_structure_problem(
             side, _guard_frame, entry_context, reason,
             account=self, symbol=symbol,
         )
@@ -3572,7 +3583,13 @@ class BinanceTestnetAccount:
             return False
 
         from core.services.entry_contract import entry_candle_color_problem
-        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
+        color_problem = (
+            None
+            if _lobster_verified_entry or (entry_context or {}).get("entry_authority") == "WAIT"
+            else entry_candle_color_problem(
+                _guard_frame, price, side.upper(), symbol=symbol,
+            )
+        )
         if color_problem:
             self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
             return False
@@ -3896,10 +3913,15 @@ class BinanceTestnetAccount:
                 raise
 
             fee = qty * execution_price * TAKER_FEE_RATE
-            # 即使停用交易所初始停損，仍保存 SL 作為本地觀察線；TP 以及
-            # 獲利後的移動保本／移動停利維持原本的交易所保護方式。
             from core.services.exits.hard_stop_service import NEW_POSITION_LOSS_POLICY
 
+            if not POSITION_HARD_STOPS_ENABLED:
+                for key in ("sl", "stop_loss", "atr_sl", "initial_sl", "initial_risk"):
+                    entry_context.pop(key, None)
+                entry_context.update(
+                    sl=0.0, stop_loss=0.0, atr_sl=0.0,
+                    initial_sl=0.0, initial_risk=0.0,
+                )
             entry_context["position_loss_policy"] = NEW_POSITION_LOSS_POLICY
             meta = {
                 "sl": sl_price,
@@ -3909,13 +3931,6 @@ class BinanceTestnetAccount:
                 "open_time": get_taipei_now_str(),
                 "reason": reason,
                 "signal_score": signal_score,
-            if not POSITION_HARD_STOPS_ENABLED:
-                for key in ("sl", "stop_loss", "atr_sl", "initial_sl", "initial_risk"):
-                    entry_context.pop(key, None)
-                entry_context.update(
-                    sl=0.0, stop_loss=0.0, atr_sl=0.0,
-                    initial_sl=0.0, initial_risk=0.0,
-                )
                 "trend_lock_state": {"side": side, "outer_rail_touched": False},
                 **entry_context,
             }
@@ -3927,7 +3942,10 @@ class BinanceTestnetAccount:
                                        "initial_sl", "initial_risk")})
             if not POSITION_HARD_STOPS_ENABLED:
                 sl_price = 0.0
-                meta["sl"] = 0.0
+                meta.update(
+                    sl=0.0, stop_loss=0.0, atr_sl=0.0,
+                    initial_sl=0.0, initial_risk=0.0,
+                )
             self.position_meta[symbol] = meta
             # 「金額」用實際成交的 qty×成交價÷槓桿算，不要直接沿用呼叫端
             # 傳入的 amount_usdt（原本打算下的預算）——限價單部分成交時

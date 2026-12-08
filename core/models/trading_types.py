@@ -189,6 +189,7 @@ class PositionStateMachine:
         self.re_entry_count_in_wave: int = 0
         self.last_exit_candle_ts: int = 0
         self.last_exit_5m_bar_ms: int = 0
+        self.last_lobster_5m_decision_bar_ms: int = 0
         self.last_exit_position_uid: str = ""
         self.last_exit_5m_trend: str = ""
         self.last_exit_15m_trend: str = ""
@@ -256,6 +257,18 @@ class PositionStateMachine:
         now_ms = timestamp_ms or int(time.time() * 1000)
         calc_margin = margin if margin > 0 else (qty * entry_price / max(leverage, 1.0))
         extra_dict = dict(extra or {})
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(self.symbol):
+            for key in (
+                "partial_tp_done", "partial_tp_skipped_min_notional", "partial_tp_reason",
+                "partial_tp_breakeven_stop", "partial_tp_closed_qty", "partial_tp_fill_price",
+                "profit_lock_floor", "trailing_stop_price", "peak_profit_lock_price",
+                "peak_net_roi", "locked_roi_floor", "peak_net_roe", "turbo_peak_trailing",
+            ):
+                extra_dict.pop(key, None)
+            take_profit_price = 0.0
+        else:
+            extra_dict.setdefault("partial_tp_done", False)
         candle_open_raw = (
             extra_dict.get("entry_candle_open_time_ms")
             or extra_dict.get("candle_open_time")
@@ -440,6 +453,7 @@ class PositionStateMachine:
         self.re_entry_count_in_wave = 0
         self.last_exit_candle_ts = 0
         self.last_exit_5m_bar_ms = 0
+        self.last_lobster_5m_decision_bar_ms = 0
         self.last_exit_position_uid = ""
         self.last_exit_5m_trend = ""
         self.last_exit_15m_trend = ""
@@ -476,6 +490,9 @@ class PositionStateMachine:
             "re_entry_count_in_wave": int(getattr(self, "re_entry_count_in_wave", 0) or 0),
             "last_exit_candle_ts": int(getattr(self, "last_exit_candle_ts", 0) or 0),
             "last_exit_5m_bar_ms": int(getattr(self, "last_exit_5m_bar_ms", 0) or 0),
+            "last_lobster_5m_decision_bar_ms": int(
+                getattr(self, "last_lobster_5m_decision_bar_ms", 0) or 0
+            ),
             "last_exit_position_uid": str(getattr(self, "last_exit_position_uid", "") or ""),
             "last_exit_5m_trend": str(getattr(self, "last_exit_5m_trend", "") or ""),
             "last_exit_15m_trend": str(getattr(self, "last_exit_15m_trend", "") or ""),
@@ -525,6 +542,9 @@ class PositionStateMachine:
         sm.re_entry_count_in_wave = int(data.get("re_entry_count_in_wave", 0) or 0)
         sm.last_exit_candle_ts = int(data.get("last_exit_candle_ts", 0) or 0)
         sm.last_exit_5m_bar_ms = int(data.get("last_exit_5m_bar_ms", 0) or 0)
+        sm.last_lobster_5m_decision_bar_ms = int(
+            data.get("last_lobster_5m_decision_bar_ms", 0) or 0
+        )
         sm.last_exit_position_uid = str(data.get("last_exit_position_uid", "") or "")
         sm.last_exit_5m_trend = str(data.get("last_exit_5m_trend", "") or "")
         sm.last_exit_15m_trend = str(data.get("last_exit_15m_trend", "") or "")

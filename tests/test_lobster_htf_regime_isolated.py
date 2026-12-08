@@ -69,7 +69,7 @@ def _state(snapshot, symbol="龙虾/USDT"):
     return classify_htf_three_state(frame15, frame5, symbol=symbol)[0]
 
 
-def test_short_to_long_requires_neutral_transition_then_confirmation():
+def test_lobster_regime_follows_native_5m_direction_without_transition_gate():
     short = _snapshot(
         close15=8.0, ema15_prev=11.0, ema15=10.0,
         kc15_prev=11.0, kc15=10.0,
@@ -86,11 +86,11 @@ def test_short_to_long_requires_neutral_transition_then_confirmation():
         close5=11.0, kc5_prev=10.0, kc5=10.5,
     )
     assert [_state(short), _state(neutral), _state(long)] == [
-        "BEARISH", "NEUTRAL", "BULLISH",
+        "BEARISH", "BEARISH", "BULLISH",
     ]
 
 
-def test_wick_only_ema20_pierce_is_neutral():
+def test_lobster_15m_wick_does_not_override_native_5m_direction():
     frame15, frame5 = _snapshot(
         close15=9.5, ema15_prev=10.5, ema15=10.0,
         kc15_prev=10.5, kc15=10.0,
@@ -99,10 +99,10 @@ def test_wick_only_ema20_pierce_is_neutral():
     frame15.loc[frame15.index[-1], "high"] = 10.2
     assert classify_htf_three_state(
         frame15, frame5, symbol="龙虾/USDT",
-    )[0] == "NEUTRAL"
+    )[0] == "BEARISH"
 
 
-def test_long_to_short_requires_neutral_transition_then_confirmation():
+def test_lobster_regime_ignores_15m_neutral_transition():
     long = _snapshot(
         close15=12.0, ema15_prev=10.0, ema15=11.0,
         kc15_prev=10.0, kc15=11.0,
@@ -119,7 +119,7 @@ def test_long_to_short_requires_neutral_transition_then_confirmation():
         close5=9.0, kc5_prev=11.0, kc5=10.5,
     )
     assert [_state(long), _state(neutral), _state(short)] == [
-        "BULLISH", "NEUTRAL", "BEARISH",
+        "BULLISH", "BULLISH", "BEARISH",
     ]
 
 
@@ -147,7 +147,7 @@ def test_missing_ema20_falls_back_to_closed_kc_direction():
     assert _state(bearish) == "BEARISH"
 
 
-def test_invalid_or_ambiguous_scalars_fail_closed_without_pandas_truth_error():
+def test_lobster_direction_ignores_ambiguous_15m_scalars():
     frame15, frame5 = _snapshot(
         close15=12.0, ema15_prev=10.0, ema15=10.5,
         kc15_prev=10.0, kc15=10.5,
@@ -160,11 +160,21 @@ def test_invalid_or_ambiguous_scalars_fail_closed_without_pandas_truth_error():
     state, _, details = classify_htf_three_state(
         frame15, frame5, symbol="龙虾/USDT",
     )
-    assert state == "NEUTRAL"
-    assert details["15m_closed_close"] is None
+    assert state == "BULLISH"
+    assert details["direction"] == "UP"
 
 
-def test_lobster_entry_gate_only_allows_the_confirmed_regime_side():
+def test_lobster_entry_gate_only_allows_native_5m_regime_side(monkeypatch):
+    from core.indicators.dual_timeframe_provider import DualTimeframeProvider
+
+    monkeypatch.setattr(
+        DualTimeframeProvider,
+        "get_15m_trend",
+        classmethod(lambda cls, frame: {
+            "15m_big_trend": "RANGE",
+            "15m_kc_trend": "RANGE",
+        }),
+    )
     bullish = _snapshot(
         close15=12.0, ema15_prev=10.0, ema15=10.5,
         kc15_prev=10.0, kc15=10.5,
@@ -195,34 +205,30 @@ def test_lobster_entry_gate_only_allows_the_confirmed_regime_side():
     )
     assert allowed
     assert not blocked
-    assert "禁止開空" in reason
+    assert reason == "BLOCKED_LOBSTER_5M_KC_DIRECTION_MISMATCH"
 
     neutral = _snapshot(
         close15=10.5, ema15_prev=11.0, ema15=10.0,
         kc15_prev=11.0, kc15=10.0,
-        close5=9.0, kc5_prev=11.0, kc5=10.0,
+        close5=9.0, kc5_prev=10.0, kc5=10.0,
     )
     blocked, reason, _ = evaluate_htf_regime_entry_gate(
         "LONG", *neutral, symbol="龙虾/USDT",
     )
     assert not blocked
-    assert "中性等待" in reason
+    assert reason == "BLOCKED_LOBSTER_5M_KC_STATE_FLAT"
 
 
-def test_neutral_allows_lobster_old_position_close_evaluation():
+def test_flat_native_5m_state_allows_lobster_close_evaluation():
     frame15, frame5 = _snapshot(
         close15=10.5, ema15_prev=11.0, ema15=10.0,
         kc15_prev=11.0, kc15=10.0,
-        close5=9.0, kc5_prev=11.0, kc5=10.0,
+        close5=9.0, kc5_prev=10.0, kc5=10.0,
     )
     frame1 = pd.DataFrame([{"timestamp": 60_000, "open": 1.0, "close": 1.0}])
     frame1.attrs.update(df_15m=frame15, df_5m=frame5, timeframe_ms=60_000)
     short_position = {"symbol": "龙虾/USDT", "side": "SHORT"}
     assert htf_cycle_exit_block_reason(short_position, frame1) is None
-    other_position = {"symbol": "CAP/USDT", "side": "SHORT"}
-    assert htf_cycle_exit_block_reason(other_position, frame1) == (
-        "VETO_EXIT_HTF_CYCLE_UNCHANGED"
-    )
 
 
 def test_entry_progress_cleanup_is_scoped_to_lobster():
@@ -256,7 +262,7 @@ def test_lobster_5m_kc_down_allows_short_even_when_15m_ema20_still_up():
     )
     state, reason, _ = classify_htf_three_state(frame15, frame5, symbol="龙虾/USDT")
     assert state == "BEARISH"
-    assert reason == "LOBSTER_5M_KC_MIDDLE_DOWN"
+    assert reason == "LOBSTER_5M_KC_STATE_DOWN"
     state_alias, _, _ = classify_htf_three_state(frame15, frame5, symbol="LOBSTER/USDT")
     assert state_alias == "BEARISH"
 
@@ -269,4 +275,4 @@ def test_lobster_5m_kc_up_allows_long_even_when_15m_ema20_still_down():
     )
     state, reason, _ = classify_htf_three_state(frame15, frame5, symbol="龙虾/USDT")
     assert state == "BULLISH"
-    assert reason == "LOBSTER_5M_KC_MIDDLE_UP"
+    assert reason == "LOBSTER_5M_KC_STATE_UP"

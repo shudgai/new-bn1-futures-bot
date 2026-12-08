@@ -84,6 +84,84 @@ def summarize_htf_frames(frame_5m: Any, frame_15m: Any) -> Dict[str, Any]:
     }
 
 
+def evaluate_5m_cycle_start_entry_window(
+    frame_1m: Any, frame_5m: Any, *, side: str, quote_timestamp: Any = None,
+) -> tuple[bool, str, Dict[str, Any]]:
+    """Allow a confirmed 5m entry only during the first live 1m bar of its next cycle."""
+    try:
+        normalized_side = str(side or "").upper()
+        if normalized_side not in {"LONG", "SHORT"}:
+            return False, "BLOCKED_5M_ENTRY_INVALID_SIDE", {}
+        if not isinstance(frame_1m, pd.DataFrame) or not isinstance(frame_5m, pd.DataFrame):
+            return False, "BLOCKED_5M_ENTRY_WINDOW_DATA_INVALID", {}
+        if (
+            float(frame_1m.attrs.get("timeframe_ms", 0)) != 60_000
+            or float(frame_5m.attrs.get("timeframe_ms", 0)) != 300_000
+            or len(frame_1m) < 2
+        ):
+            return False, "BLOCKED_5M_ENTRY_WINDOW_DATA_INVALID", {}
+
+        live_1m = frame_1m.iloc[-1]
+        previous_1m = frame_1m.iloc[-2]
+        if (
+            not isinstance(live_1m.get("is_closed"), (bool, np.bool_))
+            or bool(live_1m.get("is_closed"))
+            or not isinstance(previous_1m.get("is_closed"), (bool, np.bool_))
+            or not bool(previous_1m.get("is_closed"))
+        ):
+            return False, "BLOCKED_5M_ENTRY_WINDOW_DATA_INVALID", {}
+
+        closed_5m = closed_entry_candles(frame_5m)
+        direction_metrics = _closed_pair(frame_5m, 300_000)
+        if closed_5m.empty or direction_metrics is None:
+            return False, "BLOCKED_5M_ENTRY_WINDOW_DATA_INVALID", {}
+
+        live_1m_ms = float(live_1m["timestamp"])
+        last_5m_ms = float(closed_5m.iloc[-1]["timestamp"])
+        if live_1m_ms < 1e11:
+            live_1m_ms *= 1000.0
+        if last_5m_ms < 1e11:
+            last_5m_ms *= 1000.0
+        expected_5m_start_ms = last_5m_ms + 300_000.0
+        previous_mid = float(direction_metrics["prev_mid"])
+        current_mid = float(direction_metrics["mid"])
+        delta = current_mid - previous_mid
+        values = (live_1m_ms, last_5m_ms, expected_5m_start_ms)
+        if not all(math.isfinite(value) and value > 0 for value in values):
+            return False, "BLOCKED_5M_ENTRY_WINDOW_DATA_INVALID", {}
+
+        details = {
+            "confirmed_5m_bar_ms": last_5m_ms,
+            "entry_5m_bar_ms": expected_5m_start_ms,
+            "live_1m_bar_ms": live_1m_ms,
+            "confirmed_5m_direction": (
+                "UP" if delta > 0 else "DOWN" if delta < 0 else "FLAT"
+            ),
+            "5m_mid_delta": delta,
+        }
+        if (
+            (normalized_side == "LONG" and delta <= 0)
+            or (normalized_side == "SHORT" and delta >= 0)
+        ):
+            return False, "BLOCKED_5M_DIRECTION_MISMATCH", details
+        if live_1m_ms != expected_5m_start_ms:
+            return False, "BLOCKED_5M_ENTRY_NOT_FIRST_1M_BAR", details
+
+        if quote_timestamp is not None:
+            quote_ms = float(quote_timestamp)
+            if quote_ms < 1e11:
+                quote_ms *= 1000.0
+            if (
+                not math.isfinite(quote_ms)
+                or not expected_5m_start_ms <= quote_ms < expected_5m_start_ms + 60_000.0
+            ):
+                return False, "BLOCKED_5M_ENTRY_QUOTE_OUTSIDE_FIRST_1M", details
+
+        return True, "PERMIT_5M_CYCLE_START_ENTRY", details
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return False, "BLOCKED_5M_ENTRY_WINDOW_DATA_INVALID", {}
+
+
 def _resolve_pairs(frame: Any, frame_5m: Any = None, frame_15m: Any = None):
     attrs = getattr(frame, "attrs", {})
     summary = attrs.get("htf_trend_summary", {}) if isinstance(attrs, dict) else {}
@@ -234,8 +312,8 @@ def validate_htf_entry_trend(
     resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
     resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
     try:
-        from core.symbol_aliases import is_lobster_symbol
-        lobster = is_lobster_symbol(symbol or attrs.get("symbol"))
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster = lobster_5m_policy_enabled(symbol or attrs.get("symbol"))
     except ImportError:
         lobster = False
 
@@ -273,13 +351,26 @@ def validate_htf_entry_trend(
         }
     want_up = side == "LONG"
     primary_label = "5m"
+    primary_5m = pairs[primary_label]
+    primary_delta = float(primary_5m["mid"]) - float(primary_5m["prev_mid"])
+    expected_dir = "UPTREND" if want_up else "DOWNTREND"
+    primary_direction = (
+        "UPTREND" if primary_delta > 0 else
+        "DOWNTREND" if primary_delta < 0 else "FLAT"
+    )
+    if (want_up and primary_delta <= 0) or (not want_up and primary_delta >= 0):
+        return False, "BLOCKED_HTF_PRIMARY_5M_DIRECTION_MISMATCH", {
+            "5m_direction": primary_direction,
+            "5m_mid_delta": primary_delta,
+            "expected_direction": expected_dir,
+            "side": side,
+        }
     overall_dir = htf_direction(
         frame, frame_5m=resolved_5m, frame_15m=resolved_15m,
     )
-    expected_dir = "UPTREND" if want_up else "DOWNTREND"
     try:
-        from core.symbol_aliases import is_lobster_symbol
-        lobster = is_lobster_symbol(symbol or attrs.get("symbol"))
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster = lobster_5m_policy_enabled(symbol or attrs.get("symbol"))
     except ImportError:
         lobster = False
     if lobster:
@@ -582,6 +673,24 @@ def evaluate_htf_only_entry(
     resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
     resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
 
+    # LOBSTER entry authority is the native, completed 5m KC state.
+    try:
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        is_lobster = lobster_5m_policy_enabled(symbol or attrs.get("symbol"))
+    except ImportError:
+        is_lobster = False
+    if is_lobster:
+        from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_entry
+        side, reason, evidence = evaluate_lobster_5m_trend_entry(
+            resolved_5m,
+            resolved_15m,
+            quote,
+            quote_timestamp=quote_timestamp,
+        )
+        return side, reason, {
+            **evidence,
+            "trigger_tag": "LOBSTER_5M_KC_STATE",
+        }
     if not has_htf_trend_data(frame, frame_5m=resolved_5m, frame_15m=resolved_15m):
         return None, "BLOCKED_HTF_DATA_UNAVAILABLE", {}
 
@@ -593,8 +702,8 @@ def evaluate_htf_only_entry(
     regime_reason = ""
     early_turn_side = None
     try:
-        from core.symbol_aliases import is_lobster_symbol
-        lobster = is_lobster_symbol(symbol)
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster = lobster_5m_policy_enabled(symbol)
     except ImportError:
         lobster = False
     try:

@@ -146,14 +146,15 @@ class Test1000PepeParityWithLobster:
 
     def test_1000pepe_short_exit_on_confirmed_true_valley(self):
         """1000PEPE 空單收線確認形成三點真谷底後，授權平倉"""
+        live_ts = 1791944400000.0
         df = make_frame([
-            {'open': 0.0040, 'close': 0.0038, 'high': 0.0041, 'low': 0.0037, 'is_closed': True,
+            {'timestamp': live_ts - 180000, 'open': 0.0040, 'close': 0.0038, 'high': 0.0041, 'low': 0.0037, 'is_closed': True,
              'ma5': 0.0040, 'ma15': 0.0042, 'kc_upper': 0.0044, 'kc_lower': 0.0036, 'kc_middle': 0.0040, 'atr': 0.0002},
-            {'open': 0.0038, 'close': 0.0035, 'high': 0.0039, 'low': 0.0034, 'is_closed': True,  # 中間最低
+            {'timestamp': live_ts - 120000, 'open': 0.0038, 'close': 0.0035, 'high': 0.0039, 'low': 0.0034, 'is_closed': True,  # 中間最低
              'ma5': 0.0038, 'ma15': 0.0041, 'kc_upper': 0.0043, 'kc_lower': 0.0035, 'kc_middle': 0.0039, 'atr': 0.0002},
-            {'open': 0.0035, 'close': 0.0037, 'high': 0.0038, 'low': 0.0036, 'is_closed': True,  # 收線確認包夾
+            {'timestamp': live_ts - 60000, 'open': 0.0035, 'close': 0.0037, 'high': 0.0038, 'low': 0.0036, 'is_closed': True,  # 收線確認包夾
              'ma5': 0.0037, 'ma15': 0.0040, 'kc_upper': 0.0042, 'kc_lower': 0.0035, 'kc_middle': 0.00385, 'atr': 0.0002},
-            {'open': 0.0037, 'close': 0.00375, 'high': 0.0038, 'low': 0.00365, 'is_closed': False,
+            {'timestamp': live_ts, 'open': 0.0037, 'close': 0.00375, 'high': 0.0038, 'low': 0.00365, 'is_closed': False,
              'ma5': 0.00375, 'ma15': 0.00395, 'kc_upper': 0.0042, 'kc_lower': 0.0035, 'kc_middle': 0.00385, 'atr': 0.0002},
         ])
         position = {
@@ -161,6 +162,7 @@ class Test1000PepeParityWithLobster:
             'side': 'SHORT',
             'entry_price': 0.0042,
             'qty': 10000.0,
+            'open_timestamp': (live_ts - 240000) / 1000.0,
         }
 
         # 確認真谷底
@@ -169,7 +171,7 @@ class Test1000PepeParityWithLobster:
 
         # MemeCoinGate 授權真谷底出場
         should_exit, reason = MemeCoinGate.evaluate_meme_exit(
-            df, quote=0.00375, side='SHORT', symbol='1000PEPE/USDT'
+            df, quote=0.00375, side='SHORT', symbol='1000PEPE/USDT', position=position
         )
         assert should_exit is True
         assert reason == 'EXIT_MEME_TRUE_VALLEY_CONFIRMED'
@@ -228,6 +230,18 @@ class Test1000PepeParityWithLobster:
             'entry_price': 0.004190,
             'qty': 100000.0,
             'open_timestamp': (live_ts - 100000) / 1000.0,
+            'position_uid': 'test-pepe-profit-lock',
+            'extra': {
+                'position_uid': 'test-pepe-profit-lock',
+            },
+            'net_roe_profit_lock_state': {
+                'position_uid': 'test-pepe-profit-lock',
+                'profit_lock_active': True,
+                'peak_net_roe': 12.0,
+                'profit_lock_floor': 5.0,
+                'profit_lock_stage': 1,
+                'profit_lock_version': 'NET_ROE_5_POINT_STAGES_V2',
+            },
         }
 
         # 1. 普通回調平倉、MA5 穿破平倉等雜訊平倉，全部 100% 被一票否決
@@ -248,6 +262,8 @@ class Test1000PepeParityWithLobster:
         # 3. 價格仍在 KC 中軌之下 (0.004172 < kc_middle 0.004180)：判定為健康反彈，絕對禁止平空！
         df_valley = df.copy()
         df_valley.iloc[-1, df_valley.columns.get_loc('is_closed')] = True
+        df_valley.iloc[-1, df_valley.columns.get_loc('open')] = 0.004172
+        df_valley.iloc[-1, df_valley.columns.get_loc('close')] = 0.004160
         can_exit_valley, reason_valley, _ = HoldingProtectionExitGate.validate_exit(
             position, df_valley, quote=0.004172, candidate_reason='EXIT_BY_CONFIRMED_TRUE_VALLEY'
         )

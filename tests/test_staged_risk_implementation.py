@@ -192,7 +192,7 @@ def test_production_adapter_calls_staged_dispatcher_without_legacy(monkeypatch):
     p, ex = PositionState(), MockExchange()
     legacy = Mock(side_effect=AssertionError('legacy must be silent'))
     sut = create_strategy(p, ex, legacy, legacy, RISK_PARAMS['B'])
-    sut.tick(103, 1, 30, 1)
+    sut.tick_with_valuation(103, 1, 30, 1)
     dispatcher.assert_awaited_once()
     assert dispatcher.await_args.args[0] is sut.account
     assert dispatcher.await_args.args[1] == sut.symbol

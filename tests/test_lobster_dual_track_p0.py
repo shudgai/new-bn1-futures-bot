@@ -30,10 +30,19 @@ def test_track_a_uses_closed_5m_turn_and_same_color_effective_1m_body(side, monk
     else:
         mids = [100.0, 101.0, 100.0]
         opening, high, low, close, quote = 100.0, 100.1, 99.3, 99.5, 99.4
-    frame_1m = _df([{
-        "timestamp": stamp, "open": opening, "high": high, "low": low,
-        "close": close, "atr": 1.0, "kc_middle": 100.0, "is_closed": True,
-    }], 60_000)
+    ma5_values = (100.1, 100.2) if side == "LONG" else (99.9, 99.8)
+    frame_1m = _df([
+        {
+            "timestamp": stamp - 60_000, "open": opening, "high": high, "low": low,
+            "close": close, "atr": 1.0, "kc_middle": 100.0,
+            "ma5": ma5_values[0], "ma15": 100.0, "is_closed": True,
+        },
+        {
+            "timestamp": stamp, "open": opening, "high": high, "low": low,
+            "close": close, "atr": 1.0, "kc_middle": 100.0,
+            "ma5": ma5_values[1], "ma15": 100.0, "is_closed": True,
+        },
+    ], 60_000)
     frame_1m.attrs["snapshot_ms"] = now_ms
     frame_5m = _df([{
         "timestamp": stamp - 600_000 + i * 300_000,

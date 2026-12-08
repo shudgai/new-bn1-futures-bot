@@ -1466,11 +1466,22 @@ class PaperAccount:
         if _guard_frame is None:
             _guard_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
 
+        from core.services.lobster_5m_policy import (
+            lobster_5m_policy_enabled,
+            lobster_5m_state_entry_authorized,
+        )
+        _lobster_verified_entry = bool(
+            lobster_5m_policy_enabled(symbol)
+            and lobster_5m_state_entry_authorized(
+                entry_context.get("meta"), side,
+            )
+        )
+
         from core.services.entry_contract import (
             automatic_entry_kc_structure_problem,
             post_close_reentry_problem,
         )
-        structure_problem = automatic_entry_kc_structure_problem(
+        structure_problem = None if _lobster_verified_entry else automatic_entry_kc_structure_problem(
             side, _guard_frame, entry_context, reason,
             account=self, symbol=symbol,
         )
@@ -1500,7 +1511,13 @@ class PaperAccount:
             return False
 
         from core.services.entry_contract import entry_candle_color_problem
-        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
+        color_problem = (
+            None
+            if _lobster_verified_entry or entry_context.get("entry_authority") == "WAIT"
+            else entry_candle_color_problem(
+                _guard_frame, price, side.upper(), symbol=symbol,
+            )
+        )
         if color_problem:
             self.open_reject_reasons[symbol] = color_problem
             self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
@@ -2736,10 +2753,8 @@ class PaperAccount:
                 pos.get("entry_mode") or meta.get("entry_mode") or ""
             ).upper() == "PIVOT_TURN"
 
-            # 8006 LOBSTER delegates its only active exit to the Step 4
-            # mapped-5m-midline authority. Keep the frozen entry hard stop,
-            # while bypassing legacy break-even, partial TP, trailing and
-            # waterfall logic in this account-level polling path.
+            # 8006 LOBSTER delegates ordinary exits to Step 4; account and
+            # market emergencies remain independently authorized.
             from core.services.lobster_5m_policy import lobster_5m_policy_enabled
             if lobster_5m_policy_enabled(symbol):
                 initial_sl = 0.0

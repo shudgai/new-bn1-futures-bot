@@ -780,6 +780,7 @@ def _sync_paper_account_open(
     leverage: float,
     margin: float,
     position_uid: str,
+    open_timestamp_ms: Optional[float] = None,
     tracker_balance: Optional[float] = None,
     persist: bool = True,
 ) -> None:
@@ -789,7 +790,49 @@ def _sync_paper_account_open(
     for k in list(account.positions.keys()):
         if _canonical_symbol(k) == canon and k != symbol:
             account.positions.pop(k, None)
+    existing_position = account.positions.get(symbol, {})
+    existing_meta = (
+        account.position_meta.get(symbol, {})
+        if isinstance(getattr(account, "position_meta", None), dict)
+        else {}
+    )
+    same_position = (
+        isinstance(existing_position, dict)
+        and str(
+            existing_position.get("position_uid")
+            or existing_position.get("position_id")
+            or ""
+        ) == str(position_uid)
+    )
+    same_meta = (
+        isinstance(existing_meta, dict)
+        and str(existing_meta.get("position_uid") or existing_meta.get("position_id") or "")
+        == str(position_uid)
+    )
+    previous_position = existing_position if same_position else {}
+    previous_meta = existing_meta if same_meta else {}
+    raw_open_ms = open_timestamp_ms
+    if raw_open_ms is None:
+        for source in (previous_position, previous_meta):
+            raw_open_ms = source.get("open_timestamp_ms")
+            if raw_open_ms is None:
+                raw_seconds = source.get("open_timestamp")
+                if raw_seconds is not None:
+                    try:
+                        raw_open_ms = float(raw_seconds) * 1000.0
+                    except (TypeError, ValueError, OverflowError):
+                        raw_open_ms = None
+            if raw_open_ms is not None:
+                break
+    try:
+        open_ms = float(raw_open_ms)
+    except (TypeError, ValueError, OverflowError):
+        open_ms = 0.0
+    if not math.isfinite(open_ms) or open_ms <= 0:
+        open_ms = 0.0
+    open_seconds = open_ms / 1000.0 if open_ms else None
     account.positions[symbol] = {
+        **(previous_position if isinstance(previous_position, dict) else {}),
         "symbol": symbol,
         "side": side,
         "qty": float(qty),
@@ -798,13 +841,18 @@ def _sync_paper_account_open(
         "margin": round(float(margin), 8),
         "position_id": position_uid,
         "position_uid": position_uid,
+        "open_timestamp": open_seconds,
+        "open_timestamp_ms": open_ms or None,
     }
     if isinstance(getattr(account, "position_meta", None), dict):
         account.position_meta[symbol] = {
+            **(previous_meta if isinstance(previous_meta, dict) else {}),
             "position_id": position_uid,
             "position_uid": position_uid,
             "side": side,
             "entry_price": float(entry_price),
+            "open_timestamp": open_seconds,
+            "open_timestamp_ms": open_ms or None,
         }
     if tracker_balance is not None and hasattr(account, "balance"):
         remaining_margins = sum(
@@ -1121,6 +1169,7 @@ class UnifiedExecutionCoordinator:
                 account, symbol, side=orig_side, entry_price=pos.entry_price,
                 qty=remaining_old_qty, leverage=leverage, margin=pos.margin,
                 position_uid=old_uid,
+                open_timestamp_ms=pos.open_timestamp_ms,
                 tracker_balance=tracker.current_balance if tracker else None,
                 persist=persist,
             )
@@ -1423,6 +1472,7 @@ class UnifiedExecutionCoordinator:
             leverage=leverage,
             margin=new_margin,
             position_uid=new_uid,
+            open_timestamp_ms=open_ts_ms,
             tracker_balance=tracker.current_balance if tracker else None,
             persist=persist,
         )
