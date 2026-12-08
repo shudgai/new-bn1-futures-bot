@@ -33,15 +33,41 @@ def test_existing_and_new_positions_both_skip_numeric_stops(side, symbol, distan
     snapshot.kc_upper, snapshot.kc_lower = 110.0, 90.0
     snapshot.atr = atr
     assert not ExitGate.evaluate(pos, snapshot)[0]
-    assert not validate_exit_math(pos, frame, quote, close_reason="CIRCUIT_BREAKER_HARD_SL")[0]
+    allowed, reason, _ = validate_exit_math(
+        pos, frame, quote, close_reason="CIRCUIT_BREAKER_HARD_SL",
+    )
+    assert not allowed and reason == "BLOCKED_EXIT_POSITION_PRICE_ATR_STOP_DISABLED"
     new_pos = {**pos, "position_loss_policy": NEW_POSITION_LOSS_POLICY}
     should_exit, reason, _ = ExitGate.evaluate(new_pos, snapshot)
     assert not should_exit, reason
     allowed, reason, _ = validate_exit_math(
         new_pos, frame, quote, close_reason="CIRCUIT_BREAKER_HARD_SL",
     )
-    assert not allowed and reason == "BLOCKED_MEME_STRATEGY_DISASTER_DISABLED"
+    assert not allowed and reason == "BLOCKED_EXIT_POSITION_PRICE_ATR_STOP_DISABLED"
     assert price_atr_stop_disabled(pos)
+
+
+@pytest.mark.parametrize("side,close,ma5,ma15", [
+    ("LONG", 97.0, [96.0, 97.0], 90.0),
+    ("SHORT", 103.0, [104.0, 103.0], 110.0),
+])
+def test_legacy_exit_gate_does_not_emit_position_hard_stop(side, close, ma5, ma15):
+    import pandas as pd
+
+    from core.gates.unified_pipeline_gates import UnifiedExitGate
+
+    frame = pd.DataFrame({
+        "close": [close, close],
+        "ma5": ma5,
+        "ma15": [ma15, ma15],
+        "atr": [1.0, 1.0],
+    })
+    result = UnifiedExitGate().evaluate_exit(
+        {"side": side, "entry_price": 100.0, "peak_price": 100.0},
+        frame,
+        current_bar_index=1,
+    )
+    assert result[1] != "HARD_STOP_LOSS"
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
@@ -62,7 +88,7 @@ def test_metadata_policy_blocks_numeric_aliases_at_final_boundary(side, reason, 
     assert not allowed
     expected = (
         "BLOCKED_MEME_STRATEGY_DISASTER_DISABLED"
-        if reason in {"HARD_STOP_LOSS", "EXIT_INITIAL_ATR_HARD_STOP", "CIRCUIT_BREAKER_HARD_SL"}
+        if reason in {"HARD_STOP_LOSS", "EXIT_INITIAL_ATR_HARD_STOP"}
         else expected_code
     )
     assert code == expected

@@ -1520,18 +1520,23 @@ class PaperAccount:
         entry_context = dict(entry_context or {})
         entry_context["entry_atr"] = frozen_atr
         entry_context["signal_atr"] = frozen_atr
-        hard_stop_dist = max(3.0 * frozen_atr, float(price) * 0.015)
-        hard_stop_dist = min(hard_stop_dist, float(price) * 0.02)
-        entry_context["initial_sl"] = (
-            float(price) - hard_stop_dist
-            if str(getattr(side, "value", side)).upper() == "LONG"
-            else float(price) + hard_stop_dist
-        )
-        if not math.isfinite(entry_context["initial_sl"]) or entry_context["initial_sl"] <= 0:
-            self.open_reject_reasons[symbol] = "PAPER_ENTRY_ATR_STOP_INVALID"
-            return False
-        entry_context["initial_risk"] = hard_stop_dist
-        sl = entry_context["initial_sl"]
+        if POSITION_HARD_STOPS_ENABLED:
+            hard_stop_dist = max(3.0 * frozen_atr, float(price) * 0.015)
+            hard_stop_dist = min(hard_stop_dist, float(price) * 0.02)
+            entry_context["initial_sl"] = (
+                float(price) - hard_stop_dist
+                if str(getattr(side, "value", side)).upper() == "LONG"
+                else float(price) + hard_stop_dist
+            )
+            if not math.isfinite(entry_context["initial_sl"]) or entry_context["initial_sl"] <= 0:
+                self.open_reject_reasons[symbol] = "PAPER_ENTRY_ATR_STOP_INVALID"
+                return False
+            entry_context["initial_risk"] = hard_stop_dist
+            sl = entry_context["initial_sl"]
+        else:
+            for key in ("sl", "stop_loss", "atr_sl", "initial_sl", "initial_risk"):
+                entry_context.pop(key, None)
+            sl = 0.0
 
         leverage = leverage or (
             get_signal_leverage(symbol, signal_score) if signal_score is not None else get_leverage(symbol)
@@ -2737,14 +2742,22 @@ class PaperAccount:
             # waterfall logic in this account-level polling path.
             from core.services.lobster_5m_policy import lobster_5m_policy_enabled
             if lobster_5m_policy_enabled(symbol):
-                try:
-                    initial_sl = float(
-                        pos.get("initial_sl") or meta.get("initial_sl") or 0.0
-                    )
-                except (TypeError, ValueError, OverflowError):
-                    initial_sl = 0.0
-                if not math.isfinite(initial_sl) or initial_sl < 0:
-                    initial_sl = 0.0
+                initial_sl = 0.0
+                if POSITION_HARD_STOPS_ENABLED:
+                    try:
+                        initial_sl = float(
+                            pos.get("initial_sl") or meta.get("initial_sl") or 0.0
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        initial_sl = 0.0
+                    if not math.isfinite(initial_sl) or initial_sl < 0:
+                        initial_sl = 0.0
+                else:
+                    for source in (pos, meta):
+                        source.update(
+                            sl=0.0, stop_loss=0.0, atr_sl=0.0,
+                            initial_sl=0.0, initial_risk=0.0,
+                        )
                 pos["sl"] = meta["sl"] = initial_sl
                 pos["tp"] = meta["tp"] = 0.0
                 for key in (

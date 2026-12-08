@@ -155,14 +155,12 @@ def entry_candle_exit_allowed(
     if is_manual and str(close_reason or "").strip() == "手動平倉":
         return True
     reason = str(close_reason or "").upper()
-    if any(token in reason for token in (
-        "WATERFALL", "EMERGENCY_DUMP_EXIT", "EMERGENCY_EXTREME_ADVERSE_BAR",
-        "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP", "ACCOUNT_HARD_STOP",
-        "ACCOUNT_CIRCUIT_BREAKER", "CIRCUIT_BREAKER", "LIQUIDATION",
-        "FLASH_CRASH", "DATA_OUTAGE_HARD_STOP", "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER",
-        "NET_ROE", "PROFIT_LOCK", "STAGED_PROFIT_LOCK", "HARD_STOP", "STOP_LOSS",
-        "ENTRY_CANDLE_STOP",
-    )):
+    from core.services.exits.hard_stop_service import (
+        is_account_or_market_circuit_breaker_reason,
+    )
+    if is_account_or_market_circuit_breaker_reason(reason) or any(
+        token in reason for token in ("NET_ROE", "PROFIT_LOCK", "STAGED_PROFIT_LOCK")
+    ):
         return True
     one_minute_locked = is_entry_candle_exit_locked(
         position, timestamp_ms, frame=frame,

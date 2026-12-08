@@ -790,9 +790,12 @@ def validate_exit_math(
             "HARD_STOP", "CIRCUIT_BREAKER", "MARGIN_LOSS", "STOP_LOSS",
             "STOP-LOSS", "停損", "止損",
         )):
-            from core.services.exits.hard_stop_service import price_atr_stop_disabled
+            from core.services.exits.hard_stop_service import (
+                is_account_or_market_circuit_breaker_reason,
+                price_atr_stop_disabled,
+            )
 
-            is_circuit_breaker = "CIRCUIT_BREAKER" in norm_reason
+            is_circuit_breaker = is_account_or_market_circuit_breaker_reason(norm_reason)
             if not is_circuit_breaker and price_atr_stop_disabled(position, metadata):
                 return False, "BLOCKED_EXIT_POSITION_PRICE_ATR_STOP_DISABLED", {
                     "exit_type": "POSITION_PRICE_ATR_STOP_DISABLED",

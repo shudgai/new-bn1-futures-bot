@@ -262,7 +262,16 @@ def lobster_close_authority_problem(
             return "BLOCKED_LOBSTER_NET_ROE_LOCK_NOT_AUTHORIZED"
         except (TypeError, ValueError, OverflowError, AttributeError):
             return "BLOCKED_LOBSTER_NET_ROE_LOCK_DATA_INVALID"
-    if reason_upper != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
+    from core.services.exits.hard_stop_service import (
+        is_account_or_market_circuit_breaker_reason,
+    )
+    if is_account_or_market_circuit_breaker_reason(reason_upper):
+        return None
+    if any(token in reason_upper for token in (
+        "HARD_STOP", "HARD_SL", "INITIAL_STOP", "STOP_LOSS",
+    )):
+        return "BLOCKED_POSITION_HARD_STOP_DISABLED"
+    if reason_upper not in LOBSTER_TREND_EXIT_REASONS:
         return "BLOCKED_LOBSTER_CLOSE_REQUIRES_5M_MIDLINE_REVERSAL"
     side = str(side or "").upper()
     if side not in {"LONG", "SHORT"} or frame_1m is None or getattr(frame_1m, "empty", True):
@@ -357,3 +366,24 @@ def evaluate_lobster_independent_exit_risk(
         }
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
         return None, "BLOCKED_LOBSTER_RISK_DATA_INVALID", {}
+        entry_color = str(extra.get("lobster_entry_candle_color") or "").upper()
+        entry_high = float(extra.get("lobster_entry_candle_high") or 0.0)
+        entry_low = float(extra.get("lobster_entry_candle_low") or 0.0)
+        inverse_entry = (side == "LONG" and entry_color == "RED") or (
+            side == "SHORT" and entry_color == "GREEN"
+        )
+        from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+        if POSITION_HARD_STOPS_ENABLED and inverse_entry and (
+            (side == "LONG" and entry_low > 0 and price < entry_low)
+            or (side == "SHORT" and entry_high > 0 and price > entry_high)
+        ):
+            return "EXIT_BY_LOBSTER_ENTRY_CANDLE_HARD_STOP", None, {
+                "entry_candle_color": entry_color,
+                "entry_candle_high": entry_high,
+                "entry_candle_low": entry_low,
+                "executable_price": price,
+            }
+
+        stored_body = 0.0
+        mid = float("nan")
+        stored_open = stored_close = 0.0

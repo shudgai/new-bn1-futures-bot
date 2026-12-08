@@ -239,13 +239,9 @@ class ExitGate:
     ABSOLUTE_SAFETY_REASONS = frozenset({
         "ACCOUNT_HARD_STOP",
         "ACCOUNT_CIRCUIT_BREAKER",
-        "CIRCUIT_BREAKER_HARD_SL",
         "EXIT_BY_CIRCUIT_BREAKER_HARD_SL",
-        "HARD_STOP_LOSS",
         "帳戶硬止損",
-        "MARGIN_LOSS",
         "LIQUIDATION",
-        "CIRCUIT_BREAKER",
         "CIRCUIT_BREAKER_EMERGENCY_DATA_OUTAGE",
         "DATA_OUTAGE_HARD_STOP",
         "EXIT_BY_EXTREME_WATERFALL",
@@ -993,28 +989,6 @@ class ExitGate:
         has_candle_history = raw_df is not None and len(raw_df) >= 2
         c_curr = raw_df.iloc[-1] if has_candle_history else None
         c_prev = raw_df.iloc[-2] if has_candle_history else None
-
-        # ══════════════════════════════════════════════════════════════════
-        # 第一級：絕對風險保護出口（僅保留帳戶硬止損、大瀑布及市場熔斷；單筆價格／ATR 硬止損與反側外軌止損全面停用）
-        # ══════════════════════════════════════════════════════════════════
-        adverse_distance = (
-            entry_p - quote if side == "LONG" else quote - entry_p
-        )
-        adverse_pct = adverse_distance / entry_p
-        valid_atr = math.isfinite(atr_val) and atr_val > 0
-        hard_stop_by_atr = valid_atr and adverse_distance >= 3.0 * atr_val
-        hard_stop_by_pct = adverse_pct >= 0.02
-
-        if (side in ("LONG", "SHORT")
-                and adverse_distance > 0 and (hard_stop_by_atr or hard_stop_by_pct)):
-            return True, "CIRCUIT_BREAKER_HARD_SL", {
-                **meta,
-                "adverse_distance": adverse_distance,
-                "adverse_loss_pct": adverse_pct,
-                "hard_stop_atr_triggered": hard_stop_by_atr,
-                "hard_stop_pct_triggered": hard_stop_by_pct,
-                "hard_stop_policy": "3_ATR_OR_2_PERCENT",
-            }
 
         # 極端反向瀑布依 2.0 ATR 且貫穿 KC 中軌判定，優先於一般持倉防洗條件。
         from core.gates.holding_protection_gate import is_same_bar_as_entry
@@ -3600,12 +3574,8 @@ class UnifiedExitGate:
         peak_roe = max(peak_pct * self.leverage, unrealized_roe)
 
         # ─────────────────────────────────────────────────────────────
-        # 最高優先級：硬止損與階梯動態鎖利 (不接受任何「健康回踩」否決)
+        # 最高優先級：已啟動的階梯動態鎖利
         # ─────────────────────────────────────────────────────────────
-        # 止損線 (例如 ROE <= -15%)
-        if unrealized_roe <= -0.15:
-            return True, "HARD_STOP_LOSS", f"觸及硬止損線 (當前 ROE: {unrealized_roe*100:.2f}%)"
-
         # 統一淨 ROE 鎖利 (達 10% 啟動，固定回吐 3.0 個百分點)
         if peak_roe >= 0.10:
             min_retained_roe = peak_roe - 0.03

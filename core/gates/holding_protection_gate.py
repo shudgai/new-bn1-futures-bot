@@ -13,11 +13,13 @@ from core.services.exits.net_roe_profit_lock import (
     tiered_net_roe_floor,
 )
 from core.services.candle_data import kc_midline_exit_hold_evidence
+from core.services.exits.hard_stop_service import (
+    is_account_or_market_circuit_breaker_reason,
+)
 
 TRUE_PIVOT_MIN_CONFIRM_BODY_ATR = 0.35
 TRUE_PIVOT_MIN_REVERSAL_ATR = 0.45
 _EXIT_SAFETY_MARKERS = (
-    'HARD_STOP', 'CIRCUIT_BREAKER', 'HARD_SL', 'ACCOUNT_HARD_STOP',
     'EMERGENCY', 'WATERFALL', 'CATASTROPHIC', 'LIQUIDATION',
     'FLASH_CRASH', 'OPPOSITE_KC_BAND_BREACH',
     'EXIT_LONG_ON_KC_LOWER_BREACH', 'EXIT_SHORT_ON_KC_UPPER_BREACH',
@@ -31,7 +33,9 @@ _EXIT_SAFETY_MARKERS = (
 def is_safety_exit_reason(reason: str) -> bool:
     """Identify exits that must not be delayed by ordinary holding protection."""
     reason_upper = str(reason or '').upper()
-    return any(marker in reason_upper for marker in _EXIT_SAFETY_MARKERS)
+    return is_account_or_market_circuit_breaker_reason(reason_upper) or any(
+        marker in reason_upper for marker in _EXIT_SAFETY_MARKERS
+    )
 
 
 def _fractal_pullback_exit_authorized(position, frame, side, quote, atr, favorable_move):
@@ -485,9 +489,7 @@ def holding_chop_exit_problem(position, frame, candidate_reason, details=None):
     reason = str(candidate_reason or '').replace('Channel Swing ', '').strip()
     if reason in _ENTRY_ONLY_CHOP_REASONS:
         return HOLDING_THROUGH_CHOP_REJECT, {'entry_gate_reason': reason}
-    if any(marker in reason.upper() for marker in (
-            'HARD_STOP', 'CIRCUIT_BREAKER', 'HARD_SL', 'ACCOUNT_HARD_STOP',
-            'EMERGENCY_STOP', 'EXIT_BY_CIRCUIT_BREAKER_HARD_SL')):
+    if is_account_or_market_circuit_breaker_reason(reason):
         return None, {}
     choppy, regime_details = _is_choppy_or_squeezed_holding(position, frame)
     if not choppy:
@@ -1800,10 +1802,7 @@ class HoldingProtectionExitGate:
             print(reject_msg, flush=True)
             return False, reason, details
 
-        hard_exit = any(marker in clean_reason.upper() for marker in (
-            'HARD_STOP', 'CIRCUIT_BREAKER', 'HARD_SL', 'ACCOUNT_HARD_STOP',
-            'EMERGENCY_STOP', 'EXIT_BY_CIRCUIT_BREAKER_HARD_SL',
-        ))
+        hard_exit = is_account_or_market_circuit_breaker_reason(clean_reason)
         if clean_reason in _ENTRY_ONLY_CHOP_REASONS:
             return _reject(reason=HOLDING_THROUGH_CHOP_REJECT)
 
@@ -2386,14 +2385,13 @@ class HoldingProtectionExitGate:
             # never an independent strategy exit under the approved exit policy.
             return _reject(wait_for_close=not candle_closed)
 
-        # ── 1. 硬止損 / 市場熔斷 (CIRCUIT_BREAKER_HARD_SL / OPPOSITE_KC_BAND_BREACH) ──
-        if is_safety_exit or any(token in clean_reason.upper() for token in ('CIRCUIT_BREAKER', 'HARD_SL', 'HARD_STOP', 'OPPOSITE_KC_BAND_BREACH')):
-            if any(token in clean_reason.upper() for token in ('CIRCUIT_BREAKER', 'HARD_SL', 'HARD_STOP')):
-                details.update(quote=quote, side=side, reason=clean_reason)
-                return _auth('EXIT_BY_CIRCUIT_BREAKER_HARD_SL')
-            if 'OPPOSITE_KC_BAND_BREACH' in clean_reason.upper():
-                details.update(quote=quote, side=side, reason=clean_reason)
-                return _auth('OPPOSITE_KC_BAND_BREACH')
+        # ── 1. 帳戶／市場熔斷，以及既有反側通道出口 ──
+        if is_account_or_market_circuit_breaker_reason(clean_reason):
+            details.update(quote=quote, side=side, reason=clean_reason)
+            return _auth('EXIT_BY_CIRCUIT_BREAKER_HARD_SL')
+        if 'OPPOSITE_KC_BAND_BREACH' in clean_reason.upper():
+            details.update(quote=quote, side=side, reason=clean_reason)
+            return _auth('OPPOSITE_KC_BAND_BREACH')
 
         # ── 2. 極端異常大瀑布：原因標籤不構成授權，重新驗證實體與中軌 ──
         if clean_reason in ('EXIT_BY_EXTREME_WATERFALL', 'CATASTROPHIC_DUMP_EXIT', 'CATASTROPHIC_PUMP_EXIT'):

@@ -113,6 +113,26 @@ def test_executable_adverse_move_triggers_symmetric_two_atr_exit(side, price, ex
     assert evidence["threshold_atr"] == 2.0
 
 
+def test_entry_candle_position_stop_is_disabled():
+    from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
+
+    position = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 1.0,
+        "extra": {
+            "entry_atr": 1.0,
+            "lobster_entry_candle_color": "RED",
+            "lobster_entry_candle_low": 99.8,
+        },
+    }
+    reason, problem, _evidence = evaluate_lobster_independent_exit_risk(
+        position, pd.DataFrame(), pd.DataFrame(), 99.7,
+    )
+    assert reason is None
+    assert problem is None
+
+
 def test_net_roe_v2_lock_survives_reload_and_triggers_at_floor():
     from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
 

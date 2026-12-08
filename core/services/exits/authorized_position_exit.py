@@ -404,20 +404,23 @@ def _requires_live_kc_midline_confirmation(reason: str) -> bool:
 
 def is_dual_trend_emergency_exit(reason: str) -> bool:
     normalized = str(reason or "").upper().replace(" ", "_")
-    return any(token in normalized for token in (
-        "PRIORITY_EXIT_",
-        "ACCOUNT_HARD_STOP", "ACCOUNT_CIRCUIT_BREAKER",
-        "CIRCUIT_BREAKER_HARD_SL", "EXIT_BY_CIRCUIT_BREAKER_HARD_SL",
-        "CIRCUIT_BREAKER", "HARD_STOP_LOSS", "HARD_STOP",
-        "LIQUIDATION", "MARGIN_LOSS", "DATA_OUTAGE_HARD_STOP",
-        "CIRCUIT_BREAKER_EMERGENCY_DATA_OUTAGE",
-        "EXIT_BY_EXTREME_WATERFALL", "EXIT_LONG_EMERGENCY_WATERFALL",
-        "EXIT_SHORT_EMERGENCY_SURGE", "EMERGENCY_DUMP_EXIT",
-        "EMERGENCY_EXTREME_ADVERSE_BAR", "EXIT_BY_TWO_CLOSED_ADVERSE_ABNORMAL",
-        "EXIT_LONG_ON_TOP_WATERFALL_DUMP", "FAIL_SAFE_EMERGENCY_EXIT",
-        "OPPOSITE_KC_BAND_BREACH", "CATASTROPHIC_DUMP", "CATASTROPHIC_PUMP",
-        "WATERFALL", "EMERGENCY_SURGE", "閃崩", "瀑布", "極端瀑布", "極端閃崩",
-    ))
+    from core.services.exits.hard_stop_service import (
+        is_account_or_market_circuit_breaker_reason,
+    )
+    return (
+        "PRIORITY_EXIT_" in normalized
+        or is_account_or_market_circuit_breaker_reason(normalized)
+        or any(token in normalized for token in (
+            "EXIT_BY_TWO_CLOSED_ADVERSE_ABNORMAL",
+            "OPPOSITE_KC_BAND_BREACH",
+            "FAIL_SAFE_EMERGENCY_EXIT",
+            "EMERGENCY_SURGE",
+            "閃崩",
+            "瀑布",
+            "極端瀑布",
+            "極端閃崩",
+        ))
+    )
 
 
 def macro_kc_midline_exit_block_reason(

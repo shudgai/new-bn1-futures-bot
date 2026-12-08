@@ -1474,13 +1474,22 @@ def _lobster_5m_position_policy_intent(
         return False, current_intent
 
     from core.models.trading_types import IntentType, TradeIntent
+    from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
     reason = str(getattr(current_intent, "reason", "") or "")
     reason_upper = reason.upper()
     is_hard_stop_intent = any(token in reason_upper for token in (
         "HARD_STOP", "INITIAL_STOP", "STOP_LOSS",
     ))
     if current_intent.is_close and is_hard_stop_intent:
-        return True, current_intent
+        if POSITION_HARD_STOPS_ENABLED:
+            return True, current_intent
+        logger.info(
+            "STEP4_POSITION_STOP_DISABLED symbol=%s side=%s reason=%s",
+            symbol, position.side.value, reason,
+        )
+        current_intent = TradeIntent(
+            IntentType.NONE, symbol=symbol, reason="POSITION_HARD_STOP_DISABLED",
+        )
 
     side = str(position.side.value)
     price = float(quote)
@@ -1491,7 +1500,11 @@ def _lobster_5m_position_policy_intent(
         original_stop = float(extra.get("initial_sl") or 0.0)
     except (TypeError, ValueError, OverflowError):
         original_stop = 0.0
-    original_stop_valid = original_stop > 0 and math.isfinite(original_stop)
+    original_stop_valid = (
+        POSITION_HARD_STOPS_ENABLED
+        and original_stop > 0
+        and math.isfinite(original_stop)
+    )
     legacy_keys = (
         "partial_tp_done", "partial_tp_skipped_min_notional", "partial_tp_reason",
         "partial_tp_breakeven_stop", "partial_tp_closed_qty", "partial_tp_fill_price",
@@ -1503,7 +1516,15 @@ def _lobster_5m_position_policy_intent(
     except (TypeError, ValueError, OverflowError):
         active_stop = 0.0
     stop_migration = original_stop_valid and active_stop != original_stop
-    if legacy_state or stop_migration:
+    disabled_stop_present = not POSITION_HARD_STOPS_ENABLED and (
+        active_stop > 0
+        or original_stop > 0
+        or any(
+            extra.get(key) not in (None, 0, 0.0, "")
+            for key in ("initial_risk", "atr_sl", "sl")
+        )
+    )
+    if legacy_state or stop_migration or disabled_stop_present:
         if original_stop_valid:
             position.stop_loss_price = original_stop
         else:
@@ -1532,12 +1553,20 @@ def _lobster_5m_position_policy_intent(
             if hasattr(account, "save_state"):
                 try:
                     account.save_state()
+                    elif not POSITION_HARD_STOPS_ENABLED:
+                        for key in (
+                            "sl", "stop_loss", "stop_loss_price",
+                            "initial_sl", "initial_risk", "atr_sl",
+                        ):
+                            account_position.pop(key, None)
+                        account_position["sl"] = 0.0
+                        account_position["stop_loss_price"] = 0.0
                 except Exception:
                     logger.exception("LOBSTER_PARTIAL_STATE_MIGRATION_FAILED symbol=%s", symbol)
         if persist and state_machine is not None:
             state_machine.save()
     stop = float(getattr(position, "stop_loss_price", 0.0) or 0.0)
-    stop_hit = stop > 0 and (
+    stop_hit = POSITION_HARD_STOPS_ENABLED and stop > 0 and (
         (side == "LONG" and price <= stop)
         or (side == "SHORT" and price >= stop)
     )

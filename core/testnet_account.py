@@ -3909,6 +3909,13 @@ class BinanceTestnetAccount:
                 "open_time": get_taipei_now_str(),
                 "reason": reason,
                 "signal_score": signal_score,
+            if not POSITION_HARD_STOPS_ENABLED:
+                for key in ("sl", "stop_loss", "atr_sl", "initial_sl", "initial_risk"):
+                    entry_context.pop(key, None)
+                entry_context.update(
+                    sl=0.0, stop_loss=0.0, atr_sl=0.0,
+                    initial_sl=0.0, initial_risk=0.0,
+                )
                 "trend_lock_state": {"side": side, "outer_rail_touched": False},
                 **entry_context,
             }

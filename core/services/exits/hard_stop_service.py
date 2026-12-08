@@ -8,6 +8,31 @@ POSITION_HARD_STOPS_ENABLED = False
 NEW_POSITION_LOSS_POLICY = "ACCOUNT_CIRCUIT_BREAKER_OR_EXTREME_WATERFALL_ONLY"
 
 
+def is_account_or_market_circuit_breaker_reason(reason):
+    """Only verified account/market emergencies bypass ordinary exit protection."""
+    normalized = str(reason or "").upper().replace(" ", "_")
+    return any(token in normalized for token in (
+        "ACCOUNT_HARD_STOP",
+        "ACCOUNT_CIRCUIT_BREAKER",
+        "ACCOUNT_MARGIN_LOSS",
+        "LIQUIDATION",
+        "DATA_OUTAGE_HARD_STOP",
+        "CIRCUIT_BREAKER_EMERGENCY_DATA_OUTAGE",
+        "EXIT_BY_WS_SPIKE_CIRCUIT_BREAKER",
+        "EXIT_BY_CIRCUIT_BREAKER_HARD_SL",
+        "EXIT_BY_LOBSTER_2ATR_CIRCUIT_BREAKER",
+        "EXIT_BY_LOBSTER_3ATR_BLACK_SWAN_CIRCUIT_BREAKER",
+        "EXIT_BY_EXTREME_WATERFALL",
+        "EXIT_LONG_EMERGENCY_WATERFALL",
+        "EXIT_SHORT_EMERGENCY_SURGE",
+        "EMERGENCY_DUMP_EXIT",
+        "EMERGENCY_EXTREME_ADVERSE_BAR",
+        "CATASTROPHIC",
+        "FLASH_CRASH",
+        "WATERFALL",
+    ))
+
+
 def price_atr_stop_disabled(
     position: Mapping[str, Any], metadata: Optional[Mapping[str, Any]] = None,
 ) -> bool:
