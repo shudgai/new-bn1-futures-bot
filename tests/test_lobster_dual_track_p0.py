@@ -142,7 +142,7 @@ def test_entry_candle_position_stop_is_disabled():
     assert problem is None
 
 
-def test_net_roe_v2_lock_survives_reload_and_triggers_at_floor():
+def test_net_roe_v2_lock_does_not_create_lobster_early_exit():
     from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
 
     position = {
@@ -154,25 +154,20 @@ def test_net_roe_v2_lock_survives_reload_and_triggers_at_floor():
         position, pd.DataFrame(), pd.DataFrame(), 102.2,
     )
     assert first_reason is None and problem is None
-    assert first_evidence["lock"]["profit_lock_active"] is True
-    assert first_evidence["lock"]["profit_lock_floor"] == 5.0
+    assert first_evidence == {}
 
     reloaded = {**position, "extra": dict(position["extra"])}
     close_reason, problem, _evidence = evaluate_lobster_independent_exit_risk(
         reloaded, pd.DataFrame(), pd.DataFrame(), 100.8,
     )
     assert problem is None
-    assert close_reason == "EXIT_BY_NET_ROE_PROFIT_LOCK"
+    assert close_reason is None
 
     from core.services.lobster_5m_policy import lobster_close_authority_problem
     assert lobster_close_authority_problem(
         "LOBSTER/USDT", "LONG", "EXIT_BY_NET_ROE_PROFIT_LOCK",
-        pd.DataFrame(), position=reloaded, current_price=100.8,
-    ) is None
-    assert lobster_close_authority_problem(
-        "LOBSTER/USDT", "LONG", "EXIT_BY_NET_ROE_PROFIT_LOCK",
         pd.DataFrame(), position=reloaded, current_price=101.5,
-    ) == "BLOCKED_LOBSTER_NET_ROE_LOCK_NOT_AUTHORIZED"
+    ) == "BLOCKED_LOBSTER_CLOSE_REQUIRES_5M_TREND_STATE"
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])

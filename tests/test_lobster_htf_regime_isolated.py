@@ -181,6 +181,16 @@ def test_lobster_entry_gate_only_allows_native_5m_regime_side(monkeypatch):
         close5=11.0, kc5_prev=10.0, kc5=10.5,
     )
     frame15, frame5 = bullish
+    start5 = int(frame5.iloc[0]["timestamp"])
+    frame5 = _frame(
+        [
+            (start5, 10.5, 0.0, 0.0, 10.5),
+            (start5 + 300_000, 10.0, 0.0, 0.0, 10.0),
+            (start5 + 600_000, 10.5, 0.0, 0.0, 10.5),
+        ],
+        300_000,
+        ema20=False,
+    )
     quote = 11.2
     quote_ts = time.time()
     bar_ts = int(quote_ts * 1000 // 60_000) * 60_000 - 60_000
@@ -211,6 +221,20 @@ def test_lobster_entry_gate_only_allows_native_5m_regime_side(monkeypatch):
         close15=10.5, ema15_prev=11.0, ema15=10.0,
         kc15_prev=11.0, kc15=10.0,
         close5=9.0, kc5_prev=10.0, kc5=10.0,
+    )
+    frame15, frame5 = neutral
+    start5 = int(frame5.iloc[0]["timestamp"])
+    neutral = (
+        frame15,
+        _frame(
+            [
+                (start5, 10.0, 0.0, 0.0, 10.0),
+                (start5 + 300_000, 10.0, 0.0, 0.0, 10.0),
+                (start5 + 600_000, 10.0, 0.0, 0.0, 10.0),
+            ],
+            300_000,
+            ema20=False,
+        ),
     )
     blocked, reason, _ = evaluate_htf_regime_entry_gate(
         "LONG", *neutral, symbol="龙虾/USDT",

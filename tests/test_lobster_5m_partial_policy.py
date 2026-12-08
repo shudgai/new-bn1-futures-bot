@@ -470,10 +470,10 @@ def test_lobster_same_side_reentry_observes_cooldown(side):
     [
         (Side.LONG, [99.0, 100.0, 99.0], True),
         (Side.LONG, [99.0, 100.0, 101.0], False),
-        (Side.LONG, [100.0, 100.0, 100.0], True),
+        (Side.LONG, [100.0, 100.0, 100.0], False),
         (Side.SHORT, [101.0, 100.0, 101.0], True),
         (Side.SHORT, [101.0, 100.0, 99.0], False),
-        (Side.SHORT, [100.0, 100.0, 100.0], True),
+        (Side.SHORT, [100.0, 100.0, 100.0], False),
     ],
 )
 def test_lobster_active_exit_uses_closed_native_5m_midline_turn_only(

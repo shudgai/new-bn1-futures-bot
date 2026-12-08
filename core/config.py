@@ -75,12 +75,11 @@ BINANCE_SECRET = os.getenv("BINANCE_SECRET", "")
 # 時，依評分排序只挑最優的填滿槽位（沿用既有的評分排序邏輯），
 # 每筆金額仍依可用餘額動態計算，不固定死。MAX_SLOTS <= 0 表示不限制
 # 筆數，只受可用餘額約束（回到原本的行為）。
-MAX_SLOTS = int(os.getenv("MAX_SLOTS", "2"))
+MAX_SLOTS = int(os.getenv("MAX_SLOTS", "1"))
 SLOT_1_SYMBOL = "龙虾/USDT"
-SLOT_2_SYMBOL = "1000PEPE/USDT"
+SLOT_2_SYMBOL = ""
 SLOT_CONFIG = {
     "SLOT_1": SLOT_1_SYMBOL,
-    "SLOT_2": SLOT_2_SYMBOL,
 }
 CONTINUOUS_SINGLE_SLOT_MARGIN_FRACTION = min(
     1.0, max(0.1, float(os.getenv("CONTINUOUS_SINGLE_SLOT_MARGIN_FRACTION", "0.98")))
@@ -1205,10 +1204,7 @@ AI_ADVISOR_WEIGHT = float(os.getenv("AI_ADVISOR_WEIGHT", "0.05"))
 # 高流動性候選池。已退場或近期反覆停損的
 # TAO/FET/APT/WIF/ETH 不放回自動候選池；1000PEPE 與龍蝦享有同等最高交易優先級。
 SYMBOL_CANDIDATE_POOL = [
-    "BTC/USDT", "1000PEPE/USDT",
-    "AAVE/USDT", "ADA/USDT", "AVAX/USDT", "BCH/USDT", "DOGE/USDT",
-    "DOT/USDT", "ETC/USDT", "LINK/USDT", "LTC/USDT", "NEAR/USDT",
-    "SOL/USDT", "SUI/USDT", "TRX/USDT", "UNI/USDT", "XRP/USDT",
+    "龙虾/USDT",
 ]
 
 # 實績已確認為負期望的幣種暫停新倉；既有持倉仍由原 SL/TP 管理。
@@ -1234,10 +1230,10 @@ SYMBOL_CANDIDATE_POOL[:] = [
     symbol for symbol in SYMBOL_CANDIDATE_POOL if symbol not in ENTRY_DISABLED_SYMBOLS
 ]
 
-# 雙槽位（2-Slots）標的配置：Slot 1 龙虾/USDT、Slot 2 1000PEPE/USDT
+# 單幣龍蝦標的配置：只監控與交易 龙虾/USDT
 DEFAULT_SYMBOLS = [
     symbol for symbol in (SLOT_1_SYMBOL, SLOT_2_SYMBOL)
-    if not is_entry_disabled(symbol)
+    if symbol and not is_entry_disabled(symbol)
 ]
 
 # --- Binance Demo Trading / Live 切換 ---

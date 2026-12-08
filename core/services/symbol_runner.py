@@ -1510,10 +1510,6 @@ def _lobster_5m_position_policy_intent(
                 reason="LOBSTER_5M_KC_BAR_ALREADY_EVALUATED",
                 indicators={"lobster_5m_state": evidence},
             )
-        if state_machine is not None:
-            state_machine.last_lobster_5m_decision_bar_ms = evidence["bar_id"]
-            if persist:
-                state_machine.save()
         side, entry_reason, entry_evidence = evaluate_lobster_5m_trend_entry(
             frame_5m, frame_15m, quote,
             quote_timestamp=quote_timestamp,
@@ -1524,6 +1520,10 @@ def _lobster_5m_position_policy_intent(
                 indicators={"lobster_5m_state": entry_evidence},
             )
         side_enum = Side(side)
+        if state_machine is not None:
+            state_machine.last_lobster_5m_decision_bar_ms = evidence["bar_id"]
+            if persist:
+                state_machine.save()
         return True, TradeIntent(
             intent_type=(
                 IntentType.OPEN_LONG if side_enum == Side.LONG
@@ -1673,78 +1673,44 @@ def _lobster_5m_position_policy_intent(
             indicators={"lobster_independent_exit_risk": risk_evidence},
         )
 
+    from core.services.lobster_5m_policy import evaluate_lobster_outer_kc_pivot_exit
+    outer_pivot_ok, outer_pivot_reason, outer_pivot_evidence = (
+        evaluate_lobster_outer_kc_pivot_exit(
+            frame,
+            frame_5m,
+            side,
+            position,
+        )
+    )
+    if outer_pivot_ok:
+        return True, TradeIntent(
+            IntentType.CLOSE_ALL,
+            symbol=symbol,
+            side=position.side,
+            price=price,
+            reason=outer_pivot_reason,
+            indicators={"lobster_outer_kc_pivot_exit": outer_pivot_evidence},
+        )
+
+    should_turn_exit, turn_reason, turn_evidence = evaluate_lobster_5m_trend_exit(
+        frame_5m, side, position,
+    )
+    if should_turn_exit:
+        return True, TradeIntent(
+            IntentType.CLOSE_ALL,
+            symbol=symbol,
+            side=position.side,
+            price=price,
+            reason=turn_reason,
+            indicators={"lobster_kc_middle_turn_exit": turn_evidence},
+        )
+
     evidence = lobster_native_5m_kc_state(frame_5m)
     if evidence is None:
         return True, TradeIntent(
             IntentType.NONE, symbol=symbol,
             reason="BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE",
         )
-    should_exit, exit_reason, exit_evidence = evaluate_lobster_5m_trend_exit(
-        frame_5m, side, position,
-    )
-    try:
-        from core.gates.true_pivot_gate import close_5m_pivot_authority
-        pivot_ok, pivot_reason, _ = close_5m_pivot_authority(
-            frame, side, position=position, frame_5m=frame_5m, frame_15m=frame_15m,
-        )
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-        pivot_ok, pivot_reason = False, ""
-    if pivot_ok:
-        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
-        htf_block = htf_cycle_exit_block_reason(
-            position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
-        )
-        summary = getattr(frame, "attrs", {}).get("htf_trend_summary") if hasattr(frame, "attrs") else {}
-        mixed = False
-        if isinstance(summary, dict):
-            p5 = summary.get("5m")
-            p15 = summary.get("15m")
-            if isinstance(p5, dict) and isinstance(p15, dict):
-                try:
-                    mixed = (
-                        float(p5.get("mid", 0)) > float(p5.get("prev_mid", 0))
-                        and float(p15.get("mid", 0)) < float(p15.get("prev_mid", 0))
-                    )
-                except (TypeError, ValueError, OverflowError):
-                    mixed = False
-        if htf_block is None or mixed:
-            if state_machine is not None:
-                try:
-                    from core.gateway.order_gateway import is_live_trading_allowed
-                    if not is_live_trading_allowed():
-                        state_machine.on_close_completed(
-                            realized_pnl=0.0,
-                            reason=pivot_reason,
-                            exit_price=price,
-                        )
-                        if persist:
-                            state_machine.save()
-                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-                    pass
-            return True, TradeIntent(
-                IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
-                price=price, reason=pivot_reason,
-                indicators={"closed_5m_true_pivot": {"reason": pivot_reason}},
-            )
-    if should_exit:
-        from core.services.exits.authorized_position_exit import htf_cycle_exit_block_reason
-        htf_block = htf_cycle_exit_block_reason(
-            position, frame, frame_5m=frame_5m, frame_15m=frame_15m,
-        )
-        pivot_ok = False
-        try:
-            from core.gates.true_pivot_gate import close_5m_pivot_authority
-            pivot_ok, _, _ = close_5m_pivot_authority(
-                frame, side, position=position, frame_5m=frame_5m, frame_15m=frame_15m,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-            pivot_ok = False
-        if pivot_ok and htf_block is None:
-            return True, TradeIntent(
-                IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
-                price=price, reason=exit_reason,
-                indicators={"closed_5m_kc_trend_end": exit_evidence},
-            )
     return True, TradeIntent(
         IntentType.NONE, symbol=symbol,
         reason=f"LOBSTER_5M_KC_STATE_{evidence['direction']}_HOLD",
@@ -2803,6 +2769,8 @@ async def _run_step4_dry_run_pipeline(
             and str(getattr(sm, "last_closed_reason", "") or "").upper() in {
                 "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
                 "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                "EXIT_BY_VERIFIED_OUTER_KC_PEAK",
+                "EXIT_BY_VERIFIED_OUTER_KC_VALLEY",
             }
         )
         same_bar_pivot_flip = same_bar_normal_5m_flip

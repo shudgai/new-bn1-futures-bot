@@ -14,6 +14,8 @@ LOBSTER_PEAK_PROFIT_MIN_5M_ATR = 0.5
 LOBSTER_PEAK_PROFIT_MIN_NET_ROE_PCT = 2.0
 LOBSTER_TREND_EXIT_REASONS = frozenset({
     "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+    "EXIT_BY_VERIFIED_OUTER_KC_PEAK",
+    "EXIT_BY_VERIFIED_OUTER_KC_VALLEY",
 })
 
 
@@ -160,12 +162,18 @@ def lobster_native_5m_kc_state(frame_5m):
 
 def evaluate_lobster_5m_trend_entry(frame_5m, frame_15m, quote, *, quote_timestamp=None):
     """Authorize a Lobster entry only from the chart-matched closed 5m KC state."""
-    evidence = lobster_native_5m_kc_state(frame_5m)
+    evidence = lobster_closed_5m_kc_evidence(frame_5m)
     if evidence is None:
         return None, "BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE", {}
     direction = evidence["direction"]
     if direction == "FLAT":
         return None, "BLOCKED_LOBSTER_5M_KC_STATE_FLAT", evidence
+    if evidence.get("turn_up") is True:
+        direction = "UP"
+    elif evidence.get("turn_down") is True:
+        direction = "DOWN"
+    else:
+        return None, "BLOCKED_LOBSTER_5M_KC_TURN_NOT_CONFIRMED", evidence
     try:
         price = float(quote)
     except (TypeError, ValueError, OverflowError):
@@ -247,7 +255,25 @@ def evaluate_lobster_5m_trend_exit(frame_5m, side, position):
         return False, "LOBSTER_5M_ENTRY_BAR_LOCK", {
             **evidence, "entry_bar_id": entry_bar_id,
         }
+    closed_evidence = lobster_closed_5m_kc_evidence(frame_5m)
+    if isinstance(closed_evidence, dict):
+        if (
+            (side == "LONG" and closed_evidence.get("turn_down") is True)
+            or (side == "SHORT" and closed_evidence.get("turn_up") is True)
+        ):
+            return True, "EXIT_BY_HTF_5M_MIDLINE_REVERSAL", {
+                **closed_evidence,
+                "side": side,
+                "entry_bar_id": entry_bar_id,
+                "trend_ended": True,
+                "kc_middle_turn_confirmed": True,
+            }
     direction = evidence["direction"]
+    if direction == "FLAT":
+        return False, "LOBSTER_5M_TREND_FLAT_HOLD", {
+            **evidence, "side": side, "entry_bar_id": entry_bar_id,
+            "trend_ended": False,
+        }
     ended = direction != ("UP" if side == "LONG" else "DOWN")
     if not ended:
         return False, "LOBSTER_5M_TREND_CONTINUES", evidence
@@ -255,6 +281,131 @@ def evaluate_lobster_5m_trend_exit(frame_5m, side, position):
         **evidence, "side": side, "entry_bar_id": entry_bar_id,
         "trend_ended": True,
     }
+
+
+def evaluate_lobster_outer_kc_pivot_exit(
+    frame_1m,
+    frame_5m,
+    side,
+    position,
+):
+    """Return a full-close signal only for a post-entry confirmed pivot outside KC."""
+    from core.services.candle_data import closed_entry_candles
+
+    held_side = str(side or "").upper()
+    if held_side not in {"LONG", "SHORT"}:
+        return False, "LOBSTER_OUTER_PIVOT_INVALID_SIDE", {}
+
+    if isinstance(position, dict):
+        extra = position.get("extra") if isinstance(position.get("extra"), dict) else {}
+        raw_opened = position.get("open_timestamp_ms") or position.get("open_timestamp")
+    else:
+        extra = getattr(position, "extra", {}) if isinstance(getattr(position, "extra", None), dict) else {}
+        raw_opened = getattr(position, "open_timestamp_ms", 0) or getattr(position, "open_timestamp", 0)
+    try:
+        opened_ms = float(raw_opened or 0)
+    except (TypeError, ValueError, OverflowError):
+        opened_ms = 0.0
+    if 0 < opened_ms < 1e11:
+        opened_ms *= 1000.0
+    if not math.isfinite(opened_ms) or opened_ms <= 0:
+        return False, "LOBSTER_OUTER_PIVOT_POSITION_TIME_INVALID", {}
+
+    def scan(candidate):
+        if candidate is None:
+            return None
+        try:
+            closed = closed_entry_candles(candidate)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+        required = {"timestamp", "open", "high", "low", "close", "kc_upper", "kc_lower", "kc_middle"}
+        if closed is None or len(closed) < 3 or not required.issubset(closed.columns):
+            return None
+
+        for start in range(len(closed) - 3, -1, -1):
+            left, pivot, confirm = closed.iloc[start:start + 3].iloc[0], closed.iloc[start:start + 3].iloc[1], closed.iloc[start:start + 3].iloc[2]
+            try:
+                pivot_ts = float(pivot["timestamp"])
+                confirm_ts = float(confirm["timestamp"])
+                if pivot_ts < 1e11:
+                    pivot_ts *= 1000.0
+                if confirm_ts < 1e11:
+                    confirm_ts *= 1000.0
+                if pivot_ts < opened_ms or confirm_ts < opened_ms:
+                    continue
+                atr = float(confirm.get("atr") or pivot.get("atr") or 0.0)
+                upper = float(pivot["kc_upper"])
+                lower = float(pivot["kc_lower"])
+                middle = float(pivot["kc_middle"])
+                confirm_upper = float(confirm["kc_upper"])
+                confirm_lower = float(confirm["kc_lower"])
+                confirm_middle = float(confirm["kc_middle"])
+                if held_side == "LONG":
+                    peak = float(pivot["high"])
+                    confirm_close = float(confirm["close"])
+                    pivot_midpoint = (float(pivot["open"]) + float(pivot["close"])) / 2.0
+                    ma5 = float(confirm.get("ma5") or confirm_middle)
+                    confirm_ma3 = float(confirm.get("ma3") or confirm_close)
+                    pivot_ma3 = float(pivot.get("ma3") or float(pivot["close"]))
+                    ma3_turn_down = confirm_ma3 < pivot_ma3
+                    confirmed = (
+                        peak >= upper
+                        and peak > float(left["high"])
+                        and peak > float(confirm["high"])
+                        and float(confirm["close"]) < float(confirm["open"])
+                        and confirm_close < pivot_midpoint
+                        and (confirm_close < ma5 or ma3_turn_down)
+                        and math.isfinite(peak)
+                        and math.isfinite(confirm_close)
+                    )
+                    if confirmed:
+                        return {
+                            "side": held_side,
+                            "pivot_timestamp": pivot_ts,
+                            "confirm_timestamp": confirm_ts,
+                            "pivot_high": peak,
+                            "kc_upper": upper,
+                            "confirm_close": confirm_close,
+                            "timeframe_ms": int(candidate.attrs.get("timeframe_ms") or 60_000),
+                            "reason": "EXIT_BY_VERIFIED_OUTER_KC_PEAK",
+                        }
+                else:
+                    valley = float(pivot["low"])
+                    confirm_close = float(confirm["close"])
+                    pivot_midpoint = (float(pivot["open"]) + float(pivot["close"])) / 2.0
+                    ma5 = float(confirm.get("ma5") or confirm_middle)
+                    confirm_ma3 = float(confirm.get("ma3") or confirm_close)
+                    pivot_ma3 = float(pivot.get("ma3") or float(pivot["close"]))
+                    ma3_turn_up = confirm_ma3 > pivot_ma3
+                    confirmed = (
+                        valley <= lower
+                        and valley < float(left["low"])
+                        and valley < float(confirm["low"])
+                        and confirm_close > float(confirm["open"])
+                        and confirm_close > pivot_midpoint
+                        and (confirm_close > ma5 or ma3_turn_up)
+                        and math.isfinite(valley)
+                        and math.isfinite(confirm_close)
+                    )
+                    if confirmed:
+                        return {
+                            "side": held_side,
+                            "pivot_timestamp": pivot_ts,
+                            "confirm_timestamp": confirm_ts,
+                            "pivot_low": valley,
+                            "kc_lower": lower,
+                            "confirm_close": confirm_close,
+                            "timeframe_ms": int(candidate.attrs.get("timeframe_ms") or 60_000),
+                            "reason": "EXIT_BY_VERIFIED_OUTER_KC_VALLEY",
+                        }
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+        return None
+
+    evidence = scan(frame_5m) or scan(frame_1m)
+    if evidence is None:
+        return False, "LOBSTER_OUTER_PIVOT_NOT_CONFIRMED", {}
+    return True, evidence["reason"], evidence
 
 
 def evaluate_lobster_5m_dual_track_entry(
@@ -624,16 +775,22 @@ def lobster_close_authority_problem(
             return "BLOCKED_LOBSTER_EXIT_NOT_AUTHORIZED"
         except (TypeError, ValueError, OverflowError, AttributeError):
             return "BLOCKED_LOBSTER_DISASTER_STOP_DATA_INVALID"
-    if reason_upper == "EXIT_BY_NET_ROE_PROFIT_LOCK":
+    if reason_upper in {
+        "EXIT_BY_VERIFIED_OUTER_KC_PEAK",
+        "EXIT_BY_VERIFIED_OUTER_KC_VALLEY",
+    }:
         try:
-            authorized_reason, data_problem, _evidence = evaluate_lobster_independent_exit_risk(
-                position, frame_1m, frame_5m, float(current_price),
+            pivot_ok, pivot_reason, _evidence = evaluate_lobster_outer_kc_pivot_exit(
+                frame_1m,
+                frame_5m,
+                side,
+                position,
             )
-            if data_problem is None and authorized_reason == reason:
+            if pivot_ok and pivot_reason == reason_upper:
                 return None
-            return "BLOCKED_LOBSTER_NET_ROE_LOCK_NOT_AUTHORIZED"
+            return "BLOCKED_LOBSTER_OUTER_KC_PIVOT_NOT_CONFIRMED"
         except (TypeError, ValueError, OverflowError, AttributeError):
-            return "BLOCKED_LOBSTER_NET_ROE_LOCK_NOT_AUTHORIZED"
+            return "BLOCKED_LOBSTER_OUTER_KC_PIVOT_DATA_INVALID"
     from core.services.exits.hard_stop_service import (
         is_account_or_market_circuit_breaker_reason,
     )
@@ -745,17 +902,8 @@ def evaluate_lobster_independent_exit_risk(
                         "close": close, "kc_upper": upper, "kc_lower": lower,
                     }
 
-        try:
-            from core.services.exits.net_roe_profit_lock import evaluate_net_roe_profit_lock
-
-            lock_hit, lock_reason, lock = evaluate_net_roe_profit_lock(
-                data, price, side,
-            )
-            evidence = {"lock": lock}
-            if lock_hit and lock_reason == "EXIT_BY_NET_ROE_PROFIT_LOCK":
-                return lock_reason, None, evidence
-            return None, None, evidence
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-            return None, None, {}
+        # Lobster ordinary positions are held until the native 5m cycle reverses.
+        # Net-ROE profit locks are not an independent early-exit authority.
+        return None, None, {}
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
         return None, "BLOCKED_LOBSTER_RISK_DATA_INVALID", {}

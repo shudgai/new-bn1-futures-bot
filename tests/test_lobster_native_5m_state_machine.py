@@ -52,6 +52,52 @@ def test_native_5m_state_matches_closed_midline_direction(mids, direction):
     assert lobster_native_5m_kc_state(frame)["direction"] == direction
 
 
+def test_default_symbol_scope_is_lobster_only(monkeypatch):
+    import core.config
+
+    assert "龙虾/USDT" in core.config.DEFAULT_SYMBOLS
+    assert all(symbol == "龙虾/USDT" for symbol in core.config.DEFAULT_SYMBOLS)
+    assert core.config.SYMBOL_CANDIDATE_POOL == ["龙虾/USDT"]
+
+
+@pytest.mark.parametrize(
+    "mids,expected_side",
+    [
+        ([101.0, 100.0, 101.0], "LONG"),
+        ([99.0, 100.0, 99.0], "SHORT"),
+        ([100.0, 101.0, 102.0], None),
+    ],
+)
+def test_lobster_entry_requires_confirmed_kc_turn(monkeypatch, mids, expected_side):
+    import core.config
+    from core.indicators.dual_timeframe_provider import DualTimeframeProvider
+    from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    monkeypatch.setattr(
+        DualTimeframeProvider,
+        "get_15m_trend",
+        staticmethod(lambda _frame: {
+            "15m_big_trend": "RANGE",
+            "15m_kc_trend": "RANGE",
+        }),
+    )
+    start = 1_800_000_000_000
+    frame_5m = _frame(
+        [_bar(start + i * 300_000, middle) for i, middle in enumerate(mids)],
+        300_000,
+    )
+    frame_15m = _frame([_bar(start, 100.0)], 900_000)
+    side, reason, _ = evaluate_lobster_5m_trend_entry(
+        frame_5m, frame_15m, 100.5, quote_timestamp=time.time(),
+    )
+    if expected_side is None:
+        assert side is None
+        assert reason == "BLOCKED_LOBSTER_5M_KC_TURN_NOT_CONFIRMED"
+    else:
+        assert side == expected_side
+
+
 def test_entry_authority_uses_5m_state_and_15m_filter_not_1m_signal(monkeypatch):
     import core.config
     from core.indicators.dual_timeframe_provider import DualTimeframeProvider
@@ -68,8 +114,9 @@ def test_entry_authority_uses_5m_state_and_15m_filter_not_1m_signal(monkeypatch)
     )
     start = 1_800_000_000_000
     frame_5m = _frame([
-        _bar(start, 100.0),
-        _bar(start + 300_000, 101.0),
+        _bar(start, 101.0),
+        _bar(start + 300_000, 100.0),
+        _bar(start + 600_000, 101.0),
     ], 300_000)
     frame_15m = _frame([_bar(start, 100.0)], 900_000)
 
@@ -79,7 +126,7 @@ def test_entry_authority_uses_5m_state_and_15m_filter_not_1m_signal(monkeypatch)
 
     assert side == "LONG"
     assert reason == "LOBSTER_5M_KC_STATE_UP_LONG"
-    assert evidence["bar_id"] == start + 300_000
+    assert evidence["bar_id"] == start + 600_000
 
 
 def test_htf_label_and_entry_gate_share_native_5m_direction(monkeypatch):
@@ -101,8 +148,9 @@ def test_htf_label_and_entry_gate_share_native_5m_direction(monkeypatch):
     )
     start = 1_800_000_000_000
     frame_5m = _frame([
-        _bar(start, 100.0),
-        _bar(start + 300_000, 101.0),
+        _bar(start, 101.0),
+        _bar(start + 300_000, 100.0),
+        _bar(start + 600_000, 101.0),
     ], 300_000)
     frame_15m = _frame([_bar(start, 100.0)], 900_000)
     frame_1m = _frame([_bar(start, 100.0)], 60_000)
@@ -167,8 +215,9 @@ def test_level_trigger_retries_each_new_5m_close_until_15m_gate_allows(monkeypat
     )
     start = 1_800_000_000_000
     frame_5m = _frame([
-        _bar(start, 100.0),
-        _bar(start + 300_000, 101.0),
+        _bar(start, 101.0),
+        _bar(start + 300_000, 100.0),
+        _bar(start + 600_000, 101.0),
     ], 300_000)
     frame_15m = _frame([_bar(start, 100.0)], 900_000)
     frame_1m = _frame([_bar(start, 100.0)], 60_000)
@@ -193,8 +242,8 @@ def test_level_trigger_retries_each_new_5m_close_until_15m_gate_allows(monkeypat
 
     macro["direction"] = "RANGE"
     next_frame_5m = _frame([
-        _bar(start, 100.0),
-        _bar(start + 300_000, 101.0),
+        _bar(start, 101.0),
+        _bar(start + 300_000, 100.0),
         _bar(start + 600_000, 102.0),
     ], 300_000)
     frame_1m.attrs["df_5m"] = next_frame_5m
@@ -205,6 +254,81 @@ def test_level_trigger_retries_each_new_5m_close_until_15m_gate_allows(monkeypat
     assert active
     assert opened.intent_type == IntentType.OPEN_LONG
     assert opened.extra["lobster_5m_state_entry"]["bar_id"] == start + 600_000
+
+
+@pytest.mark.parametrize("side,mids", [
+    ("LONG", [103.0, 104.0, 103.0]),
+    ("SHORT", [103.0, 102.0, 103.0]),
+])
+def test_lobster_midline_turn_closes_and_allows_reverse_setup(side, mids):
+    from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_exit
+
+    start = 1_800_000_000_000
+    frame_5m = _frame(
+        [_bar(start + i * 300_000, middle) for i, middle in enumerate(mids)],
+        300_000,
+    )
+    position = {
+        "side": side,
+        "open_timestamp_ms": start,
+        "lobster_5m_state_entry": {"bar_id": start, "valid": True},
+    }
+    should_exit, reason, evidence = evaluate_lobster_5m_trend_exit(
+        frame_5m, side, position,
+    )
+    assert should_exit
+    assert reason == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+    assert evidence["kc_middle_turn_confirmed"] is True
+
+
+@pytest.mark.parametrize("side,outer_turn", [
+    ("LONG", "PEAK"),
+    ("SHORT", "VALLEY"),
+])
+def test_lobster_close_only_on_confirmed_outer_kc_turn(side, outer_turn):
+    from core.services.lobster_5m_policy import evaluate_lobster_outer_kc_pivot_exit
+
+    start = 1_800_000_000_000
+    rows = []
+    if side == "LONG":
+        bars = [
+            (100.0, 100.5, 99.8, 100.2),
+            (100.8, 103.0, 100.5, 102.5),
+            (102.0, 102.2, 100.8, 101.0),
+        ]
+    else:
+        bars = [
+            (100.0, 100.2, 99.5, 99.8),
+            (99.5, 100.0, 97.0, 97.5),
+            (98.0, 99.2, 97.8, 99.0),
+        ]
+    for i, (opened, high, low, close) in enumerate(bars):
+        ma3 = (
+            [99.5, 101.5, 100.5][i]
+            if side == "LONG"
+            else [100.5, 99.0, 99.5][i]
+        )
+        rows.append({
+            "timestamp": start + i * 60_000,
+            "open": opened,
+            "high": high,
+            "low": low,
+            "close": close,
+            "kc_middle": 100.0,
+            "kc_upper": 101.5,
+            "kc_lower": 98.5,
+            "ma5": 100.0,
+            "ma3": ma3,
+            "atr": 1.0,
+            "is_closed": True,
+        })
+    frame = _frame(rows, 60_000)
+    position = {"side": side, "open_timestamp_ms": start}
+    ok, reason, evidence = evaluate_lobster_outer_kc_pivot_exit(
+        frame, pd.DataFrame(), side, position,
+    )
+    assert ok
+    assert ("PEAK" if side == "LONG" else "VALLEY") in reason
 
 
 def test_trend_exit_waits_until_a_closed_5m_bar_after_entry_signal():

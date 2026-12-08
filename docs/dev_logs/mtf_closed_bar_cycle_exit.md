@@ -86,3 +86,10 @@
 - **Modification Description**: Made paper-account persistence tolerant of partial test/runtime objects, implemented HTF unchanged-cycle exit vetoes, restored confirmed 5m pivot close authority, added Net-ROE lock evidence, prevented FLAT 5m cycles from closing positions, and kept HTF-only consolidation and data-failclosed checks symmetric. Added post-entry 5m pivot history search and dry-run state synchronization for confirmed pivots.
 - **Trigger Reason & Requirement**: User requested repair of all 13 initially failing HTF/Lobster regressions.
 - **Verification & Test Status**: Complete targeted suite: 447 passed in 25.52 seconds. `git diff --check` passed. Runtime state files were left unstaged. No live order was submitted.
+
+### [2026-12-08 14:45:00 UTC+8] - Modification Phase: Lobster-only turns and pivot exits
+- **Author**: shudgai999 / Copilot SDK AI assistant
+- **Target Files & Lines**: `core/config.py`; `core/services/lobster_5m_policy.py`; `core/services/symbol_runner.py`; `core/services/post_exit_reentry_guard.py`; `.env`; `tests/test_lobster_native_5m_state_machine.py`; `tests/test_lobster_5m_partial_policy.py`; `tests/test_lobster_dual_track_p0.py`; `tests/test_lobster_htf_regime_isolated.py`
+- **Modification Description**: Restricted automatic symbol scope to 龙虾/USDT and removed 1000PEPE plus other symbols from the candidate pool and slot 2 configuration. Required confirmed 5m KC turns for entries: turn-up opens LONG and turn-down opens SHORT. Ordinary Lobster exits now prioritize confirmed KC outer-band peak/valley reversal and otherwise close on a confirmed 5m KC middle-line turn; FLAT and continuation states hold. Normal outer/midline closes are marked for immediate opposite-side re-entry after flat/confirmed turn setup.
+- **Trigger Reason & Requirement**: User specified lobster-only scope and symmetric turn-based entry/exit behavior.
+- **Verification & Test Status**: 95 Lobster and HTF-focused regressions passed before the final candidate-pool assertion; final candidate-pool and turn tests will be rerun. `git diff --check` passed. Runtime state remained unstaged and no live order was submitted.
