@@ -55,6 +55,21 @@ def test_candle_color_gate_rejects_closed_or_stale_live_data():
     ) == "BLOCKED_ACTIVE_LIVE_CANDLE_UNAVAILABLE"
 
 
+@pytest.mark.parametrize(
+    ("side", "opening", "live_close", "quote", "expected"),
+    [
+        ("SHORT", 100.0, 101.0, 99.0, "BLOCKED_SHORT_ON_BULLISH_CANDLE"),
+        ("LONG", 100.0, 99.0, 101.0, "BLOCKED_LONG_ON_BEARISH_CANDLE"),
+    ],
+)
+def test_quote_cannot_override_opposite_color_in_live_ohlc(
+    side, opening, live_close, quote, expected,
+):
+    frame = _live_frame(opening, live_close)
+
+    assert entry_candle_color_problem(frame, quote, side) == expected
+
+
 def test_final_mtf_revalidation_does_not_skip_live_candle_color():
     from core.services.entry_methods import revalidate_entry_method
 

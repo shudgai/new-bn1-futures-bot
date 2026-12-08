@@ -7935,19 +7935,21 @@ class ExecutionManager:
                     elif not lobster_dual_track_authorized:
                         cls._last_open_error[symbol] = "BLOCKED_LOBSTER_FINAL_DUAL_TRACK_REVALIDATION"
                         return False
-            if not manual_entry:
-                from core.services.entry_contract import entry_candle_color_problem
+            # Candle color is a hard execution invariant, including manual
+            # entry routes. Never let a quote that flipped across the open
+            # override the current live OHLC candle's opposing color.
+            from core.services.entry_contract import entry_candle_color_problem
 
-                candle_color_problem = entry_candle_color_problem(
-                    entry_frame, price, str(side).upper(), symbol=symbol,
+            candle_color_problem = entry_candle_color_problem(
+                entry_frame, price, str(side).upper(), symbol=symbol,
+            )
+            if candle_color_problem:
+                cls._last_open_error[symbol] = candle_color_problem
+                logger.warning(
+                    "ENTRY_FINAL_CANDLE_COLOR_VETO symbol=%s side=%s reason=%s",
+                    symbol, side, candle_color_problem,
                 )
-                if candle_color_problem:
-                    cls._last_open_error[symbol] = candle_color_problem
-                    logger.warning(
-                        "ENTRY_FINAL_CANDLE_COLOR_VETO symbol=%s side=%s reason=%s",
-                        symbol, side, candle_color_problem,
-                    )
-                    return False
+                return False
             if not manual_entry and not lobster_dual_track_authorized:
                 from core.gates.true_pivot_gate import entry_pivot_authority
 

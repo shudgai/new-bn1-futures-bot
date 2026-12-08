@@ -1242,13 +1242,13 @@ def entry_candle_color_problem(frame, quote, side, symbol=None):
         live_candle = SimpleNamespace(
             open=opening, high=high, low=low, close=live_close,
         )
-        # Candle direction is a hard side constraint.  In particular, mapped
-        # LOBSTER trend turns may relax doji/wick shape checks, but must never
-        # authorize a SHORT on a bullish (green) candle or a LONG on a bearish
-        # (red) candle.
-        if side == 'LONG' and close < opening:
+        # Treat either the live OHLC close or submission quote showing the
+        # opposite candle color as a veto. The quote may briefly flip across
+        # the open while the exchange OHLC snapshot is still green (or red);
+        # allowing it to override that candle caused stale-color entries.
+        if side == 'LONG' and min(live_close, close) < opening:
             return 'BLOCKED_LONG_ON_BEARISH_CANDLE'
-        if side == 'SHORT' and close > opening:
+        if side == 'SHORT' and max(live_close, close) > opening:
             return 'BLOCKED_SHORT_ON_BULLISH_CANDLE'
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         scoped_policy = lobster_5m_policy_enabled(symbol)
