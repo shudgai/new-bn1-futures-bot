@@ -1500,7 +1500,7 @@ class PaperAccount:
             return False
 
         from core.services.entry_contract import entry_candle_color_problem
-        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper())
+        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
         if color_problem:
             self.open_reject_reasons[symbol] = color_problem
             self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
@@ -1918,7 +1918,7 @@ class PaperAccount:
             _guard_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
 
         from core.services.entry_contract import entry_candle_color_problem
-        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper())
+        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
         if color_problem:
             self.open_reject_reasons[symbol] = color_problem
             self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
@@ -2288,7 +2288,8 @@ class PaperAccount:
 
             frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
             authorized_reason = paper_exit_reason(position, frame, current_price)
-            if not emergency and authorized_reason != close_reason:
+            lobster_lock_candidate = str(close_reason).upper() == "EXIT_BY_NET_ROE_PROFIT_LOCK"
+            if not emergency and not lobster_lock_candidate and authorized_reason != close_reason:
                 self.log(
                     f"PAPER_EXIT_POLICY_VETO symbol={symbol} side={position.get('side')} "
                     f"requested={close_reason} authorized={authorized_reason or 'HOLD'}",
@@ -2338,6 +2339,19 @@ class PaperAccount:
                 return False
             if exit_frame is None:
                 exit_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
+        from core.services.lobster_5m_policy import lobster_close_authority_problem
+        frame_5m = getattr(self, "_macro_trend_frame_5m", {})
+        frame_5m = frame_5m.get(symbol) if isinstance(frame_5m, dict) else None
+        close_problem = lobster_close_authority_problem(
+            symbol, position.get("side", ""), close_reason,
+            exit_frame, frame_5m, position=position, current_price=current_price,
+        )
+        if close_problem:
+            self.log(
+                f"POSITION_EXIT_BLOCK symbol={symbol} reason={close_reason} "
+                f"authority={close_problem}", "WARNING",
+            )
+            return False
         if (not is_manual or str(close_reason).strip() != "手動平倉") and str(
             close_reason or ""
         ).upper() != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
@@ -2362,7 +2376,11 @@ class PaperAccount:
                         "INFO",
                     )
                     return False
-        if not UltimateExitGatekeeper.can_execute_exit(
+        lobster_verified_v2_lock = (
+            str(close_reason).upper() == "EXIT_BY_NET_ROE_PROFIT_LOCK"
+            and close_problem is None
+        )
+        if not lobster_verified_v2_lock and not UltimateExitGatekeeper.can_execute_exit(
             symbol, position, meta, close_reason, current_price,
             is_manual=is_manual, frame=exit_frame,
         ):
@@ -2712,6 +2730,45 @@ class PaperAccount:
             is_pivot_turn = str(
                 pos.get("entry_mode") or meta.get("entry_mode") or ""
             ).upper() == "PIVOT_TURN"
+
+            # 8006 LOBSTER delegates its only active exit to the Step 4
+            # mapped-5m-midline authority. Keep the frozen entry hard stop,
+            # while bypassing legacy break-even, partial TP, trailing and
+            # waterfall logic in this account-level polling path.
+            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+            if lobster_5m_policy_enabled(symbol):
+                try:
+                    initial_sl = float(
+                        pos.get("initial_sl") or meta.get("initial_sl") or 0.0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    initial_sl = 0.0
+                if not math.isfinite(initial_sl) or initial_sl < 0:
+                    initial_sl = 0.0
+                pos["sl"] = meta["sl"] = initial_sl
+                pos["tp"] = meta["tp"] = 0.0
+                for key in (
+                    "partial_tp_done", "partial_tp_reason", "partial_tp_closed_qty",
+                    "profit_lock_floor", "profit_lock_usdt_armed",
+                    "net_roi_profit_lock_state", "staged_profit_lock_state",
+                    "fixed_profit_lock_ladder", "profit_lock_display_sl",
+                    "trailing_stop_price", "is_breakeven_moved",
+                    "profit_bank_armed", "limit_tp1_price", "limit_tp1_filled",
+                ):
+                    pos.pop(key, None)
+                    meta.pop(key, None)
+                stop_hit = initial_sl > 0 and (
+                    (side == "LONG" and curr_p <= initial_sl)
+                    or (side == "SHORT" and curr_p >= initial_sl)
+                )
+                if POSITION_HARD_STOPS_ENABLED and stop_hit:
+                    total_unrealized -= unrealized
+                    await self.close_position(
+                        symbol, curr_p, "EXIT_INITIAL_ATR_HARD_STOP",
+                    )
+                    continue
+                pos["peak_pnl_pct"] = highest_pnl
+                continue
 
             # ----------------------------------------------------------------
             # 📌 0.8 ATR 移保本 觸發檢測

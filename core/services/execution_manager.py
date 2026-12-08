@@ -7168,20 +7168,31 @@ class ExecutionManager:
         # All reversal sources (including legacy sharp/angle/rail-turn triggers) must
         # satisfy the same closed-bar confirmation and post-exit bar boundary.
         try:
-            from core.services.post_exit_reentry_guard import post_exit_reentry_problem
+            from core.services.post_exit_reentry_guard import (
+                is_fast_flip_window_active,
+                post_exit_reentry_problem,
+            )
             post_exit_problem = post_exit_reentry_problem(
                 account, symbol, target_side, frame, float(quote),
             )
+            _flip_row_ts = float(frame.iloc[-1].get("timestamp", 0)) if frame is not None and len(frame) else 0.0
+            _flip_tf_ms = float(getattr(frame, "attrs", {}).get("timeframe_ms", 60_000) or 60_000)
+            _flip_now_ms = int(_flip_row_ts * (1000 if _flip_row_ts < 1e11 else 1) + _flip_tf_ms)
+            fast_flip_active = is_fast_flip_window_active(
+                account, symbol, target_side,
+                now_ms=_flip_now_ms,
+            )
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError):
             post_exit_problem = "REVERSAL_CONFIRMATION_DATA_INVALID"
+            fast_flip_active = False
         if post_exit_problem:
             return {"success": False, "side": target_side, "reason": post_exit_problem}
-        if not MasterGateFunnel.is_confirmed_reversal(snapshot, target_side):
+        if not fast_flip_active and not MasterGateFunnel.is_confirmed_reversal(snapshot, target_side):
             return {"success": False, "side": target_side, "reason": "REVERSAL_CONFIRMATION_PENDING"}
         is_dual_trend_location = bool(
             dual_trend_reversal and trigger == "TRIGGER_DUAL_TREND_REVERSAL"
         )
-        if not is_true_3pt_flip and ((target_side == "LONG" and snapshot.kc_middle <= snapshot.kc_middle_prev) or (
+        if not fast_flip_active and not is_true_3pt_flip and ((target_side == "LONG" and snapshot.kc_middle <= snapshot.kc_middle_prev) or (
             target_side == "SHORT" and snapshot.kc_middle >= snapshot.kc_middle_prev
         )):
             # 2026-11-22 授權：TRIGGER_MA3_KC_RAIL_TURN 與 TRIGGER_VALLEY/PEAK_REVERSAL_FLIP 豁免中軌阻斷
@@ -7491,13 +7502,33 @@ class ExecutionManager:
                 "PROFIT_LOCK", "TRAILING_LOCK", "RATCHET", "BREAKEVEN", "STEPWISE", "階梯", "移動鎖利",
             ))
             position_side = str((pos_obj or {}).get("side") or "").upper()
+            _lobster_close_problem = None
             raw_df = (meta or {}).get("raw_df")
             if raw_df is None:
                 frames = getattr(account, "_channel_exit_frames", {})
                 if isinstance(frames, dict):
                     raw_df = frames.get(symbol)
+            if position_side in ("LONG", "SHORT") and not manual_exit:
+                from core.services.lobster_5m_policy import lobster_close_authority_problem
+                _m5_frames = getattr(account, "_macro_trend_frame_5m", {})
+                _m5_frame = (meta or {}).get("frame_5m")
+                if _m5_frame is None and isinstance(_m5_frames, dict):
+                    _m5_frame = _m5_frames.get(symbol)
+                _lobster_close_problem = lobster_close_authority_problem(
+                    symbol, position_side, reason, raw_df, _m5_frame,
+                    position=pos_obj, current_price=price,
+                )
+                if _lobster_close_problem:
+                    logger.warning(
+                        "LOBSTER_CLOSE_AUTHORITY_VETO symbol=%s side=%s reason=%s block=%s",
+                        symbol, position_side, reason, _lobster_close_problem,
+                    )
+                    return False
             from core.paper_account import PaperAccount
-            verified_net_lock_exit = False
+            verified_net_lock_exit = bool(
+                reason_upper == "EXIT_BY_NET_ROE_PROFIT_LOCK"
+                and _lobster_close_problem is None
+            )
             if (
                 isinstance(account, PaperAccount)
                 and reason_upper == "EXIT_BY_NET_ROI_STAGED_PROFIT_LOCK"
@@ -7868,11 +7899,47 @@ class ExecutionManager:
                 frames = getattr(account, "_channel_exit_frames", {})
                 if isinstance(frames, dict):
                     entry_frame = frames.get(symbol)
+            lobster_dual_track_authorized = False
+            if not manual_entry:
+                from core.services.lobster_5m_policy import (
+                    evaluate_lobster_5m_dual_track_entry,
+                    lobster_5m_policy_enabled,
+                )
+                supplied_lobster_signal = (meta or {}).get("lobster_dual_track_entry")
+                if lobster_5m_policy_enabled(symbol) and isinstance(supplied_lobster_signal, dict):
+                    frame_5m = (meta or {}).get("frame_5m")
+                    frame_15m = (meta or {}).get("frame_15m")
+                    if not isinstance(frame_5m, pd.DataFrame):
+                        frame_5m = (getattr(account, "_macro_trend_frame_5m", {}) or {}).get(symbol)
+                    if not isinstance(frame_15m, pd.DataFrame):
+                        frame_15m = (getattr(account, "_macro_trend_frame_15m", {}) or {}).get(symbol)
+                    try:
+                        verified_side, _, verified_signal = evaluate_lobster_5m_dual_track_entry(
+                            entry_frame, frame_5m, frame_15m, float(price),
+                            quote_timestamp=(meta or {}).get("quote_timestamp"),
+                            reentry_count=int(supplied_lobster_signal.get("reentry_count", 0) or 0),
+                            current_trend_id=str(supplied_lobster_signal.get("trend_id") or ""),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        verified_side, verified_signal = None, {}
+                    lobster_dual_track_authorized = bool(
+                        verified_side == str(side).upper()
+                        and verified_signal.get("signal_id") == supplied_lobster_signal.get("signal_id")
+                    )
+                    if lobster_dual_track_authorized and isinstance(entry_frame, pd.DataFrame):
+                        entry_frame.attrs["lobster_dual_track_entry"] = {
+                            **verified_signal, "valid": True,
+                        }
+                        entry_frame.attrs["df_5m"] = frame_5m
+                        entry_frame.attrs["df_15m"] = frame_15m
+                    elif not lobster_dual_track_authorized:
+                        cls._last_open_error[symbol] = "BLOCKED_LOBSTER_FINAL_DUAL_TRACK_REVALIDATION"
+                        return False
             if not manual_entry:
                 from core.services.entry_contract import entry_candle_color_problem
 
                 candle_color_problem = entry_candle_color_problem(
-                    entry_frame, price, str(side).upper(),
+                    entry_frame, price, str(side).upper(), symbol=symbol,
                 )
                 if candle_color_problem:
                     cls._last_open_error[symbol] = candle_color_problem
@@ -7881,7 +7948,7 @@ class ExecutionManager:
                         symbol, side, candle_color_problem,
                     )
                     return False
-            if not manual_entry:
+            if not manual_entry and not lobster_dual_track_authorized:
                 from core.gates.true_pivot_gate import entry_pivot_authority
 
                 _tp_ok, _tp_code, _tp_details = entry_pivot_authority(
@@ -7957,6 +8024,10 @@ class ExecutionManager:
                         "authority": "KC_OUTER_PIVOT_TURN",
                         "entry_phase": entry_phase,
                     }
+                elif lobster_dual_track_authorized:
+                    cross_ok = True
+                    cross_reason = "PERMIT_LOBSTER_DUAL_TRACK_FINAL_REVALIDATION"
+                    cross_details = {"signal_id": supplied_lobster_signal.get("signal_id")}
                 else:
                     from core.gates.ma5_ma15_cross_entry_gate import (
                         evaluate_pending_retest_entry,
@@ -8004,7 +8075,7 @@ class ExecutionManager:
                         symbol, side, cross_reason,
                     )
                     return False
-            structure_problem = automatic_entry_kc_structure_problem(
+            structure_problem = None if lobster_dual_track_authorized else automatic_entry_kc_structure_problem(
                 side, entry_frame, meta, reason,
                 account=account, symbol=symbol,
             )
@@ -8023,7 +8094,7 @@ class ExecutionManager:
                 or (meta or {}).get("entry_method_authority") in (MEME_GATE_ENTRY, EARLY_BASE_BREAKOUT)
             )
             # 妖幣純 1m 級別極速進場若無配置 15m frame，豁免 15m MTF 檢查，避免未知資料錯誤攔截
-            if not manual_entry and not wait_authority and not (is_meme_entry_method and frame_15m is None):
+            if not manual_entry and not wait_authority and not lobster_dual_track_authorized and not (is_meme_entry_method and frame_15m is None):
                 from core.services.mtf_kc_state_machine import (
                     _detect_ltf_outer_band_turn_state,
                     _has_ltf_outer_band_valley_or_peak_turn,

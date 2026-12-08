@@ -6,6 +6,45 @@ from typing import Any, Optional
 from core.config import CONFIRM_CLOSE_BARS, MID_SLOPE_LOOKBACK, REENTRY_COOLDOWN_BARS
 
 
+_NORMAL_FLIP_EXIT_TOKENS = (
+    "EXIT_BY_HTF_5M_MIDLINE_REVERSAL", "EXIT_BY_HTF_CYCLE_END",
+    "EXIT_BY_HTF_TWO_STAGE_REVERSAL", "NORMAL_TREND_REVERSAL",
+    "TREND_REVERSAL", "EXIT_LONG_TREND_REVERSAL", "EXIT_SHORT_TREND_REVERSAL",
+)
+_RISK_EXIT_TOKENS = (
+    "WATERFALL", "CIRCUIT", "HARD_STOP", "STOP_LOSS", "LIQUIDATION",
+    "ABNORMAL", "SPIKE", "EXTREME", "BREACH", "EMERGENCY",
+)
+
+
+def is_fast_flip_window_active(account: Any, symbol: str, side: str, *, now_ms: Optional[int] = None) -> bool:
+    """Whether a normal opposite-side exit is still inside its 10 minute window."""
+    import time
+
+    side = str(side or "").upper()
+    trade = getattr(account, "last_closed_trades", {}).get(symbol)
+    if not isinstance(trade, dict):
+        trade = next((t for t in reversed(getattr(account, "trades", []))
+                      if isinstance(t, dict) and t.get("symbol") == symbol
+                      and str(t.get("action") or "").upper().startswith("CLOSE_")), None)
+    if not isinstance(trade, dict):
+        return False
+    closed_side = str(trade.get("side") or "").upper()
+    reason = str(trade.get("reason") or "").upper()
+    if closed_side not in {"LONG", "SHORT"} or side not in {"LONG", "SHORT"} or closed_side == side:
+        return False
+    if not any(token in reason for token in _NORMAL_FLIP_EXIT_TOKENS) or any(token in reason for token in _RISK_EXIT_TOKENS):
+        return False
+    try:
+        exit_ms = float(trade.get("timestamp_ms") or trade.get("id") or 0)
+        if 0 < exit_ms < 1e11:
+            exit_ms *= 1000
+        now = int(now_ms or time.time() * 1000)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return exit_ms > 0 and 0 <= now - exit_ms <= 600_000
+
+
 def post_exit_reentry_problem(
     account: Any,
     symbol: str,
@@ -14,14 +53,46 @@ def post_exit_reentry_problem(
     quote: float,
 ) -> Optional[str]:
     """Return a veto reason or None; all timing is measured on closed bars."""
+    positions = getattr(account, "positions", {})
+    def has_open_quantity(position: Any) -> bool:
+        if not isinstance(position, dict):
+            return False
+        try:
+            quantity = float(position.get("qty", position.get("amount", 0.0)) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return math.isfinite(quantity) and quantity > 0
+
+    if isinstance(positions, dict):
+        from core.symbol_aliases import to_canonical_display_symbol
+        canonical = to_canonical_display_symbol(symbol)
+        if any(
+            isinstance(position, dict)
+            and to_canonical_display_symbol(str(position.get("symbol") or key)) == canonical
+            and has_open_quantity(position)
+            for key, position in positions.items()
+        ):
+            return None
     trades = getattr(account, "trades", [])
     last_trade = getattr(account, "last_closed_trades", {}).get(symbol)
+    def is_partial_close(trade: Any) -> bool:
+        if not isinstance(trade, dict):
+            return False
+        action = str(trade.get("action") or (trade.get("extra") or {}).get("action") or "").upper()
+        return action in {"CLOSE_PARTIAL", "PARTIAL_CLOSE"} or trade.get("partial_tp_done") is True
+
+    if is_partial_close(last_trade):
+        return None
     if not isinstance(last_trade, dict):
         last_trade = next((
-            trade for trade in trades
+            trade for trade in reversed(trades)
             if trade.get("symbol") == symbol
-            and str(trade.get("action") or "").upper().startswith("CLOSE_")
+            and str(
+                trade.get("action") or (trade.get("extra") or {}).get("action") or ""
+            ).upper().startswith("CLOSE_")
         ), None)
+    if is_partial_close(last_trade):
+        return None
     if not isinstance(last_trade, dict):
         return None
 
@@ -62,6 +133,95 @@ def post_exit_reentry_problem(
     reason = str(last_trade.get("reason") or "")
     closed_side = str(last_trade.get("side") or "").upper()
     side = str(side or "").upper()
+    reason_upper = reason.upper()
+    normal_flip_exit = any(token in reason_upper for token in _NORMAL_FLIP_EXIT_TOKENS) and not any(
+        token in reason_upper for token in _RISK_EXIT_TOKENS
+    )
+    abnormal_exit = any(token in reason_upper for token in _RISK_EXIT_TOKENS)
+    if side in {"LONG", "SHORT"} and closed_side in {"LONG", "SHORT"} and side != closed_side and abnormal_exit:
+        if bars_after_exit < REENTRY_COOLDOWN_BARS:
+            return "BLOCKED_FLIP_FORBIDDEN_AFTER_RISK_EXIT"
+    if side in {"LONG", "SHORT"} and closed_side in {"LONG", "SHORT"} and side != closed_side and normal_flip_exit:
+        age_ms = bar_ms + timeframe_ms - exit_ts
+        if age_ms < 0 or age_ms > 600_000:
+            # Expired flip state falls back to the ordinary entry funnel.
+            return None
+        if timeframe_ms != 60_000:
+            return None
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(symbol):
+            attrs = getattr(frame, "attrs", {}) or {}
+            evidence = attrs.get("lobster_dual_track_entry") if isinstance(attrs, dict) else None
+            try:
+                closed_bar_id = float(evidence.get("candle_bar_id")) if isinstance(evidence, dict) else 0.0
+                if closed_bar_id < 1e11:
+                    closed_bar_id *= 1000.0
+                current_quote = float(quote)
+                kc_mid = float(evidence.get("kc_middle"))
+                kc_upper = float(evidence.get("kc_upper"))
+                kc_lower = float(evidence.get("kc_lower"))
+                latest_stamp = float(closed.iloc[-1]["timestamp"])
+                if latest_stamp < 1e11:
+                    latest_stamp *= 1000.0
+                evidence_valid = (
+                    isinstance(evidence, dict)
+                    and evidence.get("valid") is True
+                    and str(evidence.get("side") or "").upper() == side
+                    and str(evidence.get("entry_track") or "").startswith(("A_", "B_"))
+                    and int(latest_stamp) == int(closed_bar_id)
+                    and current_quote > 0
+                    and (current_quote > kc_mid and current_quote < kc_upper if side == "LONG"
+                         else current_quote < kc_mid and current_quote > kc_lower)
+                )
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+                evidence_valid = False
+            if not evidence_valid:
+                return "BLOCKED_LOBSTER_FLIP_REQUIRES_DUAL_TRACK_CONFIRMATION"
+            # The caller's regular entry gate already holds the validated
+            # dual-track evidence. Returning None is the guard's allow contract.
+            return None
+        if len(closed) < 2:
+            return "BLOCKED_FLIP_CONFIRMATION_DATA_INVALID"
+        attrs = getattr(frame, "attrs", {}) or {}
+        summary = attrs.get("htf_trend_summary", {}) if isinstance(attrs, dict) else {}
+        mid = None
+        try:
+            m5_frame = attrs.get("df_5m") if isinstance(attrs, dict) else None
+            if m5_frame is not None and len(m5_frame):
+                mid = float(m5_frame.iloc[-1].get("kc_middle"))
+            elif isinstance(summary, dict):
+                mid = float(summary.get("5m", {}).get("mid") or summary.get("5m", {}).get("kc_middle"))
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            mid = None
+        if mid is None or not math.isfinite(mid):
+            return "BLOCKED_FLIP_CONFIRMATION_DATA_INVALID"
+        close = float(closed.iloc[-1]["close"])
+        market_price = float(quote)
+        if (side == "LONG" and not (close > mid and market_price > mid)) or (side == "SHORT" and not (close < mid and market_price < mid)):
+            return "BLOCKED_FLIP_5M_MID_NOT_CROSSED"
+        for _, candle in closed.iloc[-2:].iterrows():
+            op, cl = float(candle["open"]), float(candle["close"])
+            atr = float(candle.get("atr", 0.0) or 0.0)
+            if abs(cl - op) < max(atr * 0.05, abs(cl) * 0.00005):
+                return "BLOCKED_FLIP_DOJI_OR_SMALL_BODY"
+            if (side == "LONG" and cl <= op) or (side == "SHORT" and cl >= op):
+                return "BLOCKED_FLIP_1M_MOMENTUM_UNCONFIRMED"
+        try:
+            m5_frame = attrs.get("df_5m") if isinstance(attrs, dict) else None
+            if m5_frame is not None and len(m5_frame):
+                rail = "kc_upper" if side == "LONG" else "kc_lower"
+                outer = float(m5_frame.iloc[-1][rail])
+                if (side == "LONG" and market_price >= outer) or (side == "SHORT" and market_price <= outer):
+                    return "BLOCKED_FLIP_CHASE_OUTER_KC"
+            m15_frame = attrs.get("df_15m") if isinstance(attrs, dict) else None
+            if m15_frame is not None and len(m15_frame):
+                mid15 = float(m15_frame.iloc[-1].get("kc_middle"))
+                if (side == "LONG" and market_price < mid15) or (side == "SHORT" and market_price > mid15):
+                    return "BLOCKED_FLIP_15M_MIDLINE_PRESSURE"
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError):
+            return "BLOCKED_FLIP_CONFIRMATION_DATA_INVALID"
+        # Opposite direction only; same-side cooldown and ordinary gates remain intact.
+        return None
     if is_profit_lock_reason(reason) and side == closed_side:
         if bars_after_exit < REENTRY_COOLDOWN_BARS:
             return f"PROFIT_LOCK_REENTRY_COOLDOWN ({bars_after_exit}/{REENTRY_COOLDOWN_BARS})"
@@ -88,6 +248,8 @@ def evaluate_post_exit_5m_reentry_gate(
     *,
     state_machine: Any,
     target_side: str,
+    symbol: str = "",
+    quote: Optional[float] = None,
     frame_1m: Any = None,
     frame_5m: Any = None,
     frame_15m: Any = None,
@@ -147,6 +309,76 @@ def evaluate_post_exit_5m_reentry_gate(
     else:
         return False, "BLOCKED_POST_EXIT_SIGNAL_TIMESTAMP_MISSING", {}
 
+    exit_bar_ms = last_exit_1m_ms or (last_exit_ts_ms // 60_000) * 60_000
+    bars_after_exit = max(0, int((effective_1m_ms - exit_bar_ms) // 60_000)) if exit_bar_ms > 0 else 0
+
+    from core.symbol_aliases import is_lobster_symbol
+    lobster = is_lobster_symbol(symbol)
+    last_exit_reason = str(getattr(state_machine, "last_closed_reason", "") or "").upper()
+    abnormal_exit = any(token in last_exit_reason for token in _RISK_EXIT_TOKENS)
+    if lobster and side == last_closed_side:
+        # The caller already has a fresh LOBSTER entry intent which passed the
+        # mapped-5m/1m entry funnel. Do not veto its continuation with a stale
+        # native-5m candle-color/MA test; that test blocked SHORT continuation
+        # despite a fresh post-exit signal in the bearish regime.
+        if bars_after_exit < REENTRY_COOLDOWN_BARS:
+            return False, "BLOCKED_LOBSTER_SAME_SIDE_REENTRY_COOLDOWN", {
+                "bars_after_exit": bars_after_exit,
+                "required_bars": REENTRY_COOLDOWN_BARS,
+                "last_exit_reason": last_exit_reason,
+            }
+        return True, "PERMIT_POST_EXIT_SAME_SIDE_REENTRY", {
+            "bars_after_exit": bars_after_exit,
+            "last_exit_reason": last_exit_reason,
+            "lobster_entry_intent_prevalidated": True,
+            "native_5m_candle_shape_veto_disabled": True,
+        }
+    if lobster and side != last_closed_side:
+        from core.services.mapped_5m_kc import lobster_mapped_5m_entry_evidence
+        frame_attrs = getattr(frame_1m, "attrs", None)
+        if isinstance(frame_attrs, dict) and frame_5m is not None:
+            frame_attrs.setdefault("df_5m", frame_5m)
+        evidence = (
+            frame_attrs.get("lobster_mapped_5m_turn")
+            if isinstance(frame_attrs, dict) else None
+        )
+        if not (
+            isinstance(evidence, dict) and evidence.get("valid") is True
+            and str(evidence.get("direction") or "").upper() == side
+        ):
+            evidence = lobster_mapped_5m_entry_evidence(
+                frame_1m, float(quote or 0.0), side=side,
+            )
+        if isinstance(evidence, dict):
+            try:
+                close = float(evidence["close_1m"])
+                mid_1m = float(evidence["kc_middle_1m"])
+                mid_5m = float(evidence["kc_middle_5m"])
+                price = float(quote or 0.0)
+                atr = float(evidence["atr_5m"])
+                upper = float(evidence["kc_upper_5m"])
+                lower = float(evidence["kc_lower_5m"])
+                extension = max(0.0, close - upper) if side == "LONG" else max(0.0, lower - close)
+                levels_ok = (
+                    close > mid_1m and close > mid_5m and price > mid_1m and price > mid_5m
+                    if side == "LONG" else
+                    close < mid_1m and close < mid_5m and price < mid_1m and price < mid_5m
+                )
+                if atr <= 0 or not levels_ok or extension > 0.5 * atr:
+                    evidence = None
+            except (KeyError, TypeError, ValueError, OverflowError):
+                evidence = None
+        if evidence is not None:
+            return True, "PERMIT_LOBSTER_MAPPED_TURN_REVERSAL", {
+                "last_exit_reason": last_exit_reason,
+                "mapped_5m_turn": evidence,
+                "15m_directional_veto_disabled": True,
+                "native_5m_bar_wait_disabled": True,
+            }
+        return False, "BLOCKED_LOBSTER_WAIT_MAPPED_5M_REVERSAL", {
+            "last_exit_reason": last_exit_reason,
+        }
+
     # 2. 解析 5M / 15M 已收盤結構（只看平倉後形成的完整 5M K 棒）
     from core.services.exits.htf_two_stage_exit import _resolve_5m_15m_metrics
     m5, m15 = _resolve_5m_15m_metrics(frame_1m, frame_5m=frame_5m, frame_15m=frame_15m)
@@ -202,8 +434,14 @@ def evaluate_post_exit_5m_reentry_gate(
                 return False, "BLOCKED_WAIT_5M_BULL_REENTRY_STRUCTURE", {
                     "5m_close": m5["close"], "5m_open": m5["open"], "5m_mid": m5["mid"],
                 }
-        if m15 is None:
+        if m15 is None and not lobster:
             return False, "BLOCKED_POST_EXIT_15M_DATA_UNAVAILABLE", {}
+        if lobster:
+            return True, "PERMIT_POST_EXIT_SAME_SIDE_REENTRY", {
+                "bar_5m_ms": bar_5m_ms,
+                "last_exit_5m_ms": last_exit_5m_ms,
+                "lobster_15m_veto_disabled": True,
+            }
         if side == "LONG":
             m15_supports_side = (
                 m15["slope_curr"] > 0
@@ -232,6 +470,64 @@ def evaluate_post_exit_5m_reentry_gate(
         }
 
     # 4. 反手開立相反方向：須 5M 完整收盤確認新結構，且 15M 不再明確強力支持原持倉方向
+    # A normal midline/cycle reversal gets a short, symmetric fast-flip window.
+    # Risk exits deliberately never enter this path.
+    if side != last_closed_side and abnormal_exit and bars_after_exit < REENTRY_COOLDOWN_BARS:
+        return False, "BLOCKED_FLIP_FORBIDDEN_AFTER_RISK_EXIT", {
+            "bars_after_exit": bars_after_exit,
+            "required_cooldown_bars": REENTRY_COOLDOWN_BARS,
+            "last_exit_reason": last_exit_reason,
+        }
+    if side != last_closed_side:
+        normal_exit = any(token in last_exit_reason for token in _NORMAL_FLIP_EXIT_TOKENS) and not any(
+            token in last_exit_reason for token in _RISK_EXIT_TOKENS
+        )
+        # current_1m_bar_ms is an opening timestamp; evaluate its close edge.
+        age_ms = (effective_1m_ms + 60_000 - last_exit_ts_ms) if last_exit_ts_ms > 0 else 2**63
+        if normal_exit and 0 <= age_ms <= 600_000:
+            try:
+                from core.services.candle_data import closed_entry_candles
+                bars = closed_entry_candles(frame_1m)
+                if bars is None or len(bars) < 2:
+                    raise ValueError("two closed 1m bars required")
+                mid = float(m5["mid"])
+                close = float(bars.iloc[-1]["close"])
+                price = float(quote if quote is not None else close)
+                if (side == "LONG" and not (close > mid and price > mid)) or (
+                    side == "SHORT" and not (close < mid and price < mid)
+                ):
+                    return False, "BLOCKED_FLIP_5M_MID_NOT_CROSSED", {"close": close, "m5_mid": mid}
+                # Require two meaningful directional closed bodies; doji and tiny bodies fail closed.
+                directional = []
+                for _, row in bars.iloc[-2:].iterrows():
+                    op, cl = float(row["open"]), float(row["close"])
+                    atr = float(row.get("atr", 0.0) or 0.0)
+                    body = abs(cl - op)
+                    threshold = max(atr * 0.05, abs(cl) * 0.00005)
+                    directional.append(cl > op and body >= threshold if side == "LONG" else cl < op and body >= threshold)
+                if not all(directional):
+                    code = "BLOCKED_FLIP_DOJI_OR_SMALL_BODY" if any(
+                        abs(float(r["close"]) - float(r["open"])) <= max(float(r.get("atr", 0.0) or 0.0) * 0.05, abs(float(r["close"])) * 0.00005)
+                        for _, r in bars.iloc[-2:].iterrows()
+                    ) else "BLOCKED_FLIP_1M_MOMENTUM_UNCONFIRMED"
+                    return False, code, {"directional_bodies": directional}
+                if frame_5m is not None and len(frame_5m):
+                    rail = "kc_upper" if side == "LONG" else "kc_lower"
+                    if rail in frame_5m.columns:
+                        outer = float(frame_5m.iloc[-1][rail])
+                        if (side == "LONG" and price >= outer) or (side == "SHORT" and price <= outer):
+                            return False, "BLOCKED_FLIP_CHASE_OUTER_KC", {"price": price, "outer_rail": outer}
+                # 15m slope is intentionally not a veto; reject only if price remains
+                # on the wrong side of its midline (clear macro resistance/support).
+                if m15 is not None and ((side == "LONG" and price < float(m15["mid"])) or (side == "SHORT" and price > float(m15["mid"]))):
+                    return False, "BLOCKED_FLIP_15M_MIDLINE_PRESSURE", {"price": price, "15m_mid": m15["mid"]}
+            except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError):
+                return False, "BLOCKED_FLIP_CONFIRMATION_DATA_INVALID", {}
+            return True, "PERMIT_POST_EXIT_FAST_FLIP", {
+                "flip_age_ms": age_ms, "flip_ttl_ms": 600_000,
+                "15m_slope_veto_disabled": True, "closed_1m_momentum_bars": 2,
+            }
+        # An expired normal-exit ticket uses the ordinary, full 5m/15m gate below.
     if last_exit_5m_ms > 0 and bar_5m_ms <= last_exit_5m_ms:
         return False, "BLOCKED_WAIT_NEW_5M_CANDLE_AFTER_EXIT", {
             "bar_5m_ms": bar_5m_ms,

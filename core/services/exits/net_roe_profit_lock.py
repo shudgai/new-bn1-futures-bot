@@ -119,8 +119,7 @@ def evaluate_net_roe_profit_lock(
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
     """
     單筆持倉之 Net ROE 動態鎖利：
-    - Peak Net ROE 達 10% 啟動，底線由 +4% 緩升至峰值 +20% 時的 +12%。
-      峰值超過 +20% 後，底線以峰值減 8 個百分點追蹤。
+    - Peak Net ROE 達 +10% 啟動，初始底線 +5%；其後每增加 5 個百分點，底線提高 5 個百分點。
     - Peak Net ROE 單調遞增，不隨回落或重啟歸零；新 position_uid 獨立計算。
     """
     import time
@@ -146,7 +145,7 @@ def evaluate_net_roe_profit_lock(
             f"{position.get('entry_price')}:{position.get('qty', position.get('quantity'))}"
         )
     )
-    state = position.get("net_roe_profit_lock_state")
+    state = position.get("net_roe_profit_lock_state") or extra.get("net_roe_profit_lock_state")
     same_position = isinstance(state, dict) and state.get("position_uid") == pos_uid
     same_rule = (
         same_position
@@ -199,6 +198,14 @@ def evaluate_net_roe_profit_lock(
     position["profit_lock_floor"] = floor
     position["profit_lock_stage"] = stage
     position["last_profit_lock_update"] = now_ts
+    extra.update({
+        "net_roe_profit_lock_state": state,
+        "profit_lock_active": active,
+        "peak_net_roe": peak_roe,
+        "profit_lock_floor": floor,
+        "profit_lock_stage": stage,
+        "last_profit_lock_update": now_ts,
+    })
 
     meta = {
         "position_uid": pos_uid,

@@ -60,7 +60,7 @@ def test_final_mtf_revalidation_does_not_skip_live_candle_color():
 
     allowed, reason = revalidate_entry_method(
         _live_frame(100.0, 99.0),
-        symbol="龙虾/USDT",
+        symbol="TEST/USDT",
         side="LONG",
         quote=99.0,
         context={"entry_method_authority": "MTF_KC_STATE_MACHINE"},
@@ -99,6 +99,71 @@ def test_candle_color_gate_tolerates_minor_exchange_clock_skew():
     assert entry_candle_color_problem(frame, 101.0, "LONG") is None
 
 
+def test_long_doji_is_blocked_even_with_bullish_mtf_location(monkeypatch):
+    import core.config
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    now_ms = time.time() * 1000
+    live_ts = int(now_ms // 60_000) * 60_000
+    frame = pd.DataFrame([
+        {
+            "timestamp": live_ts - 60_000, "is_closed": True,
+            "open": 104.0, "high": 104.2, "low": 103.8, "close": 104.0,
+            "atr": 1.0, "ma5": 103.0, "kc_middle": 102.5,
+        },
+        {
+            "timestamp": live_ts, "is_closed": False,
+            "open": 104.0, "high": 104.1, "low": 103.9, "close": 104.0,
+            "atr": 1.0, "ma5": 103.0, "kc_middle": 102.5,
+        },
+    ])
+    frame.attrs.update({
+        "entry_finality_verified": True,
+        "timeframe_ms": 60_000,
+        "snapshot_ms": now_ms,
+        "htf_trend_summary": {
+            "5m": {"prev_mid": 100.0, "mid": 101.0},
+            "15m": {"prev_mid": 99.0, "mid": 100.0},
+        },
+    })
+    assert entry_candle_color_problem(frame, 104.0, "LONG", symbol="龙虾/USDT") == (
+        "BLOCKED_LONG_ON_DOJI_CANDLE"
+    )
+
+    frame.attrs["htf_trend_summary"]["15m"]["mid"] = 99.0
+    assert entry_candle_color_problem(
+        frame, 104.0, "LONG", symbol="龙虾/USDT",
+    ) == "BLOCKED_LONG_ON_DOJI_CANDLE"
+
+
+def test_bullish_mtf_doji_bypass_does_not_allow_bearish_live_candle():
+    now_ms = time.time() * 1000
+    live_ts = int(now_ms // 60_000) * 60_000
+    frame = pd.DataFrame([
+        {
+            "timestamp": live_ts - 60_000, "is_closed": True,
+            "open": 103.0, "high": 104.0, "low": 102.0, "close": 103.5,
+            "ma5": 103.0, "kc_middle": 102.5,
+        },
+        {
+            "timestamp": live_ts, "is_closed": False,
+            "open": 105.0, "high": 105.0, "low": 104.0, "close": 104.0,
+            "ma5": 103.0, "kc_middle": 102.5,
+        },
+    ])
+    frame.attrs.update({
+        "entry_finality_verified": True,
+        "timeframe_ms": 60_000,
+        "snapshot_ms": now_ms,
+        "htf_trend_summary": {
+            "5m": {"prev_mid": 100.0, "mid": 101.0},
+            "15m": {"prev_mid": 99.0, "mid": 100.0},
+        },
+    })
+    assert entry_candle_color_problem(
+        frame, 104.0, "LONG",
+    ) == "BLOCKED_LONG_ON_BEARISH_CANDLE"
+
+
 def test_verify_runner_1m_entry_finality_marks_valid_snapshot_and_rejects_invalid():
     from core.services.market_data_service import frame_from_ohlcv_snapshot
     from core.services.symbol_runner import _verify_runner_1m_entry_finality
@@ -121,6 +186,8 @@ def test_verify_runner_1m_entry_finality_marks_valid_snapshot_and_rejects_invali
     assert "entry_finality_verified" not in frame.attrs
     assert _verify_runner_1m_entry_finality(frame) is True
     assert frame.attrs["entry_finality_verified"] is True
+    frame.loc[frame.index[-1], "high"] = 100.6
+    frame.loc[frame.index[-1], "low"] = 100.0
     assert entry_candle_color_problem(frame, 100.5, "LONG") is None
 
     # Explicit False must never be overwritten.
@@ -162,6 +229,12 @@ def test_process_single_symbol_runner_verifies_1m_snapshot_and_opens(monkeypatch
         c = 100.0 + 0.05 * i
         o = c - 0.02
         rows_1m.append([bar_1m - (39 - i) * 60_000, o, c + 0.20, o - 0.20, c, 1000.0])
+    # Make the last fully closed bar pass the active 8006 BodyATR/BodyRatio gates.
+    closed_index = -2
+    closed_close = rows_1m[closed_index][4]
+    rows_1m[closed_index][1] = closed_close - 0.25
+    rows_1m[closed_index][2] = closed_close + 0.15
+    rows_1m[closed_index][3] = closed_close - 0.40
     # Live forming candle is green and within 1 ATR of closed MA5
     live_open = rows_1m[-1][1]
     quote = live_open + 0.05
@@ -170,7 +243,7 @@ def test_process_single_symbol_runner_verifies_1m_snapshot_and_opens(monkeypatch
 
     bar_5m = int(now_ms // 300_000) * 300_000 - 300_000
     rows_5m = [
-        [bar_5m - (29 - i) * 300_000, 95.0 + 0.2 * i, 95.3 + 0.2 * i, 94.9 + 0.2 * i, 95.2 + 0.2 * i, 5000.0]
+        [bar_5m - (29 - i) * 300_000, 100.4 + 0.06 * i, 100.7 + 0.06 * i, 100.3 + 0.06 * i, 100.6 + 0.06 * i, 5000.0]
         for i in range(30)
     ]
     bar_15m = int(now_ms // 900_000) * 900_000 - 900_000

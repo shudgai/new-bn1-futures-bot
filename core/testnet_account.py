@@ -3572,7 +3572,7 @@ class BinanceTestnetAccount:
             return False
 
         from core.services.entry_contract import entry_candle_color_problem
-        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper())
+        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
         if color_problem:
             self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
             return False
@@ -4156,7 +4156,7 @@ class BinanceTestnetAccount:
             _guard_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
 
         from core.services.entry_contract import entry_candle_color_problem
-        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper())
+        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
         if color_problem:
             self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
             return False
@@ -4854,7 +4854,24 @@ class BinanceTestnetAccount:
                 return False
             if exit_frame is None:
                 exit_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
-        if not UltimateExitGatekeeper.can_execute_exit(
+        from core.services.lobster_5m_policy import lobster_close_authority_problem
+        frame_5m = getattr(self, "_macro_trend_frame_5m", {})
+        frame_5m = frame_5m.get(symbol) if isinstance(frame_5m, dict) else None
+        close_problem = lobster_close_authority_problem(
+            symbol, position.get("side", ""), close_reason,
+            exit_frame, frame_5m, position=position, current_price=current_price,
+        )
+        if close_problem:
+            self.log(
+                f"POSITION_EXIT_BLOCK symbol={symbol} reason={close_reason} "
+                f"authority={close_problem}", "WARNING",
+            )
+            return False
+        lobster_verified_v2_lock = (
+            str(close_reason).upper() == "EXIT_BY_NET_ROE_PROFIT_LOCK"
+            and close_problem is None
+        )
+        if not lobster_verified_v2_lock and not UltimateExitGatekeeper.can_execute_exit(
             symbol, position, meta, close_reason, current_price,
             is_manual=is_manual, frame=exit_frame,
         ):

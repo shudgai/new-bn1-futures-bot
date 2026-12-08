@@ -3,6 +3,7 @@ import math
 import time
 import logging
 import pandas as pd
+from types import SimpleNamespace
 
 import numpy as np
 from core.config import TAKER_FEE_RATE, SLIPPAGE_PCT
@@ -1021,20 +1022,26 @@ def entry_candle_shape_problem(frame, quote=None, decision=None):
                         min_body_ratio = 0.20
                 except (KeyError, TypeError, ValueError, IndexError, OverflowError):
                     pass
-            wick_problem = wick_exhaustion_problem(
-                candle, decision.get('side') if decision else None,
-                quote=close if is_live else None,
-                min_body_ratio=min_body_ratio,
+            side = decision.get("side") if decision else None
+            strong_trend_context = bool(
+                side in ("LONG", "SHORT")
+                and _strong_trend_doji_context(frame, close, side, candle=candle)
             )
-            if wick_problem:
-                return wick_problem
+            if not strong_trend_context:
+                wick_problem = wick_exhaustion_problem(
+                    candle, side,
+                    quote=close if is_live else None,
+                    min_body_ratio=min_body_ratio,
+                )
+                if wick_problem:
+                    return wick_problem
             body = abs(close - opening)
-            if body <= 0:
+            if body <= 0 and not strong_trend_context:
                 return (
                     "BLOCKED_LIVE_LONG_WICK_OR_DOJI"
                     if is_live else "BLOCKED_ENTRY_WICK_OR_DOJI"
                 )
-            if phase == "WICK_NEXT_BAR_CONFIRM":
+            if phase == "WICK_NEXT_BAR_CONFIRM" and not strong_trend_context:
                 if decision.get('confirmation_kind') == 'OVERSIZED_BODY':
                     confirmed = _small_body_impulse_confirmation(
                         candle, decision.get('side'),
@@ -1056,8 +1063,7 @@ def entry_candle_shape_problem(frame, quote=None, decision=None):
                               else 'BLOCKED_SHORT_WICK_NEXT_BAR_CONFIRMATION')
                     )
                 continue
-            side = decision.get("side") if decision else None
-            if side in ("LONG", "SHORT"):
+            if side in ("LONG", "SHORT") and not strong_trend_context:
                 directional_wick = (
                     high - max(opening, close)
                     if side == "LONG"
@@ -1181,7 +1187,7 @@ def continuation_direction_problem(side, opening, close, ma5, previous_ma5):
         return 'BLOCKED_BY_INVALID_CONTINUATION_DATA'
 
 
-def entry_candle_color_problem(frame, quote, side):
+def entry_candle_color_problem(frame, quote, side, symbol=None):
     """Require a verified, current 1m candle to agree with the order direction."""
     try:
         if (
@@ -1233,15 +1239,82 @@ def entry_candle_color_problem(frame, quote, side):
             or low > min(opening, live_close)
         ):
             return 'BLOCKED_ACTIVE_LIVE_CANDLE_UNAVAILABLE'
-        if close == opening:
-            return 'BLOCKED_LONG_ON_DOJI_CANDLE' if side == 'LONG' else 'BLOCKED_SHORT_ON_DOJI_CANDLE'
+        live_candle = SimpleNamespace(
+            open=opening, high=high, low=low, close=live_close,
+        )
+        # Candle direction is a hard side constraint.  In particular, mapped
+        # LOBSTER trend turns may relax doji/wick shape checks, but must never
+        # authorize a SHORT on a bullish (green) candle or a LONG on a bearish
+        # (red) candle.
         if side == 'LONG' and close < opening:
             return 'BLOCKED_LONG_ON_BEARISH_CANDLE'
         if side == 'SHORT' and close > opening:
             return 'BLOCKED_SHORT_ON_BULLISH_CANDLE'
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        scoped_policy = lobster_5m_policy_enabled(symbol)
+        if scoped_policy:
+            strong_trend_context = _strong_trend_doji_context(
+                frame, close, side, candle=bar, symbol=symbol,
+            )
+            if strong_trend_context:
+                # The validated mapped 5m/1m entry is the Lobster candle
+                # authority for doji and wick shape checks. Direction was
+                # already validated above and remains a hard requirement.
+                return None
+            live_high = max(high, opening, close)
+            live_low = min(low, opening, close)
+            body = abs(close - opening)
+            has_long_wick = (
+                live_high - max(opening, close) > 0.7 * body
+                or min(opening, close) - live_low > 0.7 * body
+            )
+            pattern_blocked = is_entry_doji(live_candle, close) or has_long_wick
+        else:
+            # Keep the pre-existing candle rule unchanged for other services.
+            strong_trend_context = False
+            pattern_blocked = close == opening
+        if pattern_blocked:
+            if scoped_policy and strong_trend_context:
+                return None
+            return 'BLOCKED_LONG_ON_DOJI_CANDLE' if side == 'LONG' else 'BLOCKED_SHORT_ON_DOJI_CANDLE'
         return None
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
         return 'BLOCKED_BY_INVALID_CANDLE_COLOR_DATA'
+
+
+def _strong_trend_doji_context(frame, quote, side, candle=None, symbol=None):
+    """Allow LOBSTER candle shapes only with a valid mapped 5m/1m entry."""
+    try:
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if not lobster_5m_policy_enabled(symbol):
+            return False
+        if side not in ('LONG', 'SHORT'):
+            return False
+        attrs = getattr(frame, "attrs", {}) or {}
+        supplied = attrs.get("lobster_mapped_5m_turn") if isinstance(attrs, dict) else None
+        if isinstance(supplied, dict) and supplied.get("valid") is True:
+            mid_1m = float(supplied.get("kc_middle_1m") or 0.0)
+            mid_5m = float(supplied.get("kc_middle_5m") or 0.0)
+            atr = float(supplied.get("atr_5m") or 0.0)
+            upper = float(supplied.get("kc_upper_5m") or 0.0)
+            lower = float(supplied.get("kc_lower_5m") or 0.0)
+            price = float(quote or 0.0)
+            direction_ok = str(supplied.get("direction") or "").upper() == side
+            levels_ok = (
+                price > mid_1m and price > mid_5m
+                if side == "LONG" else price < mid_1m and price < mid_5m
+            )
+            extension = max(0.0, price - upper) if side == "LONG" else max(0.0, lower - price)
+            if (
+                direction_ok and levels_ok and atr > 0
+                and extension <= 0.5 * atr
+                and float(supplied.get("turn_age_1m_bars") or 99) <= 3
+            ):
+                return True
+        from core.services.mapped_5m_kc import lobster_mapped_5m_entry_evidence
+        return lobster_mapped_5m_entry_evidence(frame, quote, side=side) is not None
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return False
 
 
 def continuation_kc_problem(frame, side):
@@ -1293,12 +1366,12 @@ def continuation_kc_problem(frame, side):
         return 'BLOCKED_BY_INVALID_CONTINUATION_DATA'
 
 
-def entry_direction_problem(frame, quote, side):
+def entry_direction_problem(frame, quote, side, symbol=None):
     """Hard direction firewall shared by every entry route and final submit check."""
     try:
         if side not in ('LONG', 'SHORT') or frame is None or frame.empty:
             return 'BLOCKED_BY_INVALID_CONTINUATION_DATA'
-        candle_problem = entry_candle_color_problem(frame, quote, side)
+        candle_problem = entry_candle_color_problem(frame, quote, side, symbol=symbol)
         if candle_problem:
             return candle_problem
         live = frame.iloc[-1]
