@@ -653,6 +653,29 @@ class DualTrackExitStrategy(IExitStrategy):
         """出場主入口：以 TrendHoldingImmunityGate 作為出場流程的第一道最高防禦閘門，未獲放行者不得平倉。"""
         import logging
 
+        symbol = (
+            position.get("symbol")
+            if isinstance(position, dict)
+            else getattr(position, "symbol", None)
+        ) or kwargs.get("symbol")
+        from core.services.lobster_5m_policy import (
+            lobster_1m_midline_exit_evidence,
+            lobster_5m_policy_enabled,
+        )
+        if lobster_5m_policy_enabled(str(symbol or "")):
+            side = (
+                position.get("side")
+                if isinstance(position, dict)
+                else getattr(position, "side", None)
+            )
+            evidence = lobster_1m_midline_exit_evidence(
+                frame, str(getattr(side, "value", side) or ""), position=position,
+            )
+            return (
+                "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL"
+                if evidence is not None else None
+            )
+
         candidate_exit = self._evaluate_raw_exit(position, frame=frame, current_price=current_price, is_closed=is_closed, **kwargs)
         if not candidate_exit:
             return None

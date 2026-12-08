@@ -1502,6 +1502,17 @@ class BinanceTestnetAccount:
             return self.unrealized_pnl
 
         for symbol, pos in list(self.positions.items()):
+            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+            if lobster_5m_policy_enabled(symbol):
+                meta = self.position_meta.setdefault(symbol, {})
+                for source in (pos, meta):
+                    source.update(
+                        sl=0.0, stop_loss=0.0, stop_loss_price=0.0,
+                        atr_sl=0.0, initial_sl=0.0, initial_risk=0.0,
+                        tp=0.0, take_profit_price=0.0,
+                        trailing_stop_price=0.0,
+                    )
+                continue
             if staged_enabled(pos, self.position_meta.get(symbol, {})):
                 # The staged dispatcher/transport owns all exits and protection.
                 continue
@@ -2360,6 +2371,16 @@ class BinanceTestnetAccount:
 
 
     async def _create_orphan_protection(self, symbol: str, pos: dict, meta: dict) -> None:
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(symbol):
+            for source in (pos, meta):
+                source.update(
+                    sl=0.0, stop_loss=0.0, stop_loss_price=0.0,
+                    atr_sl=0.0, initial_sl=0.0, initial_risk=0.0,
+                    tp=0.0, take_profit_price=0.0,
+                    trailing_stop_price=0.0,
+                )
+            return
         side = pos["side"]
         entry_p = pos["entry_price"]
         atr = meta.get("atr") or entry_p * 0.015
@@ -2420,6 +2441,9 @@ class BinanceTestnetAccount:
             return True
         restoration_ok = True
         for symbol, pos in list(self.positions.items()):
+            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+            if lobster_5m_policy_enabled(symbol):
+                continue
             if staged_enabled(pos, self.position_meta.get(symbol, {})):
                 # The staged dispatcher/transport owns all exits and protection.
                 continue
@@ -3460,6 +3484,8 @@ class BinanceTestnetAccount:
         if amount_usdt <= 0:
             self.log(f"🛑 {symbol} 下單金額為 0，拒絕開倉", "WARNING")
             return False
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster_policy_active = lobster_5m_policy_enabled(symbol)
         entry_mode = str(dict(entry_context or {}).get("entry_mode") or "").upper()
         if entry_mode == "CHANNEL_SWING":
             if not valid_entry_atr(atr):
@@ -3482,6 +3508,9 @@ class BinanceTestnetAccount:
             except ValueError as exc:
                 self.log(f"🛑 {symbol} 進場前 SL/TP 驗證失敗：{exc}", "WARNING")
                 return False
+        if lobster_policy_active:
+            sl = 0.0
+            tp = 0.0
         await self._ensure_markets()
         leverage = leverage or (
             get_signal_leverage(symbol, signal_score)
@@ -3544,10 +3573,16 @@ class BinanceTestnetAccount:
             lobster_5m_policy_enabled,
             lobster_5m_state_entry_authorized,
         )
+        _lobster_entry_context = (entry_context or {}).get("meta") or (entry_context or {})
         _lobster_verified_entry = bool(
             lobster_5m_policy_enabled(symbol)
             and lobster_5m_state_entry_authorized(
-                (entry_context or {}).get("meta"), side,
+                _lobster_entry_context.get("lobster_3m1m_state_entry")
+                or _lobster_entry_context.get("lobster_5m_state_entry"),
+                side,
+                frame_1m=_guard_frame,
+                frame_3m=_lobster_entry_context.get("frame_3m"),
+                quote=price,
             )
         )
 
@@ -3887,12 +3922,14 @@ class BinanceTestnetAccount:
                 # 兩邊可能疊出重複的止損止盈單。先清一次掛單，確保接下來建的
                 # 是唯一一組，不管是不是搶輸了孤兒保護機制一步。
                 await self._cancel_all_orders(symbol)
-                if (POSITION_HARD_STOPS_ENABLED and ENABLE_EXCHANGE_INITIAL_STOP_LOSS
+                if (not lobster_policy_active
+                        and POSITION_HARD_STOPS_ENABLED and ENABLE_EXCHANGE_INITIAL_STOP_LOSS
                         and sl_price > 0):
                     await self._create_protection_order(
                         symbol, close_side, "STOP_MARKET", qty, sl_price,
                     )
-                if (not (is_channel_swing or is_wild_swing)
+                if (not lobster_policy_active
+                        and not (is_channel_swing or is_wild_swing)
                         and not bool(entry_context.get("manual_entry"))
                         and not bool(entry_context.get("managed_by_bot"))
                         and not bool(entry_context.get("trend_lock_managed"))
@@ -3915,7 +3952,7 @@ class BinanceTestnetAccount:
             fee = qty * execution_price * TAKER_FEE_RATE
             from core.services.exits.hard_stop_service import NEW_POSITION_LOSS_POLICY
 
-            if not POSITION_HARD_STOPS_ENABLED:
+            if not POSITION_HARD_STOPS_ENABLED or lobster_policy_active:
                 for key in ("sl", "stop_loss", "atr_sl", "initial_sl", "initial_risk"):
                     entry_context.pop(key, None)
                 entry_context.update(
@@ -4807,6 +4844,10 @@ class BinanceTestnetAccount:
             return False
         position = self.positions[symbol]
         meta = self.position_meta.get(symbol, {})
+        from core.services.lobster_5m_policy import lobster_midline_exit_reason
+        lobster_midline_candidate = lobster_midline_exit_reason(
+            symbol, close_reason,
+        )
         frames = getattr(self, "_channel_exit_frames", {})
         entry_frame = frames.get(symbol) if isinstance(frames, dict) else None
         if not entry_candle_exit_allowed(
@@ -4892,11 +4933,12 @@ class BinanceTestnetAccount:
                 f"authority={close_problem}", "WARNING",
             )
             return False
+        lobster_authorized_exit = bool(lobster_midline_candidate and close_problem is None)
         lobster_verified_v2_lock = (
             str(close_reason).upper() == "EXIT_BY_NET_ROE_PROFIT_LOCK"
             and close_problem is None
         )
-        if not lobster_verified_v2_lock and not UltimateExitGatekeeper.can_execute_exit(
+        if not (lobster_verified_v2_lock or lobster_authorized_exit) and not UltimateExitGatekeeper.can_execute_exit(
             symbol, position, meta, close_reason, current_price,
             is_manual=is_manual, frame=exit_frame,
         ):

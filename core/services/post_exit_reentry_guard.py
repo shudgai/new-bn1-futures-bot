@@ -348,6 +348,8 @@ def post_exit_reentry_problem(
 
     from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
     from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    if lobster_5m_policy_enabled(symbol):
+        return True, "PERMIT_LOBSTER_NO_COOLDOWN", {}
     reason = str(last_trade.get("reason") or "")
     closed_side = str(last_trade.get("side") or "").upper()
     side = str(side or "").upper()
@@ -357,6 +359,8 @@ def post_exit_reentry_problem(
     )
     abnormal_exit = any(token in reason_upper for token in _RISK_EXIT_TOKENS)
     lobster_policy = lobster_5m_policy_enabled(symbol)
+    if lobster_policy:
+        return None
     if (
         closed_side == "SHORT"
         and side == "LONG"
@@ -565,17 +569,11 @@ def evaluate_post_exit_5m_reentry_gate(
             effective_1m_ms = 0
 
     from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-    from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
-    lobster = lobster_5m_policy_enabled(symbol)
+    if lobster_5m_policy_enabled(symbol):
+        return True, "PERMIT_LOBSTER_NO_COOLDOWN", {}
     last_exit_reason = str(getattr(state_machine, "last_closed_reason", "") or "").upper()
-    abnormal_exit = any(token in last_exit_reason for token in _RISK_EXIT_TOKENS)
-    normal_flip_exit = (
-        any(token in last_exit_reason for token in _NORMAL_FLIP_EXIT_TOKENS)
-        and not abnormal_exit
-    )
-    lobster_immediate_flip = bool(lobster and side != last_closed_side and normal_flip_exit)
 
-    if last_exit_1m_ms > 0 and effective_1m_ms > 0 and effective_1m_ms <= last_exit_1m_ms and not lobster_immediate_flip:
+    if last_exit_1m_ms > 0 and effective_1m_ms > 0 and effective_1m_ms <= last_exit_1m_ms:
         return False, "BLOCKED_SAME_1M_BAR_POST_EXIT", {
             "effective_1m_ms": effective_1m_ms,
             "last_exit_1m_ms": last_exit_1m_ms,
@@ -583,7 +581,7 @@ def evaluate_post_exit_5m_reentry_gate(
 
     if signal_bar_ms is not None and signal_bar_ms > 0:
         sig_ms = int(signal_bar_ms * 1000.0 if signal_bar_ms < 1e11 else signal_bar_ms)
-        if last_exit_ts_ms > 0 and sig_ms <= last_exit_ts_ms and not lobster_immediate_flip:
+        if last_exit_ts_ms > 0 and sig_ms <= last_exit_ts_ms:
             return False, "BLOCKED_STALE_PRE_EXIT_SIGNAL", {
                 "signal_bar_ms": sig_ms,
                 "last_exit_timestamp_ms": last_exit_ts_ms,
@@ -593,85 +591,6 @@ def evaluate_post_exit_5m_reentry_gate(
 
     exit_bar_ms = last_exit_1m_ms or (last_exit_ts_ms // 60_000) * 60_000
     bars_after_exit = max(0, int((effective_1m_ms - exit_bar_ms) // 60_000)) if exit_bar_ms > 0 else 0
-
-    if lobster and abnormal_exit:
-        exit_ts_for_check = float(last_exit_ts_ms or last_exit_1m_ms or 0)
-        risk_problem = _lobster_risk_exit_cooldown_problem(
-            frame_1m, frame_5m, exit_ts_ms=exit_ts_for_check, side=side, quote=quote,
-        )
-        if risk_problem is not None:
-            return False, risk_problem, {
-                "target_side": side,
-                "last_exit_reason": last_exit_reason,
-                "bars_after_exit": bars_after_exit,
-            }
-    if lobster and side == last_closed_side:
-        if is_profit_lock_reason(last_exit_reason):
-            exit_ts_for_check = float(last_exit_ts_ms or last_exit_1m_ms or 0)
-            retest_problem = _lobster_profit_lock_retest_problem(
-                frame_1m, frame_5m, exit_ts_ms=exit_ts_for_check, side=side,
-                quote=float(quote or 0.0),
-            )
-            if retest_problem is not None:
-                return False, retest_problem, {
-                    "target_side": side,
-                    "last_exit_reason": last_exit_reason,
-                    "bars_after_exit": bars_after_exit,
-                }
-        elif bars_after_exit < REENTRY_COOLDOWN_BARS:
-            return False, "BLOCKED_LOBSTER_SAME_SIDE_REENTRY_COOLDOWN", {
-                "bars_after_exit": bars_after_exit,
-                "required_bars": REENTRY_COOLDOWN_BARS,
-                "last_exit_reason": last_exit_reason,
-            }
-        return True, "PERMIT_POST_EXIT_SAME_SIDE_REENTRY", {
-            "bars_after_exit": bars_after_exit,
-            "last_exit_reason": last_exit_reason,
-            "lobster_entry_intent_prevalidated": True,
-            "native_5m_candle_shape_veto_disabled": True,
-        }
-    if lobster and side != last_closed_side:
-        from core.services.lobster_5m_policy import lobster_native_5m_kc_state
-        frame_attrs = getattr(frame_1m, "attrs", None)
-        if isinstance(frame_attrs, dict) and frame_5m is not None:
-            frame_attrs.setdefault("df_5m", frame_5m)
-        if isinstance(frame_attrs, dict) and frame_15m is not None:
-            frame_attrs.setdefault("df_15m", frame_15m)
-        resolved_5m = frame_5m if frame_5m is not None else (frame_attrs.get("df_5m") if isinstance(frame_attrs, dict) else None)
-        resolved_15m = frame_15m if frame_15m is not None else (frame_attrs.get("df_15m") if isinstance(frame_attrs, dict) else None)
-        state = lobster_native_5m_kc_state(resolved_5m)
-        if state is not None:
-            try:
-                from core.indicators.dual_timeframe_provider import DualTimeframeProvider
-                trend_15m = DualTimeframeProvider.get_15m_trend(resolved_15m)
-                macro_direction = str(
-                    trend_15m.get("15m_big_trend") or ""
-                ).upper()
-                side_direction = "UP" if side == "LONG" else "DOWN"
-                opposite_15m = (
-                    side == "LONG" and macro_direction in {"DOWN", "BEARISH"}
-                ) or (
-                    side == "SHORT" and macro_direction in {"UP", "BULLISH"}
-                )
-                valid_15m = macro_direction in {
-                    "UP", "DOWN", "BULLISH", "BEARISH", "RANGE",
-                }
-                price = float(quote or 0.0)
-                if (
-                    state.get("direction") == side_direction
-                    and valid_15m and not opposite_15m
-                    and math.isfinite(price) and price > 0
-                ):
-                    return True, "PERMIT_LOBSTER_5M_STATE_FLIP", {
-                        "last_exit_reason": last_exit_reason,
-                        "lobster_5m_state": state,
-                        "immediate_flip": lobster_immediate_flip,
-                    }
-            except (AttributeError, TypeError, ValueError, OverflowError):
-                pass
-        return False, "BLOCKED_LOBSTER_WAIT_5M_REVERSAL_SETUP", {
-            "last_exit_reason": last_exit_reason,
-        }
 
     # 2. 解析 5M / 15M 已收盤結構（只看平倉後形成的完整 5M K 棒）
     from core.services.exits.htf_two_stage_exit import _resolve_5m_15m_metrics

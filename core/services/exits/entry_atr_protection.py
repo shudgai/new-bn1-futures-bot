@@ -132,6 +132,9 @@ def check_trend_lock_exit_permission(position, frame, price) -> bool:
 
 async def enforce_atr_protection(account, symbol, price):
     """Observe peak exits even when the strategy scan is delayed."""
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    if lobster_5m_policy_enabled(symbol):
+        return False
     import copy
     position = account.positions.get(symbol)
     if not position:

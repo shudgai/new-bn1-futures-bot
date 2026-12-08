@@ -7496,6 +7496,8 @@ class ExecutionManager:
 
             reason_upper = str(reason or "").upper()
             manual_exit = bool((meta or {}).get("is_manual")) or "MANUAL" in reason_upper
+            from core.services.lobster_5m_policy import lobster_midline_exit_reason
+            lobster_midline_candidate = lobster_midline_exit_reason(symbol, reason)
             emergency_exit = any(token in reason_upper for token in (
                 "OPPOSITE_KC_BAND_BREACH", "EMERGENCY", "HARD_STOP",
                 "CIRCUIT_BREAKER", "WATERFALL", "CATASTROPHIC_DUMP",
@@ -7531,6 +7533,9 @@ class ExecutionManager:
                         symbol, position_side, reason, _lobster_close_problem,
                     )
                     return False
+            lobster_authorized_exit = bool(
+                lobster_midline_candidate and _lobster_close_problem is None
+            )
             from core.paper_account import PaperAccount
             verified_net_lock_exit = bool(
                 reason_upper == "EXIT_BY_NET_ROE_PROFIT_LOCK"
@@ -7557,6 +7562,7 @@ class ExecutionManager:
                 if (
                     not is_urgent_safety_exit_reason(reason)
                     and not verified_net_lock_exit
+                    and not lobster_authorized_exit
                 ):
                     pivot_ok, pivot_code, _pivot_details = close_5m_pivot_authority(
                         raw_df,
@@ -7588,7 +7594,7 @@ class ExecutionManager:
                     account._channel_exit_frames = {}
                 account._channel_exit_frames[symbol] = raw_df
             if isinstance(account, PaperAccount) and position_side in ("LONG", "SHORT") and not manual_exit:
-                if not emergency_exit:
+                if not emergency_exit and not lobster_authorized_exit:
                     from core.services.paper_dual_trend_policy import paper_exit_reason
 
                     approved_paper_reason = paper_exit_reason(pos_obj, raw_df, price)
@@ -7604,6 +7610,7 @@ class ExecutionManager:
                 and not manual_exit
                 and not paper_policy_exit
                 and not confirmed_pivot_exit
+                and not lobster_authorized_exit
             ):
                 from core.gates.holding_protection_gate import (
                     is_safety_exit_reason,
@@ -7704,7 +7711,7 @@ class ExecutionManager:
                     from core.services.exits.authorized_position_exit import UltimateExitGatekeeper
                     position = positions_dict.get(symbol) if isinstance(positions_dict, dict) else None
                     frame = raw_df if raw_df is not None else getattr(account, "_channel_exit_frames", {}).get(symbol)
-                    if not paper_policy_exit and (position is None or not UltimateExitGatekeeper.can_execute_exit(
+                    if not paper_policy_exit and not lobster_authorized_exit and (position is None or not UltimateExitGatekeeper.can_execute_exit(
                         symbol, position, getattr(account, "position_meta", {}).get(symbol, {}),
                         reason, price, frame=frame,
                         is_bar_closed=(meta or {}).get("is_bar_closed"),
@@ -7909,10 +7916,14 @@ class ExecutionManager:
             lobster_5m_state_authorized = False
             if not manual_entry:
                 from core.services.lobster_5m_policy import (
-                    evaluate_lobster_5m_trend_entry,
+                    evaluate_lobster_3m1m_entry,
+                    lobster_5m_state_entry_authorized,
                     lobster_5m_policy_enabled,
                 )
-                supplied_lobster_signal = (meta or {}).get("lobster_5m_state_entry")
+                supplied_lobster_signal = (
+                    (meta or {}).get("lobster_3m1m_state_entry")
+                    or (meta or {}).get("lobster_5m_state_entry")
+                )
                 if lobster_5m_policy_enabled(symbol):
                     if (
                         not isinstance(supplied_lobster_signal, dict)
@@ -7920,30 +7931,31 @@ class ExecutionManager:
                     ):
                         cls._last_open_error[symbol] = "BLOCKED_LOBSTER_STRATEGY_AUTHORITY_REQUIRED"
                         return False
-                    frame_5m = (meta or {}).get("frame_5m")
-                    frame_15m = (meta or {}).get("frame_15m")
-                    if not isinstance(frame_5m, pd.DataFrame):
-                        frame_5m = (getattr(account, "_macro_trend_frame_5m", {}) or {}).get(symbol)
-                    if not isinstance(frame_15m, pd.DataFrame):
-                        frame_15m = (getattr(account, "_macro_trend_frame_15m", {}) or {}).get(symbol)
+                    frame_3m = (meta or {}).get("frame_3m")
+                    if not isinstance(frame_3m, pd.DataFrame):
+                        frame_3m = (getattr(account, "_macro_trend_frame_3m", {}) or {}).get(symbol)
                     try:
-                        verified_side, _, verified_signal = evaluate_lobster_5m_trend_entry(
-                            frame_5m, frame_15m, float(price),
+                        verified_side, _, verified_signal = evaluate_lobster_3m1m_entry(
+                            entry_frame, frame_3m, float(price),
                             quote_timestamp=(meta or {}).get("quote_timestamp"),
                         )
                     except (TypeError, ValueError, OverflowError):
                         verified_side, verified_signal = None, {}
                     lobster_5m_state_authorized = bool(
-                        verified_side == str(side).upper()
-                        and verified_signal.get("bar_id") == supplied_lobster_signal.get("bar_id")
+                        lobster_5m_state_entry_authorized(
+                            supplied_lobster_signal,
+                            str(side).upper(),
+                        )
+                        and verified_side == str(side).upper()
+                        and verified_signal.get("signal_id") == supplied_lobster_signal.get("signal_id")
                     )
                     if lobster_5m_state_authorized and isinstance(entry_frame, pd.DataFrame):
                         verified_signal = {**verified_signal, "valid": True}
                         if isinstance(meta, dict):
                             meta["lobster_5m_state_entry"] = verified_signal
+                            meta["lobster_3m1m_state_entry"] = verified_signal
                         entry_frame.attrs["lobster_5m_state_entry"] = verified_signal
-                        entry_frame.attrs["df_5m"] = frame_5m
-                        entry_frame.attrs["df_15m"] = frame_15m
+                        entry_frame.attrs["df_3m"] = frame_3m
                     elif not lobster_5m_state_authorized:
                         cls._last_open_error[symbol] = "BLOCKED_LOBSTER_FINAL_5M_STATE_REVALIDATION"
                         return False

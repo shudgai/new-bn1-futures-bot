@@ -128,13 +128,43 @@ def get_qwen_trading_engine_prompt() -> str:
         except Exception:
             pass
     return (
-        "你是專業加密貨幣合約交易決策引擎。請嚴格遵守以下多空雙向轉折規則：\n"
-        "1. 當大週期趨勢已明確翻多（或翻空），且最新收盤 K 線強勢站上（或跌破）通道中軌"
-        "並符合轉折破位豁免條件（距上次反向平倉已間隔至少 1 根完整收盤 K 線）時，"
-        "即使五線共振尚未完全發散排列，不得因均線落後而輸出 HOLD，"
-        "應優先輸出順勢做多（LONG / OPEN_LONG）或做空（SHORT / OPEN_SHORT）訊號。\n"
-        "2. 僅在價格於通道中軌附近無方向反覆糾纏、且大週期處於中性震盪時，才輸出 HOLD。"
+        "只使用已收盤K線：NONE時3M與1M KC中軌同向且最新1M收盤K同色才開倉；"
+        "LONG只在已收盤1M KC中軌轉降時CLOSE_LONG，SHORT只在轉升時CLOSE_SHORT。"
+        "持平不算轉向；不可用MA、影線、外軌或即時K線平倉。"
+        "缺資料時持倉輸出HOLD、空手輸出WAIT。只輸出JSON："
+        '{"action":"OPEN_LONG|OPEN_SHORT|CLOSE_LONG|CLOSE_SHORT|HOLD|WAIT",'
+        '"reason":"8字以內"}'
     )
+
+
+def _closed_kc_candle_payload(frame: Any, *, limit: int = 2) -> list[dict]:
+    from core.services.candle_data import closed_entry_candles
+
+    closed = closed_entry_candles(frame)
+    required = {"timestamp", "open", "high", "low", "close", "kc_middle"}
+    if len(closed) < limit or not required.issubset(closed.columns):
+        return []
+    rows = []
+    for _, row in closed.iloc[-limit:].iterrows():
+        values = {}
+        for key in ("open", "high", "low", "close", "kc_middle", "timestamp"):
+            try:
+                value = float(row[key])
+            except (TypeError, ValueError, OverflowError):
+                return []
+            if not math.isfinite(value):
+                return []
+            values[key] = int(value) if key == "timestamp" else round(value, 12)
+        if (
+            min(values["open"], values["high"], values["low"], values["close"]) <= 0
+            or values["high"] < max(values["open"], values["close"])
+            or values["low"] > min(values["open"], values["close"])
+            or values["high"] <= values["low"]
+            or values["kc_middle"] <= 0
+        ):
+            return []
+        rows.append(values)
+    return rows
 
 
 class LocalAIAdvisor:
@@ -165,6 +195,7 @@ class LocalAIAdvisor:
         self._last_closed_side: Dict[str, str] = {}
         self._wave_re_entry_counts: Dict[str, int] = {}
         self._wave_kc_slopes: Dict[str, str] = {}
+        self._last_open_candle_ts: Dict[str, int] = {}
 
     def _request(self, payload: dict) -> dict:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -360,6 +391,8 @@ class LocalAIAdvisor:
         bars_since_last_close: Optional[int] = None,
         cooldown_active: Optional[bool] = None,
         frame_1m: Any = None,
+        frame_3m: Any = None,
+        position_opened_at: Optional[float] = None,
         last_closed_at: Optional[float] = None,
         use_engine_prompt: Optional[bool] = None,
         ma5_slope: Optional[str] = None,
@@ -370,6 +403,76 @@ class LocalAIAdvisor:
         re_entry_count_in_wave: Optional[int] = None,
     ) -> dict:
         """AI 決策引擎：依據 MSB 結構破位、強勢通道續抱與三重一票否決發出極速決策指令"""
+        from core.services.lobster_5m_policy import (
+            _resolve_closed_3m_frame,
+            evaluate_lobster_3m1m_entry,
+            lobster_1m_midline_exit_evidence,
+            lobster_5m_policy_enabled,
+        )
+        lobster_policy = lobster_5m_policy_enabled(symbol)
+        lobster_decision = None
+        lobster_payload = None
+        if lobster_policy:
+            if frame_3m is None and isinstance(getattr(frame_1m, "attrs", None), dict):
+                frame_3m = frame_1m.attrs.get("df_3m")
+            try:
+                resolved_3m = _resolve_closed_3m_frame(frame_1m, frame_3m)
+                candles_1m = _closed_kc_candle_payload(frame_1m)
+                candles_3m = _closed_kc_candle_payload(resolved_3m)
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+                resolved_3m = None
+                candles_1m = []
+                candles_3m = []
+            lobster_payload = {
+                "policy": "closed_3m_1m_kc_midline",
+                "closed_1m_candles": candles_1m,
+                "closed_3m_candles": candles_3m,
+            }
+            if str(position_status or "").upper() == "LONG":
+                entry_stamp = position_opened_at
+                if entry_stamp is None:
+                    entry_stamp = self._last_open_candle_ts.get(symbol)
+                close_ev = None
+                if entry_stamp is not None:
+                    close_ev = lobster_1m_midline_exit_evidence(
+                        frame_1m, "LONG",
+                        position={"open_timestamp_ms": entry_stamp},
+                    )
+                lobster_decision = (
+                    ("CLOSE_LONG", "中軌轉降", close_ev)
+                    if close_ev else ("HOLD", "中軌未轉", None)
+                )
+            elif str(position_status or "").upper() == "SHORT":
+                entry_stamp = position_opened_at
+                if entry_stamp is None:
+                    entry_stamp = self._last_open_candle_ts.get(symbol)
+                close_ev = None
+                if entry_stamp is not None:
+                    close_ev = lobster_1m_midline_exit_evidence(
+                        frame_1m, "SHORT",
+                        position={"open_timestamp_ms": entry_stamp},
+                    )
+                lobster_decision = (
+                    ("CLOSE_SHORT", "中軌轉升", close_ev)
+                    if close_ev else ("HOLD", "中軌未轉", None)
+                )
+            else:
+                entry_side, entry_reason, entry_evidence = evaluate_lobster_3m1m_entry(
+                    frame_1m, resolved_3m, current_price,
+                )
+                lobster_decision = (
+                    ("OPEN_LONG", "雙中軌向上", entry_evidence)
+                    if entry_side == "LONG" else
+                    ("OPEN_SHORT", "雙中軌向下", entry_evidence)
+                    if entry_side == "SHORT" else
+                    ("WAIT", "收盤訊號不足", entry_evidence or {"blocked": entry_reason})
+                )
+            lobster_payload["deterministic_decision"] = {
+                "action": lobster_decision[0],
+                "reason": lobster_decision[1],
+                "evidence": lobster_decision[2] or {},
+            }
+
         status_label = "大週期牛市 (順勢做多)" if str(macro_trend).upper() in ("BULLISH", "BULL", "LONG", "UP") else "大週期熊市 (順勢做空)"
         is_bull = "牛市" in status_label or str(macro_trend).upper() in ("BULLISH", "BULL", "LONG", "UP")
         is_bear = not is_bull
@@ -416,6 +519,21 @@ class LocalAIAdvisor:
                 cooldown_active = bool(bars_since_last_close < 2)
             else:
                 cooldown_active = False
+
+        if not self.enabled and lobster_policy:
+            action, reason, evidence = lobster_decision
+            return {
+                "macro_trend": str(macro_trend),
+                "status_label": status_label,
+                "position_state": position_status,
+                "cycle_status": "3M/1M KC closed",
+                "candle_position": "confirmed closed candles only",
+                "risk_check": "lobster deterministic policy",
+                "action": action,
+                "reason": reason,
+                "summary": reason,
+                "evidence": evidence or {},
+            }
 
         if not self.enabled:
             action = "HOLD"
@@ -496,6 +614,50 @@ class LocalAIAdvisor:
             }
 
         system_content = get_qwen_trading_engine_prompt()
+        decision_input = {
+            "task": "evaluate_trading_decision",
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "htf_trend": str(macro_trend).upper(),
+            "macro_trend": macro_trend,
+            "position_status": position_status,
+            "entry_price": float(entry_price or 0.0),
+            "current_price": float(current_price or 0.0),
+            "max_favorable_price": float(
+                max_favorable_price if max_favorable_price is not None else current_price
+            ),
+            "holding_hours": float(holding_hours or 0.0),
+            "highest_profit_margin": highest_profit_margin,
+            "current_ma3": current_ma3,
+            "current_ma15": current_ma15,
+            "ma3_slope": ma3_slope,
+            "ma5_slope": ma5_slope,
+            "kc_upper_slope": kc_upper_slope,
+            "kc_mid_slope": kc_mid_slope,
+            "kc_lower_slope": kc_lower_slope,
+            "ma15_slope": ma15_slope,
+            "five_lines_alignment": five_lines_alignment,
+            "candle_body_vs_midband": candle_body_vs_midband,
+            "closed_candle": closed_candle,
+            "re_entry_count_in_wave": int(
+                re_entry_count_in_wave
+                if re_entry_count_in_wave is not None
+                else current_re_entry_count
+            ),
+            "volume_ratio": round(float(volume_ratio), 2),
+            "bars_since_last_close": bars_since_last_close,
+            "cooldown_active": bool(cooldown_active),
+        }
+        if lobster_policy:
+            decision_input = {
+                key: value
+                for key, value in decision_input.items()
+                if key in {
+                    "task", "symbol", "position_status", "entry_price",
+                    "current_price",
+                }
+            }
+            decision_input.update(lobster_payload or {})
         payload = {
             "model": "local",
             "messages": [
@@ -505,37 +667,7 @@ class LocalAIAdvisor:
                 },
                 {
                     "role": "user",
-                    "content": json.dumps(
-                        {
-                            "task": "evaluate_trading_decision",
-                            "symbol": symbol,
-                            "timeframe": timeframe,
-                            "htf_trend": str(macro_trend).upper(),
-                            "macro_trend": macro_trend,
-                            "position_status": position_status,
-                            "entry_price": float(entry_price or 0.0),
-                            "current_price": float(current_price or 0.0),
-                            "max_favorable_price": float(max_favorable_price if max_favorable_price is not None else current_price),
-                            "holding_hours": float(holding_hours or 0.0),
-                            "highest_profit_margin": highest_profit_margin,
-                            "current_ma3": current_ma3,
-                            "current_ma15": current_ma15,
-                            "ma3_slope": ma3_slope,
-                            "ma5_slope": ma5_slope,
-                            "kc_upper_slope": kc_upper_slope,
-                            "kc_mid_slope": kc_mid_slope,
-                            "kc_lower_slope": kc_lower_slope,
-                            "ma15_slope": ma15_slope,
-                            "five_lines_alignment": five_lines_alignment,
-                            "candle_body_vs_midband": candle_body_vs_midband,
-                            "closed_candle": closed_candle,
-                            "re_entry_count_in_wave": int(re_entry_count_in_wave if re_entry_count_in_wave is not None else current_re_entry_count),
-                            "volume_ratio": round(float(volume_ratio), 2),
-                            "bars_since_last_close": bars_since_last_close,
-                            "cooldown_active": bool(cooldown_active),
-                        },
-                        ensure_ascii=False,
-                    ),
+                    "content": json.dumps(decision_input, ensure_ascii=False),
                 },
             ],
             "temperature": 0,
@@ -557,7 +689,7 @@ class LocalAIAdvisor:
                 "OPEN_LONG", "OPEN_SHORT",
                 "CLOSE_LONG", "CLOSE_SHORT",
                 "CLOSE_LONG_AND_OPEN_SHORT", "CLOSE_SHORT_AND_OPEN_LONG",
-                "HOLD",
+                "HOLD", "WAIT",
             }
             raw_action = str(parsed.get("action", "HOLD")).upper().strip()
             action = raw_action if raw_action in allowed_actions else "HOLD"
@@ -570,6 +702,11 @@ class LocalAIAdvisor:
             reason = str(
                 parsed.get("reason") or parsed.get("summary") or exit_trigger_reason or ""
             )[:300]
+            if lobster_policy:
+                action, reason, _evidence = lobster_decision
+                re_entry_triggered = False
+                is_waterfall_or_surge = False
+                is_reverse_action = False
             cycle_status = str(
                 parsed.get("cycle_status")
                 or f"5M={parsed.get('five_minute_midline', kc_mid_slope)} | 15M={parsed.get('fifteen_minute_midline', macro_trend)}"
@@ -588,7 +725,7 @@ class LocalAIAdvisor:
                 if self.last_action_candle_ts.get(symbol) == candle_ts:
                     action = "HOLD"
                     reason = f"單根 K 線動作鎖定 ({candle_ts})，防止同根重複下單"
-                elif action in ("OPEN_LONG", "OPEN_SHORT"):
+                elif action in ("OPEN_LONG", "OPEN_SHORT") and not lobster_policy:
                     target_side = "LONG" if action == "OPEN_LONG" else "SHORT"
                     last_close_ts = self._last_close_candle_ts.get(symbol)
                     # 配合趨勢延續再進場：僅鎖定平倉當根 K 線 (1 根)，允許回踩結束後次根迅速順勢接回
@@ -608,6 +745,8 @@ class LocalAIAdvisor:
                 ):
                     self._last_close_candle_ts[symbol] = candle_ts
                     self._last_closed_side[symbol] = "LONG" if action.startswith("CLOSE_LONG") else "SHORT"
+                elif lobster_policy and action in ("OPEN_LONG", "OPEN_SHORT"):
+                    self._last_open_candle_ts[symbol] = candle_ts
 
             return {
                 "macro_trend": str(parsed.get("macro_trend", macro_trend)),

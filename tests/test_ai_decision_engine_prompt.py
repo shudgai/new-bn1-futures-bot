@@ -128,14 +128,10 @@ def test_ai_advisor_system_prompt_payload():
 
         assert res["action"] == "HOLD"
         system_msg = captured_payload["messages"][0]["content"]
-        assert "加密貨幣永續合約 1 分鐘線多空雙向決策引擎規範" in system_msg
-        assert "五線共振" in system_msg
-        assert "FIVE_LINES_BEARISH_EXIT" in system_msg
-        assert "FIVE_LINES_BULLISH_EXIT" in system_msg
-        assert "BREAKEVEN_PROTECT" in system_msg
-        assert "FORCE_TIME_EXIT" in system_msg
-        assert "PEAK_TURN_EXIT_LONG" in system_msg
-        assert "CONSOLIDATION_NO_TRADE" in system_msg
+        assert "3M KC中軌" in system_msg
+        assert "1M KC中軌" in system_msg
+        assert "最新已收盤 1M K線為綠K" in system_msg
+        assert "MA5/MA15" in system_msg
         import json
         user_payload = json.loads(captured_payload["messages"][1]["content"])
         for key in (
@@ -180,10 +176,10 @@ def test_ai_advisor_qwen_atomic_flip_and_signal_type():
             use_engine_prompt=True,
         )
 
-        assert res["action"] == "ATOMIC_FLIP_LONG"
+        assert res["action"] == "HOLD"
         assert res["signal_type"] == "TRUE_VALLEY"
         assert res["entry_type"] == "TRUE_VALLEY"
         assert res["confidence"] == 95
-        assert "真谷底" in res["reason"]
+        assert res["reason"] == "中軌未轉"
 
     asyncio.run(_run())

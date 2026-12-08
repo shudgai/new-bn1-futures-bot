@@ -37,6 +37,10 @@ def price_atr_stop_disabled(
     position: Mapping[str, Any], metadata: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     """Return whether per-position hard stops are disabled."""
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    symbol = position.get("symbol") if isinstance(position, Mapping) else None
+    if lobster_5m_policy_enabled(str(symbol or "")):
+        return True
     if not POSITION_HARD_STOPS_ENABLED:
         return True
     return False
@@ -61,6 +65,9 @@ def hard_stop_reason(position, price):
 
 async def enforce_hard_stop(account, symbol, price):
     """Apply per-position hard stops when enabled; account breakers run separately."""
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    if lobster_5m_policy_enabled(symbol):
+        return False
     if not POSITION_HARD_STOPS_ENABLED:
         return False
     from core.symbol_aliases import to_canonical_display_symbol

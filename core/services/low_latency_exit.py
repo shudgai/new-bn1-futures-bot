@@ -967,6 +967,35 @@ def evaluate_kc_layered_exit(
     ):
         return _hold_basic("HOLD_INVALID_EXIT_INPUT")
 
+    from core.services.lobster_5m_policy import (
+        lobster_1m_midline_exit_evidence,
+        lobster_5m_policy_enabled,
+    )
+    if lobster_5m_policy_enabled(str(resolved_symbol or "")):
+        evidence = lobster_1m_midline_exit_evidence(
+            df, side, position=position,
+        )
+        if evidence is None:
+            return _hold_basic("LOBSTER_HOLD_1M_KC_MIDLINE_UNCHANGED")
+        return {
+            "action": "CLOSE_LONG" if side == "LONG" else "CLOSE_SHORT",
+            "should_exit": True,
+            "reason": "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
+            "trigger_level": "BAR_CLOSE",
+            "exit_policy": "LOBSTER_1M_KC_MIDLINE_ONLY",
+            "should_flip": False,
+            "flip_side": None,
+            "flip_reason": "NO_EXIT",
+            "flip_metrics": {},
+            "enter_flip_watch": False,
+            "flip_watch_side": None,
+            "flip_watch_window_bars": 0,
+            "current_bar_id": current_bar_id,
+            "anti_whipsaw": anti_whipsaw,
+            "metrics": {"midline_exit": evidence},
+            "state_updates": {},
+        }
+
     # ── 單根 K 線防重複刷單鎖（反手後當根 1M 棒禁止再次平倉或二次反手） ──────────
     if (
         config.enforce_same_bar_flip_exit_lock

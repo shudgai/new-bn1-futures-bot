@@ -1086,6 +1086,9 @@ class TradingEngine:
                     # Fallback 模式：每 60 秒 ATR 倍數輪詢移動止損
                     if ENABLE_TRAILING_SL:
                         for symbol, position in list(self.account.positions.items()):
+                            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+                            if lobster_5m_policy_enabled(symbol):
+                                continue
                             meta = self.account.position_meta.get(symbol, {})
                             curr_p = self.tickers.get(symbol)
                             if not curr_p:
@@ -1547,57 +1550,9 @@ class TradingEngine:
         step4_match = isinstance(step4_sms, dict) and any(
             to_canonical_display_symbol(str(s)) == canonical_sym for s in step4_sms
         )
-        from core.services.lobster_5m_policy import (
-            evaluate_lobster_independent_exit_risk,
-            lobster_5m_policy_enabled,
-        )
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         if lobster_5m_policy_enabled(symbol):
-            from core.services.symbol_runner import execute_step4_live_waterfall_exit
-            if step4_match:
-                return await execute_step4_live_waterfall_exit(
-                    self, symbol, float(price), quote_ms,
-                )
-            positions = getattr(self.account, "positions", {})
-            pos = positions.get(canonical_sym) or positions.get(symbol)
-            if not isinstance(pos, dict):
-                return False
-            frames = getattr(self, "_channel_exit_frames", {})
-            frame = frames.get(canonical_sym) if isinstance(frames, dict) else None
-            if frame is None and isinstance(frames, dict):
-                frame = frames.get(symbol)
-            frame_5m_cache = getattr(self.account, "_macro_trend_frame_5m", {})
-            frame_5m = frame_5m_cache.get(symbol) if isinstance(frame_5m_cache, dict) else None
-            if frame_5m is None and isinstance(frame_5m_cache, dict):
-                frame_5m = frame_5m_cache.get(canonical_sym)
-            side = str(pos.get("side") or "").upper()
-            try:
-                stop = float(
-                    pos.get("stop_loss_price")
-                    or pos.get("initial_sl")
-                    or pos.get("sl")
-                    or 0.0
-                )
-            except (TypeError, ValueError, OverflowError):
-                stop = 0.0
-            stop_hit = stop > 0 and (
-                (side == "LONG" and price <= stop)
-                or (side == "SHORT" and price >= stop)
-            )
-            risk_reason = "EXIT_INITIAL_ATR_HARD_STOP" if stop_hit else None
-            if risk_reason is None:
-                risk_reason, _, _ = evaluate_lobster_independent_exit_risk(
-                    pos, frame, frame_5m, float(price),
-                )
-            if not risk_reason:
-                return False
-            from core.services.execution_manager import ExecutionManager
-            return await ExecutionManager.close_position(
-                self.account, canonical_sym, float(price), risk_reason,
-                meta={
-                    "raw_df": frame, "frame_5m": frame_5m,
-                    "is_bar_closed": False,
-                },
-            )
+            return False
         if step4_match:
             from core.services.symbol_runner import execute_step4_live_waterfall_exit
             return await execute_step4_live_waterfall_exit(

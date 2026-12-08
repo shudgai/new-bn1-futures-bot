@@ -177,47 +177,34 @@ def _lobster_quote_freshness_problem(quote_timestamp: Any) -> Optional[str]:
 def _lobster_htf_regime(
     df_15m: Any, df_5m: Any, df_1m: Any,
 ) -> Tuple[str, str, Dict[str, Any]]:
-    """Expose the same native closed-5m KC direction used by Lobster entries."""
+    """Expose the completed 3m/1m KC directions used by Lobster entries."""
     attrs = getattr(df_1m, "attrs", {})
-    frame_5m = (
-        df_5m if df_5m is not None
-        else attrs.get("df_5m") if isinstance(attrs, dict)
-        else None
-    )
+    frame_3m = attrs.get("df_3m") if isinstance(attrs, dict) else None
     try:
-        from core.services.candle_data import closed_entry_candles
-        from core.services.lobster_5m_policy import lobster_native_5m_kc_state
-        evidence = lobster_native_5m_kc_state(frame_5m)
-        if evidence is None:
-            return "UNKNOWN", "LOBSTER_5M_KC_STATE_UNAVAILABLE", {}
-        closed_5m = closed_entry_candles(frame_5m)
-        if closed_5m.empty:
-            return "UNKNOWN", "LOBSTER_5M_KC_STATE_UNAVAILABLE", {}
+        from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+        _, _, evidence = evaluate_lobster_3m1m_entry(df_1m, frame_3m)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
-        return "UNKNOWN", "LOBSTER_5M_KC_STATE_INVALID", {}
-    direction = evidence["direction"]
+        return "UNKNOWN", "LOBSTER_3M1M_KC_STATE_INVALID", {}
+    if not evidence:
+        return "UNKNOWN", "LOBSTER_3M1M_KC_STATE_UNAVAILABLE", {}
+
+    direction_3m = evidence.get("dir_3m")
+    direction_1m = evidence.get("dir_1m")
     state = (
-        "BULLISH" if direction == "UP"
-        else "BEARISH" if direction == "DOWN"
+        "BULLISH" if (direction_3m, direction_1m) == ("UP", "UP")
+        else "BEARISH" if (direction_3m, direction_1m) == ("DOWN", "DOWN")
         else "NEUTRAL"
     )
-    current = closed_5m.iloc[-1]
+    reason = f"LOBSTER_3M1M_KC_STATE_{direction_3m}_{direction_1m}"
     details: Dict[str, Any] = {
         **evidence,
-        "5m_gate_dir": state,
-        "kc_middle": evidence["kc_middle"],
-        "kc_upper": _finite_row_value(current, ("kc_upper",)),
-        "kc_lower": _finite_row_value(current, ("kc_lower",)),
-        "atr": _finite_row_value(current, ("atr",)),
-        "close": _finite_row_value(current, ("close",)),
-        "open": _finite_row_value(current, ("open",)),
+        "3m_gate_dir": direction_3m,
+        "1m_gate_dir": direction_1m,
     }
-    reason = f"LOBSTER_5M_KC_STATE_{direction}"
-
     logger.info(
-        "HTF_REGIME symbol=龙虾/USDT native_5m_bar=%s 5m_gate_dir=%s "
-        "HTF_REGIME=%s BLOCK_REASON=%s",
-        evidence["bar_id"], details["5m_gate_dir"], state,
+        "HTF_REGIME symbol=龙虾/USDT closed_1m_bar=%s 3m_gate_dir=%s "
+        "1m_gate_dir=%s HTF_REGIME=%s BLOCK_REASON=%s",
+        evidence.get("candle_bar_id"), direction_3m, direction_1m, state,
         "NONE" if state in {"BULLISH", "BEARISH"} else reason,
     )
     return state, reason, details
@@ -416,31 +403,22 @@ def evaluate_htf_regime_entry_gate(
 
     if lobster:
         attrs = getattr(df_1m, "attrs", {})
-        frame_5m = (
-            df_5m if df_5m is not None
-            else attrs.get("df_5m") if isinstance(attrs, dict)
-            else None
-        )
-        frame_15m = (
-            df_15m if df_15m is not None
-            else attrs.get("df_15m") if isinstance(attrs, dict)
-            else None
-        )
-        from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_entry
+        frame_3m = attrs.get("df_3m") if isinstance(attrs, dict) else None
+        from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
         authorized_side, entry_reason, entry_evidence = (
-            evaluate_lobster_5m_trend_entry(
-                frame_5m,
-                frame_15m,
+            evaluate_lobster_3m1m_entry(
+                df_1m,
+                frame_3m,
                 current_price,
                 quote_timestamp=current_price_timestamp,
             )
         )
-        details["lobster_5m_state"] = entry_evidence
+        details["lobster_3m1m_state"] = entry_evidence
         if authorized_side is None:
             return False, entry_reason, details
         if authorized_side != side:
             details["authorized_side"] = authorized_side
-            return False, "BLOCKED_LOBSTER_5M_KC_DIRECTION_MISMATCH", details
+            return False, "BLOCKED_LOBSTER_3M1M_KC_DIRECTION_MISMATCH", details
         return True, entry_reason, details
 
     early_turn_aligned = False

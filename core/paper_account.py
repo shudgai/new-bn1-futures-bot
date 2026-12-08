@@ -1472,10 +1472,17 @@ class PaperAccount:
             lobster_5m_policy_enabled,
             lobster_5m_state_entry_authorized,
         )
+        _lobster_policy_active = lobster_5m_policy_enabled(symbol)
+        _lobster_entry_meta = entry_context.get("meta") or entry_context
         _lobster_verified_entry = bool(
-            lobster_5m_policy_enabled(symbol)
+            _lobster_policy_active
             and lobster_5m_state_entry_authorized(
-                entry_context.get("meta"), side,
+                _lobster_entry_meta.get("lobster_3m1m_state_entry")
+                or _lobster_entry_meta.get("lobster_5m_state_entry"),
+                side,
+                frame_1m=_guard_frame,
+                frame_3m=_lobster_entry_meta.get("frame_3m"),
+                quote=price,
             )
         )
 
@@ -1539,7 +1546,7 @@ class PaperAccount:
         entry_context = dict(entry_context or {})
         entry_context["entry_atr"] = frozen_atr
         entry_context["signal_atr"] = frozen_atr
-        if POSITION_HARD_STOPS_ENABLED:
+        if POSITION_HARD_STOPS_ENABLED and not _lobster_policy_active:
             hard_stop_dist = max(3.0 * frozen_atr, float(price) * 0.015)
             hard_stop_dist = min(hard_stop_dist, float(price) * 0.02)
             entry_context["initial_sl"] = (
@@ -2284,6 +2291,10 @@ class PaperAccount:
             return False
         position = self.positions[symbol]
         meta = self.position_meta.get(symbol, {})
+        from core.services.lobster_5m_policy import lobster_midline_exit_reason
+        lobster_midline_candidate = lobster_midline_exit_reason(
+            symbol, close_reason,
+        )
         from core.services.exits.entry_candle_exit_lock import entry_candle_exit_allowed
 
         frames = getattr(self, "_channel_exit_frames", {})
@@ -2313,7 +2324,12 @@ class PaperAccount:
             frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
             authorized_reason = paper_exit_reason(position, frame, current_price)
             lobster_lock_candidate = str(close_reason).upper() == "EXIT_BY_NET_ROE_PROFIT_LOCK"
-            if not emergency and not lobster_lock_candidate and authorized_reason != close_reason:
+            if (
+                not emergency
+                and not lobster_lock_candidate
+                and not lobster_midline_candidate
+                and authorized_reason != close_reason
+            ):
                 self.log(
                     f"PAPER_EXIT_POLICY_VETO symbol={symbol} side={position.get('side')} "
                     f"requested={close_reason} authorized={authorized_reason or 'HOLD'}",
@@ -2400,11 +2416,12 @@ class PaperAccount:
                         "INFO",
                     )
                     return False
+        lobster_authorized_exit = bool(lobster_midline_candidate and close_problem is None)
         lobster_verified_v2_lock = (
             str(close_reason).upper() == "EXIT_BY_NET_ROE_PROFIT_LOCK"
             and close_problem is None
         )
-        if not lobster_verified_v2_lock and not UltimateExitGatekeeper.can_execute_exit(
+        if not (lobster_verified_v2_lock or lobster_authorized_exit) and not UltimateExitGatekeeper.can_execute_exit(
             symbol, position, meta, close_reason, current_price,
             is_manual=is_manual, frame=exit_frame,
         ):
@@ -2453,6 +2470,7 @@ class PaperAccount:
         pv_exit_approved = (math_reason == "PEAK_VALLEY_LOW_LATENCY_EXIT_APPROVED")
         if (DISABLE_STOP_LOSS and not is_manual and not mtf_exit_approved
                 and not profit_lock_close and not emergency_exit
+                and not lobster_authorized_exit
                 and not pivot_exit_approved
                 and not pv_exit_approved):
             reject_key = (symbol, close_reason)
@@ -2462,6 +2480,7 @@ class PaperAccount:
                 self.log(f"⏸️ [自動停損已停用] 拒絕自動平倉 {symbol} ({close_reason})", "INFO")
             return False
         if (not is_manual and not mtf_exit_approved and ONLY_CLOSE_ON_PROFIT and not emergency_exit
+                and not lobster_authorized_exit
                 and not pivot_exit_approved
                 and not pv_exit_approved):
             pos = self.positions[symbol]
@@ -2755,27 +2774,15 @@ class PaperAccount:
                 pos.get("entry_mode") or meta.get("entry_mode") or ""
             ).upper() == "PIVOT_TURN"
 
-            # 8006 LOBSTER delegates ordinary exits to Step 4; account and
-            # market emergencies remain independently authorized.
+            # 8006 LOBSTER exits are authorized only by the closed 1m KC midline.
             from core.services.lobster_5m_policy import lobster_5m_policy_enabled
             if lobster_5m_policy_enabled(symbol):
-                initial_sl = 0.0
-                if POSITION_HARD_STOPS_ENABLED:
-                    try:
-                        initial_sl = float(
-                            pos.get("initial_sl") or meta.get("initial_sl") or 0.0
-                        )
-                    except (TypeError, ValueError, OverflowError):
-                        initial_sl = 0.0
-                    if not math.isfinite(initial_sl) or initial_sl < 0:
-                        initial_sl = 0.0
-                else:
-                    for source in (pos, meta):
-                        source.update(
-                            sl=0.0, stop_loss=0.0, atr_sl=0.0,
-                            initial_sl=0.0, initial_risk=0.0,
-                        )
-                pos["sl"] = meta["sl"] = initial_sl
+                for source in (pos, meta):
+                    source.update(
+                        sl=0.0, stop_loss=0.0, stop_loss_price=0.0,
+                        atr_sl=0.0, initial_sl=0.0, initial_risk=0.0,
+                    )
+                pos["sl"] = meta["sl"] = 0.0
                 pos["tp"] = meta["tp"] = 0.0
                 for key in (
                     "partial_tp_done", "partial_tp_reason", "partial_tp_closed_qty",
@@ -2787,16 +2794,6 @@ class PaperAccount:
                 ):
                     pos.pop(key, None)
                     meta.pop(key, None)
-                stop_hit = initial_sl > 0 and (
-                    (side == "LONG" and curr_p <= initial_sl)
-                    or (side == "SHORT" and curr_p >= initial_sl)
-                )
-                if POSITION_HARD_STOPS_ENABLED and stop_hit:
-                    total_unrealized -= unrealized
-                    await self.close_position(
-                        symbol, curr_p, "EXIT_INITIAL_ATR_HARD_STOP",
-                    )
-                    continue
                 pos["peak_pnl_pct"] = highest_pnl
                 continue
 

@@ -156,6 +156,10 @@ def entry_candle_exit_allowed(
     if is_manual and str(close_reason or "").strip() == "手動平倉":
         return True
     reason = str(close_reason or "").upper()
+    if reason == "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL":
+        return not is_entry_candle_exit_locked(
+            position, timestamp_ms, frame=frame,
+        )
     from core.services.exits.hard_stop_service import (
         is_account_or_market_circuit_breaker_reason,
     )

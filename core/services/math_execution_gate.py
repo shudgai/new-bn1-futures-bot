@@ -1559,6 +1559,25 @@ def validate_exit_at_execution(
     if str(close_reason or "").strip() == "手動平倉":
         return True, "MANUAL_EXIT_APPROVED", {"exit_type": "MANUAL"}
 
+    from core.services.lobster_5m_policy import (
+        LOBSTER_TREND_EXIT_REASONS,
+        lobster_1m_midline_exit_evidence,
+        lobster_5m_policy_enabled,
+    )
+    if lobster_5m_policy_enabled(symbol):
+        if str(close_reason or "").strip().upper() not in LOBSTER_TREND_EXIT_REASONS:
+            return False, "BLOCKED_LOBSTER_CLOSE_REQUIRES_1M_MIDLINE_REVERSAL", {
+                "exit_type": "BLOCKED",
+            }
+        evidence = lobster_1m_midline_exit_evidence(
+            frame, str(position.get("side") or ""), position=position,
+        )
+        if evidence is None:
+            return False, "BLOCKED_LOBSTER_1M_MIDLINE_DIRECTION_UNCHANGED", {
+                "exit_type": "BLOCKED",
+            }
+        return True, "LOBSTER_1M_KC_MIDLINE_EXIT_APPROVED", evidence
+
     from core.gates.true_pivot_gate import is_urgent_safety_exit_reason
     normalized_close_reason = str(close_reason or "").strip().upper()
     from core.services.exits.hard_stop_service import (

@@ -561,6 +561,27 @@ def evaluate_priority_exit(
     side = str(position.get("side") or "").upper()
     if side not in ("LONG", "SHORT"):
         return {"priority": None, "reason": None, "evidence": {}, "state_changed": False}
+    from core.services.lobster_5m_policy import (
+        lobster_1m_midline_exit_evidence,
+        lobster_5m_policy_enabled,
+    )
+    if lobster_5m_policy_enabled(str(position.get("symbol") or "")):
+        evidence = lobster_1m_midline_exit_evidence(
+            frame_1m, side, position=position,
+        )
+        return {
+            "priority": 1 if evidence is not None else None,
+            "reason": (
+                "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL"
+                if evidence is not None else None
+            ),
+            "state_changed": False,
+            "hold_reason": (
+                None if evidence is not None
+                else "LOBSTER_HOLD_1M_KC_MIDLINE_UNCHANGED"
+            ),
+            "evidence": evidence or {},
+        }
     from core.symbol_aliases import is_lobster_symbol
     lobster_midline_policy = is_lobster_symbol(position.get("symbol"))
     from core.services.swing_pivot_rules import is_pivot_cycle_position

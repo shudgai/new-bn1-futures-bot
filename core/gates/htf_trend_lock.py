@@ -342,6 +342,16 @@ def validate_htf_entry_trend(
         if lobster:
             return False, f"BLOCKED_HTF_REGIME_DATA_INVALID:{type(exc).__name__}", {}
         pass  # Fail-open：Gate 資料不足時繼續下方原有邏輯
+    if lobster:
+        from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+        frame_3m = attrs.get("df_3m")
+        authorized_side, reason, evidence = evaluate_lobster_3m1m_entry(
+            frame, frame_3m,
+        )
+        if authorized_side != side:
+            return False, reason, evidence
+        return True, reason, evidence
     # ─────────────────────────────────────────────────────────────────────────
 
     pairs = _resolve_pairs(frame, resolved_5m, resolved_15m)
@@ -672,30 +682,25 @@ def evaluate_htf_only_entry(
         attrs = {}
     resolved_5m = frame_5m if frame_5m is not None else attrs.get("df_5m")
     resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
+    resolved_3m = attrs.get("df_3m")
 
-    # LOBSTER entry authority is the native, completed 5m KC state.
+    # LOBSTER entry authority uses only completed 3m/1m KC midlines.
     try:
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         is_lobster = lobster_5m_policy_enabled(symbol or attrs.get("symbol"))
     except ImportError:
         is_lobster = False
-    if (
-        is_lobster
-        and not isinstance(resolved_5m, pd.DataFrame)
-        and not isinstance(attrs.get("htf_trend_summary"), dict)
-    ):
-        return None, "BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE", {}
-    if is_lobster and isinstance(resolved_5m, pd.DataFrame) and isinstance(resolved_15m, pd.DataFrame):
-        from core.services.lobster_5m_policy import evaluate_lobster_5m_trend_entry
-        side, reason, evidence = evaluate_lobster_5m_trend_entry(
-            resolved_5m,
-            resolved_15m,
+    if is_lobster:
+        from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+        side, reason, evidence = evaluate_lobster_3m1m_entry(
+            frame,
+            resolved_3m,
             quote,
             quote_timestamp=quote_timestamp,
         )
         return side, reason, {
             **evidence,
-            "trigger_tag": "LOBSTER_5M_KC_STATE",
+            "trigger_tag": "LOBSTER_3M1M_KC_MIDLINE",
         }
     if not has_htf_trend_data(frame, frame_5m=resolved_5m, frame_15m=resolved_15m):
         return None, "BLOCKED_HTF_DATA_UNAVAILABLE", {}
