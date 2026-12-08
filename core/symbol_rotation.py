@@ -1014,11 +1014,15 @@ class SymbolRotation:
         裡有沒有幣種已經變得不健康，不用等下一次整點的完整輪替（含AI+全池
         K線，最壞要等 SYMBOL_ROTATION_INTERVAL_SEC）才處理。已經有持倉的
         幣種不受影響，維持只等SL/TP/24h時間過濾出場，不會被這裡動到。"""
+        DEFAULT_SYMBOLS[:] = ["龙虾/USDT"]
         tickers = await exchange.fetch_tickers()
         normalized = self._normalize_tickers(tickers)
         held = set(self.account.positions.keys())
         changes: List[dict] = []
         for symbol in list(DEFAULT_SYMBOLS):
+            from core.symbol_aliases import is_lobster_symbol
+            if is_lobster_symbol(symbol):
+                continue
             if symbol in held or symbol in self.setup_protected_symbols:
                 continue
             if symbol in ENTRY_DISABLED_SYMBOLS:
@@ -1072,9 +1076,10 @@ class SymbolRotation:
                 if execution_symbols is None or symbol in execution_symbols
             ),
         ]))
-        from core.symbol_aliases import is_auto_entry_symbol
+        from core.symbol_aliases import is_auto_entry_symbol, is_lobster_symbol
         candidates = [
-            symbol for symbol in candidates if is_auto_entry_symbol(symbol)
+            symbol for symbol in candidates
+            if is_lobster_symbol(symbol) and is_auto_entry_symbol(symbol)
         ]
         forced_exclusions = self.replacement_exclusions()
         if forced_exclusions:
@@ -1195,6 +1200,9 @@ class SymbolRotation:
             if held_symbol not in selected:
                 selected.append(held_symbol)
                 directions[held_symbol] = "BOTH"
+        from core.symbol_aliases import is_lobster_symbol
+        selected = [symbol for symbol in selected if is_lobster_symbol(symbol)]
+        directions = {symbol: "BOTH" for symbol in selected}
         # 輪替評分仍同時比較多／空以挑選值得觀察的標的，但進場掃描
         # 不鎖死單一方向：同一幣的 KC 多、空條件都要被偵測。
         directions = {symbol: "BOTH" for symbol in selected}

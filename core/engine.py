@@ -2731,6 +2731,14 @@ class TradingEngine:
         from core.config import is_entry_disabled
         if is_entry_disabled(symbol):
             return False
+        from core.symbol_aliases import is_lobster_symbol
+        if not is_lobster_symbol(symbol):
+            log_entry_gate(
+                self, symbol, signal.get('side'), 'EXECUTION',
+                f'🛑 [LOBSTER_ONLY_SCOPE] 非龍蝦幣種禁止開倉: {symbol}',
+                signal.get('candidate_bar_id'),
+            )
+            return False
         
         if (symbol not in DEFAULT_SYMBOLS or signal.get('entry_mode') != 'CHANNEL_SWING'):
 
@@ -4452,10 +4460,10 @@ class TradingEngine:
                             *getattr(self.symbol_rotation, "entry_scan_symbols", []),
                         ]))
                     )
-                    from core.symbol_aliases import is_auto_entry_symbol
+                    from core.symbol_aliases import is_auto_entry_symbol, is_lobster_symbol
                     broad_entry_symbols = [
                         symbol for symbol in broad_entry_symbols
-                        if is_auto_entry_symbol(symbol)
+                        if is_lobster_symbol(symbol) and is_auto_entry_symbol(symbol)
                     ]
                     symbols_snapshot = self._entry_scan_symbol_snapshot(
                         list(active_trade_symbols),

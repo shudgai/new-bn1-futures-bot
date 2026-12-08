@@ -1061,9 +1061,7 @@ MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.0005"))
 # 假突破」，跟 MIN_ATR_PCT 原本要防的雜訊盤整不是同一種情況，故允許
 # 繞過波動過低限制（僅此一項，ATR過高/其餘過濾條件不受影響）。
 MAINSTREAM_SYMBOLS = {
-    "AAVE/USDT", "ADA/USDT", "AVAX/USDT", "BCH/USDT", "DOGE/USDT",
-    "DOT/USDT", "ETC/USDT", "LINK/USDT", "LTC/USDT", "NEAR/USDT",
-    "SOL/USDT", "SUI/USDT", "TRX/USDT", "UNI/USDT", "XRP/USDT",
+    "龙虾/USDT",
 }
 # VOLUME_DIVERGENCE_LOOKBACK_BARS：拆成前後兩段各半，比較兩段的量能與
 # 價格極值。
@@ -1111,7 +1109,7 @@ def get_position_multiplier(score: int) -> float:
 SYMBOL_ROTATION_COUNT = int(os.getenv("SYMBOL_ROTATION_COUNT", "15"))
 # This deployment is intentionally fixed to SLOT_1_SYMBOL and SLOT_2_SYMBOL.
 SYMBOL_ROTATION_ENABLED = False
-ENABLE_SYMBOL_ROTATION = os.getenv("ENABLE_SYMBOL_ROTATION", "true").lower() == "true"
+ENABLE_SYMBOL_ROTATION = False
 SYMBOL_ROTATION_INTERVAL_SEC = int(os.getenv("SYMBOL_ROTATION_INTERVAL_SEC", "300"))
 # UNHEALTHY_SYMBOL_CHECK_INTERVAL_SEC：完整輪替（含AI+全池K線）最壞情況要
 # 等 SYMBOL_ROTATION_INTERVAL_SEC（預設5分鐘）才會換牌，尚未持倉的候選觀察
@@ -1226,15 +1224,10 @@ def is_entry_disabled(symbol: str) -> bool:
 
 
 # 停用幣不可再占候選池名額；環境變數新增的停用幣也同步生效。
-SYMBOL_CANDIDATE_POOL[:] = [
-    symbol for symbol in SYMBOL_CANDIDATE_POOL if symbol not in ENTRY_DISABLED_SYMBOLS
-]
+SYMBOL_CANDIDATE_POOL[:] = ["龙虾/USDT"]
 
 # 單幣龍蝦標的配置：只監控與交易 龙虾/USDT
-DEFAULT_SYMBOLS = [
-    symbol for symbol in (SLOT_1_SYMBOL, SLOT_2_SYMBOL)
-    if symbol and not is_entry_disabled(symbol)
-]
+DEFAULT_SYMBOLS = ["龙虾/USDT"]
 
 # --- Binance Demo Trading / Live 切換 ---
 # 舊 USE_TESTNET 僅作相容性 fallback；Binance USD-M Futures 不再支援舊 sandbox，

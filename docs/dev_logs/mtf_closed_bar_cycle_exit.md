@@ -93,3 +93,10 @@
 - **Modification Description**: Restricted automatic symbol scope to 龙虾/USDT and removed 1000PEPE plus other symbols from the candidate pool and slot 2 configuration. Required confirmed 5m KC turns for entries: turn-up opens LONG and turn-down opens SHORT. Ordinary Lobster exits now prioritize confirmed KC outer-band peak/valley reversal and otherwise close on a confirmed 5m KC middle-line turn; FLAT and continuation states hold. Normal outer/midline closes are marked for immediate opposite-side re-entry after flat/confirmed turn setup.
 - **Trigger Reason & Requirement**: User specified lobster-only scope and symmetric turn-based entry/exit behavior.
 - **Verification & Test Status**: 95 Lobster and HTF-focused regressions passed before the final candidate-pool assertion; final candidate-pool and turn tests will be rerun. `git diff --check` passed. Runtime state remained unstaged and no live order was submitted.
+
+### [2026-12-08 14:37:45 UTC+8] - Modification Phase: Lobster-only symbol scope
+- **Author**: shudgai999 / Copilot SDK AI assistant
+- **Target Files & Lines**: `core/config.py`; `core/engine.py`; `core/symbol_rotation.py`; `core/services/lobster_5m_policy.py`; `core/services/symbol_runner.py`; `tests/test_lobster_native_5m_state_machine.py`
+- **Modification Description**: Forced `DEFAULT_SYMBOLS`, `SYMBOL_CANDIDATE_POOL`, slot configuration, rotation, and mainstream validation to 龙虾/USDT only. Added a final lobster-only entry gate and filtered rotation/candidate results and automatic entry scans by lobster alias. Existing non-lobster positions may be monitored for safety but cannot receive new automatic entries.
+- **Trigger Reason & Requirement**: User requested only Lobster and no other trading symbols.
+- **Verification & Test Status**: Python compile passed; lobster symbol scope, state-machine, HTF, and partial-policy suites: 82 passed. `git diff --check` passed. Runtime state remained unstaged; no live order was submitted.
