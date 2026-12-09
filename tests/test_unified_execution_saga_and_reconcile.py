@@ -472,6 +472,93 @@ def test_stale_flags_do_not_mask_real_mismatch(tmp_path):
     assert len(tracker.get_open_position_records("龙虾/USDT")) == 1
 
 
+@pytest.mark.parametrize("block_repair", ["", "unresolved_tx", "other_review_reason"])
+def test_stale_open_cas_repair_requires_verified_three_way_and_no_blockers(
+    tmp_path, block_repair
+):
+    store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))
+    tracker = PaperAccountTracker(
+        log_file_path=str(tmp_path / "paper_trades.jsonl"), auto_resume=False
+    )
+    account = _empty_paper_account()
+    account.save_state = lambda: None
+    account.manual_review = account.reconciliation_required = True
+    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=0)
+    sm._state_filepath = str(tmp_path / "sm.json")
+    live_uid = "uid-current-long"
+    stale_uid = "uid-stale-short"
+    mismatch = f"CAS_POSITION_MISMATCH(status=OPEN,uid={stale_uid},side=SHORT)"
+    cas_review_reason = mismatch
+    if block_repair == "other_review_reason":
+        cas_review_reason = f"{mismatch}; OWNER_REVIEW_REQUIRED"
+    store.update_cas_state(
+        "龙虾/USDT", expected_revision=0, status="OPEN", position_uid=stale_uid,
+        side="SHORT", manual_review=1, reconciliation_required=1,
+        manual_review_reason=cas_review_reason,
+    )
+    account.manual_review_reason = mismatch
+    sm.manual_review = sm.reconciliation_required = True
+    sm.on_entry(
+        side=Side.LONG,
+        entry_price=100.0,
+        qty=2.0,
+        leverage=5.0,
+        margin=40.0,
+        timestamp_ms=1_700_000_000_000,
+        extra={"position_id": live_uid, "position_uid": live_uid},
+    )
+    account.positions["龙虾/USDT"] = {
+        "symbol": "龙虾/USDT",
+        "side": "LONG",
+        "qty": 2.0,
+        "entry_price": 100.0,
+        "leverage": 5.0,
+        "margin": 40.0,
+        "position_id": live_uid,
+        "position_uid": live_uid,
+    }
+    tracker.on_open(
+        symbol="龙虾/USDT",
+        side="LONG",
+        entry_price=100.0,
+        qty=2.0,
+        open_fee=0.1,
+        reason="OPEN_LONG",
+        position_id=live_uid,
+        position_uid=live_uid,
+        trade_uid=f"{live_uid}:OPEN",
+    )
+    if block_repair == "unresolved_tx":
+        store.create_transaction(
+            transaction_id="tx-unresolved-close",
+            symbol="龙虾/USDT",
+            position_uid=stale_uid,
+            action="CLOSE_SHORT",
+            stage="CLOSE_SUBMITTED",
+        )
+
+    report = reconcile_three_way_startup(
+        "龙虾/USDT", account, sm, tracker, store=store, persist=True,
+    )
+    cas = store.get_cas_state("龙虾/USDT")
+    if block_repair:
+        assert report.reconciled is False
+        if block_repair == "unresolved_tx":
+            assert any("UNRESOLVED_SAGA_TRANSACTIONS" in reason for reason in report.reasons)
+        assert cas["position_uid"] == stale_uid
+        assert cas["side"] == "SHORT"
+        assert account.manual_review is True
+    else:
+        assert report.reconciled is True
+        assert report.reasons == []
+        assert cas["position_uid"] == live_uid
+        assert cas["side"] == "LONG"
+        assert cas["status"] == "OPEN"
+        assert not cas["manual_review"]
+        assert account.manual_review is False
+        assert sm.manual_review is False
+
+
 def test_confirmed_full_close_repairs_stale_open_cas(tmp_path):
     """A verified close record allows safe repair of a CAS row left OPEN."""
     store = SQLiteExecutionStore(db_path=str(tmp_path / "trading.db"))

@@ -516,6 +516,9 @@ def reconcile_three_way_startup(
     has_sm = sm_pos is not None and sm_status in ("OPEN", "CLOSING")
     has_tracker = len(tracker_open) > 0
 
+    tr_uid = ""
+    tr_side = ""
+    tr_qty = 0.0
     if len(tracker_open) > 1:
         reasons.append(f"TRACKER_MULTIPLE_OPEN_RECORDS:{len(tracker_open)}")
 
@@ -547,9 +550,9 @@ def reconcile_three_way_startup(
     if sm_status == "CLOSING" and not has_acct and not has_tracker:
         reasons.append("STATE_MACHINE_STUCK_IN_CLOSING")
 
-    # CAS is the submit/close lock's durable position identity.  An empty CAS row
-    # is recoverable when the three position ledgers agree; a conflicting active
-    # CAS identity is not, because overwriting it could authorize the wrong close.
+    # CAS is the submit/close lock's durable position identity. A conflicting
+    # active CAS row is recoverable only when every position ledger independently
+    # agrees on one current identity and no transaction or close lock is active.
     cas_status = str(cas_state.get("status") or "NONE").upper()
     cas_uid = str(cas_state.get("position_uid") or "")
     cas_side = str(cas_state.get("side") or "").upper()
@@ -586,13 +589,63 @@ def reconcile_three_way_startup(
     expected_stale_cas_reason = (
         f"CAS_POSITION_MISMATCH(status=OPEN,uid={cas_uid},side={cas_side})"
     )
-    review_reasons = (
-        str(cas_state.get("manual_review_reason") or "").strip(),
-        str(getattr(account, "manual_review_reason", "") or "").strip(),
+    cas_review_reason = str(cas_state.get("manual_review_reason") or "").strip()
+    account_review_reason = str(getattr(account, "manual_review_reason", "") or "").strip()
+    cas_flags = bool(
+        cas_state.get("manual_review") or cas_state.get("reconciliation_required")
     )
-    only_generated_cas_flags = all(
-        not review_reason or expected_stale_cas_reason in review_reason
-        for review_reason in review_reasons
+    account_flags = bool(
+        getattr(account, "manual_review", False)
+        or getattr(account, "reconciliation_required", False)
+    )
+    state_machine_flags = bool(
+        getattr(state_machine, "manual_review", False)
+        or getattr(state_machine, "reconciliation_required", False)
+    )
+    allowed_review_reasons = {
+        expected_stale_cas_reason,
+        "PREEXISTING_MANUAL_REVIEW_FLAGS",
+    }
+
+    def is_cas_only_review_reason(reason: str) -> bool:
+        parts = {part.strip() for part in reason.split(";") if part.strip()}
+        return not parts or (
+            expected_stale_cas_reason in parts
+            and parts.issubset(allowed_review_reasons)
+        )
+
+    cas_review_reason_is_cas_only = is_cas_only_review_reason(cas_review_reason)
+    account_review_reason_is_cas_only = is_cas_only_review_reason(account_review_reason)
+    only_generated_cas_flags = bool(
+        cas_review_reason_is_cas_only
+        and account_review_reason_is_cas_only
+        and (not cas_flags or expected_stale_cas_reason in cas_review_reason)
+        and (not account_flags or expected_stale_cas_reason in account_review_reason)
+        and (
+            not state_machine_flags
+            or expected_stale_cas_reason in cas_review_reason
+            or expected_stale_cas_reason in account_review_reason
+        )
+    )
+    verified_three_way_open = bool(
+        has_acct and has_sm and sm_status == "OPEN"
+        and len(tracker_open) == 1
+        and not reasons
+        and not unresolved_txs
+        and canon not in getattr(account, "closing_lock", set())
+        and acct_uid and sm_uid and tr_uid
+        and acct_uid == sm_uid == tr_uid
+        and acct_side == sm_side == tr_side
+        and acct_side in ("LONG", "SHORT")
+        and math.isclose(acct_qty, sm_qty, rel_tol=1e-4, abs_tol=1e-6)
+        and math.isclose(sm_qty, tr_qty, rel_tol=1e-4, abs_tol=1e-6)
+    )
+    cas_replaced_by_verified_open = bool(
+        persist
+        and cas_status == "OPEN"
+        and (cas_uid != sm_uid or cas_side != sm_side)
+        and verified_three_way_open
+        and only_generated_cas_flags
     )
     cas_flat_after_confirmed_close = bool(
         cas_status == "OPEN"
@@ -604,9 +657,14 @@ def reconcile_three_way_startup(
     )
     if cas_status == "CLOSING":
         reasons.append("CAS_CLOSE_IN_PROGRESS")
-    elif cas_status == "OPEN" and not cas_flat_after_confirmed_close and (
-        not has_acct or not has_sm or not has_tracker
-        or cas_uid != sm_uid or cas_side != sm_side
+    elif (
+        cas_status == "OPEN"
+        and not cas_flat_after_confirmed_close
+        and not cas_replaced_by_verified_open
+        and (
+            not has_acct or not has_sm or not has_tracker
+            or cas_uid != sm_uid or cas_side != sm_side
+        )
     ):
         reasons.append(
             f"CAS_POSITION_MISMATCH(status={cas_status},uid={cas_uid},side={cas_side})"
@@ -685,6 +743,12 @@ def reconcile_three_way_startup(
                     tracker_state={"open_count": len(tracker_open), "open_uids": [getattr(r, "position_id", "") for r in tracker_open]},
                     unresolved_transactions=unresolved_txs,
                 )
+        if cas_replaced_by_verified_open:
+            logger.warning(
+                "✅ [CAS_STALE_OPEN_REPAIRED] symbol=%s old active identity replaced "
+                "from matching PaperAccount/StateMachine/Tracker ledgers",
+                canon,
+            )
         # 2026-11-29 修正：三方一致且無未結交易時，自動清除過期殘留旗標。
         # 只有仍有實際 mismatch、UNKNOWN 交易或關閉鎖時才維持人工覆核。
         if stale_flags:
