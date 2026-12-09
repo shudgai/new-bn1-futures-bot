@@ -1879,11 +1879,18 @@ async def _run_wait_authorities(
             frame.iloc[-1].get("timestamp") if frame is not None and not frame.empty else None,
         )
         return False
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+
     if (
         entry_frame is None
         or entry_frame.empty
-        or not entry_frame.attrs.get("entry_finality_verified")
-        or entry_frame.attrs.get("timeframe_ms") != 60_000
+        or (
+            not lobster_5m_policy_enabled(symbol)
+            and (
+                not entry_frame.attrs.get("entry_finality_verified")
+                or entry_frame.attrs.get("timeframe_ms") != 60_000
+            )
+        )
     ):
         logger.warning(
             "WAIT_ENTRY_BLOCK symbol=%s reason=UNVERIFIED_FINALITY_FRAME",
