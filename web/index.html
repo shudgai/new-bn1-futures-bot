@@ -670,7 +670,7 @@
                             </span>
                         </span>
                         <div class="chart-macro-trends" :title="'黑線是以每根 1M 收盤滾動映射的 5M KC EMA20 中軌；紅線是 1M MA15。斜率與交易 Gate 共用同一映射序列。'">
-                            <span v-for="tf in ['5m', '15m']" :key="tf"
+                            <span v-for="tf in ['1m', '3m']" :key="tf"
                                   class="chart-macro-trend"
                                   :class="['market-mode-' + getMacroTrendClass((chartModal.states[symbol] || {})['htf' + tf]), { stale: (chartModal.states[symbol] || {})['htf' + tf]?.stale }]">
                                 {{ tf.toUpperCase() }} KC中軌 {{ getMacroTrendLabel((chartModal.states[symbol] || {})['htf' + tf]) }}

@@ -1,4 +1,6 @@
-"""Three-layer exit defense for 龙虾/USDT (Lobster) positions.
+"""Two-stage exit defense for 龙虾/USDT (Lobster) positions:
+1. 7-tier monotonic net-ROE ladder hard profit lock (LADDER_LOCK_TIER_1~7)
+2. 1m + 3m KC midline simultaneous reversal full close (KC_1M_3M_MIDLINE_REVERSAL)
 
 All K-line indicator checks use closed bars (t-1 and t-2) and never trigger
 on the entry candle itself. All ROE% values are net ROE% after double-sided fees.
@@ -10,8 +12,6 @@ import math
 from typing import Any, Dict, Optional, Tuple
 
 from core.services.exits.tick_hard_stop import _compute_net_roe
-
-DEFAULT_MIN_NOTIONAL_USDT = 5.0
 
 LADDER_TIERS: Tuple[Tuple[int, float, float], ...] = (
     (1, 2.5, 0.5),
@@ -65,89 +65,38 @@ def _extract_entry_ts_ms(position: Any) -> int:
     return 0
 
 
-def _closed_bars_past_entry(frame_1m: Any, position: Any) -> Optional[Tuple[Any, Any, int]]:
-    """Return (t_minus_2, t_minus_1, bar_id_ms) if >=2 closed bars exist past entry."""
-    if frame_1m is None or len(frame_1m) < 3:
+def _closed_midline_direction(frame: Any) -> Optional[str]:
+    """Return 'UP' or 'DOWN' from closed bars t-1 vs t-2, or None if flat/invalid."""
+    if frame is None or len(frame) < 2:
         return None
-    # Assume last row is forming bar t; t-1 is iloc[-2], t-2 is iloc[-3]
-    # Note: if frame_1m only contains closed bars, callers pass closed frame;
-    # here we check standard DataFrame where iloc[-2] is t-1 and iloc[-3] is t-2.
-    t1 = frame_1m.iloc[-2]
-    t2 = frame_1m.iloc[-3]
-    ts_val = t1.get("timestamp", t1.get("open_time", 0)) if hasattr(t1, "get") else 0
+    # If frame has >= 3 rows and last row is forming, callers may pass closed frame or full frame.
+    # Here we check iloc[-1] vs iloc[-2] when frame is closed, or if 'kc_middle' is present.
+    try:
+        m1 = float(frame["kc_middle"].iloc[-1])
+        m2 = float(frame["kc_middle"].iloc[-2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    if not (math.isfinite(m1) and math.isfinite(m2)):
+        return None
+    if m1 > m2:
+        return "UP"
+    if m1 < m2:
+        return "DOWN"
+    return None
+
+
+def _bar_ts_ms(frame: Any) -> int:
+    if frame is None or len(frame) == 0:
+        return 0
+    row = frame.iloc[-1]
+    ts_val = row.get("timestamp", row.get("open_time", 0)) if hasattr(row, "get") else 0
     try:
         bar_id = int(float(ts_val))
     except (TypeError, ValueError, OverflowError):
-        bar_id = 0
+        return 0
     if 0 < bar_id < 1e11:
         bar_id *= 1000
-    entry_ts = _extract_entry_ts_ms(position)
-    if entry_ts > 0 and bar_id > 0 and bar_id <= entry_ts:
-        return None
-    return t2, t1, bar_id
-
-
-def _check_layer1_kc_outer_decay(
-    side: str,
-    net_roe: float,
-    t2: Any,
-    t1: Any,
-) -> Optional[Dict[str, Any]]:
-    if net_roe < 4.0:
-        return None
-    try:
-        o1 = float(t1["open"])
-        h1 = float(t1["high"])
-        l1 = float(t1["low"])
-        c1 = float(t1["close"])
-        o2 = float(t2["open"])
-        c2 = float(t2["close"])
-        ma5_1 = float(t1["ma5"])
-        kc_upper_1 = float(t1["kc_upper"])
-        kc_lower_1 = float(t1["kc_lower"])
-    except (KeyError, TypeError, ValueError):
-        return None
-
-    candle_range = h1 - l1
-    if candle_range <= 0:
-        return None
-    t2_mid = (o2 + c2) / 2.0
-
-    if side == "LONG":
-        touched_outer = h1 >= kc_upper_1 or c1 >= kc_upper_1
-        if not touched_outer:
-            return None
-        upper_wick = h1 - max(o1, c1)
-        long_upper_wick = upper_wick > 0.5 * candle_range
-        broke_t2_mid = c1 < t2_mid
-        broke_ma5 = c1 < ma5_1
-        if long_upper_wick or broke_t2_mid or broke_ma5:
-            return {
-                "layer": 1,
-                "side": side,
-                "net_roe": net_roe,
-                "long_upper_wick": long_upper_wick,
-                "broke_t2_mid": broke_t2_mid,
-                "broke_ma5": broke_ma5,
-            }
-    elif side == "SHORT":
-        touched_outer = l1 <= kc_lower_1 or c1 <= kc_lower_1
-        if not touched_outer:
-            return None
-        lower_wick = min(o1, c1) - l1
-        long_lower_wick = lower_wick > 0.5 * candle_range
-        broke_t2_mid = c1 > t2_mid
-        broke_ma5 = c1 > ma5_1
-        if long_lower_wick or broke_t2_mid or broke_ma5:
-            return {
-                "layer": 1,
-                "side": side,
-                "net_roe": net_roe,
-                "long_lower_wick": long_lower_wick,
-                "broke_t2_mid": broke_t2_mid,
-                "broke_ma5": broke_ma5,
-            }
-    return None
+    return bar_id
 
 
 def evaluate_lobster_three_layer_exit(
@@ -155,13 +104,13 @@ def evaluate_lobster_three_layer_exit(
     position: Any,
     current_price: float,
     *,
-    min_notional: float = DEFAULT_MIN_NOTIONAL_USDT,
+    frame_3m: Any = None,
+    min_notional: float = 5.0,
 ) -> Tuple[Optional[str], float, Dict[str, Any]]:
-    """Evaluate 3-layer exit defense for 龙虾/USDT.
+    """Evaluate 2-stage exit defense for 龙虾/USDT.
 
     Returns:
         (exit_reason_or_none, close_ratio, details_dict)
-        close_ratio is 0.5 for partial close, 1.0 for full close, 0.0 for hold.
     """
     side = str(
         position.get("side") if isinstance(position, dict) else getattr(position.side, "value", position.side)
@@ -172,9 +121,6 @@ def evaluate_lobster_three_layer_exit(
     leverage = float(
         position.get("leverage", 5.0) if isinstance(position, dict) else getattr(position, "leverage", 5.0)
     ) or 5.0
-    qty = float(
-        position.get("quantity", 0.0) if isinstance(position, dict) else getattr(position, "quantity", 0.0)
-    )
     extra = position.get("extra", {}) if isinstance(position, dict) else (position.extra if isinstance(position.extra, dict) else {})
 
     net_roe = _compute_net_roe(side, entry_price, current_price, leverage)
@@ -186,7 +132,6 @@ def evaluate_lobster_three_layer_exit(
     prev_tier = int(lock_state.get("tier", 0) or 0)
     tier, locked_floor = compute_ladder_lock_state(peak_net_roe, prev_floor, prev_tier)
 
-    # Update monotonic state in extra
     extra["peak_net_roe"] = round(peak_net_roe, 4)
     extra["locked_roi_floor"] = locked_floor
     extra["net_roi_profit_lock_state"] = {
@@ -198,36 +143,16 @@ def evaluate_lobster_three_layer_exit(
         "armed": tier >= 1,
     }
 
-    bars = _closed_bars_past_entry(frame_1m, position)
-    if bars is None:
-        return None, 0.0, {"reason": "SAME_CANDLE_OR_INSUFFICIENT_BARS", "net_roe": net_roe, "peak_net_roe": peak_net_roe}
-    t2, t1, bar_id = bars
+    bar_id = _bar_ts_ms(frame_1m)
+    entry_ts = _extract_entry_ts_ms(position)
+    if entry_ts > 0 and bar_id > 0 and bar_id <= entry_ts:
+        return None, 0.0, {"reason": "SAME_CANDLE_EXIT_FORBIDDEN", "net_roe": net_roe, "peak_net_roe": peak_net_roe}
 
-    # Layer 1: KC Outer Band Momentum Decay 50% Partial TP (once per position)
-    if not bool(extra.get("partial_tp_done", False)):
-        l1_ev = _check_layer1_kc_outer_decay(side, net_roe, t2, t1)
-        if l1_ev is not None:
-            remaining_notional = (qty * 0.5) * current_price
-            if qty > 0 and remaining_notional < min_notional:
-                return "KC_OUTER_FULL_MIN_NOTIONAL", 1.0, {
-                    **l1_ev,
-                    "exit_reason": "KC_OUTER_FULL_MIN_NOTIONAL",
-                    "remaining_notional": remaining_notional,
-                    "min_notional": min_notional,
-                    "bar_id": bar_id,
-                }
-            return "KC_OUTER_PARTIAL_50", 0.5, {
-                **l1_ev,
-                "exit_reason": "KC_OUTER_PARTIAL_50",
-                "remaining_notional": remaining_notional,
-                "bar_id": bar_id,
-            }
-
-    # Layer 2: 7-Tier Ladder Hard Profit Lock
+    # Stage 1: 7-Tier Ladder Hard Profit Lock
     if tier >= 1 and net_roe <= locked_floor:
         reason = f"LADDER_LOCK_TIER_{tier}"
         return reason, 1.0, {
-            "layer": 2,
+            "stage": 1,
             "exit_reason": reason,
             "tier": tier,
             "locked_floor": locked_floor,
@@ -236,15 +161,23 @@ def evaluate_lobster_three_layer_exit(
             "bar_id": bar_id,
         }
 
-    # Layer 3: 1m KC Midline Reversal Full Close
-    from core.services.lobster_5m_policy import lobster_htf_midline_exit_evidence
-
-    mid_ev = lobster_htf_midline_exit_evidence(frame_1m, side, position=position)
-    if mid_ev is not None:
-        return "KC_1M_MIDLINE_REVERSAL", 1.0, {
-            "layer": 3,
-            "exit_reason": "KC_1M_MIDLINE_REVERSAL",
-            "midline_evidence": mid_ev,
+    # Stage 2: 1m + 3m KC Midline Simultaneous Reversal Full Close
+    dir_1m = _closed_midline_direction(frame_1m)
+    dir_3m = _closed_midline_direction(frame_3m)
+    if side == "LONG" and dir_1m == "DOWN" and dir_3m == "DOWN":
+        return "KC_1M_3M_MIDLINE_REVERSAL", 1.0, {
+            "stage": 2,
+            "exit_reason": "KC_1M_3M_MIDLINE_REVERSAL",
+            "dir_1m": dir_1m,
+            "dir_3m": dir_3m,
+            "bar_id": bar_id,
+        }
+    if side == "SHORT" and dir_1m == "UP" and dir_3m == "UP":
+        return "KC_1M_3M_MIDLINE_REVERSAL", 1.0, {
+            "stage": 2,
+            "exit_reason": "KC_1M_3M_MIDLINE_REVERSAL",
+            "dir_1m": dir_1m,
+            "dir_3m": dir_3m,
             "bar_id": bar_id,
         }
 
@@ -254,4 +187,6 @@ def evaluate_lobster_three_layer_exit(
         "peak_net_roe": round(peak_net_roe, 4),
         "tier": tier,
         "locked_floor": locked_floor,
+        "dir_1m": dir_1m,
+        "dir_3m": dir_3m,
     }

@@ -1554,8 +1554,14 @@ def _lobster_5m_position_policy_intent(
     price = float(quote)
     from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
 
+    frame_3m = None
+    if hasattr(engine, "data_pipeline") and hasattr(engine.data_pipeline, "get_frame"):
+        try:
+            frame_3m = engine.data_pipeline.get_frame(symbol, "3m")
+        except Exception:
+            frame_3m = None
     exit_reason, close_ratio, exit_details = evaluate_lobster_three_layer_exit(
-        frame, position, price,
+        frame, position, price, frame_3m=frame_3m,
     )
     if persist and state_machine is not None:
         state_machine.save()
