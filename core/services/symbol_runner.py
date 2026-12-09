@@ -1494,6 +1494,7 @@ def _lobster_5m_position_policy_intent(
 
         side, entry_reason, entry_evidence = evaluate_lobster_3m1m_entry(
             frame, frame_3m, quote, quote_timestamp=quote_timestamp,
+            symbol=symbol,
         )
         if not entry_evidence:
             return True, TradeIntent(
@@ -1551,72 +1552,26 @@ def _lobster_5m_position_policy_intent(
 
     side = str(position.side.value)
     price = float(quote)
-    # Clear all legacy position-level exit state for this policy-managed position.
-    extra = position.extra if isinstance(position.extra, dict) else {}
-    legacy_keys = (
-        "partial_tp_done", "partial_tp_skipped_min_notional", "partial_tp_reason",
-        "partial_tp_breakeven_stop", "partial_tp_closed_qty", "partial_tp_fill_price",
-        "profit_lock_floor", "trailing_stop_price", "peak_profit_lock_price",
-        "net_roe_profit_lock_state", "profit_lock_active", "peak_net_roe",
-        "profit_lock_stage", "last_profit_lock_update", "locked_roi_floor",
+    from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
+
+    exit_reason, close_ratio, exit_details = evaluate_lobster_three_layer_exit(
+        frame, position, price,
     )
-    legacy_state = any(key in extra and extra.get(key) not in (None, False, 0, "") for key in legacy_keys)
-    try:
-        active_stop = float(getattr(position, "stop_loss_price", 0.0) or 0.0)
-    except (TypeError, ValueError, OverflowError):
-        active_stop = 0.0
-    disabled_stop_present = (
-        active_stop > 0
-        or any(
-            extra.get(key) not in (None, 0, 0.0, "")
-            for key in ("initial_risk", "atr_sl", "sl")
-        )
-    )
-    if legacy_state or disabled_stop_present or POSITION_HARD_STOPS_ENABLED:
-        position.stop_loss_price = 0.0
-        position.take_profit_price = 0.0
-        for key in (
-            *legacy_keys, "initial_sl", "initial_risk", "atr_sl", "sl",
-            "stop_loss", "stop_loss_price", "take_profit_price",
-        ):
-            extra.pop(key, None)
-        position.extra = extra
-        account = getattr(engine, "account", None)
-        if account is not None:
-            from core.symbol_aliases import to_canonical_display_symbol
-            canonical = to_canonical_display_symbol(symbol)
-            for key, account_position in getattr(account, "positions", {}).items():
-                if (
-                    isinstance(account_position, dict)
-                    and to_canonical_display_symbol(str(account_position.get("symbol") or key)) == canonical
-                ):
-                    for key in (
-                        *legacy_keys, "initial_sl", "initial_risk", "atr_sl",
-                        "sl", "stop_loss", "stop_loss_price",
-                    ):
-                        account_position.pop(key, None)
-                    account_position["tp"] = 0.0
-                    account_position["take_profit_price"] = 0.0
-                    account_position["sl"] = 0.0
-                    account_position["stop_loss_price"] = 0.0
-            if hasattr(account, "save_state"):
-                try:
-                    account.save_state()
-                except Exception:
-                    logger.exception("LOBSTER_PARTIAL_STATE_MIGRATION_FAILED symbol=%s", symbol)
-        if persist and state_machine is not None:
-            state_machine.save()
-    from core.services.lobster_5m_policy import lobster_1m_midline_exit_evidence
-    exit_ev = lobster_1m_midline_exit_evidence(frame, side, position=position)
-    if exit_ev is not None:
+    if persist and state_machine is not None:
+        state_machine.save()
+    if exit_reason is not None:
+        intent_type = IntentType.CLOSE_PARTIAL if close_ratio < 1.0 else IntentType.CLOSE_ALL
+        if intent_type == IntentType.CLOSE_PARTIAL and isinstance(position.extra, dict):
+            position.extra["partial_tp_done"] = True
+            position.extra["partial_tp_reason"] = exit_reason
         return True, TradeIntent(
-            IntentType.CLOSE_ALL, symbol=symbol, side=position.side,
-            price=price, reason="EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
-            indicators={"closed_1m_kc_midline_reversal": exit_ev},
+            intent_type, symbol=symbol, side=position.side,
+            price=price, close_ratio=close_ratio, reason=exit_reason,
+            indicators={"lobster_three_layer_exit": exit_details, "exit_reason": exit_reason},
         )
     return True, TradeIntent(
         IntentType.NONE, symbol=symbol,
-        reason="LOBSTER_HOLD_1M_KC_MIDLINE_UNCHANGED",
+        reason="LOBSTER_HOLD_THREE_LAYER_DEFENSE",
     )
 
 
@@ -3770,6 +3725,7 @@ async def _run_step4_dry_run_pipeline(
             _verified_side, _verified_reason, _verified_lobster = evaluate_lobster_3m1m_entry(
                 frame, _frame_3m, float(quote),
                 quote_timestamp=_entry_quote_timestamp,
+                symbol=symbol,
             )
             _lobster_closed_entry_valid = bool(
                 _verified_side == intent.side.value
@@ -4065,6 +4021,7 @@ async def _run_step4_dry_run_pipeline(
             # consolidation check, including HTF-only and pivot-flip entries.
             if (
                 isinstance(getattr(engine, "account", None), PaperAccount)
+                and not is_lobster_5m_state_entry
             ):
                 from core.services.paper_entry_guard import paper_entry_precondition
 
@@ -5329,11 +5286,11 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
                 return False
             from core.services.lobster_5m_policy import (
                 LOBSTER_TREND_EXIT_REASONS,
-                lobster_1m_midline_exit_evidence,
+                lobster_htf_midline_exit_evidence,
             )
             authorized = (
                 reason_upper in LOBSTER_TREND_EXIT_REASONS
-                and lobster_1m_midline_exit_evidence(
+                and lobster_htf_midline_exit_evidence(
                     frame, held_side, position=position_payload,
                 ) is not None
             )

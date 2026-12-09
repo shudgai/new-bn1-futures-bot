@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -33,11 +34,11 @@ def _bar(ts: int, op: float, cl: float, mid: float, *, is_closed: bool = True) -
 
 @pytest.mark.parametrize("side,mid3,mid1,op,cl,expected", [
     ("LONG", [100.0, 100.2], [100.0, 100.1], 100.0, 100.5, "LONG"),
-    ("LONG", [100.0, 100.2, 100.2], [100.0, 100.1, 100.1], 100.0, 100.5, "LONG"),  # flat holds UP
+    ("LONG", [100.0, 100.2, 100.2], [100.0, 100.1, 100.1], 100.0, 100.5, None),  # flat midline has no direction
     ("LONG", [100.0, 100.2], [100.0, 100.1], 100.5, 100.0, None),   # red K blocks LONG
     ("LONG", [100.2, 100.0], [100.0, 100.1], 100.0, 100.5, None),   # 3m DOWN blocks LONG
     ("SHORT", [100.2, 100.0], [100.1, 100.0], 100.5, 100.0, "SHORT"),
-    ("SHORT", [100.2, 100.0, 100.0], [100.1, 100.0, 100.0], 100.5, 100.0, "SHORT"),  # flat holds DOWN
+    ("SHORT", [100.2, 100.0, 100.0], [100.1, 100.0, 100.0], 100.5, 100.0, None),  # flat midline has no direction
     ("SHORT", [100.2, 100.0], [100.1, 100.0], 100.0, 100.5, None),  # green K blocks SHORT
     ("SHORT", [100.0, 100.2], [100.1, 100.0], 100.5, 100.0, None),  # 3m UP blocks SHORT
 ])
@@ -58,15 +59,20 @@ def test_3m_1m_kc_midline_entry_rules(side, mid3, mid1, op, cl, expected, monkey
 
 @pytest.mark.parametrize("side,mids,same_bar,should_close", [
     ("LONG", [100.0, 100.2, 100.1], False, True),   # 1m midline reversed DOWN
+    ("LONG", [100.2, 100.1, 100.0], False, False),  # already falling; no new reversal
     ("LONG", [100.0, 100.2, 100.2], False, False),  # flat holds LONG
     ("LONG", [100.0, 100.2, 100.1], True, False),   # same-bar exit forbidden
     ("SHORT", [100.2, 100.0, 100.1], False, True),  # 1m midline reversed UP
+    ("SHORT", [100.0, 100.1, 100.2], False, False), # already rising; no new reversal
     ("SHORT", [100.2, 100.0, 100.0], False, False), # flat holds SHORT
     ("SHORT", [100.2, 100.0, 100.1], True, False),  # same-bar exit forbidden
 ])
 def test_1m_kc_midline_only_exit_rules(side, mids, same_bar, should_close, monkeypatch):
     import core.config
-    from core.services.lobster_5m_policy import lobster_close_authority_problem
+    from core.services.lobster_5m_policy import (
+        lobster_close_authority_problem,
+        lobster_htf_midline_exit_evidence,
+    )
     from core.services.symbol_runner import _lobster_5m_position_policy_intent
 
     monkeypatch.setattr(core.config, "PORT", 8006)
@@ -85,7 +91,10 @@ def test_1m_kc_midline_only_exit_rules(side, mids, same_bar, should_close, monke
     assert active is True
     assert intent.is_close is should_close
     if should_close:
-        assert intent.reason == "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL"
+        assert intent.reason == "KC_1M_MIDLINE_REVERSAL"
+        assert lobster_htf_midline_exit_evidence(
+            frame_1m, side, position={"open_timestamp_ms": 0},
+        ) is None
         assert lobster_close_authority_problem(
             "LOBSTER/USDT", side, "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
             frame_1m, position=pos,
@@ -104,6 +113,22 @@ def test_lobster_no_cooldown_and_qwen_prompt_json(monkeypatch):
     assert "3M KC中軌" in prompt and "1M KC中軌" in prompt and "WAIT" in prompt
 
     assert post_exit_reentry_problem(SimpleNamespace(positions={}, trades=[]), "LOBSTER/USDT", "LONG", None, 100.0) is None
+    closed_trade = {
+        "action": "CLOSE_ALL",
+        "symbol": "LOBSTER/USDT",
+        "side": "LONG",
+        "reason": "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
+        "timestamp_ms": 1_800_000_060_000,
+    }
+    account = SimpleNamespace(
+        positions={},
+        trades=[closed_trade],
+        last_closed_trades={"LOBSTER/USDT": closed_trade},
+        last_closed_at={"LOBSTER/USDT": closed_trade["timestamp_ms"]},
+    )
+    assert post_exit_reentry_problem(
+        account, "LOBSTER/USDT", "SHORT", None, 100.0,
+    ) is None
     sm = SimpleNamespace(last_closed_side=Side.LONG, last_exit_candle_ts=1_800_000_000_000)
     ok, reason, _ = evaluate_post_exit_5m_reentry_gate(
         state_machine=sm, target_side="LONG", symbol="LOBSTER/USDT",
@@ -177,6 +202,68 @@ def test_lobster_close_math_gate_only_accepts_closed_1m_midline_reversal(monkeyp
         account, "LOBSTER/USDT", position, 100.0,
         "EXIT_INITIAL_ATR_HARD_STOP",
     )[0] is False
+
+
+def test_lobster_account_firewall_uses_only_3m1m_signal(monkeypatch):
+    import core.config
+    from core.services.entry_firewall import validate_account_entry
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    base = 1_800_000_000_000
+    frame_1m = _df([
+        _bar(base, 100.0, 100.2, 100.0),
+        _bar(base + 60_000, 100.2, 100.5, 100.1),
+    ], 60_000)
+    frame_3m = _df([
+        _bar(base, 100.0, 100.1, 100.0),
+        _bar(base + 180_000, 100.1, 100.4, 100.2),
+    ], 180_000)
+    side, _, signal = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, 100.5, symbol="LOBSTER/USDT",
+    )
+    signal["valid"] = True
+    account = SimpleNamespace(
+        positions={}, closing_lock=set(), pending_limit_orders={},
+        system_emergency_halt=False, is_halted=False,
+    )
+    decision = asyncio.run(validate_account_entry(
+        account,
+        "LOBSTER/USDT",
+        side,
+        {
+            "entry_authority": "LOBSTER_3M1M_KC_MIDLINE",
+            "source": "PAPER_ACCOUNT",
+            "entry_gate_quote": 100.5,
+            "quote_timestamp": time.time(),
+            "raw_df": frame_1m,
+            "frame_3m": frame_3m,
+            "lobster_3m1m_state_entry": signal,
+        },
+    ))
+    assert decision["type"] == "LOBSTER_3M1M_KC_MIDLINE"
+    assert decision["side"] == "LONG"
+    stale_context = {
+        "entry_authority": "LOBSTER_3M1M_KC_MIDLINE",
+        "source": "PAPER_ACCOUNT",
+        "entry_gate_quote": 100.5,
+        "quote_timestamp": time.time() - 10,
+        "raw_df": frame_1m,
+        "frame_3m": frame_3m,
+        "lobster_3m1m_state_entry": signal,
+    }
+    with pytest.raises(ValueError, match="LOBSTER_3M1M_FINAL_REVALIDATION_FAILED"):
+        asyncio.run(validate_account_entry(
+            account, "LOBSTER/USDT", side, stale_context,
+        ))
+    account.manual_review = True
+    with pytest.raises(ValueError, match="LOBSTER_3M1M_ACCOUNT_HALTED"):
+        asyncio.run(validate_account_entry(
+            account, "LOBSTER/USDT", side, {
+                **stale_context,
+                "quote_timestamp": time.time(),
+            },
+        ))
 
 
 def test_lobster_hard_stop_service_does_not_authorize_position_stop(monkeypatch):
