@@ -3583,6 +3583,7 @@ class BinanceTestnetAccount:
                 frame_1m=_guard_frame,
                 frame_3m=_lobster_entry_context.get("frame_3m"),
                 quote=price,
+                symbol=symbol,
             )
         )
 
@@ -3601,14 +3602,16 @@ class BinanceTestnetAccount:
                 "WARNING",
             )
             return False
-        post_close_problem = post_close_reentry_problem(
-            self,
-            symbol,
-            side,
-            _guard_frame,
-            frame_15m=(entry_context or {}).get("frame_15m"),
-            entry_context=entry_context,
-            reason=reason,
+        post_close_problem = (
+            None if _lobster_verified_entry else post_close_reentry_problem(
+                self,
+                symbol,
+                side,
+                _guard_frame,
+                frame_15m=(entry_context or {}).get("frame_15m"),
+                entry_context=entry_context,
+                reason=reason,
+            )
         )
         if post_close_problem:
             self.log(
@@ -4921,11 +4924,15 @@ class BinanceTestnetAccount:
             if exit_frame is None:
                 exit_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
         from core.services.lobster_5m_policy import lobster_close_authority_problem
+        frame_3m = getattr(self, "_macro_trend_frame_3m", {})
+        frame_3m = frame_3m.get(symbol) if isinstance(frame_3m, dict) else None
         frame_5m = getattr(self, "_macro_trend_frame_5m", {})
         frame_5m = frame_5m.get(symbol) if isinstance(frame_5m, dict) else None
         close_problem = lobster_close_authority_problem(
             symbol, position.get("side", ""), close_reason,
             exit_frame, frame_5m, position=position, current_price=current_price,
+            frame_3m=frame_3m,
+            metadata=meta,
         )
         if close_problem:
             self.log(

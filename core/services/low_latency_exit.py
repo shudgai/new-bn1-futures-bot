@@ -968,21 +968,21 @@ def evaluate_kc_layered_exit(
         return _hold_basic("HOLD_INVALID_EXIT_INPUT")
 
     from core.services.lobster_5m_policy import (
-        lobster_1m_midline_exit_evidence,
+        lobster_htf_midline_exit_evidence,
         lobster_5m_policy_enabled,
     )
     if lobster_5m_policy_enabled(str(resolved_symbol or "")):
-        evidence = lobster_1m_midline_exit_evidence(
+        evidence = lobster_htf_midline_exit_evidence(
             df, side, position=position,
         )
         if evidence is None:
-            return _hold_basic("LOBSTER_HOLD_1M_KC_MIDLINE_UNCHANGED")
+            return _hold_basic("LOBSTER_HOLD_5M_EMA10_OR_1M_3M_MIDLINE_UNCONFIRMED")
         return {
             "action": "CLOSE_LONG" if side == "LONG" else "CLOSE_SHORT",
             "should_exit": True,
-            "reason": "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
+            "reason": "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
             "trigger_level": "BAR_CLOSE",
-            "exit_policy": "LOBSTER_1M_KC_MIDLINE_ONLY",
+            "exit_policy": "LOBSTER_5M_EMA10_3M_1M_DUAL_MIDLINE",
             "should_flip": False,
             "flip_side": None,
             "flip_reason": "NO_EXIT",
@@ -992,7 +992,7 @@ def evaluate_kc_layered_exit(
             "flip_watch_window_bars": 0,
             "current_bar_id": current_bar_id,
             "anti_whipsaw": anti_whipsaw,
-            "metrics": {"midline_exit": evidence},
+            "metrics": {"htf_midline_exit": evidence},
             "state_updates": {},
         }
 

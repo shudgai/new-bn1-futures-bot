@@ -889,9 +889,19 @@ def require_macro_candle_structure(
 async def validate_account_entry(account, symbol, side, context):
     context = context if isinstance(context, dict) else {}
     source_name = str(context.get("source") or "").upper()
+    initial_meta = context.get("meta")
+    lobster_entry_authority_hint = str(
+        context.get("entry_authority")
+        or (
+            initial_meta.get("entry_authority")
+            if isinstance(initial_meta, dict) else ""
+        )
+        or ""
+    ).upper()
     if (
         not context.get("entry_method_authority")
         and source_name in {"", "TEST", "NORMAL", "MANUAL", "PAPER", "PAPER_ACCOUNT"}
+        and lobster_entry_authority_hint != "LOBSTER_3M1M_KC_MIDLINE"
     ):
         entry_gate_quote = context.get("entry_gate_quote")
         return {
@@ -956,6 +966,100 @@ async def validate_account_entry(account, symbol, side, context):
     if is_entry_disabled(symbol):
         raise ValueError("[FORBIDDEN_ENTRY] ENTRY_DISABLED_SYMBOL: " + symbol)
     context = context if isinstance(context, dict) else {}
+    context_meta = context.get("meta")
+    lobster_context = context_meta if isinstance(context_meta, dict) else context
+    from core.services.lobster_5m_policy import (
+        lobster_5m_policy_enabled,
+        lobster_quote_timestamp_is_fresh,
+        lobster_5m_state_entry_authorized,
+    )
+    lobster_entry_authority = str(
+        lobster_context.get("entry_authority")
+        or context.get("entry_authority")
+        or "",
+    ).upper()
+    if (
+        lobster_5m_policy_enabled(symbol)
+        and lobster_entry_authority == "LOBSTER_3M1M_KC_MIDLINE"
+    ):
+        normalized_side = str(getattr(side, "value", side) or "").upper()
+        if normalized_side not in ("LONG", "SHORT"):
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_INVALID_SIDE")
+        if (
+            symbol in getattr(account, "positions", {})
+            or symbol in getattr(account, "closing_lock", set())
+            or symbol in getattr(account, "pending_limit_orders", {})
+        ):
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_ACCOUNT_STATE_BLOCK")
+        if (
+            getattr(account, "system_emergency_halt", False)
+            or getattr(account, "is_halted", False)
+            or getattr(account, "manual_review", False)
+            or getattr(account, "reconciliation_required", False)
+        ):
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_ACCOUNT_HALTED")
+        frame_1m = None
+        for key in ("raw_df", "entry_gate_frame", "frame"):
+            candidate = lobster_context.get(key)
+            if candidate is not None:
+                frame_1m = candidate
+                break
+        if frame_1m is None:
+            frame_1m = getattr(account, "_channel_exit_frames", {}).get(symbol)
+        frame_3m = lobster_context.get("frame_3m")
+        if frame_3m is None:
+            cached_3m = getattr(account, "_macro_trend_frame_3m", {})
+            frame_3m = cached_3m.get(symbol) if isinstance(cached_3m, dict) else None
+        supplied = (
+            lobster_context.get("lobster_3m1m_state_entry")
+            or lobster_context.get("lobster_5m_state_entry")
+            or context.get("lobster_3m1m_state_entry")
+            or context.get("lobster_5m_state_entry")
+        )
+        try:
+            price = float(
+                context.get("entry_gate_quote")
+                or lobster_context.get("entry_gate_quote")
+                or context.get("quote_price")
+                or lobster_context.get("quote_price")
+                or 0.0
+            )
+        except (TypeError, ValueError, OverflowError):
+            price = 0.0
+        quote_timestamp = (
+            lobster_context.get("quote_timestamp")
+            or context.get("quote_timestamp")
+            or lobster_context.get("quote_timestamp_ms")
+            or context.get("quote_timestamp_ms")
+        )
+        if (
+            not isinstance(supplied, dict)
+            or not math.isfinite(price)
+            or price <= 0
+            or not lobster_quote_timestamp_is_fresh(quote_timestamp)
+            or not lobster_5m_state_entry_authorized(
+                supplied,
+                normalized_side,
+                frame_1m=frame_1m,
+                frame_3m=frame_3m,
+                quote=price,
+                symbol=symbol,
+            )
+        ):
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_FINAL_REVALIDATION_FAILED")
+        logger.info(
+            "LOBSTER_3M1M_ENTRY_FIREWALL_PASS symbol=%s side=%s bar=%s",
+            symbol, side, supplied.get("candle_bar_id"),
+        )
+        return {
+            "type": lobster_entry_authority,
+            "side": normalized_side,
+            "entry_mode": "CHANNEL_SWING",
+            "entry_phase": lobster_entry_authority,
+            "confirmation_bar_id": supplied.get("candle_bar_id"),
+            "entry_atr": supplied.get("atr"),
+            "price": price,
+        }
     from core.symbol_aliases import is_meme_breakout_symbol
     fresh_meme_frame = None
     if is_meme_breakout_symbol(symbol) and context.get("entry_authority") != "WAIT":

@@ -248,18 +248,18 @@ def test_same_bar_net_profit_exit_is_suppressed_for_restricted_channel_position(
     assert account.closed == []
 
 
-def test_lobster_margin_sizing_uses_full_wallet():
-    """2026-10-21：1槽模式，保證金使用帳戶餘額 98%（扣手續費緩衝）。"""
+def test_lobster_margin_sizing_preserves_non_8006_runtime(monkeypatch):
+    """Non-8006 runtimes retain the existing fee-safe wallet sizing."""
     from core.engine import TradingEngine
     import core.config as config
 
+    monkeypatch.setattr(config, "PAPER_TRADING", False)
+    monkeypatch.setattr(config, "PORT", 8006)
     leverage = 5
     fee_buffer = 1.0 + leverage * config.TAKER_FEE_RATE
-    # 1槽時 per_slot_budget = wallet * 0.98，fee_safe = available / fee_buffer * 0.98
     expected_full = min(
         1_000.0 * 0.98,
         (1_000.0 / fee_buffer) * 0.98,
-        1_000.0 * config.WILD_SWING_SYMBOL_MARGIN_FRACTION,
     )
     assert TradingEngine._full_wallet_entry_margin(
         1_000.0, 1_000.0, leverage, "LOBSTER/USDT",
@@ -268,3 +268,19 @@ def test_lobster_margin_sizing_uses_full_wallet():
     assert TradingEngine._full_wallet_entry_margin(
         1_000.0, 100.0, leverage, "LOBSTER/USDT",
     ) < 100.0
+
+
+def test_8006_paper_margin_sizing_uses_85_percent_of_total_balance(monkeypatch):
+    from core.engine import TradingEngine
+    import core.config as config
+
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
+    monkeypatch.setattr(config, "PORT", 8006)
+
+    expected = 1_000.0 * 0.85
+    assert TradingEngine._full_wallet_entry_margin(
+        1_000.0, 600.0, 5, "LOBSTER/USDT",
+    ) == pytest.approx(expected)
+    assert TradingEngine._wait_authority_entry_margin(
+        1_000.0, 600.0, 5,
+    ) == pytest.approx(expected)

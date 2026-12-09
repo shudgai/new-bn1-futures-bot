@@ -1226,8 +1226,23 @@ def test_configured_trade_amount_targets_near_full_wallet_without_legacy_cap(mon
         account=SimpleNamespace(get_wallet_balance=lambda: 800.0),
     )
     monkeypatch.setattr(api, "engine", fake_engine)
+    monkeypatch.setattr(api, "PAPER_TRADING", False)
     assert api.configured_trade_amount() == pytest.approx(784.0)
     assert SYMBOL_ROTATION_ENABLED is False
+
+
+def test_8006_paper_configured_trade_amount_uses_total_balance(monkeypatch):
+    import services.api as api
+
+    monkeypatch.setattr(api, "PAPER_TRADING", True)
+    monkeypatch.setattr(api, "PORT", 8006)
+    monkeypatch.setattr(
+        api,
+        "_account_balance_snapshot",
+        lambda: {"balance": 1_000.0, "available_balance": 120.0},
+    )
+
+    assert api.configured_trade_amount() == pytest.approx(850.0)
 
 
 def test_entry_depth_is_score_tiered_for_current_maker_and_pullbacks():

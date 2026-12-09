@@ -2582,9 +2582,19 @@ class TradingEngine:
         
     @staticmethod
     def _full_wallet_entry_margin(wallet, available, leverage, symbol=None):
-        if not all(math.isfinite(v) and v > 0 for v in (wallet, available, leverage)):
+        if not all(math.isfinite(v) and v > 0 for v in (wallet, leverage)):
             return 0.
-        from core.config import TAKER_FEE_RATE
+        from core.config import (
+            PAPER_TRADING,
+            PORT,
+            TAKER_FEE_RATE,
+            paper_8006_margin_budget,
+        )
+
+        if PAPER_TRADING and PORT == 8006:
+            return paper_8006_margin_budget(wallet)
+        if not math.isfinite(available) or available <= 0:
+            return 0.
 
         fee_buffer = 1.0 + leverage * TAKER_FEE_RATE
         fee_safe_available = (available / fee_buffer) * 0.98
@@ -2597,9 +2607,19 @@ class TradingEngine:
 
     @staticmethod
     def _wait_authority_entry_margin(wallet, available, leverage):
-        if not all(math.isfinite(v) and v > 0 for v in (wallet, available, leverage)):
+        if not all(math.isfinite(v) and v > 0 for v in (wallet, leverage)):
             return 0.0
-        from core.config import TAKER_FEE_RATE
+        from core.config import (
+            PAPER_TRADING,
+            PORT,
+            TAKER_FEE_RATE,
+            paper_8006_margin_budget,
+        )
+
+        if PAPER_TRADING and PORT == 8006:
+            return paper_8006_margin_budget(wallet)
+        if not math.isfinite(available) or available <= 0:
+            return 0.0
 
         fee_safe_available = (
             available / (1.0 + leverage * TAKER_FEE_RATE)

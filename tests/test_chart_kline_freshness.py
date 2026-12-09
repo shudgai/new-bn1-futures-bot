@@ -4,7 +4,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pandas as pd
 import pytest
@@ -58,10 +58,16 @@ def test_chart_reads_fresh_public_data_not_trading_cache(chart_api, monkeypatch,
         for candle in result["data"][-13:-1]
     )
     assert result["cache"]["source"] == "live"
-    fetch.assert_awaited_once_with(
-        api.engine.exchange, symbol, timeframe="1m", limit=200,
-        keep_live=True, max_retries=1,
-    )
+    assert fetch.await_args_list == [
+        call(
+            api.engine.exchange, symbol, timeframe="1m", limit=200,
+            keep_live=True, max_retries=1,
+        ),
+        call(
+            api.engine.exchange, symbol, timeframe="5m", limit=100,
+            keep_live=True, max_retries=1,
+        ),
+    ]
     api.engine.fetch_klines.assert_not_awaited()
 
 
@@ -103,7 +109,8 @@ def test_chart_requests_remain_single_flight_and_cached(chart_api, monkeypatch):
         assert not api._kline_inflight
 
     asyncio.run(scenario())
-    fetch.assert_awaited_once()
+    assert fetch.await_count == 2
+    assert [entry.kwargs["timeframe"] for entry in fetch.await_args_list] == ["1m", "5m"]
 
 
 def test_chart_timeout_cleans_inflight_request(chart_api, monkeypatch):
@@ -140,7 +147,10 @@ def test_refresh_advances_candle_after_minute_rollover(chart_api, monkeypatch):
         assert second["cache"]["source"] == "live"
 
     asyncio.run(scenario())
-    assert fetch.await_count == 2
+    assert fetch.await_count == 4
+    assert [entry.kwargs["timeframe"] for entry in fetch.await_args_list] == [
+        "1m", "5m", "1m", "5m",
+    ]
 
 
 def test_chart_ui_reports_stale_data_even_with_existing_candles():
@@ -187,6 +197,39 @@ async function main() {
     assert.equal(ctx.fetchInFlight, false);
 }
 main().catch(error => {console.error(error);process.exitCode=1;});
+"""
+    result = subprocess.run(
+        ["node", "-e", "const SOURCE=" + json.dumps(script) + ";" + harness],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_chart_macro_kc_trend_supports_native_1m_and_3m_bars():
+    root = Path(__file__).resolve().parents[1]
+    script, = re.findall(r"<script>(.*?)</script>", (root / "web/index.html").read_text(), re.DOTALL)
+    harness = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+let config;
+const sandbox = {
+    Vue: {createApp(value) {config = value; return {mount() {}};}},
+    localStorage: {getItem() {return null;}},
+    AbortController, console: {warn() {}},
+    setTimeout() {return 1;}, clearTimeout() {},
+};
+vm.runInNewContext(SOURCE, sandbox);
+const app = {...config.data(), ...config.methods};
+const bar = (time, middle) => ({time, kc_middle:middle, is_live:false});
+const oneMinute = app.getNativeChartKcTrend([bar(60, 100), bar(120, 101)], 1);
+const threeMinute = app.getNativeChartKcTrend([bar(180, 101), bar(360, 100)], 3);
+assert.equal(oneMinute.direction, 'up');
+assert.ok(oneMinute.closedAt);
+assert.equal(threeMinute.direction, 'down');
+assert.ok(threeMinute.closedAt);
+assert.equal(app.getNativeChartKcTrend([bar(60, 100), bar(180, 101)], 1).direction, 'wait');
+assert.equal(app.getNativeChartKcTrend([bar(60, 100)], 3).direction, 'wait');
+assert.equal(app.getNativeChartKcTrend([bar(60, 100), bar(120, 101)], 5), null);
 """
     result = subprocess.run(
         ["node", "-e", "const SOURCE=" + json.dumps(script) + ";" + harness],
@@ -351,13 +394,13 @@ def test_chart_renders_all_fill_labels_prices_and_redraws_after_history_refresh(
     harness = r"""
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-let config, calls = [], payload, requestUrl;
+let config, calls = [], payload, requestUrls = [];
 const sandbox = {
     Vue: {createApp(value) {config = value; return {mount() {}};}},
     localStorage: {getItem() {return null;}},
     AbortController, console: {warn() {}},
     setTimeout() {return 1;}, clearTimeout() {},
-    fetch: async (url) => {requestUrl = url; return {ok:true, json:async () => payload};},
+    fetch: async (url) => {requestUrls.push(url); return {ok:true, json:async () => payload};},
 };
 vm.runInNewContext(SOURCE, sandbox);
 async function main() {
@@ -384,7 +427,10 @@ async function main() {
         {action:'PARTIAL_CLOSE_SHORT', price:'0.00475'},
     ], block_markers:[{side:'LONG'}]}]};
     await app.fetchChartData(symbol);
-    assert.equal(new URLSearchParams(requestUrl.split('?')[1]).get('limit'), '500');
+    assert.ok(requestUrls.some(url => {
+        const params = new URLSearchParams(url.split('?')[1]);
+        return params.get('timeframe') === '1m' && params.get('limit') === '500';
+    }));
     assert.equal(calls.length, 1);
     assert.equal(calls[0].length, 2);
     const below = calls[0].find(m => m.position === 'belowBar');

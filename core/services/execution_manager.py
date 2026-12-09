@@ -7523,9 +7523,15 @@ class ExecutionManager:
                 _m5_frame = (meta or {}).get("frame_5m")
                 if _m5_frame is None and isinstance(_m5_frames, dict):
                     _m5_frame = _m5_frames.get(symbol)
+                _m3_frames = getattr(account, "_macro_trend_frame_3m", {})
+                _m3_frame = (meta or {}).get("frame_3m")
+                if _m3_frame is None and isinstance(_m3_frames, dict):
+                    _m3_frame = _m3_frames.get(symbol)
                 _lobster_close_problem = lobster_close_authority_problem(
                     symbol, position_side, reason, raw_df, _m5_frame,
                     position=pos_obj, current_price=price,
+                    frame_3m=_m3_frame,
+                    metadata=(getattr(account, "position_meta", {}) or {}).get(symbol, {}),
                 )
                 if _lobster_close_problem:
                     logger.warning(
@@ -7938,6 +7944,7 @@ class ExecutionManager:
                         verified_side, _, verified_signal = evaluate_lobster_3m1m_entry(
                             entry_frame, frame_3m, float(price),
                             quote_timestamp=(meta or {}).get("quote_timestamp"),
+                            symbol=symbol,
                         )
                     except (TypeError, ValueError, OverflowError):
                         verified_side, verified_signal = None, {}
@@ -7945,6 +7952,10 @@ class ExecutionManager:
                         lobster_5m_state_entry_authorized(
                             supplied_lobster_signal,
                             str(side).upper(),
+                            frame_1m=entry_frame,
+                            frame_3m=frame_3m,
+                            quote=float(price),
+                            symbol=symbol,
                         )
                         and verified_side == str(side).upper()
                         and verified_signal.get("signal_id") == supplied_lobster_signal.get("signal_id")

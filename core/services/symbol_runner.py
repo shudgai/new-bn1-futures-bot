@@ -1473,7 +1473,7 @@ def _lobster_5m_position_policy_intent(
     current_intent: Any, persist: bool, state_machine: Any = None,
     quote_timestamp: Any = None, amount_usdt: float = 0.0,
 ) -> tuple[bool, Any]:
-    """Drive LOBSTER entries from closed 3m/1m KC and exits from closed 1m KC only."""
+    """Drive LOBSTER entries from closed 3m/1m KC and dual-layer exits."""
     from core.services.lobster_5m_policy import lobster_5m_policy_enabled
     if not lobster_5m_policy_enabled(symbol):
         return False, current_intent
@@ -1488,6 +1488,16 @@ def _lobster_5m_position_policy_intent(
             if isinstance(cached, dict) and cached.get(symbol) is not None:
                 frame_3m = cached[symbol]
                 break
+    frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+    if frame_5m is None:
+        cached = getattr(account, "_macro_trend_frame_5m", {}) if account is not None else {}
+        if isinstance(cached, dict):
+            frame_5m = cached.get(symbol)
+    if isinstance(attrs, dict):
+        if frame_3m is not None:
+            attrs["df_3m"] = frame_3m
+        if frame_5m is not None:
+            attrs["df_5m"] = frame_5m
 
     if position is None or not position.is_active:
         from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
@@ -1554,14 +1564,18 @@ def _lobster_5m_position_policy_intent(
     price = float(quote)
     from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
 
-    frame_3m = None
-    if hasattr(engine, "data_pipeline") and hasattr(engine.data_pipeline, "get_frame"):
+    if frame_3m is None and hasattr(engine, "data_pipeline") and hasattr(engine.data_pipeline, "get_frame"):
         try:
             frame_3m = engine.data_pipeline.get_frame(symbol, "3m")
         except Exception:
             frame_3m = None
+    if frame_5m is None:
+        cached = getattr(account, "_macro_trend_frame_5m", {}) if account is not None else {}
+        if isinstance(cached, dict):
+            frame_5m = cached.get(symbol)
     exit_reason, close_ratio, exit_details = evaluate_lobster_three_layer_exit(
-        frame, position, price, frame_3m=frame_3m,
+        frame, position, price, frame_3m=frame_3m, frame_5m=frame_5m,
+        now_ms=quote_timestamp or attrs.get("snapshot_ms"),
     )
     if persist and state_machine is not None:
         state_machine.save()
@@ -2691,12 +2705,20 @@ async def _run_step4_dry_run_pipeline(
 
     from core.config import get_leverage
     entry_leverage = float(get_leverage(symbol) or 5)
-    # Size each entry against the near-full wallet; the tracker caps it by the
-    # fee-safe balance still available and converts margin to leveraged notional.
-    dynamic_notional = paper_tracker.calculate_order_notional(
-        leverage=entry_leverage,
-        order_fraction=0.98,
-    )
+    from core.config import PAPER_TRADING, PORT
+    if PAPER_TRADING and PORT == 8006:
+        from core.config import paper_8006_margin_budget
+
+        account_balance = float(engine.account.get_wallet_balance())
+        dynamic_notional = (
+            paper_8006_margin_budget(account_balance) * entry_leverage
+        )
+    else:
+        # Preserve existing tracker sizing for every other runtime.
+        dynamic_notional = paper_tracker.calculate_order_notional(
+            leverage=entry_leverage,
+            order_fraction=0.98,
+        )
 
     # 3a. 統一持倉來源：若 Step4 狀態機為空手，但 PaperAccount/交易所帳本仍有未平倉位，
     # 立即同步為 sm.current_position 並進入持倉出場/反手評估，避免 status=NONE 卻被跨帳本鎖死。
@@ -3018,6 +3040,7 @@ async def _run_step4_dry_run_pipeline(
     is_htf_only_entry = False
     is_lobster_mapped_turn_entry = False
     is_lobster_5m_state_entry = False
+    lobster_post_exit_reversal_ready = False
     post_exit_5m_long_evidence = None
 
     if position_before is None and not lobster_policy_active:
@@ -4435,10 +4458,45 @@ async def _run_step4_dry_run_pipeline(
                     return
 
             canonical_symbol = to_canonical_display_symbol(symbol)
-            if is_lobster_5m_state_entry and sm.status != PositionStatus.CIRCUIT_BREAKER:
-                sm.cooldown_remaining_bars = 0
-                if sm.status == PositionStatus.COOLDOWN:
-                    sm.status = PositionStatus.NONE
+            if (
+                is_lobster_5m_state_entry
+                and getattr(sm, "last_closed_side", None) is not None
+            ):
+                from core.services.post_exit_reentry_guard import (
+                    lobster_post_exit_reentry_problem,
+                )
+                lobster_signal = (intent.extra or {}).get(
+                    "lobster_3m1m_state_entry",
+                ) or (intent.extra or {}).get("lobster_5m_state_entry", {})
+                reentry_problem = lobster_post_exit_reentry_problem(
+                    sm,
+                    frame,
+                    signal_bar_ms=(lobster_signal or {}).get("candle_bar_id"),
+                    now_ms=_entry_quote_timestamp,
+                )
+                if reentry_problem:
+                    logger.info(
+                        "LOBSTER_POST_EXIT_REENTRY_BLOCKED symbol=%s side=%s reason=%s",
+                        symbol, intent.side.value if intent.side else "", reentry_problem,
+                    )
+                    audit_entry_block(
+                        "POST_EXIT_REENTRY",
+                        reentry_problem,
+                        intent.side.value if intent.side else "NONE",
+                    )
+                    return
+                last_exit_reason = str(
+                    getattr(sm, "last_closed_reason", "") or "",
+                ).upper()
+                lobster_normal_exit = any(token in last_exit_reason for token in (
+                    "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
+                    "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
+                ))
+                if lobster_normal_exit and sm.status != PositionStatus.CIRCUIT_BREAKER:
+                    lobster_post_exit_reversal_ready = True
+                    sm.cooldown_remaining_bars = 0
+                    if sm.status == PositionStatus.COOLDOWN:
+                        sm.status = PositionStatus.NONE
             # A level-triggered 5m state may bypass ordinary lifecycle cooldown,
             # but never an active circuit breaker.
             if sm.cooldown_remaining_bars > 0 and not (
@@ -4472,6 +4530,8 @@ async def _run_step4_dry_run_pipeline(
                 sm.cooldown_remaining_bars = 0
                 sm.status = PositionStatus.NONE
                 allowed, block_reason = True, "AUTHORIZED_POST_EXIT_SAME_SIDE_HTF_REENTRY"
+            elif lobster_post_exit_reversal_ready:
+                allowed, block_reason = True, "AUTHORIZED_LOBSTER_POST_EXIT_1M_COOLDOWN"
             else:
                 allowed, block_reason = sm.can_open(intent.side)
             if not allowed:
@@ -4555,7 +4615,12 @@ async def _run_step4_dry_run_pipeline(
                     or post_exit_same_side_authorized
                     or is_lobster_5m_state_entry
                 ):
-                    allowed_at_submit, submit_block_reason = sm.can_open(intent.side)
+                    if lobster_post_exit_reversal_ready:
+                        allowed_at_submit, submit_block_reason = (
+                            True, "AUTHORIZED_LOBSTER_POST_EXIT_1M_COOLDOWN",
+                        )
+                    else:
+                        allowed_at_submit, submit_block_reason = sm.can_open(intent.side)
                     if not allowed_at_submit:
                         logger.info(
                             "🛡️ [STEP4_DUPLICATE_ENTRY_BLOCKED] symbol=%s side=%s reason=%s",
@@ -4799,6 +4864,7 @@ async def _run_step4_dry_run_pipeline(
                 intent.reason,
                 position_before.side.value,
                 position=position_before,
+                current_price=intent.price,
             ):
                 return
             current_pos_amt = (
@@ -5239,7 +5305,9 @@ async def _run_step4_dry_run_pipeline(
                         )
 
 
-def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=None):
+def _step4_close_pivot_veto(
+    engine, symbol, frame, reason, held_side, position=None, current_price=None,
+):
     """Enforce the native 5m trend exit authority and entry-bar safety lock."""
     try:
         if position is None:
@@ -5297,22 +5365,34 @@ def _step4_close_pivot_veto(engine, symbol, frame, reason, held_side, position=N
             reason_upper = str(reason or "").upper()
             if "MANUAL" in reason_upper or "手動" in str(reason or ""):
                 return False
-            from core.services.lobster_5m_policy import (
-                LOBSTER_TREND_EXIT_REASONS,
-                lobster_htf_midline_exit_evidence,
+            from core.services.lobster_5m_policy import lobster_close_authority_problem
+            account = getattr(engine, "account", None)
+            attrs = getattr(frame, "attrs", {}) or {}
+            frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+            if frame_5m is None:
+                cached = getattr(account, "_macro_trend_frame_5m", {}) if account is not None else {}
+                frame_5m = cached.get(symbol) if isinstance(cached, dict) else None
+            frame_3m = attrs.get("df_3m") if isinstance(attrs, dict) else None
+            if frame_3m is None:
+                cached = getattr(account, "_macro_trend_frame_3m", {}) if account is not None else {}
+                frame_3m = cached.get(symbol) if isinstance(cached, dict) else None
+            if current_price is None:
+                current_price = (getattr(engine, "tickers", {}) or {}).get(symbol)
+            if current_price is None and frame is not None and len(frame):
+                current_price = frame.iloc[-1].get("close")
+            metadata = (getattr(account, "position_meta", {}) or {}).get(symbol, {})
+            close_problem = lobster_close_authority_problem(
+                symbol, held_side, reason, frame, frame_5m,
+                position=position_payload, current_price=current_price,
+                frame_3m=frame_3m,
+                metadata=metadata,
             )
-            authorized = (
-                reason_upper in LOBSTER_TREND_EXIT_REASONS
-                and lobster_htf_midline_exit_evidence(
-                    frame, held_side, position=position_payload,
-                ) is not None
-            )
-            if not authorized:
+            if close_problem:
                 logger.info(
-                    "LOBSTER_CLOSE_AUTHORITY_VETO symbol=%s held_side=%s requested=%s",
-                    symbol, held_side, reason,
+                    "LOBSTER_CLOSE_AUTHORITY_VETO symbol=%s held_side=%s requested=%s block=%s",
+                    symbol, held_side, reason, close_problem,
                 )
-            return not authorized
+            return close_problem is not None
         from core.gates.true_pivot_gate import (
             close_5m_pivot_authority,
             is_urgent_safety_exit_reason,

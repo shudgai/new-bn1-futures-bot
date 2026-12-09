@@ -46,7 +46,7 @@ def log_position_exit_policy_startup() -> None:
     if lobster_5m_policy_enabled("龙虾/USDT"):
         logger.info(
             "POSITION_EXIT_POLICY_GENERIC scope=OTHER_SYMBOLS "
-            "lobster_8006_override=SEE_LOBSTER_5M_POLICY_LOG"
+            "lobster_8006_override=SEE_LOBSTER_1M_POLICY_LOG"
         )
         return
     cfg = POSITION_EXIT_POLICY_CONFIG

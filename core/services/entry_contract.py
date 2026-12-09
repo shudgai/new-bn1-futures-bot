@@ -704,7 +704,6 @@ def post_close_reentry_problem(
     signal_bar_start_ms = math.floor(signal_bar_ms / interval_ms) * interval_ms
     if signal_bar_start_ms + interval_ms <= close_ms:
         return "BLOCKED_POST_CLOSE_SIGNAL_NOT_NEW"
-
     post_short_5m_context = context.get("post_exit_5m_short_to_long")
     post_short_5m_confirmed = False
     if isinstance(post_short_5m_context, dict):

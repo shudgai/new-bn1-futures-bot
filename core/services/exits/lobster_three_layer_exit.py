@@ -1,9 +1,10 @@
-"""Two-stage exit defense for 龙虾/USDT (Lobster) positions:
+"""Exit defense for 龙虾/USDT (Lobster) positions:
 1. 7-tier monotonic net-ROE ladder hard profit lock (LADDER_LOCK_TIER_1~7)
-2. 1m + 3m KC midline simultaneous reversal full close (KC_1M_3M_MIDLINE_REVERSAL)
+2. Closed-bar KC outer-rail peak/valley reversal
+3. 5m closed EMA10 unlock + closed 1m/3m KC midline state alignment
 
-All K-line indicator checks use closed bars (t-1 and t-2) and never trigger
-on the entry candle itself. All ROE% values are net ROE% after double-sided fees.
+All signal checks use closed candles. The dual-layer exit is independent of
+current PnL and cannot close during the 5m candle in which the position opened.
 """
 
 from __future__ import annotations
@@ -105,9 +106,11 @@ def evaluate_lobster_three_layer_exit(
     current_price: float,
     *,
     frame_3m: Any = None,
+    frame_5m: Any = None,
+    now_ms: Any = None,
     min_notional: float = 5.0,
 ) -> Tuple[Optional[str], float, Dict[str, Any]]:
-    """Evaluate 2-stage exit defense for 龙虾/USDT.
+    """Evaluate the Lobster profit-lock and dual-layer reversal exits.
 
     Returns:
         (exit_reason_or_none, close_ratio, details_dict)
@@ -143,11 +146,6 @@ def evaluate_lobster_three_layer_exit(
         "armed": tier >= 1,
     }
 
-    bar_id = _bar_ts_ms(frame_1m)
-    entry_ts = _extract_entry_ts_ms(position)
-    if entry_ts > 0 and bar_id > 0 and bar_id <= entry_ts:
-        return None, 0.0, {"reason": "SAME_CANDLE_EXIT_FORBIDDEN", "net_roe": net_roe, "peak_net_roe": peak_net_roe}
-
     # Stage 1: 7-Tier Ladder Hard Profit Lock
     if tier >= 1 and net_roe <= locked_floor:
         reason = f"LADDER_LOCK_TIER_{tier}"
@@ -158,57 +156,44 @@ def evaluate_lobster_three_layer_exit(
             "locked_floor": locked_floor,
             "peak_net_roe": round(peak_net_roe, 4),
             "current_net_roe": round(net_roe, 4),
-            "bar_id": bar_id,
+            "bar_id": _bar_ts_ms(frame_1m),
         }
 
-    # Stage 2: KC Outer Band Peak (LONG) / Valley (SHORT) Turn Full Close
-    if frame_1m is not None and len(frame_1m) >= 2:
-        try:
-            t1 = frame_1m.iloc[-1]
-            t2 = frame_1m.iloc[-2]
-            c1, o1, h1, l1 = float(t1["close"]), float(t1["open"]), float(t1["high"]), float(t1["low"])
-            c2, h2, l2 = float(t2["close"]), float(t2["high"]), float(t2["low"])
-            ku1, kl1 = float(t1["kc_upper"]), float(t1["kc_lower"])
-            ku2, kl2 = float(t2["kc_upper"]), float(t2["kc_lower"])
-            if side == "LONG":
-                outside_upper = (h1 >= ku1 or c1 > ku1 or h2 >= ku2 or c2 > ku2)
-                peak_turn = (c1 < c2 or c1 < o1 or h1 < h2)
-                if outside_upper and peak_turn:
-                    return "KC_OUTER_PEAK_TURN", 1.0, {
-                        "stage": 2,
-                        "exit_reason": "KC_OUTER_PEAK_TURN",
-                        "bar_id": bar_id,
-                    }
-            elif side == "SHORT":
-                outside_lower = (l1 <= kl1 or c1 < kl1 or l2 <= kl2 or c2 < kl2)
-                valley_turn = (c1 > c2 or c1 > o1 or l1 > l2)
-                if outside_lower and valley_turn:
-                    return "KC_OUTER_VALLEY_TURN", 1.0, {
-                        "stage": 2,
-                        "exit_reason": "KC_OUTER_VALLEY_TURN",
-                        "bar_id": bar_id,
-                    }
-        except (KeyError, TypeError, ValueError, IndexError):
-            pass
-
-    # Stage 3: 1m + 3m KC Midline Simultaneous Reversal Full Close (if never reached outer band)
-    dir_1m = _closed_midline_direction(frame_1m)
-    dir_3m = _closed_midline_direction(frame_3m)
-    if side == "LONG" and dir_1m == "DOWN" and dir_3m == "DOWN":
-        return "KC_1M_3M_MIDLINE_REVERSAL", 1.0, {
+    from core.services.lobster_5m_policy import (
+        LOBSTER_OUTER_PEAK_EXIT_REASON,
+        LOBSTER_OUTER_VALLEY_EXIT_REASON,
+        lobster_outer_turn_exit_evidence,
+    )
+    outer_turn = lobster_outer_turn_exit_evidence(frame_1m, side)
+    if outer_turn is not None:
+        reason = (
+            LOBSTER_OUTER_PEAK_EXIT_REASON
+            if side == "LONG"
+            else LOBSTER_OUTER_VALLEY_EXIT_REASON
+        )
+        return reason, 1.0, {
             "stage": 2,
-            "exit_reason": "KC_1M_3M_MIDLINE_REVERSAL",
-            "dir_1m": dir_1m,
-            "dir_3m": dir_3m,
-            "bar_id": bar_id,
+            "exit_reason": reason,
+            **outer_turn,
+            "net_roe": round(net_roe, 4),
+            "peak_net_roe": round(peak_net_roe, 4),
         }
-    if side == "SHORT" and dir_1m == "UP" and dir_3m == "UP":
-        return "KC_1M_3M_MIDLINE_REVERSAL", 1.0, {
-            "stage": 2,
-            "exit_reason": "KC_1M_3M_MIDLINE_REVERSAL",
-            "dir_1m": dir_1m,
-            "dir_3m": dir_3m,
-            "bar_id": bar_id,
+
+    from core.services.lobster_5m_policy import (
+        LOBSTER_DUAL_MIDLINE_EXIT_REASON,
+        lobster_dual_midline_exit_evidence,
+    )
+    evidence = lobster_dual_midline_exit_evidence(
+        frame_1m, side, position,
+        frame_3m=frame_3m, frame_5m=frame_5m, now_ms=now_ms,
+    )
+    if evidence is not None:
+        return LOBSTER_DUAL_MIDLINE_EXIT_REASON, 1.0, {
+            "stage": 3,
+            "exit_reason": LOBSTER_DUAL_MIDLINE_EXIT_REASON,
+            **evidence,
+            "net_roe": round(net_roe, 4),
+            "peak_net_roe": round(peak_net_roe, 4),
         }
 
     return None, 0.0, {
@@ -217,6 +202,4 @@ def evaluate_lobster_three_layer_exit(
         "peak_net_roe": round(peak_net_roe, 4),
         "tier": tier,
         "locked_floor": locked_floor,
-        "dir_1m": dir_1m,
-        "dir_3m": dir_3m,
     }

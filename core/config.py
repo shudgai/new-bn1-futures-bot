@@ -22,8 +22,15 @@ def is_live_trading_allowed() -> bool:
 MAX_ORDER_USDT = float(os.getenv("MAX_ORDER_USDT", "10000.0"))
 PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "150.0"))
 PAPER_ORDER_FRACTION = float(os.getenv("PAPER_ORDER_FRACTION", "0.98"))
+PAPER_8006_MARGIN_FRACTION = 0.85
 INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "10000.0"))
 LEVERAGE = int(os.getenv("LEVERAGE", "5"))  # 預設槓桿：SYMBOL_LEVERAGE 未列出的幣種使用此值
+
+def paper_8006_margin_budget(account_balance: float) -> float:
+    balance = float(account_balance)
+    if not math.isfinite(balance) or balance <= 0:
+        return 0.0
+    return balance * PAPER_8006_MARGIN_FRACTION
 
 # --- 依市值/波動性分級槓桿 ---
 # 主流大市值幣波動小，給高槓桿；高波動迷因幣給低槓桿，控制風險一致性

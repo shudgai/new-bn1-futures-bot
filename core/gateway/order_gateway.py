@@ -501,29 +501,47 @@ class OrderGateway:
                             message=reason,
                         )
                 from core.services.lobster_5m_policy import (
-                    evaluate_lobster_5m_trend_entry,
+                    evaluate_lobster_3m1m_entry,
+                    lobster_quote_timestamp_is_fresh,
+                    lobster_5m_state_entry_authorized,
                     lobster_5m_policy_enabled,
                 )
                 if lobster_5m_policy_enabled(intent.symbol) and not (
                     intent_extra.get("manual_entry") is True
                     or "MANUAL" in str(intent.reason or "").upper()
                 ):
-                    supplied = intent_extra.get("lobster_5m_state_entry")
-                    frame_5m = intent_extra.get("frame_5m")
-                    frame_15m = intent_extra.get("frame_15m")
+                    supplied = (
+                        intent_extra.get("lobster_3m1m_state_entry")
+                        or intent_extra.get("lobster_5m_state_entry")
+                    )
+                    frame_1m = intent_extra.get("raw_df")
+                    frame_3m = intent_extra.get("frame_3m")
+                    quote_timestamp = (
+                        intent_extra.get("quote_timestamp")
+                        or intent_extra.get("quote_timestamp_ms")
+                    )
                     try:
-                        authorized_side, block_reason, verified = evaluate_lobster_5m_trend_entry(
-                            frame_5m, frame_15m,
+                        authorized_side, block_reason, verified = evaluate_lobster_3m1m_entry(
+                            frame_1m, frame_3m,
                             float(effective_price or intent.price or 0.0),
                             quote_timestamp=intent_extra.get("quote_timestamp"),
+                            symbol=intent.symbol,
                         )
                     except (TypeError, ValueError, OverflowError):
                         authorized_side, block_reason, verified = None, "BLOCKED_LOBSTER_FINAL_RECHECK_INVALID", {}
                     if not (
                         isinstance(supplied, dict)
-                        and supplied.get("valid") is True
+                        and lobster_quote_timestamp_is_fresh(quote_timestamp)
+                        and lobster_5m_state_entry_authorized(
+                            supplied,
+                            intent.side.value if intent.side else "",
+                            frame_1m=frame_1m,
+                            frame_3m=frame_3m,
+                            quote=float(effective_price or intent.price or 0.0),
+                            symbol=intent.symbol,
+                        )
                         and authorized_side == (intent.side.value if intent.side else "")
-                        and verified.get("bar_id") == supplied.get("bar_id")
+                        and verified.get("signal_id") == supplied.get("signal_id")
                     ):
                         logger.warning(
                             "ORDER_GATE_LOBSTER_FINAL_VETO symbol=%s side=%s reason=%s",

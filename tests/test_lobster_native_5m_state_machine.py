@@ -501,7 +501,7 @@ def test_entry_5m_bar_lock_blocks_normal_exit_but_not_hard_stop(
     ) is expected_veto
 
 
-def test_order_gateway_requires_native_5m_authority_for_lobster(monkeypatch):
+def test_order_gateway_requires_3m1m_authority_for_lobster(monkeypatch):
     import core.config
     import core.gateway.order_gateway as gateway_module
     from core.gateway.order_gateway import OrderGateway
@@ -524,7 +524,7 @@ def test_order_gateway_requires_native_5m_authority_for_lobster(monkeypatch):
     ))
 
     assert not result.success
-    assert result.message == "BLOCKED_LOBSTER_5M_KC_STATE_UNAVAILABLE"
+    assert result.message == "BLOCKED_LOBSTER_1M_DATA_UNAVAILABLE"
 
 
 def test_lobster_runner_skips_legacy_execution_and_wait_submitters(monkeypatch):

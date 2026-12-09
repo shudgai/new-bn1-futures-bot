@@ -156,15 +156,26 @@ def entry_candle_exit_allowed(
     if is_manual and str(close_reason or "").strip() == "手動平倉":
         return True
     reason = str(close_reason or "").upper()
-    if reason == "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL":
-        return not is_entry_candle_exit_locked(
-            position, timestamp_ms, frame=frame,
+    from core.services.lobster_5m_policy import LOBSTER_TREND_EXIT_REASONS
+    if reason in LOBSTER_TREND_EXIT_REASONS:
+        return (
+            not is_entry_macro_candle_exit_locked(position, timestamp_ms)
+            and not is_entry_candle_exit_locked(position, timestamp_ms, frame=frame)
         )
     from core.services.exits.hard_stop_service import (
         is_account_or_market_circuit_breaker_reason,
     )
     if is_account_or_market_circuit_breaker_reason(reason):
         return True
+    if reason in {
+        "HARD_STOP_LOSS",
+        "EXIT_INITIAL_ATR_HARD_STOP",
+        "EXIT_BY_INITIAL_HARD_STOP",
+    }:
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(str(position.get("symbol") or "")):
+            from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
+            return bool(POSITION_HARD_STOPS_ENABLED)
     if is_entry_macro_candle_exit_locked(position, timestamp_ms):
         return False
     if any(token in reason for token in ("NET_ROE", "PROFIT_LOCK", "STAGED_PROFIT_LOCK")):

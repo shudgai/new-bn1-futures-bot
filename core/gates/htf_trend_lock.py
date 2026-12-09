@@ -342,18 +342,6 @@ def validate_htf_entry_trend(
         if lobster:
             return False, f"BLOCKED_HTF_REGIME_DATA_INVALID:{type(exc).__name__}", {}
         pass  # Fail-open：Gate 資料不足時繼續下方原有邏輯
-    if lobster:
-        from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
-
-        frame_3m = attrs.get("df_3m")
-        authorized_side, reason, evidence = evaluate_lobster_3m1m_entry(
-            frame, frame_3m,
-        )
-        if authorized_side != side:
-            return False, reason, evidence
-        return True, reason, evidence
-    # ─────────────────────────────────────────────────────────────────────────
-
     pairs = _resolve_pairs(frame, resolved_5m, resolved_15m)
     if any(value is None for value in pairs.values()):
         return False, "BLOCKED_HTF_TREND_DATA_UNAVAILABLE", {
@@ -471,11 +459,6 @@ def validate_htf_entry_trend(
             entry_pattern="CONTINUATION",
             structure_confirmation=MTF_KC_DIRECTIONAL_ENTRY,
             structure_confirmed=True,
-            # This candidate has already passed the closed 5m/15m direction
-            # checks above. The legacy 0.35/0.65 KC-location veto labels most
-            # normal trend pullbacks as late-chase entries, so use the dedicated
-            # MTF exception while retaining MA15-bias and candle-exhaustion vetoes.
-            ignore_directional_entry_kc_location=True,
         )
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return False, "BLOCKED_MACRO_CANDLE_DATA_INVALID", details

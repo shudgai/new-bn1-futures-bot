@@ -50,6 +50,97 @@ def rolling_mapped_5m_kc_midline(frame_1m: Any, frame_5m: Any) -> list[float | N
     return result
 
 
+def closed_5m_ema10_evidence(frame_5m: Any) -> dict[str, float | int] | None:
+    """Return the latest completed 5m close and its EMA10."""
+    if frame_5m is None or getattr(frame_5m, "empty", True):
+        return None
+    try:
+        import pandas as pd
+        from core.services.candle_data import closed_entry_candles
+
+        if float(getattr(frame_5m, "attrs", {}).get("timeframe_ms", 0)) != 300_000.0:
+            return None
+        closed = closed_entry_candles(frame_5m)
+        if len(closed) < 10 or not {"timestamp", "close"}.issubset(closed.columns):
+            return None
+        stamps = pd.to_numeric(closed["timestamp"], errors="coerce")
+        closes = pd.to_numeric(closed["close"], errors="coerce")
+        stamps_ms = stamps.where(stamps >= 1e11, stamps * 1000.0)
+        if (
+            stamps_ms.isna().any()
+            or closes.isna().any()
+            or not all(math.isfinite(float(value)) for value in (*stamps_ms, *closes))
+            or not stamps_ms.is_monotonic_increasing
+            or (stamps_ms.diff().iloc[1:] != 300_000.0).any()
+            or (closes <= 0).any()
+        ):
+            return None
+        ema10 = closes.ewm(span=10, adjust=False).mean()
+        close = float(closes.iloc[-1])
+        value = float(ema10.iloc[-1])
+        bar_id = int(stamps_ms.iloc[-1])
+        if not all(math.isfinite(item) and item > 0 for item in (close, value)) or bar_id <= 0:
+            return None
+        return {
+            "bar_id": bar_id,
+            "closed_at_ms": bar_id + 300_000,
+            "close": close,
+            "ema10": value,
+        }
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return None
+
+
+def rolling_mapped_5m_ema10(frame_1m: Any, frame_5m: Any) -> list[float | None]:
+    """Map the last completed 5m EMA10 to each 1m candle without intrabar projection."""
+    if frame_1m is None or frame_5m is None or frame_1m.empty or frame_5m.empty:
+        return []
+    try:
+        import pandas as pd
+        from core.services.candle_data import closed_entry_candles
+
+        if float(getattr(frame_5m, "attrs", {}).get("timeframe_ms", 0)) != 300_000.0:
+            return [None] * len(frame_1m)
+        closed_5m = closed_entry_candles(frame_5m)
+        if len(closed_5m) < 10 or not {"timestamp", "close"}.issubset(closed_5m.columns):
+            return [None] * len(frame_1m)
+        stamps = pd.to_numeric(closed_5m["timestamp"], errors="coerce")
+        closes = pd.to_numeric(closed_5m["close"], errors="coerce")
+        stamps_ms = stamps.where(stamps >= 1e11, stamps * 1000.0)
+        if (
+            stamps_ms.isna().any()
+            or closes.isna().any()
+            or not all(math.isfinite(float(value)) for value in (*stamps_ms, *closes))
+            or (stamps_ms.diff().iloc[1:] != 300_000.0).any()
+            or (closes <= 0).any()
+        ):
+            return [None] * len(frame_1m)
+        ema_values = closes.ewm(span=10, adjust=False).mean().tolist()
+        closed_times = stamps_ms.tolist()
+        result: list[float | None] = []
+        for _, row in frame_1m.iterrows():
+            try:
+                stamp = float(row["timestamp"])
+                stamp_ms = stamp * 1000.0 if stamp < 1e11 else stamp
+                if not math.isfinite(stamp_ms) or stamp_ms <= 0:
+                    result.append(None)
+                    continue
+                bucket = int(stamp_ms // 300_000) * 300_000
+                value = next(
+                    (ema_values[index] for index in range(len(closed_times) - 1, -1, -1)
+                     if closed_times[index] < bucket),
+                    None,
+                )
+                result.append(
+                    float(value) if value is not None and math.isfinite(float(value)) else None,
+                )
+            except (KeyError, TypeError, ValueError, OverflowError):
+                result.append(None)
+        return result
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return [None] * len(frame_1m)
+
+
 def latest_closed_mapped_5m_midline_slope(frame_1m: Any) -> dict[str, Any] | None:
     """Return the newest closed 1m sample and preceding mapped 5m-mid slope."""
     try:

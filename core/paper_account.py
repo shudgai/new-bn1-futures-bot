@@ -1483,6 +1483,7 @@ class PaperAccount:
                 frame_1m=_guard_frame,
                 frame_3m=_lobster_entry_meta.get("frame_3m"),
                 quote=price,
+                symbol=symbol,
             )
         )
 
@@ -1502,14 +1503,16 @@ class PaperAccount:
                 "WARNING",
             )
             return False
-        post_close_problem = post_close_reentry_problem(
-            self,
-            symbol,
-            side,
-            _guard_frame,
-            frame_15m=entry_context.get("frame_15m"),
-            entry_context=entry_context,
-            reason=reason,
+        post_close_problem = (
+            None if _lobster_verified_entry else post_close_reentry_problem(
+                self,
+                symbol,
+                side,
+                _guard_frame,
+                frame_15m=entry_context.get("frame_15m"),
+                entry_context=entry_context,
+                reason=reason,
+            )
         )
         if post_close_problem:
             self.open_reject_reasons[symbol] = post_close_problem
@@ -2380,11 +2383,15 @@ class PaperAccount:
             if exit_frame is None:
                 exit_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
         from core.services.lobster_5m_policy import lobster_close_authority_problem
+        frame_3m = getattr(self, "_macro_trend_frame_3m", {})
+        frame_3m = frame_3m.get(symbol) if isinstance(frame_3m, dict) else None
         frame_5m = getattr(self, "_macro_trend_frame_5m", {})
         frame_5m = frame_5m.get(symbol) if isinstance(frame_5m, dict) else None
         close_problem = lobster_close_authority_problem(
             symbol, position.get("side", ""), close_reason,
             exit_frame, frame_5m, position=position, current_price=current_price,
+            frame_3m=frame_3m,
+            metadata=meta,
         )
         if close_problem:
             self.log(
@@ -2392,9 +2399,11 @@ class PaperAccount:
                 f"authority={close_problem}", "WARNING",
             )
             return False
-        if (not is_manual or str(close_reason).strip() != "手動平倉") and str(
-            close_reason or ""
-        ).upper() != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL":
+        if (
+            (not is_manual or str(close_reason).strip() != "手動平倉")
+            and not lobster_midline_candidate
+            and str(close_reason or "").upper() != "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+        ):
             from core.gates.holding_protection_gate import is_safety_exit_reason
             from core.services.reverse_entry_cooldown_lock import is_profit_lock_reason
             if ((not is_safety_exit_reason(close_reason)

@@ -234,13 +234,6 @@ def classify_htf_three_state(
     if resolved_symbol is None:
         attrs = getattr(df_1m, "attrs", {})
         resolved_symbol = attrs.get("symbol") if isinstance(attrs, dict) else None
-    try:
-        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-        if lobster_5m_policy_enabled(resolved_symbol):
-            return _lobster_htf_regime(df_15m, df_5m, df_1m)
-    except ImportError:
-        pass
-
     # ── 嘗試取得 15m 資料 ──
     frame = _resolve_htf_frame(df_15m, df_5m, df_1m)
     if frame is None or len(frame) < 2:

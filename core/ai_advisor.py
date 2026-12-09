@@ -406,7 +406,7 @@ class LocalAIAdvisor:
         from core.services.lobster_5m_policy import (
             _resolve_closed_3m_frame,
             evaluate_lobster_3m1m_entry,
-            lobster_1m_midline_exit_evidence,
+            lobster_htf_midline_exit_evidence,
             lobster_5m_policy_enabled,
         )
         lobster_policy = lobster_5m_policy_enabled(symbol)
@@ -424,7 +424,7 @@ class LocalAIAdvisor:
                 candles_1m = []
                 candles_3m = []
             lobster_payload = {
-                "policy": "closed_3m_1m_kc_midline",
+                "policy": "closed_3m_1m_kc_alignment_and_1m_candle",
                 "closed_1m_candles": candles_1m,
                 "closed_3m_candles": candles_3m,
             }
@@ -434,13 +434,14 @@ class LocalAIAdvisor:
                     entry_stamp = self._last_open_candle_ts.get(symbol)
                 close_ev = None
                 if entry_stamp is not None:
-                    close_ev = lobster_1m_midline_exit_evidence(
+                    close_ev = lobster_htf_midline_exit_evidence(
                         frame_1m, "LONG",
                         position={"open_timestamp_ms": entry_stamp},
+                        frame_3m=resolved_3m,
                     )
                 lobster_decision = (
-                    ("CLOSE_LONG", "中軌轉降", close_ev)
-                    if close_ev else ("HOLD", "中軌未轉", None)
+                    ("CLOSE_LONG", "5m收線跌破EMA10且1m/3m中軌均向下", close_ev)
+                    if close_ev else ("HOLD", "5m EMA10或1m/3m中軌狀態尚未同時確認", None)
                 )
             elif str(position_status or "").upper() == "SHORT":
                 entry_stamp = position_opened_at
@@ -448,24 +449,25 @@ class LocalAIAdvisor:
                     entry_stamp = self._last_open_candle_ts.get(symbol)
                 close_ev = None
                 if entry_stamp is not None:
-                    close_ev = lobster_1m_midline_exit_evidence(
+                    close_ev = lobster_htf_midline_exit_evidence(
                         frame_1m, "SHORT",
                         position={"open_timestamp_ms": entry_stamp},
+                        frame_3m=resolved_3m,
                     )
                 lobster_decision = (
-                    ("CLOSE_SHORT", "中軌轉升", close_ev)
-                    if close_ev else ("HOLD", "中軌未轉", None)
+                    ("CLOSE_SHORT", "5m收線站上EMA10且1m/3m中軌均向上", close_ev)
+                    if close_ev else ("HOLD", "5m EMA10或1m/3m中軌狀態尚未同時確認", None)
                 )
             else:
                 entry_side, entry_reason, entry_evidence = evaluate_lobster_3m1m_entry(
-                    frame_1m, resolved_3m, current_price,
+                    frame_1m, resolved_3m, current_price, symbol=symbol,
                 )
                 lobster_decision = (
                     ("OPEN_LONG", "雙中軌向上", entry_evidence)
                     if entry_side == "LONG" else
                     ("OPEN_SHORT", "雙中軌向下", entry_evidence)
                     if entry_side == "SHORT" else
-                    ("WAIT", "收盤訊號不足", entry_evidence or {"blocked": entry_reason})
+                    ("WAIT", "3m/1m中軌與1m收盤K色條件未同時成立", entry_evidence or {"blocked": entry_reason})
                 )
             lobster_payload["deterministic_decision"] = {
                 "action": lobster_decision[0],

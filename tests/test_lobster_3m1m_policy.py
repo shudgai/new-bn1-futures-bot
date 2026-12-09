@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from core.models.trading_types import IntentType, Side, TradeIntent
+from core.models.trading_types import Side
 
 
 def _df(rows: list[dict], timeframe_ms: int) -> pd.DataFrame:
@@ -30,6 +30,33 @@ def _bar(ts: int, op: float, cl: float, mid: float, *, is_closed: bool = True) -
         "atr": 1.0,
         "is_closed": is_closed,
     }
+
+
+def _dual_exit_frames(side: str):
+    base = 1_800_000_000_000
+    expected = "UP" if side == "SHORT" else "DOWN"
+    mids_1m = [100.0, 100.1, 100.2] if expected == "UP" else [100.2, 100.1, 100.0]
+    mids_3m = [100.0, 100.2] if expected == "UP" else [100.2, 100.0]
+    frame_1m = _df([
+        _bar(base + 120_000 + i * 60_000, 100.0, 100.0, mid)
+        for i, mid in enumerate(mids_1m)
+    ], 60_000)
+    frame_3m = _df([
+        _bar(base - 60_000 + i * 180_000, 100.0, 100.0, mid)
+        for i, mid in enumerate(mids_3m)
+    ], 180_000)
+    final_5m_close = 102.0 if side == "SHORT" else 98.0
+    closes_5m = [100.0] * 9 + [final_5m_close]
+    frame_5m = _df([
+        _bar(base - 9 * 300_000 + i * 300_000, close, close, 100.0)
+        for i, close in enumerate(closes_5m)
+    ], 300_000)
+    frame_1m.attrs.update({
+        "df_3m": frame_3m,
+        "df_5m": frame_5m,
+        "snapshot_ms": base + 300_000,
+    })
+    return base, frame_1m, frame_3m, frame_5m
 
 
 @pytest.mark.parametrize("side,mid3,mid1,op,cl,expected", [
@@ -57,53 +84,143 @@ def test_3m_1m_kc_midline_entry_rules(side, mid3, mid1, op, cl, expected, monkey
         assert reason == f"LOBSTER_TRACK_3M1M_{expected}"
 
 
-@pytest.mark.parametrize("side,mids,same_bar,should_close", [
-    ("LONG", [100.0, 100.2, 100.1], False, True),   # 1m midline reversed DOWN
-    ("LONG", [100.2, 100.1, 100.0], False, False),  # already falling; no new reversal
-    ("LONG", [100.0, 100.2, 100.2], False, False),  # flat holds LONG
-    ("LONG", [100.0, 100.2, 100.1], True, False),   # same-bar exit forbidden
-    ("SHORT", [100.2, 100.0, 100.1], False, True),  # 1m midline reversed UP
-    ("SHORT", [100.0, 100.1, 100.2], False, False), # already rising; no new reversal
-    ("SHORT", [100.2, 100.0, 100.0], False, False), # flat holds SHORT
-    ("SHORT", [100.2, 100.0, 100.1], True, False),  # same-bar exit forbidden
-])
-def test_1m_kc_midline_only_exit_rules(side, mids, same_bar, should_close, monkeypatch):
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_dual_midline_exit_is_state_based_and_works_at_a_loss(side, monkeypatch):
     import core.config
     from core.services.lobster_5m_policy import (
         lobster_close_authority_problem,
         lobster_htf_midline_exit_evidence,
     )
-    from core.services.symbol_runner import _lobster_5m_position_policy_intent
+    from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    base, frame_1m, frame_3m, frame_5m = _dual_exit_frames(side)
+    position = {
+        "symbol": "LOBSTER/USDT",
+        "side": side,
+        "entry_price": 100.0,
+        "qty": 1.0,
+        "leverage": 5.0,
+        "open_timestamp_ms": base - 600_000,
+        "extra": {},
+    }
+    current_price = 101.0 if side == "SHORT" else 99.0
+    evidence = lobster_htf_midline_exit_evidence(
+        frame_1m, side, position, frame_3m=frame_3m, frame_5m=frame_5m,
+    )
+    assert evidence is not None
+    assert evidence["direction_1m"] == evidence["direction_3m"]
+    assert (
+        evidence["close_5m"] > evidence["ema10_5m"]
+        if side == "SHORT"
+        else evidence["close_5m"] < evidence["ema10_5m"]
+    )
+
+    reason, ratio, details = evaluate_lobster_three_layer_exit(
+        frame_1m, position, current_price,
+        frame_3m=frame_3m, frame_5m=frame_5m,
+        now_ms=base + 300_000,
+    )
+    assert reason == "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL"
+    assert ratio == 1.0
+    assert details["net_roe"] < 0
+    assert lobster_close_authority_problem(
+        "LOBSTER/USDT", side, reason, frame_1m, frame_5m,
+        position=position, current_price=current_price, frame_3m=frame_3m,
+    ) is None
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_dual_midline_exit_requires_macro_ema10_and_closed_bars(side, monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import lobster_htf_midline_exit_evidence
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    base, frame_1m, frame_3m, frame_5m = _dual_exit_frames(side)
+    position = {"side": side, "open_timestamp_ms": base - 600_000}
+
+    frame_5m.iloc[-1, frame_5m.columns.get_loc("close")] = 100.0
+    assert lobster_htf_midline_exit_evidence(
+        frame_1m, side, position, frame_3m=frame_3m, frame_5m=frame_5m,
+    ) is None
+
+    _, frame_1m, frame_3m, frame_5m = _dual_exit_frames(side)
+    position["open_timestamp_ms"] = base + 1
+    assert lobster_htf_midline_exit_evidence(
+        frame_1m, side, position, frame_3m=frame_3m, frame_5m=frame_5m,
+        now_ms=base + 240_000,
+    ) is None
+
+
+def test_outer_kc_turn_exit_passes_lobster_close_authority(monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import (
+        lobster_close_authority_problem,
+        lobster_midline_exit_reason,
+    )
+    from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
 
     monkeypatch.setattr(core.config, "PORT", 8006)
     base = 1_800_000_000_000
-    frame_1m = _df([_bar(base + i * 60_000, 100.0, 100.0, m) for i, m in enumerate(mids)], 60_000)
-    entry_ts = base + (len(mids) - 1) * 60_000 if same_bar else base
-    pos = SimpleNamespace(
-        is_active=True, side=Side(side), entry_price=100.0, qty=1.0,
-        open_timestamp_ms=entry_ts, stop_loss_price=0.0, extra={},
+    frame = _df([
+        {
+            "timestamp": base, "open": 100.0, "high": 102.0,
+            "low": 100.0, "close": 101.8,
+            "kc_upper": 101.5, "kc_middle": 100.0, "kc_lower": 98.5,
+        },
+        {
+            "timestamp": base + 60_000, "open": 101.8, "high": 101.9,
+            "low": 101.2, "close": 101.4,
+            "kc_upper": 101.5, "kc_middle": 100.1, "kc_lower": 98.6,
+        },
+    ], 60_000)
+    position = {
+        "symbol": "LOBSTER/USDT",
+        "side": "LONG",
+        "entry_price": 100.0,
+        "leverage": 5.0,
+        "open_timestamp_ms": base - 300_000,
+        "extra": {},
+    }
+
+    reason, ratio, _ = evaluate_lobster_three_layer_exit(
+        frame, position, 101.4,
+    )
+    assert reason == "KC_OUTER_PEAK_TURN"
+    assert ratio == 1.0
+    assert lobster_midline_exit_reason("LOBSTER/USDT", reason)
+    assert lobster_close_authority_problem(
+        "LOBSTER/USDT", "LONG", reason, frame,
+        position=position, current_price=101.4,
+    ) is None
+    assert lobster_close_authority_problem(
+        "LOBSTER/USDT", "SHORT", reason, frame,
+        position=position, current_price=101.4,
+    ) == "BLOCKED_LOBSTER_OUTER_KC_TURN_UNCONFIRMED"
+
+
+def test_chart_macro_line_uses_the_same_closed_5m_ema10():
+    from core.services.mapped_5m_kc import (
+        closed_5m_ema10_evidence,
+        rolling_mapped_5m_ema10,
     )
 
-    active, intent = _lobster_5m_position_policy_intent(
-        SimpleNamespace(), "LOBSTER/USDT", pos, frame_1m, 100.0,
-        TradeIntent(IntentType.NONE, symbol="LOBSTER/USDT"), False,
-    )
-    assert active is True
-    assert intent.is_close is should_close
-    if should_close:
-        assert intent.reason == "KC_1M_MIDLINE_REVERSAL"
-        assert lobster_htf_midline_exit_evidence(
-            frame_1m, side, position={"open_timestamp_ms": 0},
-        ) is None
-        assert lobster_close_authority_problem(
-            "LOBSTER/USDT", side, "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
-            frame_1m, position=pos,
-        ) is None
-    else:
-        assert intent.intent_type == IntentType.NONE
+    base, frame_1m, _, frame_5m = _dual_exit_frames("SHORT")
+    evidence = closed_5m_ema10_evidence(frame_5m)
+    assert evidence is not None
+    extended_1m = pd.concat([
+        frame_1m,
+        pd.DataFrame([_bar(base + 300_000, 100.0, 100.0, 100.0)]),
+    ], ignore_index=True)
+    extended_1m.attrs.update(frame_1m.attrs)
+
+    mapped = rolling_mapped_5m_ema10(extended_1m, frame_5m)
+    assert mapped[-1] == pytest.approx(evidence["ema10"])
+    frame_5m.attrs["timeframe_ms"] = 900_000
+    assert closed_5m_ema10_evidence(frame_5m) is None
 
 
-def test_lobster_no_cooldown_and_qwen_prompt_json(monkeypatch):
+def test_lobster_post_exit_requires_fresh_1m_signal_and_qwen_prompt_json(monkeypatch):
     import core.config
     from core.ai_advisor import LocalAIAdvisor, get_qwen_trading_engine_prompt
     from core.services.post_exit_reentry_guard import evaluate_post_exit_5m_reentry_gate, post_exit_reentry_problem
@@ -117,8 +234,8 @@ def test_lobster_no_cooldown_and_qwen_prompt_json(monkeypatch):
         "action": "CLOSE_ALL",
         "symbol": "LOBSTER/USDT",
         "side": "LONG",
-        "reason": "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
-        "timestamp_ms": 1_800_000_060_000,
+        "reason": "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
+        "timestamp_ms": 1_800_000_030_000,
     }
     account = SimpleNamespace(
         positions={},
@@ -126,15 +243,33 @@ def test_lobster_no_cooldown_and_qwen_prompt_json(monkeypatch):
         last_closed_trades={"LOBSTER/USDT": closed_trade},
         last_closed_at={"LOBSTER/USDT": closed_trade["timestamp_ms"]},
     )
+    base = 1_800_000_000_000
+    stale_frame = _df([_bar(base - 60_000, 100.0, 100.1, 100.0)], 60_000)
+    stale_frame.attrs["snapshot_ms"] = base + 30_000
     assert post_exit_reentry_problem(
-        account, "LOBSTER/USDT", "SHORT", None, 100.0,
-    ) is None
-    sm = SimpleNamespace(last_closed_side=Side.LONG, last_exit_candle_ts=1_800_000_000_000)
+        account, "LOBSTER/USDT", "SHORT", stale_frame, 100.0,
+    ) == "BLOCKED_LOBSTER_POST_EXIT_COOLDOWN"
+    sm = SimpleNamespace(
+        last_closed_side=Side.LONG,
+        last_closed_timestamp_ms=base + 30_000,
+    )
     ok, reason, _ = evaluate_post_exit_5m_reentry_gate(
         state_machine=sm, target_side="LONG", symbol="LOBSTER/USDT",
-        current_1m_bar_ms=1_800_000_000_000, signal_bar_ms=1_800_000_000_000,
+        current_1m_bar_ms=base, signal_bar_ms=base - 60_000,
+        frame_1m=stale_frame,
     )
-    assert ok and reason == "PERMIT_LOBSTER_NO_COOLDOWN"
+    assert not ok and reason == "BLOCKED_LOBSTER_POST_EXIT_COOLDOWN"
+    fresh_frame = _df([_bar(base + 60_000, 100.0, 100.1, 100.0)], 60_000)
+    fresh_frame.attrs["snapshot_ms"] = base + 120_000
+    assert post_exit_reentry_problem(
+        account, "LOBSTER/USDT", "SHORT", fresh_frame, 100.0,
+    ) is None
+    ok, reason, _ = evaluate_post_exit_5m_reentry_gate(
+        state_machine=sm, target_side="LONG", symbol="LOBSTER/USDT",
+        current_1m_bar_ms=base + 60_000, signal_bar_ms=base + 60_000,
+        frame_1m=fresh_frame,
+    )
+    assert ok and reason == "PERMIT_LOBSTER_POST_EXIT_1M_COOLDOWN"
 
     captured = {}
 
@@ -171,32 +306,29 @@ def test_lobster_no_cooldown_and_qwen_prompt_json(monkeypatch):
     assert user_payload["deterministic_decision"]["action"] == "OPEN_LONG"
 
 
-def test_lobster_close_math_gate_only_accepts_closed_1m_midline_reversal(monkeypatch):
+def test_lobster_close_math_gate_requires_dual_midline_and_macro_ema10(monkeypatch):
     import core.config
     from core.services.math_execution_gate import validate_exit_at_execution
 
     monkeypatch.setattr(core.config, "PORT", 8006)
-    base = 1_800_000_000_000
-    frame = _df([
-        _bar(base, 100.0, 100.2, 100.0),
-        _bar(base + 60_000, 100.0, 100.2, 100.2),
-        _bar(base + 120_000, 100.0, 100.2, 100.1),
-    ], 60_000)
+    base, frame, frame_3m, frame_5m = _dual_exit_frames("SHORT")
     position = {
         "symbol": "LOBSTER/USDT",
-        "side": "LONG",
+        "side": "SHORT",
         "entry_price": 100.0,
-        "open_timestamp_ms": base,
+        "open_timestamp_ms": base - 600_000,
     }
     account = SimpleNamespace(
         positions={"LOBSTER/USDT": position},
         position_meta={},
         _channel_exit_frames={"LOBSTER/USDT": frame},
+        _macro_trend_frame_3m={"LOBSTER/USDT": frame_3m},
+        _macro_trend_frame_5m={"LOBSTER/USDT": frame_5m},
     )
 
     assert validate_exit_at_execution(
-        account, "LOBSTER/USDT", position, 100.0,
-        "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
+        account, "LOBSTER/USDT", position, 101.0,
+        "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
     )[0] is True
     assert validate_exit_at_execution(
         account, "LOBSTER/USDT", position, 100.0,
@@ -281,28 +413,26 @@ def test_lobster_hard_stop_service_does_not_authorize_position_stop(monkeypatch)
     assert hard_stop_service.hard_stop_reason(position, 98.0) is None
 
 
-def test_dual_track_exit_strategy_uses_only_lobster_midline(monkeypatch):
+def test_dual_track_exit_strategy_uses_dual_midline_and_ema10(monkeypatch):
     import core.config
     from core.services.exits.dual_track_exit_service import DualTrackExitStrategy
 
     monkeypatch.setattr(core.config, "PORT", 8006)
-    base = 1_800_000_000_000
+    base, frame, frame_3m, frame_5m = _dual_exit_frames("LONG")
     position = {
         "symbol": "LOBSTER/USDT",
         "side": "LONG",
         "entry_price": 100.0,
-        "open_timestamp_ms": base,
+        "open_timestamp_ms": base - 600_000,
+        "extra": {},
     }
-    frame = _df([
-        _bar(base, 100.0, 100.2, 100.0),
-        _bar(base + 60_000, 100.0, 100.2, 100.2),
-        _bar(base + 120_000, 100.0, 100.2, 100.1),
-    ], 60_000)
 
     assert DualTrackExitStrategy().evaluate_exit(
-        position, frame, current_price=100.0,
-    ) == "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL"
+        position, frame, current_price=99.0,
+        frame_3m=frame_3m, frame_5m=frame_5m,
+    ) == "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL"
     frame.iloc[-1, frame.columns.get_loc("kc_middle")] = 100.2
     assert DualTrackExitStrategy().evaluate_exit(
-        position, frame, current_price=100.0,
+        position, frame, current_price=99.0,
+        frame_3m=frame_3m, frame_5m=frame_5m,
     ) is None

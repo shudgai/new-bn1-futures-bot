@@ -61,7 +61,7 @@ def test_order_gateway_dry_run_interception(monkeypatch):
 
     intent = TradeIntent(
         intent_type=IntentType.OPEN_LONG,
-        symbol="龙虾/USDT",
+        symbol="BTC/USDT",
         side=Side.LONG,
         price=0.015,
         amount_usdt=30.0,
@@ -79,7 +79,7 @@ def test_order_gateway_dry_run_interception(monkeypatch):
     assert len(mock_ex.orders) == 0
     # Stop-loss order ID was populated in raw_response
     assert "stop_loss_order_id" in result.raw_response
-    assert gateway.get_active_stop_loss("龙虾/USDT") == result.raw_response["stop_loss_order_id"]
+    assert gateway.get_active_stop_loss("BTC/USDT") == result.raw_response["stop_loss_order_id"]
 
 
 def test_order_gateway_close_only_mode(monkeypatch):
@@ -111,7 +111,7 @@ def test_order_gateway_max_notional_cap(monkeypatch):
     # Exceed max notional cap: 150 USDT > 100 USDT
     intent = TradeIntent(
         intent_type=IntentType.OPEN_LONG,
-        symbol="龙虾/USDT",
+        symbol="BTC/USDT",
         side=Side.LONG,
         price=0.015,
         amount_usdt=150.0,
@@ -151,7 +151,7 @@ def test_order_gateway_slippage_protection(monkeypatch):
 
     intent = TradeIntent(
         intent_type=IntentType.OPEN_LONG,
-        symbol="龙虾/USDT",
+        symbol="BTC/USDT",
         side=Side.LONG,
         price=100.0,
         amount_usdt=50.0,
@@ -179,7 +179,7 @@ def test_order_gateway_open_auto_places_stop_market(monkeypatch):
 
     intent = TradeIntent(
         intent_type=IntentType.OPEN_LONG,
-        symbol="龙虾/USDT",
+        symbol="BTC/USDT",
         side=Side.LONG,
         price=0.015,
         amount_usdt=30.0,
@@ -202,7 +202,7 @@ def test_order_gateway_open_auto_places_stop_market(monkeypatch):
     assert sl_order["params"]["reduceOnly"] is True
     assert sl_order["params"]["workingType"] == "MARK_PRICE"
 
-    assert gateway.get_active_stop_loss("龙虾/USDT") == sl_order["id"]
+    assert gateway.get_active_stop_loss("BTC/USDT") == sl_order["id"]
 
 
 def test_order_gateway_close_all_cleans_stop_market(monkeypatch):
@@ -354,7 +354,7 @@ def test_reconciliation_dry_run_sl_triggered(monkeypatch):
 
     gateway = OrderGateway()
     gateway._active_stop_losses["龙虾/USDT"] = "dry_sl_123"
-    sm = PositionStateMachine(symbol="龙虾/USDT", cooldown_bars_config=2)
+    sm = PositionStateMachine(symbol="BTC/USDT", cooldown_bars_config=2)
     entry_bar_ms = int(time.time() * 1000) // 60_000 * 60_000
 
     # 1. State machine has open long at 100.0 with SL at 95.0
@@ -379,7 +379,7 @@ def test_reconciliation_dry_run_sl_triggered(monkeypatch):
     assert gateway.get_active_stop_loss("龙虾/USDT") is None
 
 
-def test_reconciliation_profit_lock_stop_uses_short_reentry_cooldown(monkeypatch):
+def test_lobster_profit_lock_stop_does_not_apply_reentry_cooldown(monkeypatch):
     monkeypatch.setattr("core.gateway.order_gateway.is_live_trading_allowed", lambda: False)
     monkeypatch.setattr("core.services.exits.hard_stop_service.POSITION_HARD_STOPS_ENABLED", True)
     from core.models.trading_types import PositionStateMachine, PositionStatus
@@ -402,12 +402,7 @@ def test_reconciliation_profit_lock_stop_uses_short_reentry_cooldown(monkeypatch
     assert result["realized_pnl"] > 0
     assert result["reason"] == "PROFIT_LOCK_STOP"
     assert sm.last_closed_reason == "PROFIT_LOCK_STOP"
-    assert sm.cooldown_remaining_bars == 2
-    allowed, _ = sm.can_open(Side.SHORT)
-    assert allowed is False
-    sm.on_bar_closed()
-    sm.on_bar_closed()
-    sm.last_close_ts = 0.0
+    assert sm.cooldown_remaining_bars == 0
     allowed, _ = sm.can_open(Side.SHORT)
     assert allowed is True
 
