@@ -78,3 +78,26 @@ def test_7_tier_ladder_lock():
     reason, ratio, _ = evaluate_lobster_three_layer_exit(frame_1m, pos, 1.0017, frame_3m=frame_3m)
     assert reason == "LADDER_LOCK_TIER_1"
     assert ratio == 1.0
+
+
+def test_kc_outer_peak_and_valley_turn_exit():
+    base = 1_800_000_000_000
+    # LONG: t-2 above kc_upper, t-1 turns down (close < open)
+    frame_long = _make_frame([
+        {"timestamp": base + 60_000, "open": 1.00, "high": 1.02, "low": 1.00, "close": 1.018, "kc_upper": 1.015, "kc_lower": 0.985, "kc_middle": 1.000},
+        {"timestamp": base + 120_000, "open": 1.018, "high": 1.019, "low": 1.012, "close": 1.014, "kc_upper": 1.015, "kc_lower": 0.985, "kc_middle": 1.001},
+    ])
+    pos_long = _make_pos(side="LONG", entry_price=1.0, leverage=5.0, entry_ts_ms=base)
+    reason, ratio, _ = evaluate_lobster_three_layer_exit(frame_long, pos_long, 1.014)
+    assert reason == "KC_OUTER_PEAK_TURN"
+    assert ratio == 1.0
+
+    # SHORT: t-2 below kc_lower, t-1 turns up (close > open)
+    frame_short = _make_frame([
+        {"timestamp": base + 60_000, "open": 1.00, "high": 1.00, "low": 0.980, "close": 0.982, "kc_upper": 1.015, "kc_lower": 0.985, "kc_middle": 1.000},
+        {"timestamp": base + 120_000, "open": 0.982, "high": 0.988, "low": 0.981, "close": 0.986, "kc_upper": 1.015, "kc_lower": 0.985, "kc_middle": 0.999},
+    ])
+    pos_short = _make_pos(side="SHORT", entry_price=1.0, leverage=5.0, entry_ts_ms=base)
+    reason, ratio, _ = evaluate_lobster_three_layer_exit(frame_short, pos_short, 0.986)
+    assert reason == "KC_OUTER_VALLEY_TURN"
+    assert ratio == 1.0

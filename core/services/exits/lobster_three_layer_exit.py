@@ -161,7 +161,37 @@ def evaluate_lobster_three_layer_exit(
             "bar_id": bar_id,
         }
 
-    # Stage 2: 1m + 3m KC Midline Simultaneous Reversal Full Close
+    # Stage 2: KC Outer Band Peak (LONG) / Valley (SHORT) Turn Full Close
+    if frame_1m is not None and len(frame_1m) >= 2:
+        try:
+            t1 = frame_1m.iloc[-1]
+            t2 = frame_1m.iloc[-2]
+            c1, o1, h1, l1 = float(t1["close"]), float(t1["open"]), float(t1["high"]), float(t1["low"])
+            c2, h2, l2 = float(t2["close"]), float(t2["high"]), float(t2["low"])
+            ku1, kl1 = float(t1["kc_upper"]), float(t1["kc_lower"])
+            ku2, kl2 = float(t2["kc_upper"]), float(t2["kc_lower"])
+            if side == "LONG":
+                outside_upper = (h1 >= ku1 or c1 > ku1 or h2 >= ku2 or c2 > ku2)
+                peak_turn = (c1 < c2 or c1 < o1 or h1 < h2)
+                if outside_upper and peak_turn:
+                    return "KC_OUTER_PEAK_TURN", 1.0, {
+                        "stage": 2,
+                        "exit_reason": "KC_OUTER_PEAK_TURN",
+                        "bar_id": bar_id,
+                    }
+            elif side == "SHORT":
+                outside_lower = (l1 <= kl1 or c1 < kl1 or l2 <= kl2 or c2 < kl2)
+                valley_turn = (c1 > c2 or c1 > o1 or l1 > l2)
+                if outside_lower and valley_turn:
+                    return "KC_OUTER_VALLEY_TURN", 1.0, {
+                        "stage": 2,
+                        "exit_reason": "KC_OUTER_VALLEY_TURN",
+                        "bar_id": bar_id,
+                    }
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    # Stage 3: 1m + 3m KC Midline Simultaneous Reversal Full Close (if never reached outer band)
     dir_1m = _closed_midline_direction(frame_1m)
     dir_3m = _closed_midline_direction(frame_3m)
     if side == "LONG" and dir_1m == "DOWN" and dir_3m == "DOWN":
