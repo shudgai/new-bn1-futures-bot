@@ -627,10 +627,36 @@ def positions_with_triggers():
                 pos.pop(key, None)
                 merged.pop(key, None)
         else:
-            from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
-            net_lock_state = update_net_roi_profit_lock_state(
-                pos, current_price, merged.get("side"),
-            ) or {}
+            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+            if lobster_5m_policy_enabled(symbol):
+                from core.services.exits.lobster_three_layer_exit import compute_ladder_lock_state
+                from core.services.exits.tick_hard_stop import _compute_net_roe
+                side_str = str(merged.get("side") or pos.get("side") or "").upper()
+                entry_px = float(pos.get("entry_price") or merged.get("entry_price") or 0.0)
+                lev = float(pos.get("leverage") or merged.get("leverage") or 5.0) or 5.0
+                curr_net = _compute_net_roe(side_str, entry_px, float(current_price or entry_px), lev)
+                existing_lock = pos.get("net_roi_profit_lock_state") or {}
+                prev_peak = float(pos.get("peak_net_roe") or existing_lock.get("peak_net_roi") or 0.0)
+                peak_net = max(prev_peak, curr_net)
+                tier, floor = compute_ladder_lock_state(
+                    peak_net,
+                    float(existing_lock.get("locked_roi_floor") or 0.0),
+                    int(existing_lock.get("tier") or 0),
+                )
+                net_lock_state = {
+                    "rule": "LADDER_7_TIER",
+                    "tier": tier,
+                    "peak_net_roi": round(peak_net, 4),
+                    "locked_roi_floor": floor,
+                    "current_net_roi": round(curr_net, 4),
+                    "armed": tier >= 1,
+                    "initial_margin": float(pos.get("initial_margin") or merged.get("margin") or 0.0),
+                }
+            else:
+                from core.services.exits.staged_profit_lock import update_net_roi_profit_lock_state
+                net_lock_state = update_net_roi_profit_lock_state(
+                    pos, current_price, merged.get("side"),
+                ) or {}
         pos["net_roi_profit_lock_state"] = net_lock_state
         # Keep the flattened fields the chart consumes aligned with the shared
         # lock state; older persisted values can otherwise mask a live lock.

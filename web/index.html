@@ -914,7 +914,7 @@
                 this.chartModal.states = Object.fromEntries(
                     symbols.map(item => [item, {
                         loading: true, error: '',
-                        htf5m: null, htf15m: null, entryDiagnostics: [],
+                        htf1m: null, htf3m: null, entryDiagnostics: [],
                     }])
                 );
                 this.chartModal.show = true;
@@ -1513,7 +1513,7 @@
                     state.macroTrendLoading = true;
                     state.macroTrendNextAt = now + 30000;
                     try {
-                        const responses = await Promise.all([5, 15].map(timeframeMinutes =>
+                        const responses = await Promise.all([1, 3].map(timeframeMinutes =>
                             fetch(`/api/klines?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframeMinutes}m&limit=100&include_live=false&_=${now}`, {
                                 cache: 'no-store',
                             })
@@ -1523,17 +1523,17 @@
                             return response.json();
                         }));
                         if (!this.chartModal.symbols.includes(symbol)) return;
-                        state.htf5m = this.getNativeChartKcTrend(payloads[0].data, 5);
-                        state.htf15m = this.getNativeChartKcTrend(payloads[1].data, 15);
+                        state.htf1m = this.getNativeChartKcTrend(payloads[0].data, 1);
+                        state.htf3m = this.getNativeChartKcTrend(payloads[1].data, 3);
                         payloads.forEach((payload, index) => {
                             if ((payload.cache || {}).source === 'stale') {
-                                const key = index === 0 ? 'htf5m' : 'htf15m';
+                                const key = index === 0 ? 'htf1m' : 'htf3m';
                                 if (state[key]) state[key].stale = true;
                             }
                         });
                     } catch (error) {
-                        if (state.htf5m) state.htf5m.stale = true;
-                        if (state.htf15m) state.htf15m.stale = true;
+                        if (state.htf1m) state.htf1m.stale = true;
+                        if (state.htf3m) state.htf3m.stale = true;
                         state.macroTrendNextAt = Date.now() + 10000;
                     } finally {
                         state.macroTrendLoading = false;
@@ -1789,7 +1789,7 @@
                     if (floor > 0 && amount > 0) {
                         return `+${amount.toFixed(2)} USDT / +${floor.toFixed(2)}%`;
                     }
-                    return `未啟動（峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}% / 需達 +10%）`;
+                    return `未啟動（峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}% / 需達 +2.5%）`;
                 },
                 getLockedProfitStatusTitle(pos) {
                     if (!pos) return '';
