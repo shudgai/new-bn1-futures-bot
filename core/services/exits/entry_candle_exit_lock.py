@@ -156,8 +156,19 @@ def entry_candle_exit_allowed(
     if is_manual and str(close_reason or "").strip() == "手動平倉":
         return True
     reason = str(close_reason or "").upper()
-    from core.services.lobster_5m_policy import LOBSTER_TREND_EXIT_REASONS
+    from core.services.lobster_5m_policy import (
+        LOBSTER_OUTER_PEAK_EXIT_REASON,
+        LOBSTER_OUTER_VALLEY_EXIT_REASON,
+        LOBSTER_TREND_EXIT_REASONS,
+    )
     if reason in LOBSTER_TREND_EXIT_REASONS:
+        if reason in {
+            LOBSTER_OUTER_PEAK_EXIT_REASON,
+            LOBSTER_OUTER_VALLEY_EXIT_REASON,
+        }:
+            return not is_entry_candle_exit_locked(
+                position, timestamp_ms, frame=frame,
+            )
         return (
             not is_entry_macro_candle_exit_locked(position, timestamp_ms)
             and not is_entry_candle_exit_locked(position, timestamp_ms, frame=frame)

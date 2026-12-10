@@ -659,7 +659,8 @@ class DualTrackExitStrategy(IExitStrategy):
             else getattr(position, "symbol", None)
         ) or kwargs.get("symbol")
         from core.services.lobster_5m_policy import (
-            lobster_htf_midline_exit_evidence,
+            LOBSTER_DUAL_MIDLINE_EXIT_REASON,
+            lobster_5m_ema7_1m_midline_exit_evidence,
             lobster_5m_policy_enabled,
         )
         if lobster_5m_policy_enabled(str(symbol or "")):
@@ -668,11 +669,12 @@ class DualTrackExitStrategy(IExitStrategy):
                 if isinstance(position, dict)
                 else getattr(position, "side", None)
             )
-            evidence = lobster_htf_midline_exit_evidence(
+            evidence = lobster_5m_ema7_1m_midline_exit_evidence(
                 frame, str(getattr(side, "value", side) or ""), position=position,
+                frame_5m=kwargs.get("frame_5m"),
             )
             return (
-                "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL"
+                LOBSTER_DUAL_MIDLINE_EXIT_REASON
                 if evidence is not None else None
             )
 

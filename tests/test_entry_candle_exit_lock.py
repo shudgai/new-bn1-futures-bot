@@ -60,6 +60,25 @@ def test_macro_entry_bar_keeps_account_and_market_emergency_exits():
         )
 
 
+def test_macro_entry_bar_allows_verified_lobster_outer_turn_but_not_ordinary_exit():
+    entry_bar = current_candle_open_ms(1_700_000_000_000) // 300_000 * 300_000
+    position = {
+        "symbol": "LOBSTER/USDT",
+        "side": "LONG",
+        "entry_price": 100.0,
+        "open_timestamp_ms": entry_bar + 10_000,
+    }
+    now_ms = entry_bar + 180_000
+
+    assert not entry_candle_exit_allowed(
+        position, 99.0, now_ms,
+        "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL",
+    )
+    assert entry_candle_exit_allowed(
+        position, 101.0, now_ms, "KC_OUTER_PEAK_TURN",
+    )
+
+
 def test_entry_candle_lock_uses_live_frame_when_wall_clock_has_advanced():
     entry_bar = current_candle_open_ms(1_700_000_000_000)
     position = {

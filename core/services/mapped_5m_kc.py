@@ -50,18 +50,22 @@ def rolling_mapped_5m_kc_midline(frame_1m: Any, frame_5m: Any) -> list[float | N
     return result
 
 
-def closed_5m_ema10_evidence(frame_5m: Any) -> dict[str, float | int] | None:
-    """Return the latest completed 5m close and its EMA10."""
+def closed_5m_exit_unlock_ema_evidence(frame_5m: Any) -> dict[str, float | int] | None:
+    """Return the latest completed 5m close and configured exit-unlock EMA."""
     if frame_5m is None or getattr(frame_5m, "empty", True):
         return None
     try:
         import pandas as pd
         from core.services.candle_data import closed_entry_candles
+        from core.config import EXIT_UNLOCK_EMA_PERIOD
 
+        period = int(EXIT_UNLOCK_EMA_PERIOD)
+        if period < 1:
+            return None
         if float(getattr(frame_5m, "attrs", {}).get("timeframe_ms", 0)) != 300_000.0:
             return None
         closed = closed_entry_candles(frame_5m)
-        if len(closed) < 10 or not {"timestamp", "close"}.issubset(closed.columns):
+        if len(closed) < period or not {"timestamp", "close"}.issubset(closed.columns):
             return None
         stamps = pd.to_numeric(closed["timestamp"], errors="coerce")
         closes = pd.to_numeric(closed["close"], errors="coerce")
@@ -75,9 +79,9 @@ def closed_5m_ema10_evidence(frame_5m: Any) -> dict[str, float | int] | None:
             or (closes <= 0).any()
         ):
             return None
-        ema10 = closes.ewm(span=10, adjust=False).mean()
+        ema = closes.ewm(span=period, adjust=False).mean()
         close = float(closes.iloc[-1])
-        value = float(ema10.iloc[-1])
+        value = float(ema.iloc[-1])
         bar_id = int(stamps_ms.iloc[-1])
         if not all(math.isfinite(item) and item > 0 for item in (close, value)) or bar_id <= 0:
             return None
@@ -85,24 +89,29 @@ def closed_5m_ema10_evidence(frame_5m: Any) -> dict[str, float | int] | None:
             "bar_id": bar_id,
             "closed_at_ms": bar_id + 300_000,
             "close": close,
-            "ema10": value,
+            "ema": value,
+            "ema_period": period,
         }
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
         return None
 
 
-def rolling_mapped_5m_ema10(frame_1m: Any, frame_5m: Any) -> list[float | None]:
-    """Map the last completed 5m EMA10 to each 1m candle without intrabar projection."""
+def rolling_mapped_5m_exit_unlock_ema(frame_1m: Any, frame_5m: Any) -> list[float | None]:
+    """Map the completed 5m exit-unlock EMA to each 1m candle."""
     if frame_1m is None or frame_5m is None or frame_1m.empty or frame_5m.empty:
         return []
     try:
         import pandas as pd
         from core.services.candle_data import closed_entry_candles
+        from core.config import EXIT_UNLOCK_EMA_PERIOD
 
+        period = int(EXIT_UNLOCK_EMA_PERIOD)
+        if period < 1:
+            return [None] * len(frame_1m)
         if float(getattr(frame_5m, "attrs", {}).get("timeframe_ms", 0)) != 300_000.0:
             return [None] * len(frame_1m)
         closed_5m = closed_entry_candles(frame_5m)
-        if len(closed_5m) < 10 or not {"timestamp", "close"}.issubset(closed_5m.columns):
+        if len(closed_5m) < period or not {"timestamp", "close"}.issubset(closed_5m.columns):
             return [None] * len(frame_1m)
         stamps = pd.to_numeric(closed_5m["timestamp"], errors="coerce")
         closes = pd.to_numeric(closed_5m["close"], errors="coerce")
@@ -115,7 +124,7 @@ def rolling_mapped_5m_ema10(frame_1m: Any, frame_5m: Any) -> list[float | None]:
             or (closes <= 0).any()
         ):
             return [None] * len(frame_1m)
-        ema_values = closes.ewm(span=10, adjust=False).mean().tolist()
+        ema_values = closes.ewm(span=period, adjust=False).mean().tolist()
         closed_times = stamps_ms.tolist()
         result: list[float | None] = []
         for _, row in frame_1m.iterrows():
@@ -125,10 +134,10 @@ def rolling_mapped_5m_ema10(frame_1m: Any, frame_5m: Any) -> list[float | None]:
                 if not math.isfinite(stamp_ms) or stamp_ms <= 0:
                     result.append(None)
                     continue
-                bucket = int(stamp_ms // 300_000) * 300_000
+                one_minute_close_ms = stamp_ms + 60_000
                 value = next(
                     (ema_values[index] for index in range(len(closed_times) - 1, -1, -1)
-                     if closed_times[index] < bucket),
+                     if closed_times[index] + 300_000 <= one_minute_close_ms),
                     None,
                 )
                 result.append(

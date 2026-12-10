@@ -667,7 +667,7 @@ def evaluate_htf_only_entry(
     resolved_15m = frame_15m if frame_15m is not None else attrs.get("df_15m")
     resolved_3m = attrs.get("df_3m")
 
-    # LOBSTER entry authority uses only completed 3m/1m KC midlines.
+    # LOBSTER entry authority uses 5m EMA7 and completed 3m/1m KC midlines.
     try:
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         is_lobster = lobster_5m_policy_enabled(symbol or attrs.get("symbol"))
@@ -679,11 +679,12 @@ def evaluate_htf_only_entry(
             frame,
             resolved_3m,
             quote,
+            frame_5m=resolved_5m,
             quote_timestamp=quote_timestamp,
         )
         return side, reason, {
             **evidence,
-            "trigger_tag": "LOBSTER_3M1M_KC_MIDLINE",
+            "trigger_tag": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
         }
     if not has_htf_trend_data(frame, frame_5m=resolved_5m, frame_15m=resolved_15m):
         return None, "BLOCKED_HTF_DATA_UNAVAILABLE", {}

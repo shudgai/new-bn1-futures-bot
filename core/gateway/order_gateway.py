@@ -516,6 +516,12 @@ class OrderGateway:
                     )
                     frame_1m = intent_extra.get("raw_df")
                     frame_3m = intent_extra.get("frame_3m")
+                    frame_5m = intent_extra.get("frame_5m")
+                    if frame_5m is None:
+                        frame_5m = (
+                            getattr(frame_1m, "attrs", {}).get("df_5m")
+                            if frame_1m is not None else None
+                        )
                     quote_timestamp = (
                         intent_extra.get("quote_timestamp")
                         or intent_extra.get("quote_timestamp_ms")
@@ -524,7 +530,11 @@ class OrderGateway:
                         authorized_side, block_reason, verified = evaluate_lobster_3m1m_entry(
                             frame_1m, frame_3m,
                             float(effective_price or intent.price or 0.0),
-                            quote_timestamp=intent_extra.get("quote_timestamp"),
+                            frame_5m=frame_5m,
+                            quote_timestamp=quote_timestamp,
+                            last_entry_5m_bar_ms=int(
+                                intent_extra.get("last_lobster_5m_entry_bar_ms") or 0
+                            ),
                             symbol=intent.symbol,
                         )
                     except (TypeError, ValueError, OverflowError):
@@ -537,7 +547,12 @@ class OrderGateway:
                             intent.side.value if intent.side else "",
                             frame_1m=frame_1m,
                             frame_3m=frame_3m,
+                            frame_5m=frame_5m,
                             quote=float(effective_price or intent.price or 0.0),
+                            quote_timestamp=quote_timestamp,
+                            last_entry_5m_bar_ms=int(
+                                intent_extra.get("last_lobster_5m_entry_bar_ms") or 0
+                            ),
                             symbol=intent.symbol,
                         )
                         and authorized_side == (intent.side.value if intent.side else "")

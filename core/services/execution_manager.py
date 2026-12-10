@@ -7940,10 +7940,24 @@ class ExecutionManager:
                     frame_3m = (meta or {}).get("frame_3m")
                     if not isinstance(frame_3m, pd.DataFrame):
                         frame_3m = (getattr(account, "_macro_trend_frame_3m", {}) or {}).get(symbol)
+                    frame_5m = (meta or {}).get("frame_5m")
+                    if not isinstance(frame_5m, pd.DataFrame):
+                        frame_5m = (
+                            getattr(entry_frame, "attrs", {}).get("df_5m")
+                            if entry_frame is not None else None
+                        )
+                    from core.services.lobster_5m_policy import lobster_last_entry_5m_bar_ms
+                    last_entry_5m_bar_ms = lobster_last_entry_5m_bar_ms(account, symbol)
+                    lobster_quote_timestamp = (
+                        (meta or {}).get("quote_timestamp")
+                        or (meta or {}).get("quote_timestamp_ms")
+                    )
                     try:
                         verified_side, _, verified_signal = evaluate_lobster_3m1m_entry(
                             entry_frame, frame_3m, float(price),
-                            quote_timestamp=(meta or {}).get("quote_timestamp"),
+                            frame_5m=frame_5m,
+                            quote_timestamp=lobster_quote_timestamp,
+                            last_entry_5m_bar_ms=last_entry_5m_bar_ms,
                             symbol=symbol,
                         )
                     except (TypeError, ValueError, OverflowError):
@@ -7954,7 +7968,10 @@ class ExecutionManager:
                             str(side).upper(),
                             frame_1m=entry_frame,
                             frame_3m=frame_3m,
+                            frame_5m=frame_5m,
                             quote=float(price),
+                            quote_timestamp=lobster_quote_timestamp,
+                            last_entry_5m_bar_ms=last_entry_5m_bar_ms,
                             symbol=symbol,
                         )
                         and verified_side == str(side).upper()
@@ -7970,6 +7987,28 @@ class ExecutionManager:
                     elif not lobster_5m_state_authorized:
                         cls._last_open_error[symbol] = "BLOCKED_LOBSTER_FINAL_5M_STATE_REVALIDATION"
                         return False
+                    state_machines = getattr(account, "_step4_state_machines", {})
+                    state_machine = (
+                        state_machines.get(symbol)
+                        if isinstance(state_machines, dict) else None
+                    )
+                    if lobster_5m_state_authorized and state_machine is not None:
+                        from core.services.candle_data import closed_entry_candles
+                        from core.services.post_exit_reentry_guard import (
+                            lobster_post_exit_reentry_problem,
+                        )
+
+                        closed_1m = closed_entry_candles(entry_frame)
+                        if not closed_1m.empty:
+                            cooldown_problem = lobster_post_exit_reentry_problem(
+                                state_machine,
+                                entry_frame,
+                                signal_bar_ms=closed_1m.iloc[-1].get("timestamp"),
+                                now_ms=lobster_quote_timestamp,
+                            )
+                            if cooldown_problem:
+                                cls._last_open_error[symbol] = cooldown_problem
+                                return False
             # Candle color is a hard execution invariant, including manual
             # entry routes. Never let a quote that flipped across the open
             # override the current live OHLC candle's opposing color.

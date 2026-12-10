@@ -901,7 +901,7 @@ async def validate_account_entry(account, symbol, side, context):
     if (
         not context.get("entry_method_authority")
         and source_name in {"", "TEST", "NORMAL", "MANUAL", "PAPER", "PAPER_ACCOUNT"}
-        and lobster_entry_authority_hint != "LOBSTER_3M1M_KC_MIDLINE"
+        and lobster_entry_authority_hint != "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE"
     ):
         entry_gate_quote = context.get("entry_gate_quote")
         return {
@@ -970,6 +970,7 @@ async def validate_account_entry(account, symbol, side, context):
     lobster_context = context_meta if isinstance(context_meta, dict) else context
     from core.services.lobster_5m_policy import (
         lobster_5m_policy_enabled,
+        lobster_last_entry_5m_bar_ms,
         lobster_quote_timestamp_is_fresh,
         lobster_5m_state_entry_authorized,
     )
@@ -980,24 +981,24 @@ async def validate_account_entry(account, symbol, side, context):
     ).upper()
     if (
         lobster_5m_policy_enabled(symbol)
-        and lobster_entry_authority == "LOBSTER_3M1M_KC_MIDLINE"
+        and lobster_entry_authority == "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE"
     ):
         normalized_side = str(getattr(side, "value", side) or "").upper()
         if normalized_side not in ("LONG", "SHORT"):
-            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_INVALID_SIDE")
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_5M_INVALID_SIDE")
         if (
             symbol in getattr(account, "positions", {})
             or symbol in getattr(account, "closing_lock", set())
             or symbol in getattr(account, "pending_limit_orders", {})
         ):
-            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_ACCOUNT_STATE_BLOCK")
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_5M_ACCOUNT_STATE_BLOCK")
         if (
             getattr(account, "system_emergency_halt", False)
             or getattr(account, "is_halted", False)
             or getattr(account, "manual_review", False)
             or getattr(account, "reconciliation_required", False)
         ):
-            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_ACCOUNT_HALTED")
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_5M_ACCOUNT_HALTED")
         frame_1m = None
         for key in ("raw_df", "entry_gate_frame", "frame"):
             candidate = lobster_context.get(key)
@@ -1010,6 +1011,12 @@ async def validate_account_entry(account, symbol, side, context):
         if frame_3m is None:
             cached_3m = getattr(account, "_macro_trend_frame_3m", {})
             frame_3m = cached_3m.get(symbol) if isinstance(cached_3m, dict) else None
+        frame_5m = lobster_context.get("frame_5m")
+        if frame_5m is None:
+            frame_5m = context.get("frame_5m")
+        if frame_5m is None:
+            frame_attrs = getattr(frame_1m, "attrs", {}) or {}
+            frame_5m = frame_attrs.get("df_5m") if isinstance(frame_attrs, dict) else None
         supplied = (
             lobster_context.get("lobster_3m1m_state_entry")
             or lobster_context.get("lobster_5m_state_entry")
@@ -1042,13 +1049,18 @@ async def validate_account_entry(account, symbol, side, context):
                 normalized_side,
                 frame_1m=frame_1m,
                 frame_3m=frame_3m,
+                frame_5m=frame_5m,
                 quote=price,
+                quote_timestamp=quote_timestamp,
+                last_entry_5m_bar_ms=lobster_last_entry_5m_bar_ms(
+                    account, symbol,
+                ),
                 symbol=symbol,
             )
         ):
-            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_3M1M_FINAL_REVALIDATION_FAILED")
+            raise ValueError("[FORBIDDEN_ENTRY] LOBSTER_5M_FINAL_REVALIDATION_FAILED")
         logger.info(
-            "LOBSTER_3M1M_ENTRY_FIREWALL_PASS symbol=%s side=%s bar=%s",
+            "LOBSTER_5M_ENTRY_FIREWALL_PASS symbol=%s side=%s bar=%s",
             symbol, side, supplied.get("candle_bar_id"),
         )
         return {

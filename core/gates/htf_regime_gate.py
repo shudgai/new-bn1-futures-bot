@@ -177,16 +177,39 @@ def _lobster_quote_freshness_problem(quote_timestamp: Any) -> Optional[str]:
 def _lobster_htf_regime(
     df_15m: Any, df_5m: Any, df_1m: Any,
 ) -> Tuple[str, str, Dict[str, Any]]:
-    """Expose the completed 3m/1m KC directions used by Lobster entries."""
+    """Expose completed 3m/1m KC directions without authorizing an entry."""
     attrs = getattr(df_1m, "attrs", {})
     frame_3m = attrs.get("df_3m") if isinstance(attrs, dict) else None
     try:
-        from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
-        _, _, evidence = evaluate_lobster_3m1m_entry(df_1m, frame_3m)
+        from core.services.candle_data import closed_entry_candles
+        from core.services.lobster_5m_policy import (
+            _kc_midline_direction,
+            _resolve_closed_3m_frame,
+        )
+        closed_1m = closed_entry_candles(df_1m)
+        closed_3m = closed_entry_candles(
+            _resolve_closed_3m_frame(df_1m, frame_3m),
+        )
+        direction_3m, _, mid_3m, bar_3m = _kc_midline_direction(
+            closed_3m, expected_interval_ms=180_000,
+        )
+        direction_1m, _, mid_1m, bar_1m = _kc_midline_direction(
+            closed_1m, expected_interval_ms=60_000,
+        )
+        evidence = {
+            "dir_3m": direction_3m,
+            "dir_1m": direction_1m,
+            "kc_middle_3m": mid_3m,
+            "kc_middle_1m": mid_1m,
+            "bar_id_3m": bar_3m,
+            "bar_id_1m": bar_1m,
+        }
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
-        return "UNKNOWN", "LOBSTER_3M1M_KC_STATE_INVALID", {}
-    if not evidence:
-        return "UNKNOWN", "LOBSTER_3M1M_KC_STATE_UNAVAILABLE", {}
+        return "UNKNOWN", "LOBSTER_5M_3M1M_KC_STATE_INVALID", {}
+    if not evidence or "UNKNOWN" in (
+        evidence.get("dir_3m"), evidence.get("dir_1m"),
+    ):
+        return "UNKNOWN", "LOBSTER_5M_3M1M_KC_STATE_UNAVAILABLE", {}
 
     direction_3m = evidence.get("dir_3m")
     direction_1m = evidence.get("dir_1m")
@@ -195,7 +218,7 @@ def _lobster_htf_regime(
         else "BEARISH" if (direction_3m, direction_1m) == ("DOWN", "DOWN")
         else "NEUTRAL"
     )
-    reason = f"LOBSTER_3M1M_KC_STATE_{direction_3m}_{direction_1m}"
+    reason = f"LOBSTER_5M_3M1M_KC_STATE_{direction_3m}_{direction_1m}"
     details: Dict[str, Any] = {
         **evidence,
         "3m_gate_dir": direction_3m,
@@ -204,7 +227,7 @@ def _lobster_htf_regime(
     logger.info(
         "HTF_REGIME symbol=龙虾/USDT closed_1m_bar=%s 3m_gate_dir=%s "
         "1m_gate_dir=%s HTF_REGIME=%s BLOCK_REASON=%s",
-        evidence.get("candle_bar_id"), direction_3m, direction_1m, state,
+        evidence.get("bar_id_1m"), direction_3m, direction_1m, state,
         "NONE" if state in {"BULLISH", "BEARISH"} else reason,
     )
     return state, reason, details
@@ -403,15 +426,16 @@ def evaluate_htf_regime_entry_gate(
                 df_1m,
                 frame_3m,
                 current_price,
+                frame_5m=df_5m,
                 quote_timestamp=current_price_timestamp,
             )
         )
-        details["lobster_3m1m_state"] = entry_evidence
+        details["lobster_5m_3m1m_state"] = entry_evidence
         if authorized_side is None:
             return False, entry_reason, details
         if authorized_side != side:
             details["authorized_side"] = authorized_side
-            return False, "BLOCKED_LOBSTER_3M1M_KC_DIRECTION_MISMATCH", details
+            return False, "BLOCKED_LOBSTER_5M_3M1M_KC_DIRECTION_MISMATCH", details
         return True, entry_reason, details
 
     early_turn_aligned = False

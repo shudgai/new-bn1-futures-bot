@@ -802,15 +802,31 @@ class PaperAccount:
                 except Exception:
                     eval_frame = None
 
-        is_authority_entry = entry_context.get("entry_authority") in {
+        lobster_meta = entry_context.get("meta")
+        lobster_meta = lobster_meta if isinstance(lobster_meta, dict) else {}
+        entry_authority = (
+            entry_context.get("entry_authority")
+            or lobster_meta.get("entry_authority")
+        )
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        is_lobster_policy_active = lobster_5m_policy_enabled(symbol)
+        is_authority_entry = entry_authority in {
             "WAIT", "KC2BAR",
-        }
+        } or (
+            is_lobster_policy_active
+            and entry_authority == "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE"
+        )
         is_ui_force_manual = bool(
             entry_context.get("manual_entry") in (True, "true", "TRUE")
             or entry_context.get("is_manual") in (True, "true", "TRUE")
             or str(entry_context.get("source") or "").upper() == "MANUAL"
             or str(reason or "").upper().startswith("手動開倉")
             or str(reason or "").upper() == "MANUAL"
+        )
+        is_lobster_authority_entry = (
+            is_lobster_policy_active
+            and entry_authority == "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE"
+            and not is_ui_force_manual
         )
         if not is_ui_force_manual and not is_authority_entry:
             from core.services.paper_entry_guard import paper_entry_precondition
@@ -1121,7 +1137,7 @@ class PaperAccount:
 
         if (
             not is_manual
-            and entry_context.get("entry_authority") not in {"WAIT", "KC2BAR"}
+            and not is_authority_entry
             and 'snapshot' in entry_context
         ):
             snapshot = entry_context['snapshot']
@@ -1306,7 +1322,10 @@ class PaperAccount:
                 if entry_decision.get("entry_atr") is not None:
                     atr = float(entry_decision["entry_atr"])
         from core.services.entry_contract import enforce_final_order_wick_gate
-        await enforce_final_order_wick_gate(self, symbol, side, entry_context=entry_context)
+        if not is_lobster_authority_entry:
+            await enforce_final_order_wick_gate(
+                self, symbol, side, entry_context=entry_context,
+            )
         structural_stop = entry_decision.get('initial_sl')
         
         # The shared account firewall above owns strategy validation. Repeating
@@ -1470,10 +1489,18 @@ class PaperAccount:
 
         from core.services.lobster_5m_policy import (
             lobster_5m_policy_enabled,
+            lobster_last_entry_5m_bar_ms,
             lobster_5m_state_entry_authorized,
         )
         _lobster_policy_active = lobster_5m_policy_enabled(symbol)
         _lobster_entry_meta = entry_context.get("meta") or entry_context
+        _lobster_frame_5m = _lobster_entry_meta.get("frame_5m")
+        if _lobster_frame_5m is None:
+            _lobster_frame_5m = (
+                getattr(_guard_frame, "attrs", {}).get("df_5m")
+                if _guard_frame is not None else None
+            )
+        _lobster_last_entry_5m_bar_ms = lobster_last_entry_5m_bar_ms(self, symbol)
         _lobster_verified_entry = bool(
             _lobster_policy_active
             and lobster_5m_state_entry_authorized(
@@ -1482,10 +1509,62 @@ class PaperAccount:
                 side,
                 frame_1m=_guard_frame,
                 frame_3m=_lobster_entry_meta.get("frame_3m"),
+                frame_5m=_lobster_frame_5m,
                 quote=price,
+                quote_timestamp=(
+                    _lobster_entry_meta.get("quote_timestamp")
+                    or _lobster_entry_meta.get("quote_timestamp_ms")
+                ),
+                last_entry_5m_bar_ms=_lobster_last_entry_5m_bar_ms,
                 symbol=symbol,
             )
         )
+        _lobster_manual_entry = bool(
+            _lobster_entry_meta.get("manual_entry") in (True, "true", "TRUE")
+            or _lobster_entry_meta.get("is_manual") in (True, "true", "TRUE")
+            or str(_lobster_entry_meta.get("source") or "").upper() == "MANUAL"
+        )
+        if (
+            _lobster_policy_active
+            and not _lobster_manual_entry
+            and not _lobster_verified_entry
+        ):
+            self.open_reject_reasons[symbol] = "BLOCKED_LOBSTER_FINAL_5M_STATE_REVALIDATION"
+            self.log(
+                f"ENTRY_GATE {symbol} BLOCKED_LOBSTER_FINAL_5M_STATE_REVALIDATION",
+                "WARNING",
+            )
+            return False
+        if _lobster_verified_entry:
+            state_machines = getattr(self, "_step4_state_machines", {})
+            state_machine = (
+                state_machines.get(symbol)
+                if isinstance(state_machines, dict) else None
+            )
+            if state_machine is not None:
+                from core.services.candle_data import closed_entry_candles
+                from core.services.post_exit_reentry_guard import (
+                    lobster_post_exit_reentry_problem,
+                )
+
+                closed_1m = closed_entry_candles(_guard_frame)
+                if not closed_1m.empty:
+                    post_exit_problem = lobster_post_exit_reentry_problem(
+                        state_machine,
+                        _guard_frame,
+                        signal_bar_ms=closed_1m.iloc[-1].get("timestamp"),
+                        now_ms=(
+                            _lobster_entry_meta.get("quote_timestamp")
+                            or _lobster_entry_meta.get("quote_timestamp_ms")
+                        ),
+                    )
+                    if post_exit_problem:
+                        self.open_reject_reasons[symbol] = post_exit_problem
+                        self.log(
+                            f"POST_CLOSE_REENTRY_BLOCK {symbol} {side}: {post_exit_problem}",
+                            "WARNING",
+                        )
+                        return False
 
         from core.services.entry_contract import (
             automatic_entry_kc_structure_problem,
@@ -2749,13 +2828,17 @@ class PaperAccount:
             pos.update(mark_price=curr_p, unrealized_pnl=unrealized)
             total_unrealized += unrealized
 
+            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+            lobster_policy = lobster_5m_policy_enabled(symbol)
             # 純數值更新最高利潤紀錄，嚴禁在此觸發任何平倉
             meta = self.position_meta.setdefault(symbol, {})
-            pnl_pct = (curr_p - entry_p) / entry_p * sign if entry_p > 0 else 0.0
-            highest_pnl = float(meta.get("highest_pnl_pct", pnl_pct) or pnl_pct)
-            if pnl_pct > highest_pnl:
-                meta["highest_pnl_pct"] = pnl_pct
-                pos["peak_roe"] = pnl_pct
+            highest_pnl = 0.0
+            if not lobster_policy:
+                pnl_pct = (curr_p - entry_p) / entry_p * sign if entry_p > 0 else 0.0
+                highest_pnl = float(meta.get("highest_pnl_pct", pnl_pct) or pnl_pct)
+                if pnl_pct > highest_pnl:
+                    meta["highest_pnl_pct"] = pnl_pct
+                    pos["peak_roe"] = pnl_pct
             position_atr = max(float(pos.get("atr") or meta.get("atr") or 0.0), entry_p * 1e-12)
             failure_buffer = max(position_atr * PIVOT_FAILURE_BUFFER_ATR, entry_p * PIVOT_FAILURE_MIN_PCT)
             signal_low = float(pos.get("signal_low") or meta.get("signal_low") or entry_p)
@@ -2783,9 +2866,8 @@ class PaperAccount:
                 pos.get("entry_mode") or meta.get("entry_mode") or ""
             ).upper() == "PIVOT_TURN"
 
-            # 8006 LOBSTER exits are authorized only by the closed 1m KC midline.
-            from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-            if lobster_5m_policy_enabled(symbol):
+            # 8006 LOBSTER exits do not use percentage peak tracking or trailing locks.
+            if lobster_policy:
                 for source in (pos, meta):
                     source.update(
                         sl=0.0, stop_loss=0.0, stop_loss_price=0.0,
@@ -2800,10 +2882,10 @@ class PaperAccount:
                     "fixed_profit_lock_ladder", "profit_lock_display_sl",
                     "trailing_stop_price", "is_breakeven_moved",
                     "profit_bank_armed", "limit_tp1_price", "limit_tp1_filled",
+                    "peak_roe", "peak_pnl_pct", "highest_pnl_pct",
                 ):
                     pos.pop(key, None)
                     meta.pop(key, None)
-                pos["peak_pnl_pct"] = highest_pnl
                 continue
 
             # ----------------------------------------------------------------

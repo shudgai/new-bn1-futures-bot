@@ -128,8 +128,9 @@ def get_qwen_trading_engine_prompt() -> str:
         except Exception:
             pass
     return (
-        "只使用已收盤K線：NONE時3M與1M KC中軌同向且最新1M收盤K同色才開倉；"
-        "LONG只在已收盤1M KC中軌轉降時CLOSE_LONG，SHORT只在轉升時CLOSE_SHORT。"
+        "只使用已收盤K線：NONE時5M收盤站上/跌破EMA7且斜率達標，3M與1M KC中軌斜率同向才評估開倉；"
+        "LONG只在已收盤1M KC中軌向下且5M收盤跌破EMA7時CLOSE_LONG，"
+        "SHORT只在已收盤1M KC中軌向上且5M收盤站上EMA7時CLOSE_SHORT。"
         "持平不算轉向；不可用MA、影線、外軌或即時K線平倉。"
         "缺資料時持倉輸出HOLD、空手輸出WAIT。只輸出JSON："
         '{"action":"OPEN_LONG|OPEN_SHORT|CLOSE_LONG|CLOSE_SHORT|HOLD|WAIT",'
@@ -406,7 +407,7 @@ class LocalAIAdvisor:
         from core.services.lobster_5m_policy import (
             _resolve_closed_3m_frame,
             evaluate_lobster_3m1m_entry,
-            lobster_htf_midline_exit_evidence,
+            lobster_5m_ema7_1m_midline_exit_evidence,
             lobster_5m_policy_enabled,
         )
         lobster_policy = lobster_5m_policy_enabled(symbol)
@@ -415,6 +416,11 @@ class LocalAIAdvisor:
         if lobster_policy:
             if frame_3m is None and isinstance(getattr(frame_1m, "attrs", None), dict):
                 frame_3m = frame_1m.attrs.get("df_3m")
+            frame_5m = (
+                frame_1m.attrs.get("df_5m")
+                if isinstance(getattr(frame_1m, "attrs", None), dict)
+                else None
+            )
             try:
                 resolved_3m = _resolve_closed_3m_frame(frame_1m, frame_3m)
                 candles_1m = _closed_kc_candle_payload(frame_1m)
@@ -424,7 +430,7 @@ class LocalAIAdvisor:
                 candles_1m = []
                 candles_3m = []
             lobster_payload = {
-                "policy": "closed_3m_1m_kc_alignment_and_1m_candle",
+                "policy": "closed_5m_ema7_slope_and_3m_1m_kc_midline_alignment",
                 "closed_1m_candles": candles_1m,
                 "closed_3m_candles": candles_3m,
             }
@@ -434,14 +440,14 @@ class LocalAIAdvisor:
                     entry_stamp = self._last_open_candle_ts.get(symbol)
                 close_ev = None
                 if entry_stamp is not None:
-                    close_ev = lobster_htf_midline_exit_evidence(
+                    close_ev = lobster_5m_ema7_1m_midline_exit_evidence(
                         frame_1m, "LONG",
                         position={"open_timestamp_ms": entry_stamp},
-                        frame_3m=resolved_3m,
+                        frame_5m=frame_5m,
                     )
                 lobster_decision = (
-                    ("CLOSE_LONG", "5m收線跌破EMA10且1m/3m中軌均向下", close_ev)
-                    if close_ev else ("HOLD", "5m EMA10或1m/3m中軌狀態尚未同時確認", None)
+                    ("CLOSE_LONG", "5m收線跌破EMA7且1m中軌向下", close_ev)
+                    if close_ev else ("HOLD", "5m EMA7或1m中軌狀態尚未確認", None)
                 )
             elif str(position_status or "").upper() == "SHORT":
                 entry_stamp = position_opened_at
@@ -449,25 +455,26 @@ class LocalAIAdvisor:
                     entry_stamp = self._last_open_candle_ts.get(symbol)
                 close_ev = None
                 if entry_stamp is not None:
-                    close_ev = lobster_htf_midline_exit_evidence(
+                    close_ev = lobster_5m_ema7_1m_midline_exit_evidence(
                         frame_1m, "SHORT",
                         position={"open_timestamp_ms": entry_stamp},
-                        frame_3m=resolved_3m,
+                        frame_5m=frame_5m,
                     )
                 lobster_decision = (
-                    ("CLOSE_SHORT", "5m收線站上EMA10且1m/3m中軌均向上", close_ev)
-                    if close_ev else ("HOLD", "5m EMA10或1m/3m中軌狀態尚未同時確認", None)
+                    ("CLOSE_SHORT", "5m收線站上EMA7且1m中軌向上", close_ev)
+                    if close_ev else ("HOLD", "5m EMA7或1m中軌狀態尚未確認", None)
                 )
             else:
                 entry_side, entry_reason, entry_evidence = evaluate_lobster_3m1m_entry(
-                    frame_1m, resolved_3m, current_price, symbol=symbol,
+                    frame_1m, resolved_3m, current_price,
+                    frame_5m=frame_5m, symbol=symbol,
                 )
                 lobster_decision = (
-                    ("OPEN_LONG", "雙中軌向上", entry_evidence)
+                    ("OPEN_LONG", "5M EMA7斜率與3M/1M中軌共振向上", entry_evidence)
                     if entry_side == "LONG" else
-                    ("OPEN_SHORT", "雙中軌向下", entry_evidence)
+                    ("OPEN_SHORT", "5M EMA7斜率與3M/1M中軌共振向下", entry_evidence)
                     if entry_side == "SHORT" else
-                    ("WAIT", "3m/1m中軌與1m收盤K色條件未同時成立", entry_evidence or {"blocked": entry_reason})
+                    ("WAIT", "5M EMA7/3M/1M KC進場條件未同時成立", entry_evidence or {"blocked": entry_reason})
                 )
             lobster_payload["deterministic_decision"] = {
                 "action": lobster_decision[0],
@@ -528,7 +535,7 @@ class LocalAIAdvisor:
                 "macro_trend": str(macro_trend),
                 "status_label": status_label,
                 "position_state": position_status,
-                "cycle_status": "3M/1M KC closed",
+                "cycle_status": "5M EMA7 + 3M/1M KC closed",
                 "candle_position": "confirmed closed candles only",
                 "risk_check": "lobster deterministic policy",
                 "action": action,

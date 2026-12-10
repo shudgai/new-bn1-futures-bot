@@ -1103,6 +1103,84 @@ async def validate_entry_at_execution(
 ) -> tuple[bool, str]:
     """Load the latest permitted snapshot, then run the pure entry calculator."""
     payload = context if isinstance(context, Mapping) else {}
+    from core.services.lobster_5m_policy import (
+        lobster_5m_policy_enabled,
+        lobster_last_entry_5m_bar_ms,
+        lobster_quote_timestamp_is_fresh,
+        lobster_5m_state_entry_authorized,
+    )
+    if lobster_5m_policy_enabled(symbol):
+        nested = payload.get("meta")
+        lobster_context = nested if isinstance(nested, Mapping) else payload
+        is_manual = bool(
+            lobster_context.get("manual_entry") in (True, "true", "TRUE")
+            or lobster_context.get("is_manual") in (True, "true", "TRUE")
+            or str(lobster_context.get("source") or "").upper() == "MANUAL"
+            or str(payload.get("reason") or "").upper().startswith("手動開倉")
+        )
+        if not is_manual:
+            expected_authority = "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE"
+            authority = str(
+                lobster_context.get("entry_authority")
+                or payload.get("entry_authority")
+                or "",
+            ).upper()
+            if authority != expected_authority:
+                return False, "BLOCKED_LOBSTER_STRATEGY_AUTHORITY_REQUIRED"
+            frame_1m = _extract_frame(lobster_context)
+            if frame_1m is None:
+                frame_1m = _extract_frame(payload)
+            if frame_1m is None:
+                return False, "BLOCKED_LOBSTER_ENTRY_FRAME_UNAVAILABLE"
+            frame_attrs = getattr(frame_1m, "attrs", {}) or {}
+            frame_3m = lobster_context.get("frame_3m")
+            if frame_3m is None:
+                frame_3m = payload.get("frame_3m")
+            frame_5m = lobster_context.get("frame_5m")
+            if frame_5m is None:
+                frame_5m = payload.get("frame_5m")
+            if isinstance(frame_attrs, Mapping):
+                frame_3m = frame_3m if frame_3m is not None else frame_attrs.get("df_3m")
+                frame_5m = frame_5m if frame_5m is not None else frame_attrs.get("df_5m")
+            quote_timestamp = (
+                lobster_context.get("quote_timestamp")
+                or payload.get("quote_timestamp")
+                or lobster_context.get("quote_timestamp_ms")
+                or payload.get("quote_timestamp_ms")
+            )
+            quote = _number(
+                execution_price
+                or lobster_context.get("entry_gate_quote")
+                or payload.get("entry_gate_quote")
+                or lobster_context.get("quote_price")
+                or payload.get("quote_price")
+            )
+            signal = (
+                lobster_context.get("lobster_5m_state_entry")
+                or lobster_context.get("lobster_3m1m_state_entry")
+                or payload.get("lobster_5m_state_entry")
+                or payload.get("lobster_3m1m_state_entry")
+            )
+            if (
+                quote is None or quote <= 0
+                or not lobster_quote_timestamp_is_fresh(quote_timestamp)
+                or not lobster_5m_state_entry_authorized(
+                    signal,
+                    side,
+                    frame_1m=frame_1m,
+                    frame_3m=frame_3m,
+                    frame_5m=frame_5m,
+                    quote=quote,
+                    quote_timestamp=quote_timestamp,
+                    last_entry_5m_bar_ms=lobster_last_entry_5m_bar_ms(
+                        account, symbol,
+                    ),
+                    symbol=symbol,
+                )
+            ):
+                return False, "BLOCKED_LOBSTER_FINAL_5M_STATE_REVALIDATION"
+            return True, "LOBSTER_5M_STATE_AUTHORITY_APPROVED"
+
     # A cached signal snapshot may be stale by the time a direct, continuation,
     # or passive order reaches execution. Always prefer a fresh account snapshot.
     # open_position() supplies one freshly verified execution snapshot for all
@@ -1560,7 +1638,7 @@ def validate_exit_at_execution(
         return True, "MANUAL_EXIT_APPROVED", {"exit_type": "MANUAL"}
 
     from core.services.lobster_5m_policy import (
-        lobster_htf_midline_exit_evidence,
+        lobster_5m_ema7_1m_midline_exit_evidence,
         lobster_close_authority_problem,
         lobster_5m_policy_enabled,
     )
@@ -1579,7 +1657,7 @@ def validate_exit_at_execution(
             return False, problem, {
                 "exit_type": "BLOCKED",
             }
-        evidence = lobster_htf_midline_exit_evidence(
+        evidence = lobster_5m_ema7_1m_midline_exit_evidence(
             frame, str(position.get("side") or ""), position=position,
             frame_3m=frame_3m, frame_5m=frame_5m,
             now_ms=(getattr(frame, "attrs", {}) or {}).get("snapshot_ms"),

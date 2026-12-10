@@ -1447,7 +1447,7 @@
                     </div>
                     <div class="chart-header-actions">
                         <span class="badge" style="background:var(--primary-bg); color:var(--primary)"
-                            title="顯示 1 分鐘 K 線、MA3/MA5/MA15 與 KC 通道；黑線為已收線 5M EMA10 平倉解鎖守門線">1M
+                            :title="'顯示 1 分鐘 K 線、MA3/MA5/MA15 與 KC 通道；黑線為已收線 5M EMA' + (bot.exit_unlock_ema_period || 7) + ' 平倉解鎖守門線'">1M
                             K線 | MA3/MA5/MA15 與 KC通道</span>
                         <span class="badge"
                             :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }"
@@ -1469,23 +1469,23 @@
                                 </span>
                             </span>
                             <div class="chart-macro-trends"
-                                :title="'黑線是已收線 5M EMA10；SHORT 在 5M 收盤站上 EMA10 時解鎖，LONG 在收盤跌破 EMA10 時解鎖。紅線是 1M MA15。'">
+                                :title="'黑線是已收線 5M EMA' + (bot.exit_unlock_ema_period || 7) + '；SHORT 在 5M 收盤站上時解鎖，LONG 在收盤跌破時解鎖。平倉再由已收線 1M KC 中軌方向確認；3M 中軌僅作進場參考。'">
                                 <span class="chart-macro-trend"
                                     :class="['market-mode-' + getMacroExitGateClass((chartModal.states[symbol] || {}).macroExitGate), { stale: (chartModal.states[symbol] || {}).macroExitGate?.stale }]">
-                                    5M EMA10 {{ getMacroExitGateLabel((chartModal.states[symbol] || {}).macroExitGate) }}
+                                    5M EMA{{ bot.exit_unlock_ema_period || 7 }} {{ getMacroExitGateLabel((chartModal.states[symbol] || {}).macroExitGate) }}
                                     <small v-if="(chartModal.states[symbol] || {}).macroExitGate?.closedAt">
                                         {{ (chartModal.states[symbol] || {}).macroExitGate.closedAt }} 收線
                                     </small>
                                     <small v-else>資料不足</small>
                                     <small v-if="(chartModal.states[symbol] || {}).macroExitGate && !(chartModal.states[symbol] || {}).macroExitGate.stale">
                                         close {{ formatMacroExitGatePrice((chartModal.states[symbol] || {}).macroExitGate.close) }}
-                                        / EMA10 {{ formatMacroExitGatePrice((chartModal.states[symbol] || {}).macroExitGate.ema10) }}
+                                        / EMA{{ bot.exit_unlock_ema_period || 7 }} {{ formatMacroExitGatePrice((chartModal.states[symbol] || {}).macroExitGate.ema) }}
                                     </small>
                                     <small v-if="(chartModal.states[symbol] || {}).macroExitGate?.stale">舊資料</small>
                                 </span>
                                 <span v-for="tf in ['1m', '3m']" :key="tf" class="chart-macro-trend"
                                     :class="['market-mode-' + getMacroTrendClass((chartModal.states[symbol] || {})['htf' + tf]), { stale: (chartModal.states[symbol] || {})['htf' + tf]?.stale }]">
-                                    {{ tf.toUpperCase() }} KC中軌 {{ getMacroTrendLabel((chartModal.states[symbol] ||
+                                    {{ tf.toUpperCase() }} KC中軌{{ tf === '3m' ? '（進場參考）' : '（平倉確認）' }} {{ getMacroTrendLabel((chartModal.states[symbol] ||
                                     {})['htf' + tf]) }}
                                     <small v-if="(chartModal.states[symbol] || {})['htf' + tf]?.closedAt">{{
                                         (chartModal.states[symbol] || {})['htf' + tf].closedAt }} 收線</small>
@@ -1532,11 +1532,11 @@
                                 </span>
                                 <span class="chart-pos-info-sep" v-if="getPos(symbol)">｜</span>
                                 <span class="chart-pos-info-item" v-if="getPos(symbol)">
-                                    <span class="chart-pos-info-label">保底鎖利:</span>
+                                    <span class="chart-pos-info-label">百分比鎖利:</span>
                                     <span
-                                        :class="['locked-profit-badge', lockedProfitBump[symbol] ? 'bump' : '', isLockedProfitArmed(getPos(symbol)) ? '' : 'zero']"
-                                        :title="getLockedProfitStatusTitle(getPos(symbol))">
-                                        {{ getChartLockedProfitDisplay(getPos(symbol)) }}
+                                        :class="['locked-profit-badge', lockedProfitBump[symbol] ? 'bump' : '', isLockedProfitArmed(getPos(symbol), symbol) ? '' : 'zero']"
+                                        :title="getLockedProfitStatusTitle(getPos(symbol), symbol)">
+                                        {{ getChartLockedProfitDisplay(getPos(symbol), symbol) }}
                                     </span>
                                 </span>
                             </div>
@@ -1965,7 +1965,7 @@
                             if (d.ma15 !== null) ma15.push({ time: d.time, value: d.ma15 });
 
                             if (d.kc_upper !== null) kcUpper.push({ time: d.time, value: d.kc_upper });
-                            if (d.ema10_5m_mapped !== null && d.ema10_5m_mapped !== undefined) kcMiddle.push({ time: d.time, value: d.ema10_5m_mapped });
+                            if (d.exit_unlock_ema_5m_mapped !== null && d.exit_unlock_ema_5m_mapped !== undefined) kcMiddle.push({ time: d.time, value: d.exit_unlock_ema_5m_mapped });
                             if (d.kc_lower !== null) kcLower.push({ time: d.time, value: d.kc_lower });
                             const positionGroups = {};
                             [...(d.trade_markers || [])]
@@ -2607,8 +2607,13 @@
                 getEstimatedLossAtSL(pos) {
                     return this.getEstimatedPnlAt(pos, pos.sl);
                 },
-                isLockedProfitArmed(pos) {
+                isLobsterProfitLockDisabled(pos, symbol) {
+                    return this.formatSymbol(symbol || (pos && pos.symbol)) === '龙虾/USDT'
+                        && this.bot && this.bot.profit_lock_enabled === false;
+                },
+                isLockedProfitArmed(pos, symbol) {
                     if (!pos) return false;
+                    if (this.isLobsterProfitLockDisabled(pos, symbol)) return false;
                     if (pos.net_roi_profit_lock_state) return Number(pos.net_roi_profit_lock_state.locked_roi_floor || 0) > 0;
                     const cpp = pos.channel_profit_protection || {};
                     return Boolean(cpp.armed || (pos.locked_profit_usdt && pos.locked_profit_usdt > 0) || (pos.breakeven_price && pos.breakeven_price > 0));
@@ -2649,8 +2654,11 @@
                     if (amt > 0) return `+${amt.toFixed(2)} USDT 🛡️已保本`;
                     return '狀態未確認';
                 },
-                getChartLockedProfitDisplay(pos) {
+                getChartLockedProfitDisplay(pos, symbol) {
                     if (!pos) return '狀態未確認';
+                    if (this.isLobsterProfitLockDisabled(pos, symbol)) {
+                        return `已停用（由 5M EMA${this.bot.exit_unlock_ema_period || 7}＋1M 中軌＋外軌峰谷主控）`;
+                    }
                     const net = pos.net_roi_profit_lock_state || {};
                     const floor = Number(pos.locked_roi_pct ?? net.locked_roi_floor ?? 0);
                     const amount = Number(pos.locked_profit_usdt || 0);
@@ -2659,8 +2667,11 @@
                     }
                     return `未啟動（峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}% / 需達 +2.5%）`;
                 },
-                getLockedProfitStatusTitle(pos) {
+                getLockedProfitStatusTitle(pos, symbol) {
                     if (!pos) return '';
+                    if (this.isLobsterProfitLockDisabled(pos, symbol)) {
+                        return `一般百分比峰值追蹤與回撤鎖利已停用；出場由 5M EMA${this.bot.exit_unlock_ema_period || 7}＋1M KC 中軌反轉及獨立 KC 外軌真峰／真谷管理。`;
+                    }
                     const net = pos.net_roi_profit_lock_state || {};
                     if (net.rule) {
                         const giveback = Number(net.trailing_giveback_roe_pct || 8);

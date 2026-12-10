@@ -59,33 +59,267 @@ def _dual_exit_frames(side: str):
     return base, frame_1m, frame_3m, frame_5m
 
 
-@pytest.mark.parametrize("side,mid3,mid1,op,cl,expected", [
-    ("LONG", [100.0, 100.2], [100.0, 100.1], 100.0, 100.5, "LONG"),
-    ("LONG", [100.0, 100.2, 100.2], [100.0, 100.1, 100.1], 100.0, 100.5, None),  # flat midline has no direction
-    ("LONG", [100.0, 100.2], [100.0, 100.1], 100.5, 100.0, None),   # red K blocks LONG
-    ("LONG", [100.2, 100.0], [100.0, 100.1], 100.0, 100.5, None),   # 3m DOWN blocks LONG
-    ("SHORT", [100.2, 100.0], [100.1, 100.0], 100.5, 100.0, "SHORT"),
-    ("SHORT", [100.2, 100.0, 100.0], [100.1, 100.0, 100.0], 100.5, 100.0, None),  # flat midline has no direction
-    ("SHORT", [100.2, 100.0], [100.1, 100.0], 100.0, 100.5, None),  # green K blocks SHORT
-    ("SHORT", [100.0, 100.2], [100.1, 100.0], 100.5, 100.0, None),  # 3m UP blocks SHORT
+def _lobster_entry_frames(
+    side: str = "LONG",
+    direction_3m: str = "UP",
+    direction_1m: str = "UP",
+    *,
+    width_1m_pct: float = 0.02,
+    width_5m_pct: float = 0.02,
+    five_minute_step: float = 0.1,
+    opposite_candle_color: bool = False,
+):
+    snapshot_ms = int(time.time() * 1000)
+    base = (snapshot_ms // 300_000) * 300_000 - 300_000
+    last_1m_open = (snapshot_ms // 60_000) * 60_000 - 60_000
+    last_3m_open = (snapshot_ms // 180_000) * 180_000 - 180_000
+
+    def direction_delta(direction: str) -> float:
+        return {"UP": 0.01, "DOWN": -0.01, "FLAT": 0.0}[direction]
+
+    def make_kc_frame(interval_ms: int, last_open: int, direction: str, width_pct: float):
+        delta = direction_delta(direction)
+        rows = []
+        for index in range(20):
+            middle = 100.0 + (index - 19) * delta
+            width = middle * width_pct
+            lower = middle - width / 2
+            upper = middle + width / 2
+            close = middle - width * 0.25 if side == "LONG" else middle + width * 0.25
+            if opposite_candle_color and index == 19:
+                opening = close + 0.3 if side == "LONG" else close - 0.3
+            else:
+                opening = close - 0.3 if side == "LONG" else close + 0.3
+            rows.append({
+                "timestamp": last_open - (19 - index) * interval_ms,
+                "open": opening,
+                "high": max(opening, close) + 0.05,
+                "low": min(opening, close) - 0.05,
+                "close": close,
+                "kc_middle": middle,
+                "kc_upper": upper,
+                "kc_lower": lower,
+                "atr": 1.0,
+                "ma15": close,
+                "is_closed": True,
+            })
+        return _df(rows, interval_ms)
+
+    frame_1m = make_kc_frame(60_000, last_1m_open, direction_1m, width_1m_pct)
+    frame_3m = make_kc_frame(180_000, last_3m_open, direction_3m, 0.02)
+    closes_5m = [
+        100.0 + index * five_minute_step * (1 if side == "LONG" else -1)
+        for index in range(20)
+    ]
+    rows_5m = []
+    for index, close in enumerate(closes_5m):
+        middle = 100.0
+        width = middle * width_5m_pct
+        rows_5m.append({
+            "timestamp": base - (19 - index) * 300_000,
+            "open": close - 0.1 if side == "LONG" else close + 0.1,
+            "high": close + 0.2,
+            "low": close - 0.2,
+            "close": close,
+            "kc_middle": middle,
+            "kc_upper": middle + width / 2,
+            "kc_lower": middle - width / 2,
+            "atr": 1.0,
+            "is_closed": True,
+        })
+    frame_5m = _df(rows_5m, 300_000)
+    frame_1m.attrs.update({
+        "df_3m": frame_3m,
+        "df_5m": frame_5m,
+        "snapshot_ms": snapshot_ms,
+    })
+    quote = float(frame_1m.iloc[-1]["close"])
+    return base, frame_1m, frame_3m, frame_5m, quote, snapshot_ms
+
+
+@pytest.mark.parametrize("side,direction_3m,direction_1m,expected", [
+    ("LONG", "UP", "UP", "LONG"),
+    ("LONG", "UP", "FLAT", None),
+    ("LONG", "DOWN", "UP", None),
+    ("SHORT", "DOWN", "DOWN", "SHORT"),
+    ("SHORT", "DOWN", "FLAT", None),
+    ("SHORT", "UP", "DOWN", None),
 ])
-def test_3m_1m_kc_midline_entry_rules(side, mid3, mid1, op, cl, expected, monkeypatch):
+def test_5m_ema7_and_3m_1m_closed_midline_entry_state(
+    side, direction_3m, direction_1m, expected, monkeypatch,
+):
     import core.config
-    from core.services.lobster_5m_policy import evaluate_lobster_5m_dual_track_entry
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
 
     monkeypatch.setattr(core.config, "PORT", 8006)
-    base = 1_800_000_000_000
-    frame_1m = _df([_bar(base + i * 60_000, op, cl, m) for i, m in enumerate(mid1)], 60_000)
-    frame_1m.attrs["df_3m"] = _df([_bar(base + i * 180_000, op, cl, m) for i, m in enumerate(mid3)], 180_000)
-
-    res_side, reason, _ = evaluate_lobster_5m_dual_track_entry(frame_1m, None, None, cl)
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        side, direction_3m, direction_1m,
+    )
+    res_side, reason, evidence = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
     assert res_side == expected
     if expected is not None:
-        assert reason == f"LOBSTER_TRACK_3M1M_{expected}"
+        assert reason == f"LOBSTER_TRACK_5M_EMA7_{expected}"
+        assert evidence["dir_3m"] == evidence["dir_1m"]
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_dual_midline_exit_is_state_based_and_works_at_a_loss(side, monkeypatch):
+def test_5m_entry_does_not_require_same_color_1m_candle(side, monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    direction = "UP" if side == "LONG" else "DOWN"
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        side, direction, direction, opposite_candle_color=True,
+    )
+    evaluated_side, _, _ = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    assert evaluated_side == side
+
+
+@pytest.mark.parametrize("timeframe", ["1m", "5m"])
+def test_5m_entry_blocks_narrow_keltner_channel(timeframe, monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    width_1m = 0.001 if timeframe == "1m" else 0.02
+    width_5m = 0.001 if timeframe == "5m" else 0.02
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        width_1m_pct=width_1m, width_5m_pct=width_5m,
+    )
+
+    side, reason, _ = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+
+    assert side is None
+    assert reason == "BLOCKED_NARROW_KC_RANGE"
+
+
+def test_5m_entry_requires_minimum_ema7_slope(monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        five_minute_step=0.005,
+    )
+
+    side, reason, evidence = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+
+    assert side is None
+    assert reason == "WAIT_5M_EMA7_TREND_OR_SLOPE"
+    assert evidence["ema7_slope_pct"] < core.config.MIN_EMA7_SLOPE_PCT
+
+
+def test_5m_entry_blocks_overextension_and_duplicate_filled_5m_bar(monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    base, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames()
+    upper = float(frame_1m.iloc[-1]["kc_upper"])
+    side, reason, _ = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, upper + 0.5 + 0.001,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    assert side is None
+    assert reason == "BLOCKED_OVEREXTENDED_FROM_1M_MID"
+
+    side, reason, _ = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        last_entry_5m_bar_ms=base + 300_000,
+        symbol="龙虾/USDT",
+    )
+    assert side is None
+    assert reason == "BLOCKED_LOBSTER_5M_ENTRY_ALREADY_FILLED"
+
+
+def test_5m_entry_requires_fresh_closed_data_and_20_bar_warmup(monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames()
+    frame_1m = frame_1m.iloc[-19:].copy()
+    frame_1m.attrs.update({
+        "timeframe_ms": 60_000,
+        "is_closed_only": True,
+        "trusted_closed": True,
+        "df_3m": frame_3m,
+        "df_5m": frame_5m,
+        "snapshot_ms": snapshot_ms,
+    })
+    side, reason, _ = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    assert side is None
+    assert reason == "WARMING_UP_DATA"
+
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames()
+    side, reason, _ = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m,
+        quote_timestamp=int(frame_1m.iloc[-1]["timestamp"]) + 59_999,
+        symbol="龙虾/USDT",
+    )
+    assert side is None
+    assert reason == "BLOCKED_LOBSTER_ENTRY_DATA_STALE"
+
+
+def test_execution_math_gate_uses_lobster_authority_not_legacy_ma_rules(monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+    from core.services.math_execution_gate import validate_entry_at_execution
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames()
+    side, _, signal = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    signal["valid"] = True
+    context = {
+        "entry_authority": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
+        "source": "PAPER_ACCOUNT",
+        "entry_gate_quote": quote,
+        "quote_timestamp": snapshot_ms / 1000,
+        "raw_df": frame_1m,
+        "frame_3m": frame_3m,
+        "frame_5m": frame_5m,
+        "lobster_5m_state_entry": signal,
+    }
+
+    allowed, reason = asyncio.run(validate_entry_at_execution(
+        SimpleNamespace(), "龙虾/USDT", side, context,
+        execution_price=quote,
+    ))
+
+    assert allowed
+    assert reason == "LOBSTER_5M_STATE_AUTHORITY_APPROVED"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_5m_ema7_and_1m_midline_exit_is_state_based_without_3m_and_works_at_a_loss(side, monkeypatch):
     import core.config
     from core.services.lobster_5m_policy import (
         lobster_close_authority_problem,
@@ -106,32 +340,33 @@ def test_dual_midline_exit_is_state_based_and_works_at_a_loss(side, monkeypatch)
     }
     current_price = 101.0 if side == "SHORT" else 99.0
     evidence = lobster_htf_midline_exit_evidence(
-        frame_1m, side, position, frame_3m=frame_3m, frame_5m=frame_5m,
+        frame_1m, side, position, frame_5m=frame_5m,
     )
     assert evidence is not None
-    assert evidence["direction_1m"] == evidence["direction_3m"]
+    assert evidence["direction_1m"] == ("UP" if side == "SHORT" else "DOWN")
     assert (
-        evidence["close_5m"] > evidence["ema10_5m"]
+        evidence["close_5m"] > evidence["ema_5m"]
         if side == "SHORT"
-        else evidence["close_5m"] < evidence["ema10_5m"]
+        else evidence["close_5m"] < evidence["ema_5m"]
     )
+    assert evidence["ema_period"] == 7
 
     reason, ratio, details = evaluate_lobster_three_layer_exit(
         frame_1m, position, current_price,
-        frame_3m=frame_3m, frame_5m=frame_5m,
+        frame_5m=frame_5m,
         now_ms=base + 300_000,
     )
-    assert reason == "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL"
+    assert reason == "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL"
     assert ratio == 1.0
-    assert details["net_roe"] < 0
+    assert details["close_5m"] == evidence["close_5m"]
     assert lobster_close_authority_problem(
         "LOBSTER/USDT", side, reason, frame_1m, frame_5m,
-        position=position, current_price=current_price, frame_3m=frame_3m,
+        position=position, current_price=current_price,
     ) is None
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_dual_midline_exit_requires_macro_ema10_and_closed_bars(side, monkeypatch):
+def test_dual_midline_exit_requires_macro_ema7_and_closed_bars(side, monkeypatch):
     import core.config
     from core.services.lobster_5m_policy import lobster_htf_midline_exit_evidence
 
@@ -161,6 +396,10 @@ def test_outer_kc_turn_exit_passes_lobster_close_authority(monkeypatch):
     from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
 
     monkeypatch.setattr(core.config, "PORT", 8006)
+    monkeypatch.setattr(core.config, "ONLY_CLOSE_ON_PROFIT_MIN_NET_USDT", 0.1)
+    monkeypatch.setattr(core.config, "CLOSE_ON_PROFIT_MIN_PNL_TO_FEE_RATIO", 3.0)
+    monkeypatch.setattr(core.config, "TAKER_FEE_RATE", 0.0005)
+    monkeypatch.setattr(core.config, "SLIPPAGE_PCT", 0.0001)
     base = 1_800_000_000_000
     frame = _df([
         {
@@ -178,6 +417,7 @@ def test_outer_kc_turn_exit_passes_lobster_close_authority(monkeypatch):
         "symbol": "LOBSTER/USDT",
         "side": "LONG",
         "entry_price": 100.0,
+        "qty": 1.0,
         "leverage": 5.0,
         "open_timestamp_ms": base - 300_000,
         "extra": {},
@@ -196,17 +436,39 @@ def test_outer_kc_turn_exit_passes_lobster_close_authority(monkeypatch):
     assert lobster_close_authority_problem(
         "LOBSTER/USDT", "SHORT", reason, frame,
         position=position, current_price=101.4,
-    ) == "BLOCKED_LOBSTER_OUTER_KC_TURN_UNCONFIRMED"
+    ) == "BLOCKED_LOBSTER_OUTER_KC_TURN_OR_NET_PROFIT_UNCONFIRMED"
+    assert lobster_close_authority_problem(
+        "LOBSTER/USDT", "LONG", reason, frame,
+        position=position, current_price=100.01,
+    ) == "BLOCKED_LOBSTER_OUTER_KC_TURN_OR_NET_PROFIT_UNCONFIRMED"
 
 
-def test_chart_macro_line_uses_the_same_closed_5m_ema10():
+def test_disabled_profit_lock_cannot_authorize_legacy_lock_exit(monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import (
+        lobster_close_authority_problem,
+        lobster_midline_exit_reason,
+    )
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    monkeypatch.setattr(core.config, "ENABLE_PROFIT_LOCK", False)
+    assert lobster_close_authority_problem(
+        "LOBSTER/USDT", "LONG", "LADDER_LOCK_TIER_1", None,
+        position={"entry_price": 100.0, "qty": 1.0, "extra": {}},
+        current_price=101.0,
+    ) == "BLOCKED_LOBSTER_PROFIT_LOCK_DISABLED"
+    assert not lobster_midline_exit_reason("LOBSTER/USDT", "LADDER_LOCK_TIER_1")
+    assert not lobster_midline_exit_reason("LOBSTER/USDT", "EXIT_BY_NET_ROE_PROFIT_LOCK")
+
+
+def test_chart_macro_line_uses_the_same_closed_5m_exit_ema():
     from core.services.mapped_5m_kc import (
-        closed_5m_ema10_evidence,
-        rolling_mapped_5m_ema10,
+        closed_5m_exit_unlock_ema_evidence,
+        rolling_mapped_5m_exit_unlock_ema,
     )
 
     base, frame_1m, _, frame_5m = _dual_exit_frames("SHORT")
-    evidence = closed_5m_ema10_evidence(frame_5m)
+    evidence = closed_5m_exit_unlock_ema_evidence(frame_5m)
     assert evidence is not None
     extended_1m = pd.concat([
         frame_1m,
@@ -214,10 +476,11 @@ def test_chart_macro_line_uses_the_same_closed_5m_ema10():
     ], ignore_index=True)
     extended_1m.attrs.update(frame_1m.attrs)
 
-    mapped = rolling_mapped_5m_ema10(extended_1m, frame_5m)
-    assert mapped[-1] == pytest.approx(evidence["ema10"])
+    mapped = rolling_mapped_5m_exit_unlock_ema(extended_1m, frame_5m)
+    assert mapped[-1] == pytest.approx(evidence["ema"])
+    assert evidence["ema_period"] == 7
     frame_5m.attrs["timeframe_ms"] = 900_000
-    assert closed_5m_ema10_evidence(frame_5m) is None
+    assert closed_5m_exit_unlock_ema_evidence(frame_5m) is None
 
 
 def test_lobster_post_exit_requires_fresh_1m_signal_and_qwen_prompt_json(monkeypatch):
@@ -234,7 +497,7 @@ def test_lobster_post_exit_requires_fresh_1m_signal_and_qwen_prompt_json(monkeyp
         "action": "CLOSE_ALL",
         "symbol": "LOBSTER/USDT",
         "side": "LONG",
-        "reason": "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
+        "reason": "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL",
         "timestamp_ms": 1_800_000_030_000,
     }
     account = SimpleNamespace(
@@ -282,31 +545,23 @@ def test_lobster_post_exit_requires_fresh_1m_signal_and_qwen_prompt_json(monkeyp
         enabled=True,
         request_fn=fake_request,
     )
-    base = 1_800_000_000_000
-    frame = _df([
-        _bar(base, 100.0, 100.2, 100.0),
-        _bar(base + 60_000, 100.2, 100.5, 100.1),
-    ], 60_000)
-    frame_3m = _df([
-        _bar(base, 100.0, 100.1, 100.0),
-        _bar(base + 180_000, 100.1, 100.4, 100.2),
-    ], 180_000)
+    _, frame, frame_3m, frame_5m, quote, _ = _lobster_entry_frames()
     res = asyncio.run(advisor.evaluate_trading_decision(
-        symbol="LOBSTER/USDT", timeframe="1m", macro_trend="NEUTRAL",
-        position_status="NONE", entry_price=0.0, current_price=100.0,
+        symbol="龙虾/USDT", timeframe="1m", macro_trend="NEUTRAL",
+        position_status="NONE", entry_price=0.0, current_price=quote,
         holding_hours=0.0, highest_profit_margin=0.0, current_ma3=100.0,
         current_ma15=100.0, ma3_slope=0.0, frame_1m=frame, frame_3m=frame_3m,
     ))
     assert res["action"] == "OPEN_LONG"
     user_payload = json.loads(captured["messages"][1]["content"])
-    assert user_payload["closed_1m_candles"][-1]["close"] == 100.5
-    assert user_payload["closed_3m_candles"][-1]["kc_middle"] == 100.2
+    assert user_payload["closed_1m_candles"][-1]["close"] == frame.iloc[-1]["close"]
+    assert user_payload["closed_3m_candles"][-1]["kc_middle"] == frame_3m.iloc[-1]["kc_middle"]
     assert "ma5_slope" not in user_payload
     assert "ma15_slope" not in user_payload
     assert user_payload["deterministic_decision"]["action"] == "OPEN_LONG"
 
 
-def test_lobster_close_math_gate_requires_dual_midline_and_macro_ema10(monkeypatch):
+def test_lobster_close_math_gate_requires_1m_midline_and_macro_ema7(monkeypatch):
     import core.config
     from core.services.math_execution_gate import validate_exit_at_execution
 
@@ -328,7 +583,7 @@ def test_lobster_close_math_gate_requires_dual_midline_and_macro_ema10(monkeypat
 
     assert validate_exit_at_execution(
         account, "LOBSTER/USDT", position, 101.0,
-        "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
+        "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL",
     )[0] is True
     assert validate_exit_at_execution(
         account, "LOBSTER/USDT", position, 100.0,
@@ -336,24 +591,19 @@ def test_lobster_close_math_gate_requires_dual_midline_and_macro_ema10(monkeypat
     )[0] is False
 
 
-def test_lobster_account_firewall_uses_only_3m1m_signal(monkeypatch):
+def test_lobster_account_firewall_revalidates_5m_3m_1m_authority(monkeypatch):
     import core.config
     from core.services.entry_firewall import validate_account_entry
     from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
 
     monkeypatch.setattr(core.config, "PORT", 8006)
-    base = 1_800_000_000_000
-    frame_1m = _df([
-        _bar(base, 100.0, 100.2, 100.0),
-        _bar(base + 60_000, 100.2, 100.5, 100.1),
-    ], 60_000)
-    frame_3m = _df([
-        _bar(base, 100.0, 100.1, 100.0),
-        _bar(base + 180_000, 100.1, 100.4, 100.2),
-    ], 180_000)
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames()
     side, _, signal = evaluate_lobster_3m1m_entry(
-        frame_1m, frame_3m, 100.5, symbol="LOBSTER/USDT",
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
     )
+    assert side == "LONG"
     signal["valid"] = True
     account = SimpleNamespace(
         positions={}, closing_lock=set(), pending_limit_orders={},
@@ -361,37 +611,39 @@ def test_lobster_account_firewall_uses_only_3m1m_signal(monkeypatch):
     )
     decision = asyncio.run(validate_account_entry(
         account,
-        "LOBSTER/USDT",
+        "龙虾/USDT",
         side,
         {
-            "entry_authority": "LOBSTER_3M1M_KC_MIDLINE",
+            "entry_authority": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
             "source": "PAPER_ACCOUNT",
-            "entry_gate_quote": 100.5,
-            "quote_timestamp": time.time(),
+            "entry_gate_quote": quote,
+            "quote_timestamp": snapshot_ms / 1000,
             "raw_df": frame_1m,
             "frame_3m": frame_3m,
-            "lobster_3m1m_state_entry": signal,
+            "frame_5m": frame_5m,
+            "lobster_5m_state_entry": signal,
         },
     ))
-    assert decision["type"] == "LOBSTER_3M1M_KC_MIDLINE"
+    assert decision["type"] == "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE"
     assert decision["side"] == "LONG"
     stale_context = {
-        "entry_authority": "LOBSTER_3M1M_KC_MIDLINE",
+        "entry_authority": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
         "source": "PAPER_ACCOUNT",
-        "entry_gate_quote": 100.5,
+        "entry_gate_quote": quote,
         "quote_timestamp": time.time() - 10,
         "raw_df": frame_1m,
         "frame_3m": frame_3m,
-        "lobster_3m1m_state_entry": signal,
+        "frame_5m": frame_5m,
+        "lobster_5m_state_entry": signal,
     }
-    with pytest.raises(ValueError, match="LOBSTER_3M1M_FINAL_REVALIDATION_FAILED"):
+    with pytest.raises(ValueError, match="LOBSTER_5M_FINAL_REVALIDATION_FAILED"):
         asyncio.run(validate_account_entry(
-            account, "LOBSTER/USDT", side, stale_context,
+            account, "龙虾/USDT", side, stale_context,
         ))
     account.manual_review = True
-    with pytest.raises(ValueError, match="LOBSTER_3M1M_ACCOUNT_HALTED"):
+    with pytest.raises(ValueError, match="LOBSTER_5M_ACCOUNT_HALTED"):
         asyncio.run(validate_account_entry(
-            account, "LOBSTER/USDT", side, {
+            account, "龙虾/USDT", side, {
                 **stale_context,
                 "quote_timestamp": time.time(),
             },
@@ -413,7 +665,7 @@ def test_lobster_hard_stop_service_does_not_authorize_position_stop(monkeypatch)
     assert hard_stop_service.hard_stop_reason(position, 98.0) is None
 
 
-def test_dual_track_exit_strategy_uses_dual_midline_and_ema10(monkeypatch):
+def test_dual_track_exit_strategy_uses_1m_midline_and_ema7(monkeypatch):
     import core.config
     from core.services.exits.dual_track_exit_service import DualTrackExitStrategy
 
@@ -430,9 +682,55 @@ def test_dual_track_exit_strategy_uses_dual_midline_and_ema10(monkeypatch):
     assert DualTrackExitStrategy().evaluate_exit(
         position, frame, current_price=99.0,
         frame_3m=frame_3m, frame_5m=frame_5m,
-    ) == "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL"
+    ) == "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL"
     frame.iloc[-1, frame.columns.get_loc("kc_middle")] = 100.2
     assert DualTrackExitStrategy().evaluate_exit(
         position, frame, current_price=99.0,
         frame_3m=frame_3m, frame_5m=frame_5m,
     ) is None
+
+
+def test_lobster_account_does_not_track_percentage_profit_peaks(monkeypatch):
+    import core.config
+    from core.paper_account import PaperAccount
+    from core.services.exits import staged_risk_service
+
+    symbol = "LOBSTER/USDT"
+    position = {
+        "side": "LONG",
+        "entry_price": 100.0,
+        "qty": 1.0,
+        "peak_roe": 0.02,
+        "peak_pnl_pct": 0.02,
+    }
+    metadata = {"highest_pnl_pct": 0.02}
+    account = SimpleNamespace(
+        positions={symbol: position},
+        position_meta={symbol: metadata},
+        latest_prices={},
+        _rapid_drop_window={},
+        unrealized_pnl=0.0,
+        _check_daily_reset=lambda: None,
+        get_available_balance=lambda: 0.0,
+        save_state=lambda: None,
+    )
+
+    async def no_staged_refresh(_account):
+        return None
+
+    monkeypatch.setattr(core.config, "DRY_RUN", False)
+    monkeypatch.setattr(core.config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(
+        staged_risk_service, "refresh_staged_runtimes", no_staged_refresh,
+    )
+    monkeypatch.setattr(staged_risk_service, "staged_enabled", lambda *_: False)
+    monkeypatch.setattr(
+        "core.services.lobster_5m_policy.lobster_5m_policy_enabled",
+        lambda _symbol: True,
+    )
+
+    asyncio.run(PaperAccount.update_positions(account, {symbol: 102.0}))
+
+    assert "highest_pnl_pct" not in metadata
+    assert "peak_roe" not in position
+    assert "peak_pnl_pct" not in position

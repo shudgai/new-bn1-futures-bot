@@ -40,7 +40,7 @@ def test_1m_only_reversal_holds_when_3m_not_reversed():
     assert ratio == 0.0
 
 
-def test_1m_and_3m_simultaneous_reversal_closes_all():
+def test_1m_reversal_without_closed_5m_unlock_does_not_close():
     base = 1_800_000_000_000
     frame_1m = _make_frame([
         {"timestamp": base + 60_000, "kc_middle": 1.002},
@@ -52,12 +52,12 @@ def test_1m_and_3m_simultaneous_reversal_closes_all():
     ])
     pos = _make_pos(side="LONG", entry_price=1.0, leverage=5.0, entry_ts_ms=base)
     reason, ratio, details = evaluate_lobster_three_layer_exit(frame_1m, pos, 1.001, frame_3m=frame_3m)
-    assert reason == "KC_1M_3M_MIDLINE_REVERSAL"
-    assert ratio == 1.0
-    assert details["exit_reason"] == "KC_1M_3M_MIDLINE_REVERSAL"
+    assert reason is None
+    assert ratio == 0.0
+    assert details["reason"] == "HOLD"
 
 
-def test_7_tier_ladder_lock():
+def test_7_tier_lock_is_skipped_when_profit_lock_disabled():
     assert compute_ladder_lock_state(2.6) == (1, 0.5)
     assert compute_ladder_lock_state(9.0) == (4, 5.8)
     assert compute_ladder_lock_state(18.0) == (7, 15.0)
@@ -76,8 +76,10 @@ def test_7_tier_ladder_lock():
         extra={"peak_net_roe": 2.6, "net_roi_profit_lock_state": {"tier": 1, "locked_roi_floor": 0.5}},
     )
     reason, ratio, _ = evaluate_lobster_three_layer_exit(frame_1m, pos, 1.0017, frame_3m=frame_3m)
-    assert reason == "LADDER_LOCK_TIER_1"
-    assert ratio == 1.0
+    assert reason is None
+    assert ratio == 0.0
+    assert "peak_net_roe" not in pos["extra"]
+    assert "net_roi_profit_lock_state" not in pos["extra"]
 
 
 def test_kc_outer_peak_and_valley_turn_exit():

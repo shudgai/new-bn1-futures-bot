@@ -190,6 +190,7 @@ class PositionStateMachine:
         self.last_exit_candle_ts: int = 0
         self.last_exit_5m_bar_ms: int = 0
         self.last_lobster_5m_decision_bar_ms: int = 0
+        self.last_lobster_5m_entry_bar_ms: int = 0
         self.last_exit_position_uid: str = ""
         self.last_exit_5m_trend: str = ""
         self.last_exit_15m_trend: str = ""
@@ -221,10 +222,12 @@ class PositionStateMachine:
         if self.status == PositionStatus.CLOSING:
             return False, "POSITION_CLOSING_IN_PROGRESS: 平倉處理中，禁止直接反手"
 
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster_policy = lobster_5m_policy_enabled(self.symbol)
         now = time.time()
-        # Profit-lock re-entry uses the candle lock in Step 4, not a wall-clock delay.
         if (
-            not self._is_last_closed_profit_lock()
+            not lobster_policy
+            and not self._is_last_closed_profit_lock()
             and getattr(self, "last_close_ts", 0.0) > 0
             and (now - self.last_close_ts < 120.0)
         ):
@@ -236,7 +239,10 @@ class PositionStateMachine:
             if getattr(self, "last_entry_candle_ts", 0.0) > 0 and current_candle_ts == self.last_entry_candle_ts:
                 return False, f"[LOCK] ONE_ENTRY_PER_CANDLE_LOCK: 當前 1m K 線 ({int(current_candle_ts)}) 已開過倉，禁止同根重複開倉"
 
-        if self.status in (PositionStatus.COOLDOWN, PositionStatus.CIRCUIT_BREAKER) or self.cooldown_remaining_bars > 0:
+        if not lobster_policy and (
+            self.status in (PositionStatus.COOLDOWN, PositionStatus.CIRCUIT_BREAKER)
+            or self.cooldown_remaining_bars > 0
+        ):
             return False, f"[COOLDOWN] STATE_COOLDOWN_ACTIVE (Remaining: {self.cooldown_remaining_bars} K-lines)"
 
         return True, "AUTHORIZED"
@@ -454,6 +460,7 @@ class PositionStateMachine:
         self.last_exit_candle_ts = 0
         self.last_exit_5m_bar_ms = 0
         self.last_lobster_5m_decision_bar_ms = 0
+        self.last_lobster_5m_entry_bar_ms = 0
         self.last_exit_position_uid = ""
         self.last_exit_5m_trend = ""
         self.last_exit_15m_trend = ""
@@ -492,6 +499,9 @@ class PositionStateMachine:
             "last_exit_5m_bar_ms": int(getattr(self, "last_exit_5m_bar_ms", 0) or 0),
             "last_lobster_5m_decision_bar_ms": int(
                 getattr(self, "last_lobster_5m_decision_bar_ms", 0) or 0
+            ),
+            "last_lobster_5m_entry_bar_ms": int(
+                getattr(self, "last_lobster_5m_entry_bar_ms", 0) or 0
             ),
             "last_exit_position_uid": str(getattr(self, "last_exit_position_uid", "") or ""),
             "last_exit_5m_trend": str(getattr(self, "last_exit_5m_trend", "") or ""),
@@ -544,6 +554,9 @@ class PositionStateMachine:
         sm.last_exit_5m_bar_ms = int(data.get("last_exit_5m_bar_ms", 0) or 0)
         sm.last_lobster_5m_decision_bar_ms = int(
             data.get("last_lobster_5m_decision_bar_ms", 0) or 0
+        )
+        sm.last_lobster_5m_entry_bar_ms = int(
+            data.get("last_lobster_5m_entry_bar_ms", 0) or 0
         )
         sm.last_exit_position_uid = str(data.get("last_exit_position_uid", "") or "")
         sm.last_exit_5m_trend = str(data.get("last_exit_5m_trend", "") or "")
