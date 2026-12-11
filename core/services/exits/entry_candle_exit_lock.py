@@ -23,6 +23,7 @@ _RESET_EXIT_STATE_KEYS = (
     "staged_profit_lock_state",
     "profit_true_pivot_exit_pending_v1",
     "channel_peak_profit_exit_state",
+    "lobster_1m_kc_exit_state_v1",
     "open_timestamp",
     "entry_kline_open_time",
 )
@@ -156,22 +157,18 @@ def entry_candle_exit_allowed(
     if is_manual and str(close_reason or "").strip() == "手動平倉":
         return True
     reason = str(close_reason or "").upper()
-    from core.services.lobster_5m_policy import (
-        LOBSTER_OUTER_PEAK_EXIT_REASON,
-        LOBSTER_OUTER_VALLEY_EXIT_REASON,
-        LOBSTER_TREND_EXIT_REASONS,
-    )
+    from core.services.lobster_5m_policy import LOBSTER_TREND_EXIT_REASONS
     if reason in LOBSTER_TREND_EXIT_REASONS:
-        if reason in {
-            LOBSTER_OUTER_PEAK_EXIT_REASON,
-            LOBSTER_OUTER_VALLEY_EXIT_REASON,
-        }:
-            return not is_entry_candle_exit_locked(
-                position, timestamp_ms, frame=frame,
-            )
+        return True
+    if reason == "CIRCUIT_BREAKER_HARD_SL":
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(str(position.get("symbol") or "")):
+            return True
         return (
             not is_entry_macro_candle_exit_locked(position, timestamp_ms)
-            and not is_entry_candle_exit_locked(position, timestamp_ms, frame=frame)
+            and not is_entry_candle_exit_locked(
+                position, timestamp_ms, frame=frame,
+            )
         )
     from core.services.exits.hard_stop_service import (
         is_account_or_market_circuit_breaker_reason,

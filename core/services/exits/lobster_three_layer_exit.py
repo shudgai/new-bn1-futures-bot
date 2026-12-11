@@ -1,18 +1,9 @@
-"""Exit defense for 龙虾/USDT (Lobster) positions:
-1. Closed-bar KC outer-rail peak/valley reversal with a net-fee floor
-2. 5m closed EMA unlock + closed 1m KC midline state
-3. Optional 7-tier net-ROE lock, disabled by default
-
-All signal checks use closed candles. The dual-layer exit is independent of
-current PnL and cannot close during the 5m candle in which the position opened.
-"""
+"""Exit defense for 龙虾/USDT positions using closed HTF structure and optional profit lock."""
 
 from __future__ import annotations
 
 import math
 from typing import Any, Dict, Optional, Tuple
-
-from core.services.exits.tick_hard_stop import _compute_net_roe
 
 LADDER_TIERS: Tuple[Tuple[int, float, float], ...] = (
     (1, 2.5, 0.5),
@@ -29,7 +20,7 @@ def compute_ladder_lock_state(
     prev_floor: float = 0.0,
     prev_tier: int = 0,
 ) -> Tuple[int, float]:
-    """Return (tier, locked_floor_pct) monotonically (only moves up)."""
+    """Legacy 7-tier helper; the active exit path uses Net ROE V2."""
     tier = int(prev_tier or 0)
     floor = float(prev_floor or 0.0)
 
@@ -107,10 +98,11 @@ def evaluate_lobster_three_layer_exit(
     *,
     frame_3m: Any = None,
     frame_5m: Any = None,
+    frame_15m: Any = None,
     now_ms: Any = None,
     min_notional: float = 5.0,
 ) -> Tuple[Optional[str], float, Dict[str, Any]]:
-    """Evaluate the Lobster profit-lock and dual-layer reversal exits.
+    """Evaluate the Lobster Net ROE lock and closed 1m KC exits.
 
     Returns:
         (exit_reason_or_none, close_ratio, details_dict)
@@ -118,68 +110,40 @@ def evaluate_lobster_three_layer_exit(
     side = str(
         position.get("side") if isinstance(position, dict) else getattr(position.side, "value", position.side)
     ).upper()
-    entry_price = float(
-        position.get("entry_price", 0.0) if isinstance(position, dict) else getattr(position, "entry_price", 0.0)
-    )
-    leverage = float(
-        position.get("leverage", 5.0) if isinstance(position, dict) else getattr(position, "leverage", 5.0)
-    ) or 5.0
-    extra = position.get("extra", {}) if isinstance(position, dict) else (position.extra if isinstance(position.extra, dict) else {})
-
-    from core.services.lobster_5m_policy import (
-        LOBSTER_OUTER_PEAK_EXIT_REASON,
-        LOBSTER_OUTER_VALLEY_EXIT_REASON,
-        lobster_outer_turn_net_profit_evidence,
-        lobster_outer_turn_exit_evidence,
-    )
-    outer_turn = lobster_outer_turn_exit_evidence(frame_1m, side, position)
-    if outer_turn is not None:
-        outer_profit = lobster_outer_turn_net_profit_evidence(
-            position, side, current_price,
-        )
-        if outer_profit is not None:
-            reason = (
-                LOBSTER_OUTER_PEAK_EXIT_REASON
-                if side == "LONG"
-                else LOBSTER_OUTER_VALLEY_EXIT_REASON
-            )
-            return reason, 1.0, {
-                "stage": 1,
-                "exit_reason": reason,
-                **outer_turn,
-                **outer_profit,
-            }
+    extra = position.get("extra") if isinstance(position, dict) else getattr(position, "extra", None)
+    if not isinstance(extra, dict):
+        extra = {}
 
     from core.config import ENABLE_PROFIT_LOCK
     if ENABLE_PROFIT_LOCK:
-        net_roe = _compute_net_roe(side, entry_price, current_price, leverage)
-        prev_peak = float(extra.get("peak_net_roe", 0.0) or 0.0)
-        peak_net_roe = max(prev_peak, net_roe)
-        lock_state = extra.get("net_roi_profit_lock_state") or {}
-        prev_floor = float(lock_state.get("locked_roi_floor", 0.0) or 0.0)
-        prev_tier = int(lock_state.get("tier", 0) or 0)
-        tier, locked_floor = compute_ladder_lock_state(
-            peak_net_roe, prev_floor, prev_tier,
+        lock_position = (
+            position if isinstance(position, dict)
+            else position.to_dict() if callable(getattr(position, "to_dict", None))
+            else vars(position)
         )
-        extra["peak_net_roe"] = round(peak_net_roe, 4)
-        extra["locked_roi_floor"] = locked_floor
-        extra["net_roi_profit_lock_state"] = {
-            "rule": "LADDER_7_TIER",
-            "tier": tier,
-            "peak_net_roe": round(peak_net_roe, 4),
-            "locked_roi_floor": locked_floor,
-            "current_net_roe": round(net_roe, 4),
-            "armed": tier >= 1,
-        }
-        if tier >= 1 and net_roe <= locked_floor:
-            reason = f"LADDER_LOCK_TIER_{tier}"
+        lock_extra = lock_position.get("extra")
+        if not isinstance(lock_extra, dict):
+            lock_extra = {}
+            lock_position["extra"] = lock_extra
+        from core.services.exits.net_roe_profit_lock import evaluate_net_roe_profit_lock
+
+        should_exit, reason, lock_details = evaluate_net_roe_profit_lock(
+            lock_position, current_price, side,
+        )
+        if not isinstance(position, dict):
+            position_extra = getattr(position, "extra", None)
+            if isinstance(position_extra, dict):
+                position_extra.update(lock_extra)
+            else:
+                position.extra = lock_extra
+        if should_exit and reason == "EXIT_BY_NET_ROE_PROFIT_LOCK":
             return reason, 1.0, {
-                "stage": 2,
+                "stage": 1,
                 "exit_reason": reason,
-                "tier": tier,
-                "locked_floor": locked_floor,
-                "peak_net_roe": round(peak_net_roe, 4),
-                "current_net_roe": round(net_roe, 4),
+                "lock_type": "NET_ROE_5_POINT_STAGES_V2",
+                "floor_net_roe_pct": lock_details.get("profit_lock_floor"),
+                "current_net_roe_pct": lock_details.get("current_net_roe"),
+                **lock_details,
                 "bar_id": _bar_ts_ms(frame_1m),
             }
     else:
@@ -192,12 +156,13 @@ def evaluate_lobster_three_layer_exit(
     )
     evidence = lobster_5m_ema7_1m_midline_exit_evidence(
         frame_1m, side, position,
-        frame_5m=frame_5m, now_ms=now_ms,
+        frame_5m=frame_5m, frame_15m=frame_15m, now_ms=now_ms,
     )
     if evidence is not None:
-        return LOBSTER_DUAL_MIDLINE_EXIT_REASON, 1.0, {
-            "stage": 3,
-            "exit_reason": LOBSTER_DUAL_MIDLINE_EXIT_REASON,
+        reason = str(evidence.get("reason") or LOBSTER_DUAL_MIDLINE_EXIT_REASON)
+        return reason, 1.0, {
+            "stage": 2,
+            "exit_reason": reason,
             **evidence,
         }
 

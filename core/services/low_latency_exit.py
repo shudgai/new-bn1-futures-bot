@@ -968,7 +968,6 @@ def evaluate_kc_layered_exit(
         return _hold_basic("HOLD_INVALID_EXIT_INPUT")
 
     from core.services.lobster_5m_policy import (
-        LOBSTER_DUAL_MIDLINE_EXIT_REASON,
         lobster_5m_ema7_1m_midline_exit_evidence,
         lobster_5m_policy_enabled,
     )
@@ -982,9 +981,9 @@ def evaluate_kc_layered_exit(
         return {
             "action": "CLOSE_LONG" if side == "LONG" else "CLOSE_SHORT",
             "should_exit": True,
-            "reason": LOBSTER_DUAL_MIDLINE_EXIT_REASON,
+            "reason": str(evidence.get("reason") or "EXIT_BY_LOBSTER_1M_KC_EXIT"),
             "trigger_level": "BAR_CLOSE",
-            "exit_policy": "LOBSTER_5M_EMA7_1M_KC_MIDLINE",
+            "exit_policy": "LOBSTER_1M_KC_ATR_OBSERVATION",
             "should_flip": False,
             "flip_side": None,
             "flip_reason": "NO_EXIT",

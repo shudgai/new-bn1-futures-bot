@@ -1654,9 +1654,12 @@ def validate_exit_at_execution(
             metadata=metadata,
         )
         if problem:
-            return False, problem, {
+            details = {
                 "exit_type": "BLOCKED",
             }
+            if str(problem).startswith("VETO_EXIT_HTF_"):
+                details["gate"] = problem
+            return False, problem, details
         evidence = lobster_5m_ema7_1m_midline_exit_evidence(
             frame, str(position.get("side") or ""), position=position,
             frame_3m=frame_3m, frame_5m=frame_5m,

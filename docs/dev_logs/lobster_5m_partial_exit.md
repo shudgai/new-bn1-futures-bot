@@ -39,3 +39,10 @@
 - **Change**: For the Lobster 8006 general entry path, require a completed 5m EMA7 turn and a second completed 5m candle that continues in the same direction, closes beyond the turn candle's close, and remains on the directional side of EMA7. Preserve the existing 3m/1m KC alignment, minimum EMA7 slope, and final entry revalidation. Long and short checks are symmetric; otherwise return `WAIT_5M_EMA7_REVERSAL_CONFIRMATION`.
 - **Verification**: Isolated focused entry and submission-gate tests passed (16 passed). `python3 -m compileall -q core` and `git diff --check` passed.
 - **Deployment**: Not committed, deployed, or restarted.
+
+### [2026-12-11 11:25:00 UTC+8] - Modification Phase: Correct prompt-contract regression and deploy closed-candle exit monitor
+- **Author**: shudgai999 / Copilot
+- **Target Files & Lines**: `tests/test_lobster_3m1m_policy.py`; `core/services/lobster_kc_exit_monitor.py`; `core/services/lobster_5m_policy.py`; `core/services/symbol_runner.py`; `services/api.py`; `web/index.html`; related exit tests.
+- **Modification Description**: Replaced a stale test phrase that did not match the existing prompt wording with assertions for the current symmetric 3M/1M entry conditions and WAIT response. Deployed the closed-1m KC/ATR exit monitor and updated dashboard status.
+- **Trigger Reason & Requirement**: User requested correction of the remaining test failure, followed by deployment, restart, and commit.
+- **Verification & Test Status**: Isolated focused suite passed (54 passed); legacy 5m-exit replacement regressions passed (13 passed). Compile checks and `git diff --check` passed. User-level `binance-8006.service` is active after restart and `/api/status` returned HTTP 200; no order was submitted.

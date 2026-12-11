@@ -562,7 +562,6 @@ def evaluate_priority_exit(
     if side not in ("LONG", "SHORT"):
         return {"priority": None, "reason": None, "evidence": {}, "state_changed": False}
     from core.services.lobster_5m_policy import (
-        LOBSTER_DUAL_MIDLINE_EXIT_REASON,
         lobster_5m_ema7_1m_midline_exit_evidence,
         lobster_5m_policy_enabled,
     )
@@ -570,10 +569,14 @@ def evaluate_priority_exit(
         evidence = lobster_5m_ema7_1m_midline_exit_evidence(
             frame_1m, side, position=position,
             frame_5m=metadata.get("frame_5m") if isinstance(metadata, dict) else None,
+            frame_15m=frame_15m,
         )
         return {
             "priority": 1 if evidence is not None else None,
-            "reason": LOBSTER_DUAL_MIDLINE_EXIT_REASON if evidence is not None else None,
+            "reason": (
+                str(evidence.get("reason") or "EXIT_BY_LOBSTER_1M_KC_EXIT")
+                if evidence is not None else None
+            ),
             "state_changed": False,
             "hold_reason": (
                 None if evidence is not None

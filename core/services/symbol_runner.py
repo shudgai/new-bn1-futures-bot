@@ -1493,11 +1493,18 @@ def _lobster_5m_position_policy_intent(
         cached = getattr(account, "_macro_trend_frame_5m", {}) if account is not None else {}
         if isinstance(cached, dict):
             frame_5m = cached.get(symbol)
+    frame_15m = attrs.get("df_15m") if isinstance(attrs, dict) else None
+    if frame_15m is None:
+        cached = getattr(account, "_macro_trend_frame_15m", {}) if account is not None else {}
+        if isinstance(cached, dict):
+            frame_15m = cached.get(symbol)
     if isinstance(attrs, dict):
         if frame_3m is not None:
             attrs["df_3m"] = frame_3m
         if frame_5m is not None:
             attrs["df_5m"] = frame_5m
+        if frame_15m is not None:
+            attrs["df_15m"] = frame_15m
 
     if position is None or not position.is_active:
         from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
@@ -1614,8 +1621,22 @@ def _lobster_5m_position_policy_intent(
             frame_5m = cached.get(symbol)
     exit_reason, close_ratio, exit_details = evaluate_lobster_three_layer_exit(
         frame, position, price, frame_3m=frame_3m, frame_5m=frame_5m,
+        frame_15m=frame_15m,
         now_ms=quote_timestamp or attrs.get("snapshot_ms"),
     )
+    from core.services.lobster_kc_exit_monitor import LOBSTER_EXIT_STATE_KEY
+    monitor_state = (
+        position.extra.get(LOBSTER_EXIT_STATE_KEY)
+        if isinstance(position.extra, dict) else None
+    )
+    account_meta = getattr(account, "position_meta", None)
+    if isinstance(monitor_state, dict) and isinstance(account_meta, dict):
+        symbol_meta = account_meta.setdefault(symbol, {})
+        if isinstance(symbol_meta, dict) and symbol_meta.get(LOBSTER_EXIT_STATE_KEY) != monitor_state:
+            symbol_meta[LOBSTER_EXIT_STATE_KEY] = dict(monitor_state)
+            save_account = getattr(account, "save_state", None)
+            if callable(save_account):
+                save_account()
     if persist and state_machine is not None:
         state_machine.save()
     if exit_reason is not None:
@@ -2722,6 +2743,10 @@ async def _run_step4_dry_run_pipeline(
             and str(getattr(sm, "last_closed_reason", "") or "").upper() in {
                 "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
                 "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
+                "EXIT_BY_LOBSTER_1M_KC_MEDIUM_2BAR",
+                "EXIT_BY_LOBSTER_1M_KC_SMALL_3BAR",
+                "EXIT_BY_LOBSTER_3M_KC_MIDLINE_BREAK",
                 "EXIT_BY_VERIFIED_OUTER_KC_PEAK",
                 "EXIT_BY_VERIFIED_OUTER_KC_VALLEY",
             }
@@ -4131,6 +4156,10 @@ async def _run_step4_dry_run_pipeline(
                 and _last_side_text != intent.side.value and 0 <= _flip_age_ms <= 600_000
                 and any(k in _last_reason_text for k in (
                     "EXIT_BY_HTF_5M_MIDLINE_REVERSAL", "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                    "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
+                    "EXIT_BY_LOBSTER_1M_KC_MEDIUM_2BAR",
+                    "EXIT_BY_LOBSTER_1M_KC_SMALL_3BAR",
+                    "EXIT_BY_LOBSTER_3M_KC_MIDLINE_BREAK",
                     "EXIT_BY_HTF_CYCLE_END", "NORMAL_TREND_REVERSAL", "TREND_REVERSAL",
                 )) and not any(k in _last_reason_text for k in (
                     "WATERFALL", "CIRCUIT", "HARD_STOP", "STOP_LOSS",
@@ -4416,6 +4445,10 @@ async def _run_step4_dry_run_pipeline(
                 or last_closed_reason_str in {
                     "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
                     "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                    "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
+                    "EXIT_BY_LOBSTER_1M_KC_MEDIUM_2BAR",
+                    "EXIT_BY_LOBSTER_1M_KC_SMALL_3BAR",
+                    "EXIT_BY_LOBSTER_3M_KC_MIDLINE_BREAK",
                 }
                 or "TRUE_PIVOT_MIDLINE_REVERSAL" in last_closed_reason_str
             )
@@ -4535,9 +4568,14 @@ async def _run_step4_dry_run_pipeline(
                     getattr(sm, "last_closed_reason", "") or "",
                 ).upper()
                 lobster_normal_exit = any(token in last_exit_reason for token in (
+                    "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
                     "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL",
                     "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
                     "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
+                    "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
+                    "EXIT_BY_LOBSTER_1M_KC_MEDIUM_2BAR",
+                    "EXIT_BY_LOBSTER_1M_KC_SMALL_3BAR",
+                    "EXIT_BY_LOBSTER_3M_KC_MIDLINE_BREAK",
                 ))
                 if lobster_normal_exit and sm.status != PositionStatus.CIRCUIT_BREAKER:
                     lobster_post_exit_reversal_ready = True
@@ -4969,10 +5007,8 @@ async def _run_step4_dry_run_pipeline(
                     intent.intent_type == IntentType.CLOSE_PARTIAL
                     and reason_upper == "LOBSTER_PARTIAL_TAKE_PROFIT_50"
                 )
-                is_5m_midline_reversal = reason_upper in {
-                    "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
-                    "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
-                }
+                from core.services.lobster_5m_policy import LOBSTER_TREND_EXIT_REASONS
+                is_lobster_kc_exit = reason_upper in LOBSTER_TREND_EXIT_REASONS
                 is_tp_or_sl = any(k in reason_upper for k in ("TAKE_PROFIT", "STOP_LOSS", "PROFIT_LOCK"))
                 is_staged_lock = is_profit_lock_reason(intent.reason) or intent.reason == "EXIT_BY_GROSS_STAGED_PROFIT_LOCK"
                 is_emergency = (
@@ -4984,7 +5020,7 @@ async def _run_step4_dry_run_pipeline(
                 )
 
                 # 開倉後，只要中軌及大週期沒變方向就不要平倉（僅保留極端硬止損與手動平倉）
-                if not is_hard_disaster_stop and not is_partial_take_profit and not is_5m_midline_reversal:
+                if not is_hard_disaster_stop and not is_partial_take_profit and not is_lobster_kc_exit:
                     pos_side = sm.current_position.side.value if sm.current_position else ""
                     from core.services.candle_data import kc_midline_exit_hold_evidence
 
@@ -5023,13 +5059,14 @@ async def _run_step4_dry_run_pipeline(
                         )
                         return
                 else:
-                    paper_midline_skip_reason = (
-                        "TAKE_PROFIT_OR_STOP_LOSS"
-                        if is_tp_or_sl
-                        else ("SAFETY_EXIT_OR_PROFIT_LOCK"
-                              if is_safety_exit_reason(intent.reason) or is_profit_lock_reason(intent.reason)
-                              else "MANUAL_EXIT")
-                    )
+                    if is_lobster_kc_exit:
+                        paper_midline_skip_reason = "LOBSTER_1M_KC_EXIT"
+                    elif is_tp_or_sl:
+                        paper_midline_skip_reason = "TAKE_PROFIT_OR_STOP_LOSS"
+                    elif is_safety_exit_reason(intent.reason) or is_profit_lock_reason(intent.reason):
+                        paper_midline_skip_reason = "SAFETY_EXIT_OR_PROFIT_LOCK"
+                    else:
+                        paper_midline_skip_reason = "MANUAL_EXIT"
                     logger.info(
                         "📋 [STEP4_PAPER_EXIT_MIDLINE_AUDIT] symbol=%s side=%s reason=%s applied=false skip_reason=%s",
                         symbol,
@@ -5053,15 +5090,12 @@ async def _run_step4_dry_run_pipeline(
                 )
                 return
             close_in_progress.add(close_symbol_key)
-            is_5m_trend_exit = str(intent.reason or "").startswith((
-                "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL",
-                "EXIT_BY_HTF_TWO_STAGE_REVERSAL",
-                "EXIT_BY_HTF_5M_TRUE_",
-                "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
-                "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+            is_lobster_kc_exit = str(intent.reason or "").startswith((
+                "EXIT_BY_LOBSTER_1M_KC_",
+                "EXIT_BY_LOBSTER_3M_KC_",
             ))
             if (
-                is_5m_trend_exit
+                is_lobster_kc_exit
                 and sm.current_position is not None
                 and isinstance(sm.current_position.extra, dict)
             ):
@@ -5084,7 +5118,7 @@ async def _run_step4_dry_run_pipeline(
                     if sm.current_position:
                         sm.status = PositionStatus.OPEN
                         sm.current_position.status = PositionStatus.OPEN
-                        if is_5m_trend_exit and isinstance(sm.current_position.extra, dict):
+                        if is_lobster_kc_exit and isinstance(sm.current_position.extra, dict):
                             sm.current_position.extra["htf_exit_state"] = "EXIT_FAILED"
                             if persist_enabled:
                                 sm.save()
@@ -5234,7 +5268,7 @@ async def _run_step4_dry_run_pipeline(
                                 "kc_midline_guard_applied": paper_midline_guard_applied,
                                 "kc_midline_guard_skip_reason": paper_midline_skip_reason,
                                 "kc_midline_exit_evidence": paper_midline_evidence,
-                                **({"htf_exit_state": "EXIT_COMPLETED"} if is_5m_trend_exit else {}),
+                                **({"lobster_kc_exit_state": "EXIT_COMPLETED"} if is_lobster_kc_exit else {}),
                                 **({"turbo_peak_trailing": turbo_exit_evidence}
                                    if turbo_exit_evidence else {}),
                             },
@@ -5331,6 +5365,10 @@ async def _run_step4_dry_run_pipeline(
                         "HTF_CYCLE_END_REVERSAL", "REVERSAL_TO_LONG", "REVERSAL_TO_SHORT",
                         "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
                         "EXIT_BY_HTF_5M_MIDLINE_2BAR_BREAK",
+                        "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
+                        "EXIT_BY_LOBSTER_1M_KC_MEDIUM_2BAR",
+                        "EXIT_BY_LOBSTER_1M_KC_SMALL_3BAR",
+                        "EXIT_BY_LOBSTER_3M_KC_MIDLINE_BREAK",
                     ))
                     if _is_trend_reversal_exit:
                         sm.cooldown_remaining_bars = 0
@@ -5397,14 +5435,17 @@ def _step4_close_pivot_veto(
         from core.services.lobster_5m_policy import (
             LOBSTER_OUTER_PEAK_EXIT_REASON,
             LOBSTER_OUTER_VALLEY_EXIT_REASON,
+            LOBSTER_TREND_EXIT_REASONS,
         )
         is_lobster_outer_turn_exit = reason_upper in {
             LOBSTER_OUTER_PEAK_EXIT_REASON,
             LOBSTER_OUTER_VALLEY_EXIT_REASON,
         }
+        is_lobster_kc_exit = reason_upper in LOBSTER_TREND_EXIT_REASONS
         if (
             not is_emergency_exit
             and not is_lobster_outer_turn_exit
+            and not is_lobster_kc_exit
             and "MANUAL" not in reason_upper
             and "手動" not in str(reason or "")
         ):

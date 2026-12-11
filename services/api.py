@@ -40,7 +40,7 @@ def numpy_safe(obj):
     return obj
 from core.config import (
     CHANNEL_WATERFALL_BODY_ATR,
-    ENABLE_PROFIT_LOCK, EXIT_UNLOCK_EMA_PERIOD,
+    ENABLE_PROFIT_LOCK,
     LOBSTER_ENTRY_EMA_PERIOD, LOBSTER_MAX_1M_KC_EXTENSION_ATR,
     MIN_EMA7_SLOPE_PCT, MIN_CHANNEL_WIDTH_PCT,
     PORT, PAPER_TRADING, USE_DEMO_TRADING, ENTRY_SUBMISSION_ENABLED, DEFAULT_SYMBOLS, LEVERAGE, SIGNAL_LEVERAGE_CAPS,
@@ -603,10 +603,23 @@ def positions_with_triggers():
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         lobster_5m_policy = lobster_5m_policy_enabled(symbol)
         merged["lobster_5m_policy"] = lobster_5m_policy
+        meta = engine.account.position_meta.get(symbol, {})
+        if lobster_5m_policy:
+            state_machines = getattr(engine, "_step4_state_machines", {})
+            state_machine = state_machines.get(symbol) if isinstance(state_machines, dict) else None
+            snapshot = getattr(state_machine, "current_position", None)
+            extra = getattr(snapshot, "extra", {}) if snapshot is not None else {}
+            from core.services.lobster_kc_exit_monitor import (
+                LOBSTER_EXIT_STATE_KEY, exit_monitor_status,
+            )
+            merged["lobster_exit_monitor"] = exit_monitor_status(
+                (extra.get(LOBSTER_EXIT_STATE_KEY) if isinstance(extra, dict) else None)
+                or meta.get(LOBSTER_EXIT_STATE_KEY),
+                has_position=True,
+            )
         merged["trigger"] = engine.position_triggers.get(symbol, {"active": False, "reasons": []})
         
         # 確保前端能拿到最新的鎖利狀態 (從 meta 中還原，避免被 API refresh 覆蓋)
-        meta = engine.account.position_meta.get(symbol, {})
         if lobster_5m_policy:
             for key in (
                 "tp", "atr_tp", "take_profit_price", "profit_lock_display_sl",
@@ -1157,15 +1170,14 @@ async def startup_event():
             "LOBSTER_5M_POLICY symbol=龙虾/USDT service_port=8006 "
             "entry=THREE_CLOSED_1M_ROLLING_MAPPED_5M_KC_MIDS_AND_1M_STRUCTURE "
             "15M_DIRECTIONAL_VETO=DISABLED doji_wick_filter=TURN_ALIGNED_WITHIN_0.5_ATR "
-            "exit=CLOSED_5M_EMA%d_UNLOCK_AND_CLOSED_1M_KC_STATE "
+            "exit=CLOSED_1M_KC_ATR_OBSERVATION_WITH_CLOSED_3M_MIDLINE "
             "close_ratio=1.0 close_in_flight=ENABLED reduceOnly=ENABLED "
             "other_strategy_exits=DISABLED partial_tp=DISABLED "
             "profit_lock=%s "
-            "same_5m_entry_bar=NORMAL_EXIT_BLOCKED_OUTER_PIVOT_EXEMPT "
+            "legacy_5m_exit_unlock=DISABLED entry_candle_exit_lock=DISABLED "
             "position_hard_stop=%s account_circuit_breaker=UNCHANGED "
             "reentry=POST_EXIT_NEW_CLOSED_1M_SIGNAL "
             "outer_turn_exit=INDEPENDENT_FEE_AWARE",
-            EXIT_UNLOCK_EMA_PERIOD,
             "ENABLED" if ENABLE_PROFIT_LOCK else "DISABLED",
             lobster_position_hard_stop,
         )
@@ -1453,13 +1465,13 @@ async def get_status(response: Response):
     payload = numpy_safe({
         "is_running": engine.is_running,
         "api_weight_1m": getattr(engine, 'api_weight_1m', 0),
-        "entry_candle_exit_policy": "龙虾/USDT：开仓成交所在5分钟K线内禁止5M EMA7＋1M KC中轨普通反转平仓；硬止损与KC外轨真峰/真谷出口不受此锁限制。之后SHORT须已收线5分钟收盘价高于EMA7，且最新已收线1分钟KC中轨向上；LONG须5分钟收盘价低于EMA7且1分钟KC中轨向下。不要求盈利，也不等待3M中轨或同一轮翻转。外轨峰谷独立出口须满足既有扣费净利门槛。一般百分比保底锁利已停用；平仓后须有新的已收线1分钟信号，手动平仓不受限制。",
+        "entry_candle_exit_policy": "龙虾/USDT：新平倉判定只在新1M收線執行；1M KC中軌反向且反向長K達1.2 ATR立即平倉，否則觀察中/小反向K，並以已收線3M KC中軌作結構底線。收盤回到持倉安全側即解除觀察。5M EMA解鎖及舊平倉確認鎖已移除；Net ROE鎖利、帳戶硬止損與手動平倉保留。",
         "meme_top_pivot_short_policy": "龍蝦、CAP、1000PEPE新增單根已收線0.40前棒ATR頂部死叉空單：MA5下降、前棒MA5≥MA15且確認棒MA5<MA15，紅實體收盤低於MA15。妖幣頂部／底部轉折與MA交叉入口採放寬KC位置（SHORT>=0.25、LONG<=0.75），不要求先跌至上半通道／漲至下半通道；一般入口及非妖幣維持原KC位置門檻。KC明確逆向、大週期明確反向、1ATR MA15乖離、0.8ATR下軌延伸、震盪、冷卻及帳戶安全仍保留。原0.70ATR早期破位仍不要求下軌外；不保證特定時間成交。",
         "meme_bottom_v_long_policy": "龍蝦、CAP、1000PEPE新增TRIGGER_BOTTOM_V_REVERSAL_0903：已收線綠K實體至少0.50前棒ATR、MA5嚴格上升且由前棒MA5≤MA15轉為確認棒MA5>MA15，收盤與最新報價均在KC中軌及MA15之上。妖幣底部轉折與MA交叉採KC位置不高於0.75；一般入口及非妖幣維持原門檻。不得繞過逆KC、逆大週期、1ATR MA15乖離、非爆發多單0.5ATR上軌延伸、震盪、冷卻及帳戶安全；最終送單須保留原觸發型態。五根完整持倉及0.50ATR結構出口不變。",
         "meme_long_v2_policy": "龍蝦、CAP、1000PEPE做多新增TRIGGER_1145_EARLY_BREAKOUT：已收線綠K實體至少0.50前棒ATR、開盤不高於KC中軌或MA15、收盤與報價均高於兩線、MA5上升且高於MA15；可豁免1m KC滯後斜率，但大週期空頭仍禁止。TRIGGER_1148_SQUEEZE_BREAKOUT需收綠實體至少0.70前棒ATR、收盤在上軌外且MA5上升並高於MA15，收盤與最新報價取較極端者距上軌最多1.5前棒ATR；未另加量能或縮口判準。兩入口都保留1前棒ATR MA15乖離、8棒交叉震盪、兩根完整平倉後冷卻及帳戶安全。原0903金叉型態在KC非反向時保留優先，快取與送單必須重驗同一觸發；1145/1148不是指定時間或成交保證。空單、平倉與WAIT不變。",
         "meme_early_entry_policy": "龍蝦、CAP、1000PEPE新增MEME_GATE_ENTRY單根已收線1m入口：多單0.40前棒ATR早期起漲（MA5向上且可等於MA15，不要求新金叉）、0.8前棒ATR爆發、回踩中軌後MA5新金叉或MA15實體突破；空單維持0.7前棒ATR早期破位、MA5新死叉中軌／MA15或下軌跌破且MA15下降。早期起漲與大實體只要求收盤與報價在中軌／MA15新側，不要求開盤穿越；僅豁免縮口與走平，不豁免明確反向KC、大方向、乖離或震盪。所有自動入口包括外軌峰谷與重開都受大週期反向禁入、MA5斜率與MA15排列、1前棒ATR乖離、空單0.8ATR下軌延伸、8棒交叉至少3次禁入及成功平倉後兩根完整1m冷卻限制；0.8ATR爆發多單上軌延伸最多1.2ATR，0.40ATR早期起漲仍為0.5ATR。保留原兩根入口及帳戶安全，不保證特定分鐘成交。",
-        "meme_holding_policy": "龙虾/USDT普通反转出口由已收线5分钟EMA7解锁及已收线1分钟KC中轨方向状态确认，不依赖3分钟中轨，不要求盈利；开仓所在5分钟K线有同根保护。KC外轨真峰/真谷为独立出口并保留扣费净利门槛。一般百分比保底锁利停用，账户硬止損及手動平倉保留。平倉後需新已收線1分鐘訊號，禁止沿用舊訊號立即反手。",
-        "strategy": "龙虾/USDT进场须有20根连续有效已收线数据、5分钟EMA7斜率达门槛、5分钟KC宽度及1分钟KC宽度达门槛，且3分钟与1分钟KC中轨斜率同向；不要求1分钟K线同色，按状态持续评估，并限制单根5分钟最多成功开仓一次。平仓采用5分钟EMA7解锁＋1分钟KC中轨状态；KC外轨真峰/真谷独立出口保留净利门槛，硬止损保留，一般百分比保底锁利关闭；平仓后等待新的已收线1分钟信号。WAIT仅在Paper模式接通SMALL／BRIDGE／LIVE-BIG入口，仍须通过账户安全与送单重验；实盘WAIT送单禁止。",
+        "meme_holding_policy": "龙虾/USDT普通策略出场仅在新1分钟收线评估：1分钟KC中轨转向/收盘越轨触发观察，反向长K达到1.2 ATR立即平仓；中K连续2根、小K连续3根未转回或3分钟收盘突破KC中轨时平仓。回到1分钟KC安全侧立即解除观察。旧5分钟EMA解锁及平仓确认锁已停用；Net ROE、硬止损及手动平仓保留。",
+        "strategy": "龙虾/USDT进场规则维持现行逻辑。持仓出场改由新1分钟收线、KC中轨与ATR分级观察及3分钟KC中轨底线管理；旧5分钟EMA解锁与旧平仓确认锁已移除。Net ROE鎖利、帳戶硬止損及手動平倉保留。",
         "lobster_entry_ema_period": LOBSTER_ENTRY_EMA_PERIOD,
         "min_ema7_slope_pct": MIN_EMA7_SLOPE_PCT,
         "min_kc_width_pct": MIN_CHANNEL_WIDTH_PCT,
@@ -1467,7 +1479,6 @@ async def get_status(response: Response):
         "environment": effective_runtime_environment(),
         "paper_trading": PAPER_TRADING,
         "profit_lock_enabled": ENABLE_PROFIT_LOCK,
-        "exit_unlock_ema_period": EXIT_UNLOCK_EMA_PERIOD,
         "entry_submission_enabled": ENTRY_SUBMISSION_ENABLED,
         "wait_entry_enabled": bool(
             PAPER_TRADING
@@ -1922,15 +1933,9 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             else "FLAT" if kc_slope == 0 else "UNKNOWN"
         )
         mapped_5m_by_index = {}
-        mapped_exit_unlock_ema_by_index = {}
-        macro_exit_gate = None
         if timeframe == "1m":
             try:
-                from core.services.mapped_5m_kc import (
-                    closed_5m_exit_unlock_ema_evidence,
-                    rolling_mapped_5m_exit_unlock_ema,
-                    rolling_mapped_5m_kc_midline,
-                )
+                from core.services.mapped_5m_kc import rolling_mapped_5m_kc_midline
                 frame_5m = (
                     getattr(engine, "_macro_trend_frame_5m", {}) or {}
                 ).get(symbol)
@@ -1947,23 +1952,6 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 mapped_values = rolling_mapped_5m_kc_midline(df, frame_5m)
                 if len(mapped_values) == len(df):
                     mapped_5m_by_index = dict(zip(df.index, mapped_values))
-                exit_unlock_values = rolling_mapped_5m_exit_unlock_ema(df, frame_5m)
-                if len(exit_unlock_values) == len(df):
-                    mapped_exit_unlock_ema_by_index = dict(
-                        zip(df.index, exit_unlock_values),
-                    )
-                exit_unlock_evidence = closed_5m_exit_unlock_ema_evidence(frame_5m)
-                if exit_unlock_evidence is not None:
-                    close_5m = float(exit_unlock_evidence["close"])
-                    exit_unlock_ema = float(exit_unlock_evidence["ema"])
-                    ema_period = int(exit_unlock_evidence["ema_period"])
-                    macro_exit_gate = {
-                        **exit_unlock_evidence,
-                        "timeframe": "5m",
-                        "ema_name": f"EMA{ema_period}",
-                        "short_unlocked": close_5m > exit_unlock_ema,
-                        "long_unlocked": close_5m < exit_unlock_ema,
-                    }
             except Exception as exc:
                 logger.warning("CHART_MAPPED_5M_KC_UNAVAILABLE symbol=%s error=%s", symbol, exc)
         trade_markers = {}
@@ -2394,7 +2382,6 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
                 "kc_middle_5m_mapped": mapped_5m_by_index.get(index),
-                "exit_unlock_ema_5m_mapped": mapped_exit_unlock_ema_by_index.get(index),
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],
                 "trade_markers": trade_markers.get(index, []),
                 "chop_markers": chop_markers.get(index, []),
@@ -2416,6 +2403,26 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "pnl_pct": float(active_pos.get("pnl_pct", 0.0)),
             }
 
+        exit_monitor = {"status": "NOT_APPLICABLE", "label": "—"}
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(symbol):
+            state_machines = getattr(engine, "_step4_state_machines", {})
+            state_machine = state_machines.get(symbol) if isinstance(state_machines, dict) else None
+            snapshot = getattr(state_machine, "current_position", None)
+            extra = getattr(snapshot, "extra", {}) if snapshot is not None else {}
+            position_meta = getattr(engine.account, "position_meta", {}).get(symbol, {})
+            from core.services.lobster_kc_exit_monitor import (
+                LOBSTER_EXIT_STATE_KEY, exit_monitor_status,
+            )
+            exit_monitor = exit_monitor_status(
+                (extra.get(LOBSTER_EXIT_STATE_KEY) if isinstance(extra, dict) else None)
+                or (
+                    position_meta.get(LOBSTER_EXIT_STATE_KEY)
+                    if isinstance(position_meta, dict) else None
+                ),
+                has_position=bool(has_active_pos and active_pos),
+            )
+
         return {
             "symbol": symbol,
             "timeframe": timeframe,
@@ -2423,9 +2430,9 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             "entry_diagnostics": entry_diagnostics,
             "entry_block": entry_block,
             "current_position": pos_info,
+            "exit_monitor": exit_monitor,
             "kc_direction": kc_direction,
             "macro_trend": {"UP": "BULLISH", "DOWN": "BEARISH"}.get(kc_direction, "NEUTRAL"),
-            "macro_exit_gate": macro_exit_gate,
         }
     except HTTPException:
         raise

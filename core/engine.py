@@ -1552,7 +1552,8 @@ class TradingEngine:
         )
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         if lobster_5m_policy_enabled(symbol):
-            return False
+            from core.services.exits.hard_stop_service import enforce_hard_stop
+            return await enforce_hard_stop(self.account, symbol, float(price))
         if step4_match:
             from core.services.symbol_runner import execute_step4_live_waterfall_exit
             return await execute_step4_live_waterfall_exit(

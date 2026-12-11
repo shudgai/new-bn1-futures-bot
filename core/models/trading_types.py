@@ -263,6 +263,7 @@ class PositionStateMachine:
         now_ms = timestamp_ms or int(time.time() * 1000)
         calc_margin = margin if margin > 0 else (qty * entry_price / max(leverage, 1.0))
         extra_dict = dict(extra or {})
+        extra_dict.pop("lobster_1m_kc_exit_state_v1", None)
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         if lobster_5m_policy_enabled(self.symbol):
             for key in (
@@ -369,6 +370,7 @@ class PositionStateMachine:
             self.last_closed_side = self.current_position.side
             _pos_extra = self.current_position.extra or {}
             _pos_extra.pop("turbo_peak_trailing", None)
+            _pos_extra.pop("lobster_1m_kc_exit_state_v1", None)
             self.last_exit_position_uid = str(
                 getattr(self, "position_uid", "")
                 or _pos_extra.get("position_uid")

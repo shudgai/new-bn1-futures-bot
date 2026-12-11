@@ -5,14 +5,12 @@ import os
 import time
 
 
+from core.services.lobster_kc_exit_monitor import EXIT_REASONS
+
+LOBSTER_DUAL_MIDLINE_EXIT_REASON = EXIT_REASONS["LONG_BODY"]
 LOBSTER_TREND_EXIT_REASONS = frozenset({
-    "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL",
-    "EXIT_BY_LOBSTER_3M1M_EMA10_MIDLINE_REVERSAL",
-    "EXIT_BY_LOBSTER_1M_KC_MIDLINE_REVERSAL",
-    "KC_OUTER_PEAK_TURN",
-    "KC_OUTER_VALLEY_TURN",
+    *EXIT_REASONS.values(),
 })
-LOBSTER_DUAL_MIDLINE_EXIT_REASON = "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL"
 LOBSTER_OUTER_PEAK_EXIT_REASON = "KC_OUTER_PEAK_TURN"
 LOBSTER_OUTER_VALLEY_EXIT_REASON = "KC_OUTER_VALLEY_TURN"
 LOBSTER_SAFETY_EXIT_REASONS = frozenset({
@@ -322,15 +320,15 @@ def _lobster_structure_problem(side, candle, quote, atr):
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_INVALID"
         kc_position = (close - lower) / channel_width
         ma15_bias_atr = abs(close - ma15) / atr
-        if side == "LONG" and kc_position > 0.35:
+        if side == "LONG" and kc_position > 0.80:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_ROOF_CHASE"
-        if side == "SHORT" and kc_position < 0.65:
+        if side == "SHORT" and kc_position < 0.20:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_FLOOR_CHASE"
-        if ma15_bias_atr > 1.2:
+        if ma15_bias_atr > 2.5:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_MA15_BIAS"
-        if side == "LONG" and upper_wick > body and close < high:
+        if side == "LONG" and upper_wick > 1.5 * body and close < high:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_LONG_WICK_EXHAUSTION"
-        if side == "SHORT" and lower_wick > body and close > low:
+        if side == "SHORT" and lower_wick > 1.5 * body and close > low:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_SHORT_WICK_EXHAUSTION"
         return None
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -465,6 +463,8 @@ def evaluate_lobster_3m1m_entry(
             "dir_3m": dir_3m,
             "dir_1m": dir_1m,
             "ema7_5m": ema_curr,
+            "prev_ema7_5m": ema_prev,
+            "ema7_slope_pct": slope_pct,
             "prior_ema7_slope_pct": prior_slope_pct,
             "turn_ema7_slope_pct": turn_slope_pct,
             "turn_ema7_5m": ema_turn,
@@ -473,8 +473,6 @@ def evaluate_lobster_3m1m_entry(
                 closed_5m.iloc[-2]["timestamp"],
             ),
             "reversal_confirmation_bars": 2,
-            "prev_ema7_5m": ema_prev,
-            "ema7_slope_pct": slope_pct,
             "min_ema7_slope_pct": MIN_EMA7_SLOPE_PCT,
             "close_5m": close_5m,
             "kc_middle_3m": curr_mid_3m,
@@ -540,12 +538,12 @@ def evaluate_lobster_3m1m_entry(
         )
         if side_hint == "LONG" and quote_value > (
             float(row_1m["kc_upper"])
-            + LOBSTER_MAX_1M_KC_EXTENSION_ATR * atr_1m
+            + max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
         ):
             return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
         if side_hint == "SHORT" and quote_value < (
             float(row_1m["kc_lower"])
-            - LOBSTER_MAX_1M_KC_EXTENSION_ATR * atr_1m
+            - max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
         ):
             return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
         if side_hint is None:
@@ -636,110 +634,28 @@ def lobster_5m_state_entry_authorized(
 
 def lobster_5m_ema7_1m_midline_exit_evidence(
     frame_1m, side: str, position=None, *, frame_3m=None, frame_5m=None,
-    now_ms=None,
+    frame_15m=None, now_ms=None,
 ):
-    """Require the closed 5m EMA unlock and current closed 1m KC slope state."""
-    try:
-        side_upper = str(side or "").upper()
-        if side_upper not in {"LONG", "SHORT"} or position is None:
-            return None
-        from core.services.candle_data import closed_entry_candles
+    """Compatibility entry point for the closed 1m KC/ATR exit monitor."""
+    from core.services.lobster_kc_exit_monitor import evaluate_lobster_kc_exit
 
-        closed_1m = closed_entry_candles(frame_1m)
-        if len(closed_1m) < 2 or not {
-            "timestamp", "kc_middle", "close",
-        }.issubset(closed_1m.columns):
-            return None
-        attrs = getattr(frame_1m, "attrs", {}) or {}
-        if frame_5m is None and isinstance(attrs, dict):
-            frame_5m = attrs.get("df_5m")
-        closed_5m = closed_entry_candles(frame_5m)
-        timeframe_5m = getattr(frame_5m, "attrs", {}).get("timeframe_ms")
-        if (
-            len(closed_5m) < 1
-            or timeframe_5m is None or float(timeframe_5m) != 300_000.0
-            or not {"timestamp", "close"}.issubset(closed_5m.columns)
-        ):
-            return None
-
-        dir_1m, _, mid_1m, bar_1m = _kc_midline_direction(
-            closed_1m, expected_interval_ms=60_000,
-        )
-        from core.services.mapped_5m_kc import closed_5m_exit_unlock_ema_evidence
-
-        macro = closed_5m_exit_unlock_ema_evidence(frame_5m)
-        if macro is None:
-            return None
-        close_5m = float(macro["close"])
-        ema_5m = float(macro["ema"])
-        ema_period = int(macro["ema_period"])
-        bar_5m = int(macro["bar_id"])
-        position_data = (
-            dict(position) if isinstance(position, dict)
-            else position.to_dict() if callable(getattr(position, "to_dict", None))
-            else vars(position)
-        )
-        entry_ts = 0.0
-        for key in (
-            "entry_kline_open_time", "open_timestamp_ms",
-            "open_timestamp", "entry_timestamp",
-        ):
-            try:
-                entry_ts = float(position_data.get(key) or 0.0)
-            except (TypeError, ValueError, OverflowError):
-                entry_ts = 0.0
-            if math.isfinite(entry_ts) and entry_ts > 0:
-                break
-        if not math.isfinite(entry_ts) or entry_ts <= 0:
-            return None
-        if entry_ts < 1e11:
-            entry_ts *= 1000.0
-        snapshot_ms = now_ms
-        if snapshot_ms is None and isinstance(attrs, dict):
-            snapshot_ms = attrs.get("snapshot_ms")
-        from core.services.exits.entry_candle_exit_lock import (
-            is_entry_macro_candle_exit_locked,
-        )
-        if is_entry_macro_candle_exit_locked(position_data, snapshot_ms):
-            return None
-        expected_state = "UP" if side_upper == "SHORT" else "DOWN"
-        if (
-            dir_1m != expected_state
-            or not all(math.isfinite(value) and value > 0 for value in (
-                mid_1m, close_5m, ema_5m,
-            ))
-            or bar_1m + 60_000 <= entry_ts
-            or bar_5m + 300_000 <= entry_ts
-        ):
-            return None
-        macro_unlocked = close_5m > ema_5m if side_upper == "SHORT" else close_5m < ema_5m
-        if not macro_unlocked:
-            return None
-        return {
-            "side": side_upper,
-            "timeframe": "5m+1m",
-            "reason": LOBSTER_DUAL_MIDLINE_EXIT_REASON,
-            "bar_id_1m": bar_1m,
-            "bar_id_5m": bar_5m,
-            "kc_middle_1m": mid_1m,
-            "direction_1m": dir_1m,
-            "close_5m": close_5m,
-            "ema_5m": ema_5m,
-            "ema_period": ema_period,
-            "macro_unlocked": True,
-        }
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
-        return None
+    attrs = getattr(frame_1m, "attrs", {}) or {}
+    if frame_3m is None and isinstance(attrs, dict):
+        frame_3m = attrs.get("df_3m")
+    return evaluate_lobster_kc_exit(
+        frame_1m, side, position, frame_3m=frame_3m,
+    )
 
 
 def lobster_dual_midline_exit_evidence(
     frame_1m, side: str, position=None, *, frame_3m=None, frame_5m=None,
-    now_ms=None,
+    frame_15m=None, now_ms=None,
 ):
-    """Compatibility alias for the current 5m EMA / 1m KC exit authority."""
+    """Compatibility alias for the closed-HTF exit authority."""
     return lobster_5m_ema7_1m_midline_exit_evidence(
         frame_1m, side, position,
-        frame_3m=frame_3m, frame_5m=frame_5m, now_ms=now_ms,
+        frame_3m=frame_3m, frame_5m=frame_5m, frame_15m=frame_15m,
+        now_ms=now_ms,
     )
 
 
@@ -747,10 +663,11 @@ def lobster_htf_midline_exit_evidence(
     frame_1m, side: str, position=None, *, frame_5m=None, frame_15m=None,
     frame_3m=None, now_ms=None,
 ):
-    """Compatibility entry point; 3m data no longer gates Lobster exits."""
+    """Compatibility entry point for the completed higher-timeframe exit."""
     return lobster_5m_ema7_1m_midline_exit_evidence(
         frame_1m, side, position,
-        frame_3m=frame_3m, frame_5m=frame_5m, now_ms=now_ms,
+        frame_3m=frame_3m, frame_5m=frame_5m, frame_15m=frame_15m,
+        now_ms=now_ms,
     )
 
 
@@ -806,26 +723,29 @@ def lobster_outer_turn_exit_evidence(frame_1m, side: str, position=None):
         ):
             return None
 
+        recent_bars = closed.iloc[-3:]
         if side_upper == "LONG":
-            outside = (
-                prev_values["high"] >= prev_values["kc_upper"]
-                or prev_values["close"] > prev_values["kc_upper"]
+            outside = any(
+                float(row["high"]) > float(row["kc_upper"])
+                for _, row in recent_bars.iterrows()
             )
+            prev_body_mid = (prev_values["open"] + prev_values["close"]) / 2.0
             reversed_bar = (
-                curr_values["high"] < prev_values["high"]
-                and curr_values["close"] < prev_values["close"]
-                and curr_values["close"] < curr_values["open"]
+                curr_values["close"] < curr_values["open"]
+                and curr_values["close"] < curr_values["kc_upper"]
+                and curr_values["close"] < prev_body_mid
             )
             reason = LOBSTER_OUTER_PEAK_EXIT_REASON
         else:
-            outside = (
-                prev_values["low"] <= prev_values["kc_lower"]
-                or prev_values["close"] < prev_values["kc_lower"]
+            outside = any(
+                float(row["low"]) < float(row["kc_lower"])
+                for _, row in recent_bars.iterrows()
             )
+            prev_body_mid = (prev_values["open"] + prev_values["close"]) / 2.0
             reversed_bar = (
-                curr_values["low"] > prev_values["low"]
-                and curr_values["close"] > prev_values["close"]
-                and curr_values["close"] > curr_values["open"]
+                curr_values["close"] > curr_values["open"]
+                and curr_values["close"] > curr_values["kc_lower"]
+                and curr_values["close"] > prev_body_mid
             )
             reason = LOBSTER_OUTER_VALLEY_EXIT_REASON
         if not (outside and reversed_bar):
@@ -920,11 +840,17 @@ def lobster_outer_turn_net_profit_evidence(
         )
         fees = (entry + exit_price) * quantity * fee_rate
         net_pnl = raw_pnl - fees
+        KC_PEAK_MIN_NET_ROE = 0.03
+        leverage = float(data.get("leverage") or 5.0)
+        initial_margin = (entry * quantity) / max(leverage, 1.0)
+        net_roe = (net_pnl / initial_margin) if initial_margin > 0 else 0.0
         if (
             not math.isfinite(net_pnl)
             or net_pnl <= 0
             or net_pnl < min_net
             or raw_pnl < fees * fee_multiple
+            or not math.isfinite(net_roe)
+            or net_roe < KC_PEAK_MIN_NET_ROE
         ):
             return None
         return {
@@ -955,11 +881,19 @@ def lobster_close_authority_problem(
     reason_upper = str(reason or "").upper()
     if "MANUAL" in reason_upper or "手動" in str(reason or ""):
         return None
+    if reason_upper in LOBSTER_SAFETY_EXIT_REASONS:
+        from core.services.exits.hard_stop_service import hard_stop_reason
+        position_data = (
+            dict(position) if isinstance(position, dict)
+            else position.to_dict() if callable(getattr(position, "to_dict", None))
+            else vars(position) if position is not None else {}
+        )
+        position_data.setdefault("symbol", symbol)
+        return None if hard_stop_reason(
+            position_data, current_price, metadata=metadata,
+        ) is not None else "BLOCKED_LOBSTER_HARD_STOP_NOT_REACHED"
     if "CIRCUIT_BREAKER" in reason_upper:
         return None
-    if reason_upper in LOBSTER_SAFETY_EXIT_REASONS:
-        from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
-        return None if POSITION_HARD_STOPS_ENABLED else "BLOCKED_LOBSTER_POSITION_HARD_STOP_DISABLED"
 
     if reason_upper == "EXIT_BY_NET_ROE_PROFIT_LOCK":
         from core.config import ENABLE_PROFIT_LOCK
@@ -987,61 +921,39 @@ def lobster_close_authority_problem(
 
     if reason_upper.startswith("LADDER_LOCK_TIER_"):
         from core.config import ENABLE_PROFIT_LOCK
-        if not ENABLE_PROFIT_LOCK:
-            return "BLOCKED_LOBSTER_PROFIT_LOCK_DISABLED"
-        try:
-            requested_tier = int(reason_upper.rsplit("_", 1)[-1])
-            data = (
-                dict(position) if isinstance(position, dict)
-                else position.to_dict() if callable(getattr(position, "to_dict", None))
-                else vars(position) if position is not None else {}
-            )
-            extra = data.get("extra")
-            lock_state = extra.get("net_roi_profit_lock_state") if isinstance(extra, dict) else None
-            if not isinstance(lock_state, dict) and isinstance(metadata, dict):
-                lock_state = metadata.get("net_roi_profit_lock_state")
-            tier = int((lock_state or {}).get("tier") or 0)
-            floor = float((lock_state or {}).get("locked_roi_floor") or 0.0)
-            entry = float(data.get("entry_price") or 0.0)
-            leverage = float(data.get("leverage") or 5.0)
-            price = float(current_price)
-            from core.services.exits.tick_hard_stop import _compute_net_roe
-            net_roe = _compute_net_roe(str(side or "").upper(), entry, price, leverage)
-            if (
-                requested_tier > 0 and tier >= requested_tier
-                and floor > 0 and math.isfinite(net_roe) and net_roe <= floor
-            ):
-                return None
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-            pass
-        return "BLOCKED_LOBSTER_PROFIT_LOCK_NOT_REACHED"
-
-    if reason_upper in {
-        LOBSTER_OUTER_PEAK_EXIT_REASON,
-        LOBSTER_OUTER_VALLEY_EXIT_REASON,
-    }:
-        evidence = lobster_outer_turn_exit_evidence(frame_1m, side, position)
-        profit = lobster_outer_turn_net_profit_evidence(
-            position, side, current_price,
+        return (
+            "BLOCKED_LOBSTER_LEGACY_PROFIT_LOCK"
+            if ENABLE_PROFIT_LOCK
+            else "BLOCKED_LOBSTER_PROFIT_LOCK_DISABLED"
         )
-        if (
-            evidence is not None
-            and evidence["reason"] == reason_upper
-            and profit is not None
-        ):
-            return None
-        return "BLOCKED_LOBSTER_OUTER_KC_TURN_OR_NET_PROFIT_UNCONFIRMED"
 
     if reason_upper not in LOBSTER_TREND_EXIT_REASONS:
-        return "BLOCKED_LOBSTER_CLOSE_REQUIRES_5M_EMA7_AND_1M_MIDLINE"
+        from core.services.exits.authorized_position_exit import (
+            htf_cycle_exit_block_reason,
+        )
+        htf_block = htf_cycle_exit_block_reason(
+            position, frame_1m, frame_5m=frame_5m, frame_15m=frame_15m,
+        )
+        if htf_block is not None:
+            return htf_block
+        return "BLOCKED_LOBSTER_CLOSE_REQUIRES_CLOSED_HTF_STRUCTURE"
+    position_data = (
+        dict(position) if isinstance(position, dict)
+        else position.to_dict() if callable(getattr(position, "to_dict", None))
+        else vars(position) if position is not None else {}
+    )
+    position_extra = dict(position_data.get("extra") or {})
+    if isinstance(metadata, dict):
+        position_extra.update(metadata)
+    position_data["extra"] = position_extra
     ev = lobster_5m_ema7_1m_midline_exit_evidence(
-        frame_1m, side, position=position,
-        frame_5m=frame_5m, now_ms=(
+        frame_1m, side, position=position_data,
+        frame_3m=frame_3m, frame_5m=frame_5m, frame_15m=frame_15m, now_ms=(
             (getattr(frame_1m, "attrs", {}) or {}).get("snapshot_ms")
             if frame_1m is not None else None
         ),
     )
-    return None if ev is not None else "BLOCKED_LOBSTER_5M_EMA7_OR_1M_MIDLINE_UNCONFIRMED"
+    return None if ev is not None and ev.get("reason") == reason_upper else "BLOCKED_LOBSTER_1M_KC_EXIT_UNCONFIRMED"
 
 
 def lobster_midline_exit_reason(symbol: str, reason: str) -> bool:
@@ -1051,7 +963,6 @@ def lobster_midline_exit_reason(symbol: str, reason: str) -> bool:
         lobster_5m_policy_enabled(symbol)
         and (
             normalized in LOBSTER_TREND_EXIT_REASONS
-            or (ENABLE_PROFIT_LOCK and normalized.startswith("LADDER_LOCK_TIER_"))
             or (ENABLE_PROFIT_LOCK and normalized == "EXIT_BY_NET_ROE_PROFIT_LOCK")
         )
     )

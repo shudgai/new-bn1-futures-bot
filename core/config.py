@@ -147,9 +147,8 @@ FIXED_PROFIT_LOCK_LADDER_FIRST_PCT = max(0.0, float(os.getenv("FIXED_PROFIT_LOCK
 ENABLE_BOUNCE_TARGET_EXIT = os.getenv("ENABLE_BOUNCE_TARGET_EXIT", "true").lower() == "true"
 ENABLE_BREAKOUT_PARTIAL_TAKE_PROFIT = os.getenv("ENABLE_BREAKOUT_PARTIAL_TAKE_PROFIT", "true").lower() == "true"
 ENABLE_PROFIT_LOCK = os.getenv("ENABLE_PROFIT_LOCK", "false").lower() == "true"
-EXIT_UNLOCK_EMA_PERIOD = max(1, int(os.getenv("EXIT_UNLOCK_EMA_PERIOD", "7")))
 LOBSTER_ENTRY_EMA_PERIOD = 7
-MIN_EMA7_SLOPE_PCT = max(0.0, float(os.getenv("MIN_EMA7_SLOPE_PCT", "0.0005")))
+MIN_EMA7_SLOPE_PCT = max(0.0, float(os.getenv("MIN_EMA7_SLOPE_PCT", "0.0003")))
 LOBSTER_MAX_1M_KC_EXTENSION_ATR = max(
     0.0, float(os.getenv("LOBSTER_MAX_1M_KC_EXTENSION_ATR", "0.5")),
 )

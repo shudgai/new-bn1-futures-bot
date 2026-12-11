@@ -110,6 +110,29 @@ def test_funding_fee_included_in_net_roe():
     assert pytest.approx(roe1 - roe2, abs=1e-6) == 5.0
 
 
+def test_net_roe_uses_initial_margin_after_fees_and_funding():
+    pos = _make_pos(side="LONG", entry=100.0, qty=10.0, leverage=10.0, uid="costs")
+    pos.update({
+        "initial_margin": 40.0,
+        "margin": 100.0,
+        "entry_fee": 1.0,
+        "fee_rate": 0.001,
+        "slippage_pct": 0.0005,
+        "accumulated_funding_fee": 0.5,
+    })
+
+    net_roe = calculate_net_roe_pct(pos, 100.6)
+    assert net_roe == pytest.approx(7.4775)
+    should_exit, _, below_threshold = evaluate_net_roe_profit_lock(pos, 100.6)
+    assert should_exit is False
+    assert below_threshold["profit_lock_active"] is False
+
+    should_exit, _, above_threshold = evaluate_net_roe_profit_lock(pos, 100.8)
+    assert should_exit is False
+    assert above_threshold["profit_lock_active"] is True
+    assert above_threshold["profit_lock_floor"] == pytest.approx(5.0)
+
+
 def test_startup_policy_config_values():
     cfg = POSITION_EXIT_POLICY_CONFIG
     assert cfg["policy"] == "1M_MIDLINE_REVERSAL_OR_HTF_STRUCTURE_OR_NET_ROE_LOCK"

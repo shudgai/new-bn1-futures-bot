@@ -499,6 +499,10 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
         saved = position.get(STATE_KEY) or meta.get(STATE_KEY) or {}
         if stamp < ident[1]*1000 or (saved.get('identity') == ident and stamp < saved.get('last_ms',0)):
             return False
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        lobster_policy = lobster_5m_policy_enabled(symbol)
+        if lobster_policy and await enforce_hard_stop(account, symbol, price):
+            return True
         if is_entry_candle_exit_locked(position, stamp):
             frame = getattr(engine, '_channel_exit_frames', {}).get(symbol)
             from core.services.exits.abnormal_candle_exit import (
@@ -522,7 +526,7 @@ async def enforce_realtime_profit_exit(engine, symbol, price, quote_ms=None):
                 "INFO",
             )
             return False
-        if await enforce_hard_stop(account, symbol, price):
+        if not lobster_policy and await enforce_hard_stop(account, symbol, price):
             return True
 
         # Live quotes execute only a completed profitable pivot or its saved retry.

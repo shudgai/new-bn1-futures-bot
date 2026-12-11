@@ -1447,7 +1447,7 @@
                     </div>
                     <div class="chart-header-actions">
                         <span class="badge" style="background:var(--primary-bg); color:var(--primary)"
-                            :title="'顯示 1 分鐘 K 線、MA3/MA5/MA15 與 KC 通道；黑線為已收線 5M EMA' + (bot.exit_unlock_ema_period || 7) + ' 平倉解鎖守門線'">1M
+                            title="顯示 1 分鐘 K 線、MA3/MA5/MA15 與 1M KC 通道；黑線為 1M KC 中軌">1M
                             K線 | MA3/MA5/MA15 與 KC通道</span>
                         <span class="badge"
                             :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }"
@@ -1469,23 +1469,17 @@
                                 </span>
                             </span>
                             <div class="chart-macro-trends"
-                                :title="'黑線是已收線 5M EMA' + (bot.exit_unlock_ema_period || 7) + '；SHORT 在 5M 收盤站上時解鎖，LONG 在收盤跌破時解鎖。平倉再由已收線 1M KC 中軌方向確認；3M 中軌僅作進場參考。'">
+                                :title="formatSymbol(symbol) === '龙虾/USDT' ? '龍蝦平倉只在新的 1M 收線評估；3M KC 中軌是觀察期間的結構底線。' : 'KC 中軌方向僅供圖表參考。'">
                                 <span class="chart-macro-trend"
-                                    :class="['market-mode-' + getMacroExitGateClass((chartModal.states[symbol] || {}).macroExitGate), { stale: (chartModal.states[symbol] || {}).macroExitGate?.stale }]">
-                                    5M EMA{{ bot.exit_unlock_ema_period || 7 }} {{ getMacroExitGateLabel((chartModal.states[symbol] || {}).macroExitGate) }}
-                                    <small v-if="(chartModal.states[symbol] || {}).macroExitGate?.closedAt">
-                                        {{ (chartModal.states[symbol] || {}).macroExitGate.closedAt }} 收線
+                                    :class="'market-mode-' + getExitMonitorClass((chartModal.states[symbol] || {}).exitMonitor)">
+                                    {{ (chartModal.states[symbol] || {}).exitMonitor?.label || '1M KC中軌：趨勢保護中' }}
+                                    <small v-if="(chartModal.states[symbol] || {}).exitMonitor?.body_atr != null">
+                                        body/ATR {{ Number((chartModal.states[symbol] || {}).exitMonitor.body_atr).toFixed(2) }}
                                     </small>
-                                    <small v-else>資料不足</small>
-                                    <small v-if="(chartModal.states[symbol] || {}).macroExitGate && !(chartModal.states[symbol] || {}).macroExitGate.stale">
-                                        close {{ formatMacroExitGatePrice((chartModal.states[symbol] || {}).macroExitGate.close) }}
-                                        / EMA{{ bot.exit_unlock_ema_period || 7 }} {{ formatMacroExitGatePrice((chartModal.states[symbol] || {}).macroExitGate.ema) }}
-                                    </small>
-                                    <small v-if="(chartModal.states[symbol] || {}).macroExitGate?.stale">舊資料</small>
                                 </span>
                                 <span v-for="tf in ['1m', '3m']" :key="tf" class="chart-macro-trend"
                                     :class="['market-mode-' + getMacroTrendClass((chartModal.states[symbol] || {})['htf' + tf]), { stale: (chartModal.states[symbol] || {})['htf' + tf]?.stale }]">
-                                    {{ tf.toUpperCase() }} KC中軌{{ tf === '3m' ? '（進場參考）' : '（平倉確認）' }} {{ getMacroTrendLabel((chartModal.states[symbol] ||
+                                    {{ tf.toUpperCase() }} KC中軌{{ tf === '1m' && formatSymbol(symbol) === '龙虾/USDT' ? '（平倉觸發）' : tf === '3m' && formatSymbol(symbol) === '龙虾/USDT' ? '（結構底線）' : '（參考）' }} {{ getMacroTrendLabel((chartModal.states[symbol] ||
                                     {})['htf' + tf]) }}
                                     <small v-if="(chartModal.states[symbol] || {})['htf' + tf]?.closedAt">{{
                                         (chartModal.states[symbol] || {})['htf' + tf].closedAt }} 收線</small>
@@ -1750,7 +1744,7 @@
                 this.chartModal.states = Object.fromEntries(
                     symbols.map(item => [item, {
                         loading: true, error: '',
-                        htf1m: null, htf3m: null, macroExitGate: null, entryDiagnostics: [],
+                        htf1m: null, htf3m: null, exitMonitor: null, entryDiagnostics: [],
                     }])
                 );
                 this.chartModal.show = true;
@@ -1934,18 +1928,9 @@
                         state.ckTrend = (json.cache || {}).source === 'stale' ? 'wait' : this.getChartCkTrend(json.data);
                         const staleKlines = (json.cache || {}).source === 'stale';
                         if (staleKlines) {
-                            if (state.macroExitGate) state.macroExitGate.stale = true;
+                            if (state.exitMonitor) state.exitMonitor.stale = true;
                         } else {
-                            state.macroExitGate = json.macro_exit_gate
-                                ? {
-                                    ...json.macro_exit_gate,
-                                    closedAt: new Intl.DateTimeFormat('zh-TW', {
-                                        timeZone: 'Asia/Taipei', hour: '2-digit',
-                                        minute: '2-digit', hourCycle: 'h23',
-                                    }).format(new Date(Number(json.macro_exit_gate.closed_at_ms))),
-                                    stale: false,
-                                }
-                                : null;
+                            state.exitMonitor = json.exit_monitor || null;
                             this.refreshChartMacroTrends(symbol);
                         }
                         const candles = [];
@@ -1965,7 +1950,7 @@
                             if (d.ma15 !== null) ma15.push({ time: d.time, value: d.ma15 });
 
                             if (d.kc_upper !== null) kcUpper.push({ time: d.time, value: d.kc_upper });
-                            if (d.exit_unlock_ema_5m_mapped !== null && d.exit_unlock_ema_5m_mapped !== undefined) kcMiddle.push({ time: d.time, value: d.exit_unlock_ema_5m_mapped });
+                            if (d.kc_middle !== null && d.kc_middle !== undefined) kcMiddle.push({ time: d.time, value: d.kc_middle });
                             if (d.kc_lower !== null) kcLower.push({ time: d.time, value: d.kc_lower });
                             const positionGroups = {};
                             [...(d.trade_markers || [])]
@@ -2248,7 +2233,7 @@
                         if (this.chartModal.symbols.includes(symbol)) {
                             ctx.historySignature = null; // 發生異常時重設簽名，確保下次輪詢強制全量覆寫恢復正常
                             state.ckTrend = 'wait';
-                            if (state.macroExitGate) state.macroExitGate.stale = true;
+                            if (state.exitMonitor) state.exitMonitor.stale = true;
                             ctx.failureCount = (ctx.failureCount || 0) + 1;
                             const retryDelay = Math.min(30000, 1000 * (2 ** Math.min(ctx.failureCount, 5)));
                             ctx.nextRetryAt = Date.now() + retryDelay;
@@ -2356,23 +2341,11 @@
                     }).format(new Date(closeTime));
                     return { direction, closedAt, stale: false };
                 },
-                getMacroExitGateLabel(gate) {
-                    if (!gate || gate.stale) return '等待資料';
-                    if (gate.short_unlocked) return '空單平倉已解鎖';
-                    if (gate.long_unlocked) return '多單平倉已解鎖';
-                    return '未解鎖';
-                },
-                getMacroExitGateClass(gate) {
-                    if (!gate || gate.stale) return 'wait';
-                    if (gate.short_unlocked) return 'bull';
-                    if (gate.long_unlocked) return 'bear';
-                    return 'range';
-                },
-                formatMacroExitGatePrice(value) {
-                    const price = Number(value);
-                    return Number.isFinite(price) && price > 0
-                        ? price.toPrecision(6)
-                        : '--';
+                getExitMonitorClass(monitor) {
+                    if (!monitor || monitor.stale || monitor.status === 'FLAT') return 'wait';
+                    if (monitor.status === 'EXIT_PENDING') return 'bear';
+                    if (monitor.status === 'OBSERVING') return 'range';
+                    return 'bull';
                 },
                 async refreshChartMacroTrends(symbol) {
                     const state = this.chartModal.states[symbol];
@@ -2657,7 +2630,7 @@
                 getChartLockedProfitDisplay(pos, symbol) {
                     if (!pos) return '狀態未確認';
                     if (this.isLobsterProfitLockDisabled(pos, symbol)) {
-                        return `已停用（由 5M EMA${this.bot.exit_unlock_ema_period || 7}＋1M 中軌＋外軌峰谷主控）`;
+                        return 'Net ROE 鎖利未啟用';
                     }
                     const net = pos.net_roi_profit_lock_state || {};
                     const floor = Number(pos.locked_roi_pct ?? net.locked_roi_floor ?? 0);
@@ -2670,7 +2643,7 @@
                 getLockedProfitStatusTitle(pos, symbol) {
                     if (!pos) return '';
                     if (this.isLobsterProfitLockDisabled(pos, symbol)) {
-                        return `一般百分比峰值追蹤與回撤鎖利已停用；出場由 5M EMA${this.bot.exit_unlock_ema_period || 7}＋1M KC 中軌反轉及獨立 KC 外軌真峰／真谷管理。`;
+                        return 'Net ROE 鎖利目前未啟用；策略出場依 1M KC/ATR 觀察規則，帳戶硬止損仍有效。';
                     }
                     const net = pos.net_roi_profit_lock_state || {};
                     if (net.rule) {

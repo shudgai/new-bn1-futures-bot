@@ -14,7 +14,7 @@ def _df(rows: list[dict], timeframe_ms: int) -> pd.DataFrame:
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_track_a_uses_closed_5m_turn_and_same_color_effective_1m_body(side, monkeypatch):
+def test_legacy_wrapper_fails_closed_without_closed_bar_warmup(side, monkeypatch):
     from core.indicators.dual_timeframe_provider import DualTimeframeProvider
 
     monkeypatch.setattr(
@@ -56,24 +56,24 @@ def test_track_a_uses_closed_5m_turn_and_same_color_effective_1m_body(side, monk
         frame_1m, frame_5m, frame_15m, quote, quote_timestamp=now_ms,
     )
 
-    assert result_side == side
-    assert reason == f"LOBSTER_TRACK_A_TURN_{side}"
-    assert evidence["candle_color"] == ("GREEN" if side == "LONG" else "RED")
-    assert evidence["turn_up"] is (side == "LONG")
-    assert evidence["turn_down"] is (side == "SHORT")
+    assert result_side is None
+    assert reason == "WARMING_UP_DATA"
+    assert evidence["timeframe"] == "1m"
+    assert evidence["available_bars"] == 2
+    assert evidence["required_bars"] == 20
 
 
 @pytest.mark.parametrize(
-    "side,opening,high,low,close,expected",
+    "side,opening,high,low,close",
     [
-        ("LONG", 100.0, 100.2, 99.8, 100.05, "BLOCKED_LOBSTER_ENTRY_BODY_TOO_SMALL"),
-        ("SHORT", 100.0, 100.2, 99.8, 99.95, "BLOCKED_LOBSTER_ENTRY_BODY_TOO_SMALL"),
-        ("SHORT", 100.0, 100.2, 99.8, 100.1, "BLOCKED_LOBSTER_ENTRY_BODY_TOO_SMALL"),
-        ("LONG", 100.0, 100.2, 99.8, 99.9, "BLOCKED_LOBSTER_ENTRY_BODY_TOO_SMALL"),
+        ("LONG", 100.0, 100.2, 99.8, 100.05),
+        ("SHORT", 100.0, 100.2, 99.8, 99.95),
+        ("SHORT", 100.0, 100.2, 99.8, 100.1),
+        ("LONG", 100.0, 100.2, 99.8, 99.9),
     ],
 )
-def test_effective_body_and_candle_color_are_symmetric(
-    side, opening, high, low, close, expected, monkeypatch,
+def test_legacy_wrapper_does_not_evaluate_body_before_warmup(
+    side, opening, high, low, close, monkeypatch,
 ):
     from core.indicators.dual_timeframe_provider import DualTimeframeProvider
 
@@ -98,17 +98,19 @@ def test_effective_body_and_candle_color_are_symmetric(
     frame_15m = _df([{"timestamp": stamp}], 900_000)
     quote = close + 0.01 if side == "LONG" else close - 0.01
 
-    _result, reason, _evidence = evaluate_lobster_5m_dual_track_entry(
+    _result, reason, evidence = evaluate_lobster_5m_dual_track_entry(
         frame_1m, frame_5m, frame_15m, quote, quote_timestamp=now_ms,
     )
-    assert reason == expected
+    assert reason == "WARMING_UP_DATA"
+    assert evidence["timeframe"] == "1m"
+    assert evidence["required_bars"] == 20
 
 
-@pytest.mark.parametrize("side,price,expected", [
-    ("LONG", 98.0, "EXIT_BY_LOBSTER_2ATR_CIRCUIT_BREAKER"),
-    ("SHORT", 102.0, "EXIT_BY_LOBSTER_2ATR_CIRCUIT_BREAKER"),
+@pytest.mark.parametrize("side,price", [
+    ("LONG", 98.0),
+    ("SHORT", 102.0),
 ])
-def test_executable_adverse_move_triggers_symmetric_two_atr_exit(side, price, expected):
+def test_lobster_independent_adverse_risk_exit_remains_disabled(side, price):
     from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
 
     position = {
@@ -118,8 +120,7 @@ def test_executable_adverse_move_triggers_symmetric_two_atr_exit(side, price, ex
     reason, problem, evidence = evaluate_lobster_independent_exit_risk(
         position, pd.DataFrame(), pd.DataFrame(), price,
     )
-    assert (reason, problem) == (expected, None)
-    assert evidence["threshold_atr"] == 2.0
+    assert (reason, problem, evidence) == (None, None, {})
 
 
 def test_entry_candle_position_stop_is_disabled():
@@ -142,9 +143,11 @@ def test_entry_candle_position_stop_is_disabled():
     assert problem is None
 
 
-def test_net_roe_v2_lock_does_not_create_lobster_early_exit():
+def test_disabled_net_roe_lock_does_not_authorize_lobster_exit(monkeypatch):
+    import core.config
     from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
 
+    monkeypatch.setattr(core.config, "ENABLE_PROFIT_LOCK", False)
     position = {
         "symbol": "LOBSTER/USDT", "side": "LONG", "entry_price": 100.0,
         "qty": 10.0, "leverage": 5.0, "initial_margin": 200.0,
@@ -167,11 +170,11 @@ def test_net_roe_v2_lock_does_not_create_lobster_early_exit():
     assert lobster_close_authority_problem(
         "LOBSTER/USDT", "LONG", "EXIT_BY_NET_ROE_PROFIT_LOCK",
         pd.DataFrame(), position=reloaded, current_price=101.5,
-    ) == "BLOCKED_LOBSTER_CLOSE_REQUIRES_5M_TREND_STATE"
+    ) == "BLOCKED_LOBSTER_PROFIT_LOCK_DISABLED"
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_three_atr_black_swan_requires_closed_body_and_opposite_5m_band(side):
+def test_lobster_black_swan_risk_exit_remains_disabled(side):
     from core.services.lobster_5m_policy import evaluate_lobster_independent_exit_risk
 
     stamp = int(time.time() * 1000) // 60_000 * 60_000 - 60_000
@@ -201,11 +204,11 @@ def test_three_atr_black_swan_requires_closed_body_and_opposite_5m_band(side):
         position, frame_1m, frame_5m, executable,
     )
     assert problem is None
-    assert reason == "EXIT_BY_LOBSTER_3ATR_BLACK_SWAN_CIRCUIT_BREAKER"
+    assert reason is None
 
 
 @pytest.mark.parametrize("live_book", [False, True])
-def test_step4_lobster_risk_exit_uses_executable_bid_and_flattens_state(
+def test_step4_generic_waterfall_exit_does_not_close_lobster_position(
     live_book, tmp_path, monkeypatch,
 ):
     import asyncio
@@ -263,6 +266,6 @@ def test_step4_lobster_risk_exit_uses_executable_bid_and_flattens_state(
     closed = asyncio.run(execute_step4_live_waterfall_exit(
         engine, "LOBSTER/USDT", 97.9, quote_ms=now_ms,
     ))
-    assert closed is True
-    assert state.status == PositionStatus.NONE
-    assert state.current_position is None
+    assert closed is False
+    assert state.status == PositionStatus.OPEN
+    assert state.current_position is position

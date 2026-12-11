@@ -2886,6 +2886,8 @@ class PaperAccount:
                 ):
                     pos.pop(key, None)
                     meta.pop(key, None)
+                if await enforce_hard_stop(self, symbol, curr_p):
+                    continue
                 continue
 
             # ----------------------------------------------------------------

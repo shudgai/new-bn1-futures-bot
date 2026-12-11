@@ -253,17 +253,44 @@ def test_lobster_never_closes_on_v_reversal_while_mapped_midline_holds(
     assert intent.intent_type == IntentType.NONE
 
 
+@pytest.mark.parametrize("side", [Side.LONG, Side.SHORT])
+def test_lobster_exit_does_not_use_5m_mapped_midline(side, monkeypatch):
+    import core.config
+    from core.models.trading_types import IntentType, TradeIntent
+    from core.services.symbol_runner import _lobster_5m_position_policy_intent
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    start = (1_800_000_000_000 // 300_000) * 300_000
+    frame = _frame([_bar(start, 100.0)], 60_000)
+    frame.attrs["df_5m"] = _frame([
+        _bar(start - 300_000, 100.0),
+        _bar(start, 99.0 if side == Side.LONG else 101.0),
+    ], 300_000)
+    position = SimpleNamespace(
+        is_active=True, side=side, entry_price=100.0, qty=1.0,
+        open_timestamp_ms=start - 60_000,
+        stop_loss_price=0.0, take_profit_price=0.0,
+        extra={"initial_sl": 0.0},
+    )
+    active, intent = _lobster_5m_position_policy_intent(
+        SimpleNamespace(), "LOBSTER/USDT", position, frame, 100.0,
+        TradeIntent(IntentType.NONE, symbol="LOBSTER/USDT"), False,
+    )
+    assert active
+    assert intent.intent_type == IntentType.NONE
+
+
 @pytest.mark.parametrize(
-    "side,mids,expected",
+    "side,mids",
     [
-        (Side.LONG, [99.0, 100.0, 99.0], "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"),
-        (Side.SHORT, [101.0, 100.0, 101.0], "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"),
-        (Side.LONG, [99.0, 100.0, 101.0], "LOBSTER_5M_KC_STATE_UP_HOLD"),
-        (Side.SHORT, [101.0, 100.0, 99.0], "LOBSTER_5M_KC_STATE_DOWN_HOLD"),
+        (Side.LONG, [99.0, 100.0, 99.0]),
+        (Side.SHORT, [101.0, 100.0, 101.0]),
+        (Side.LONG, [99.0, 100.0, 101.0]),
+        (Side.SHORT, [101.0, 100.0, 99.0]),
     ],
 )
-def test_lobster_only_full_closes_when_mapped_midline_reverses(
-    side, mids, expected, monkeypatch,
+def test_lobster_exit_waits_for_1m_atr_data_instead_of_5m_state(
+    side, mids, monkeypatch,
 ):
     import core.config
     from core.models.trading_types import IntentType, TradeIntent
@@ -295,13 +322,7 @@ def test_lobster_only_full_closes_when_mapped_midline_reverses(
         TradeIntent(IntentType.NONE, symbol="LOBSTER/USDT"), False,
     )
     assert active
-    if "REVERSAL" in expected:
-        assert intent.intent_type == IntentType.CLOSE_ALL
-        assert intent.close_ratio == 1.0
-        assert intent.reason == expected
-    else:
-        assert intent.intent_type == IntentType.NONE
-        assert intent.reason == expected
+    assert intent.intent_type == IntentType.NONE
 
 
 def test_partial_close_does_not_arm_post_exit_reentry_guard():
@@ -466,18 +487,18 @@ def test_lobster_same_side_reentry_observes_cooldown(side):
 
 
 @pytest.mark.parametrize(
-    "side,mids,should_close",
+    "side,mids",
     [
-        (Side.LONG, [99.0, 100.0, 99.0], True),
-        (Side.LONG, [99.0, 100.0, 101.0], False),
-        (Side.LONG, [100.0, 100.0, 100.0], False),
-        (Side.SHORT, [101.0, 100.0, 101.0], True),
-        (Side.SHORT, [101.0, 100.0, 99.0], False),
-        (Side.SHORT, [100.0, 100.0, 100.0], False),
+        (Side.LONG, [99.0, 100.0, 99.0]),
+        (Side.LONG, [99.0, 100.0, 101.0]),
+        (Side.LONG, [100.0, 100.0, 100.0]),
+        (Side.SHORT, [101.0, 100.0, 101.0]),
+        (Side.SHORT, [101.0, 100.0, 99.0]),
+        (Side.SHORT, [100.0, 100.0, 100.0]),
     ],
 )
-def test_lobster_active_exit_uses_closed_native_5m_midline_turn_only(
-    side, mids, should_close, monkeypatch,
+def test_lobster_active_exit_does_not_use_5m_midline_turn(
+    side, mids, monkeypatch,
 ):
     import core.config
     from core.models.trading_types import IntentType
@@ -490,8 +511,8 @@ def test_lobster_active_exit_uses_closed_native_5m_midline_turn_only(
             base - 300_000 + i * 300_000,
             mid,
             close=(
-                mid - 0.5 if (side == Side.LONG and i == 2 and should_close)
-                else mid + 0.5 if (side == Side.SHORT and i == 2 and should_close)
+                mid - 0.5 if (side == Side.LONG and i == 2)
+                else mid + 0.5 if (side == Side.SHORT and i == 2)
                 else mid
             ),
         )
@@ -510,20 +531,12 @@ def test_lobster_active_exit_uses_closed_native_5m_midline_turn_only(
     )
 
     assert active
-    assert result.is_close is should_close
-    assert result.intent_type == (
-        IntentType.CLOSE_ALL if should_close else IntentType.NONE
-    )
-    if should_close:
-        assert result.reason == "EXIT_BY_HTF_5M_MIDLINE_REVERSAL"
+    assert not result.is_close
+    assert result.intent_type == IntentType.NONE
 
 
-@pytest.mark.parametrize("side,mid_slope,expected_close", [
-    (Side.LONG, -0.1, False), (Side.SHORT, 0.1, False),
-])
-def test_lobster_exit_waits_for_one_complete_post_entry_minute(
-    side, mid_slope, expected_close, monkeypatch,
-):
+@pytest.mark.parametrize("side", [Side.LONG, Side.SHORT])
+def test_lobster_exit_requires_1m_atr_data_not_mapped_midline(side, monkeypatch):
     import core.config
     from core.models.trading_types import IntentType
     from core.services.symbol_runner import _lobster_5m_position_policy_intent
@@ -531,7 +544,7 @@ def test_lobster_exit_waits_for_one_complete_post_entry_minute(
     base = 1_700_000_000_000
     frame = _frame([
         {**_bar(base - 60_000, 100.0), "mapped_5m_kc_middle": 100.2},
-        {**_bar(base, 100.0), "mapped_5m_kc_middle": 100.2 + mid_slope},
+        {**_bar(base, 100.0), "mapped_5m_kc_middle": 100.0},
     ], 60_000)
     position = SimpleNamespace(
         is_active=True, side=side, entry_price=100, qty=1,
@@ -541,7 +554,7 @@ def test_lobster_exit_waits_for_one_complete_post_entry_minute(
         SimpleNamespace(), "LOBSTER/USDT", position, frame, 100,
         SimpleNamespace(is_close=False, reason="", intent_type=IntentType.NONE), False,
     )
-    assert active and intent.is_close is expected_close
+    assert active and not intent.is_close
 
 
 @pytest.mark.parametrize("side,previous,current", [
@@ -610,16 +623,16 @@ def test_lobster_policy_clears_legacy_partial_without_reintroducing_disabled_sto
 
 
 @pytest.mark.parametrize(
-    "side,mids,expected",
+    "side,mids",
     [
-        ("LONG", [99.0, 100.0, 101.0], "BLOCKED_LOBSTER_5M_TREND_CONTINUES"),
-        ("LONG", [99.0, 100.0, 99.0], None),
-        ("SHORT", [101.0, 100.0, 99.0], "BLOCKED_LOBSTER_5M_TREND_CONTINUES"),
-        ("SHORT", [101.0, 100.0, 101.0], None),
+        ("LONG", [99.0, 100.0, 101.0]),
+        ("LONG", [99.0, 100.0, 99.0]),
+        ("SHORT", [101.0, 100.0, 99.0]),
+        ("SHORT", [101.0, 100.0, 101.0]),
     ],
 )
-def test_lobster_final_close_authority_requires_post_entry_mapped_midline_turn(
-    side, mids, expected, monkeypatch,
+def test_lobster_final_close_authority_rejects_legacy_5m_exit_reason(
+    side, mids, monkeypatch,
 ):
     import core.config
     from core.services.lobster_5m_policy import lobster_close_authority_problem
@@ -632,8 +645,8 @@ def test_lobster_final_close_authority_requires_post_entry_mapped_midline_turn(
             start - 300_000 + i * 300_000,
             mid,
             close=(
-                mid - 0.5 if (side == "LONG" and i == 2 and expected is None)
-                else mid + 0.5 if (side == "SHORT" and i == 2 and expected is None)
+                mid - 0.5 if (side == "LONG" and i == 2)
+                else mid + 0.5 if (side == "SHORT" and i == 2)
                 else mid
             ),
         )
@@ -646,7 +659,7 @@ def test_lobster_final_close_authority_requires_post_entry_mapped_midline_turn(
         frame, frame_5m, position=position,
     )
 
-    assert problem == expected
+    assert problem is not None
 
 
 def test_lobster_final_close_authority_blocks_other_automatic_exits_and_keeps_hard_stop():
@@ -655,10 +668,10 @@ def test_lobster_final_close_authority_blocks_other_automatic_exits_and_keeps_ha
     assert lobster_close_authority_problem(
         "龙虾/USDT", "LONG", "MTF_KC_STATE_MACHINE_UPTREND_REVERSAL_EXIT",
         None,
-    ) == "BLOCKED_LOBSTER_CLOSE_REQUIRES_5M_TREND_STATE"
+    ) == "BLOCKED_LOBSTER_CLOSE_REQUIRES_CLOSED_HTF_STRUCTURE"
     assert lobster_close_authority_problem(
         "龙虾/USDT", "LONG", "EXIT_INITIAL_ATR_HARD_STOP", None,
-        position={"side": "LONG", "stop_loss_price": 99.0},
+        position={"symbol": "龙虾/USDT", "side": "LONG", "entry_price": 100.0},
         current_price=98.0,
     ) is None
 

@@ -60,7 +60,7 @@ def test_macro_entry_bar_keeps_account_and_market_emergency_exits():
         )
 
 
-def test_macro_entry_bar_allows_verified_lobster_outer_turn_but_not_ordinary_exit():
+def test_macro_entry_bar_blocks_htf_exit_but_keeps_hard_stop_authority():
     entry_bar = current_candle_open_ms(1_700_000_000_000) // 300_000 * 300_000
     position = {
         "symbol": "LOBSTER/USDT",
@@ -72,10 +72,16 @@ def test_macro_entry_bar_allows_verified_lobster_outer_turn_but_not_ordinary_exi
 
     assert not entry_candle_exit_allowed(
         position, 99.0, now_ms,
-        "EXIT_BY_LOBSTER_5M_EMA7_1M_KC_MIDLINE_REVERSAL",
+        "EXIT_BY_HTF_5M_MIDLINE_REVERSAL",
+    )
+    assert not entry_candle_exit_allowed(
+        position, 101.0, now_ms, "KC_OUTER_PEAK_TURN",
     )
     assert entry_candle_exit_allowed(
-        position, 101.0, now_ms, "KC_OUTER_PEAK_TURN",
+        position, 98.0, now_ms, "CIRCUIT_BREAKER_HARD_SL",
+    )
+    assert entry_candle_exit_allowed(
+        position, 99.0, now_ms, "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
     )
 
 

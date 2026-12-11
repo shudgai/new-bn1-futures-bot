@@ -40,9 +40,16 @@ def test_per_position_hard_stop_is_disabled_for_other_strategies(monkeypatch, en
 
 
 @pytest.mark.parametrize('side,price', [('LONG', 1.), ('SHORT', 1000.)])
-def test_wild_swing_same_entry_bar_hard_stop_does_not_close(side, price):
+def test_lobster_hard_stop_closes_even_on_entry_bar(side, price, monkeypatch):
+    import core.config
+    from core.services.execution_manager import ExecutionManager
+
+    monkeypatch.setattr(core.config, 'PORT', 8006)
+    close_position = AsyncMock(return_value=True)
+    monkeypatch.setattr(ExecutionManager, 'close_position', close_position)
     p = dict(
         side=side,
+        symbol='LOBSTER/USDT',
         entry_mode='WILD_SWING',
         entry_price=100.,
         qty=1.,
@@ -60,18 +67,24 @@ def test_wild_swing_same_entry_bar_hard_stop_does_not_close(side, price):
         close_position=AsyncMock(return_value=True),
     )
 
-    assert hard_stop_reason(p, price) is None
-    assert not asyncio.run(enforce_hard_stop(account, 'LOBSTER/USDT', price))
-    account.close_position.assert_not_awaited()
-    account.save_state.assert_not_called()
+    assert hard_stop_reason(p, price) == 'CIRCUIT_BREAKER_HARD_SL'
+    assert asyncio.run(enforce_hard_stop(account, 'LOBSTER/USDT', price))
+    close_position.assert_awaited_once()
+    assert close_position.await_args.args[3] == 'CIRCUIT_BREAKER_HARD_SL'
 
 
 @pytest.mark.parametrize('side,price', [('LONG', 1.), ('SHORT', 1000.)])
-def test_instant_quote_exit_does_not_execute_position_hard_stop(side, price):
+def test_instant_quote_exit_executes_lobster_hard_stop(side, price, monkeypatch):
+    import core.config
     from core.engine import TradingEngine
+    from core.services.execution_manager import ExecutionManager
 
+    monkeypatch.setattr(core.config, 'PORT', 8006)
+    close_position = AsyncMock(return_value=True)
+    monkeypatch.setattr(ExecutionManager, 'close_position', close_position)
     position = dict(
         side=side,
+        symbol='LOBSTER/USDT',
         entry_mode='WILD_SWING',
         entry_price=100.,
         qty=1.,
@@ -88,10 +101,11 @@ def test_instant_quote_exit_does_not_execute_position_hard_stop(side, price):
     )
     engine = SimpleNamespace(account=account)
 
-    assert not asyncio.run(TradingEngine._instant_quote_exit(
+    assert asyncio.run(TradingEngine._instant_quote_exit(
         engine, 'LOBSTER/USDT', price, 1000.,
     ))
-    account.close_position.assert_not_awaited()
+    close_position.assert_awaited_once()
+    assert close_position.await_args.args[3] == 'CIRCUIT_BREAKER_HARD_SL'
 
 
 def test_channel_hard_stop_failure_does_not_create_retry_ticket():

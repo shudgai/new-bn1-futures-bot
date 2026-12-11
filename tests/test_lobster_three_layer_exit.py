@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from core.services.exits.lobster_three_layer_exit import (
     compute_ladder_lock_state,
@@ -57,7 +58,10 @@ def test_1m_reversal_without_closed_5m_unlock_does_not_close():
     assert details["reason"] == "HOLD"
 
 
-def test_7_tier_lock_is_skipped_when_profit_lock_disabled():
+def test_legacy_7_tier_lock_is_skipped_when_profit_lock_disabled(monkeypatch):
+    import core.config
+
+    monkeypatch.setattr(core.config, "ENABLE_PROFIT_LOCK", False)
     assert compute_ladder_lock_state(2.6) == (1, 0.5)
     assert compute_ladder_lock_state(9.0) == (4, 5.8)
     assert compute_ladder_lock_state(18.0) == (7, 15.0)
@@ -82,7 +86,63 @@ def test_7_tier_lock_is_skipped_when_profit_lock_disabled():
     assert "net_roi_profit_lock_state" not in pos["extra"]
 
 
-def test_kc_outer_peak_and_valley_turn_exit():
+@pytest.mark.parametrize("as_snapshot", [False, True])
+def test_enabled_net_roe_lock_uses_v2_floor_and_persists_position_state(
+    as_snapshot, monkeypatch,
+):
+    import core.config
+    from core.models.trading_types import PositionSnapshot, Side
+    from core.services.lobster_5m_policy import lobster_close_authority_problem
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    monkeypatch.setattr(core.config, "ENABLE_PROFIT_LOCK", True)
+    if as_snapshot:
+        position = PositionSnapshot(
+            symbol="LOBSTER/USDT",
+            side=Side.LONG,
+            entry_price=100.0,
+            qty=10.0,
+            leverage=10.0,
+            margin=100.0,
+        )
+    else:
+        position = _make_pos(
+            side="LONG", entry_price=100.0, leverage=10.0, quantity=10.0,
+        )
+        position.update({"symbol": "LOBSTER/USDT", "margin": 100.0})
+
+    frame = _make_frame([])
+    reason, ratio, _ = evaluate_lobster_three_layer_exit(
+        frame, position, 100.7,
+    )
+    assert reason is None
+    assert ratio == 0.0
+    extra = position.extra if as_snapshot else position["extra"]
+    assert extra["net_roe_profit_lock_state"]["profit_lock_active"] is False
+
+    reason, ratio, _ = evaluate_lobster_three_layer_exit(
+        frame, position, 101.5,
+    )
+    assert reason is None
+    assert ratio == 0.0
+    lock_state = extra["net_roe_profit_lock_state"]
+    assert lock_state["profit_lock_active"] is True
+    assert lock_state["profit_lock_floor"] == 5.0
+
+    reason, ratio, details = evaluate_lobster_three_layer_exit(
+        frame, position, 100.5,
+    )
+    assert reason == "EXIT_BY_NET_ROE_PROFIT_LOCK"
+    assert ratio == 1.0
+    assert details["lock_type"] == "NET_ROE_5_POINT_STAGES_V2"
+    assert details["current_net_roe_pct"] < details["floor_net_roe_pct"]
+    assert lobster_close_authority_problem(
+        "LOBSTER/USDT", "LONG", reason, frame,
+        position=position, current_price=100.5,
+    ) is None
+
+
+def test_kc_outer_turn_does_not_close_without_confirmed_htf_reversal():
     base = 1_800_000_000_000
     # LONG: t-2 above kc_upper, t-1 turns down (close < open)
     frame_long = _make_frame([
@@ -91,8 +151,8 @@ def test_kc_outer_peak_and_valley_turn_exit():
     ])
     pos_long = _make_pos(side="LONG", entry_price=1.0, leverage=5.0, entry_ts_ms=base)
     reason, ratio, _ = evaluate_lobster_three_layer_exit(frame_long, pos_long, 1.014)
-    assert reason == "KC_OUTER_PEAK_TURN"
-    assert ratio == 1.0
+    assert reason is None
+    assert ratio == 0.0
 
     # SHORT: t-2 below kc_lower, t-1 turns up (close > open)
     frame_short = _make_frame([
@@ -101,5 +161,5 @@ def test_kc_outer_peak_and_valley_turn_exit():
     ])
     pos_short = _make_pos(side="SHORT", entry_price=1.0, leverage=5.0, entry_ts_ms=base)
     reason, ratio, _ = evaluate_lobster_three_layer_exit(frame_short, pos_short, 0.986)
-    assert reason == "KC_OUTER_VALLEY_TURN"
-    assert ratio == 1.0
+    assert reason is None
+    assert ratio == 0.0
