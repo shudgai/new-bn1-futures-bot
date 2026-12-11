@@ -320,11 +320,11 @@ def _lobster_structure_problem(side, candle, quote, atr):
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_INVALID"
         kc_position = (close - lower) / channel_width
         ma15_bias_atr = abs(close - ma15) / atr
-        if side == "LONG" and kc_position > 0.80:
+        if side == "LONG" and kc_position > 0.95:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_ROOF_CHASE"
-        if side == "SHORT" and kc_position < 0.20:
+        if side == "SHORT" and kc_position < 0.05:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_FLOOR_CHASE"
-        if ma15_bias_atr > 2.5:
+        if ma15_bias_atr > 3.0:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_MA15_BIAS"
         if side == "LONG" and upper_wick > 1.5 * body and close < high:
             return "BLOCKED_MACRO_CANDLE_STRUCTURE_LONG_WICK_EXHAUSTION"
@@ -395,9 +395,13 @@ def evaluate_lobster_3m1m_entry(
             )
             latest_close_ms = latest_open_ms + interval_ms
             age_ms = snapshot_ms - latest_close_ms
-            if latest_open_ms <= 0 or age_ms < 0 or age_ms >= interval_ms:
+            # Allow 5s clock skew and 15s bar-boundary cache write grace window.
+            if latest_open_ms <= 0 or age_ms < -5_000 or age_ms >= interval_ms + 15_000:
                 return None, "BLOCKED_LOBSTER_ENTRY_DATA_STALE", {
                     "timeframe": timeframe,
+                    "snapshot_ms": snapshot_ms,
+                    "latest_open_ms": latest_open_ms,
+                    "latest_close_ms": latest_close_ms,
                     "age_ms": age_ms,
                 }
 
@@ -512,30 +516,27 @@ def evaluate_lobster_3m1m_entry(
         if width_5m < MIN_CHANNEL_WIDTH_PCT or width_1m < MIN_CHANNEL_WIDTH_PCT:
             return None, "BLOCKED_NARROW_KC_RANGE", evidence
 
+        from core.config import SLIPPAGE_PCT, TAKER_FEE_RATE
+        round_trip_cost_pct = 2.0 * (max(0.0, float(TAKER_FEE_RATE)) + max(0.0, float(SLIPPAGE_PCT)))
+        expected_move_pct = (atr_1m / quote_value) if quote_value > 0 else 0.0
+        if round_trip_cost_pct > 0 and expected_move_pct < 1.5 * round_trip_cost_pct:
+            return None, "BLOCKED_LOW_EXPECTED_VOLATILITY_COST_COVERAGE", {
+                **evidence,
+                "expected_move_pct": expected_move_pct,
+                "min_cost_covered_move_pct": 1.5 * round_trip_cost_pct,
+            }
+
         long_macro = close_5m > ema_curr and slope_pct >= MIN_EMA7_SLOPE_PCT
         short_macro = close_5m < ema_curr and slope_pct <= -MIN_EMA7_SLOPE_PCT
-        long_reversal_confirmed = (
-            prior_slope_pct <= 0
-            and turn_slope_pct > 0
-            and close_turn_5m > ema_turn
-            and close_5m > close_turn_5m
-            and long_macro
+        adaptive_min_slope = (
+            min(MIN_EMA7_SLOPE_PCT, 0.15 * (atr_1m / max(close_5m, 1e-9)))
+            if atr_1m > 0 and close_5m > 0 else MIN_EMA7_SLOPE_PCT
         )
-        short_reversal_confirmed = (
-            prior_slope_pct >= 0
-            and turn_slope_pct < 0
-            and close_turn_5m < ema_turn
-            and close_5m < close_turn_5m
-            and short_macro
-        )
-        evidence["reversal_confirmed"] = (
-            long_reversal_confirmed or short_reversal_confirmed
-        )
-        side_hint = (
-            "LONG" if long_reversal_confirmed
-            else "SHORT" if short_reversal_confirmed
-            else None
-        )
+        long_macro = close_5m > ema_curr and slope_pct >= adaptive_min_slope
+        short_macro = close_5m < ema_curr and slope_pct <= -adaptive_min_slope
+        evidence["adaptive_min_ema7_slope_pct"] = adaptive_min_slope
+        evidence["reversal_confirmed"] = bool(long_macro or short_macro)
+        side_hint = "LONG" if long_macro else "SHORT" if short_macro else None
         if side_hint == "LONG" and quote_value > (
             float(row_1m["kc_upper"])
             + max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
