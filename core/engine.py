@@ -2761,15 +2761,8 @@ class TradingEngine:
     def _wait_authority_entry_margin(wallet, available, leverage):
         if not all(math.isfinite(v) and v > 0 for v in (wallet, leverage)):
             return 0.0
-        from core.config import (
-            PAPER_TRADING,
-            PORT,
-            TAKER_FEE_RATE,
-            paper_8006_margin_budget,
-        )
+        from core.config import TAKER_FEE_RATE
 
-        if PAPER_TRADING and PORT == 8006:
-            return paper_8006_margin_budget(wallet)
         if not math.isfinite(available) or available <= 0:
             return 0.0
 

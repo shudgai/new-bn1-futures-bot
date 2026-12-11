@@ -3616,9 +3616,20 @@ class BinanceTestnetAccount:
             automatic_entry_kc_structure_problem,
             post_close_reentry_problem,
         )
-        structure_problem = None if _lobster_verified_entry else automatic_entry_kc_structure_problem(
-            side, _guard_frame, entry_context, reason,
-            account=self, symbol=symbol,
+        wait_authority_entry = (
+            (entry_context or {}).get("entry_authority") == "WAIT"
+        )
+        structure_problem = (
+            None
+            if _lobster_verified_entry or wait_authority_entry
+            else automatic_entry_kc_structure_problem(
+                side,
+                _guard_frame,
+                entry_context,
+                reason,
+                account=self,
+                symbol=symbol,
+            )
         )
         if structure_problem:
             self.log(
@@ -3628,7 +3639,9 @@ class BinanceTestnetAccount:
             )
             return False
         post_close_problem = (
-            None if _lobster_verified_entry else post_close_reentry_problem(
+            None
+            if _lobster_verified_entry or wait_authority_entry
+            else post_close_reentry_problem(
                 self,
                 symbol,
                 side,
@@ -3853,6 +3866,9 @@ class BinanceTestnetAccount:
         單是訊號當下價、限價單是掛單目標價），sl/tp 距離以它為基準換算，
         再套用到實際成交價上，讓成交價比預期更好時，止損止盈距離維持
         原本規劃的寬度，不會因為成交價落差而跟著偏移。"""
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+
+        lobster_policy_active = lobster_5m_policy_enabled(symbol)
         try:
             if structural_stop is not None:
                 sign = 1 if side == 'LONG' else -1

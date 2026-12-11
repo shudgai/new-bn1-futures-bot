@@ -270,7 +270,7 @@ def test_lobster_margin_sizing_preserves_non_8006_runtime(monkeypatch):
     ) < 100.0
 
 
-def test_8006_paper_margin_sizing_uses_85_percent_of_total_balance(monkeypatch):
+def test_8006_wait_authority_margin_is_capped_at_half_wallet(monkeypatch):
     from core.engine import TradingEngine
     import core.config as config
 
@@ -283,4 +283,4 @@ def test_8006_paper_margin_sizing_uses_85_percent_of_total_balance(monkeypatch):
     ) == pytest.approx(expected)
     assert TradingEngine._wait_authority_entry_margin(
         1_000.0, 600.0, 5,
-    ) == pytest.approx(expected)
+    ) == pytest.approx(500.0)

@@ -698,7 +698,7 @@ def test_wait_testnet_submission_reconciles_fills_before_consuming_claim(
         _submit_wait_entry(engine, symbol, frame, candidate),
     )
 
-    assert submitted is opened, account_logs
+    assert submitted is opened, account_logs[-12:]
     assert exchange.order["params"]["newClientOrderId"] == (
         "WAIT" + candidate["trigger_id"][:32]
     )
@@ -792,7 +792,7 @@ def test_wait_runner_to_paper_account_revalidates_and_consumes_claim(
         engine, symbol, frame, candidate,
     ))
 
-    assert opened is True
+    assert opened is True, account.logs[-12:]
     position = account.positions[symbol]
     assert position["entry_authority_claim_id"] == candidate["trigger_id"]
     assert position["position_uuid"] == authority.position_uuid_for_trigger(

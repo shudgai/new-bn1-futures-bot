@@ -1538,9 +1538,13 @@ class PaperAccount:
             or _lobster_entry_meta.get("is_manual") in (True, "true", "TRUE")
             or str(_lobster_entry_meta.get("source") or "").upper() == "MANUAL"
         )
+        _wait_authority_entry = (
+            _lobster_entry_meta.get("entry_authority") == "WAIT"
+        )
         if (
             _lobster_policy_active
             and not _lobster_manual_entry
+            and not _wait_authority_entry
             and not _lobster_verified_entry
         ):
             self.open_reject_reasons[symbol] = "BLOCKED_LOBSTER_FINAL_5M_STATE_REVALIDATION"
@@ -1584,9 +1588,17 @@ class PaperAccount:
             automatic_entry_kc_structure_problem,
             post_close_reentry_problem,
         )
-        structure_problem = None if _lobster_verified_entry else automatic_entry_kc_structure_problem(
-            side, _guard_frame, entry_context, reason,
-            account=self, symbol=symbol,
+        structure_problem = (
+            None
+            if _lobster_verified_entry or _wait_authority_entry
+            else automatic_entry_kc_structure_problem(
+                side,
+                _guard_frame,
+                entry_context,
+                reason,
+                account=self,
+                symbol=symbol,
+            )
         )
         if structure_problem:
             self.open_reject_reasons[symbol] = structure_problem
@@ -1597,7 +1609,9 @@ class PaperAccount:
             )
             return False
         post_close_problem = (
-            None if _lobster_verified_entry else post_close_reentry_problem(
+            None
+            if _lobster_verified_entry or _wait_authority_entry
+            else post_close_reentry_problem(
                 self,
                 symbol,
                 side,

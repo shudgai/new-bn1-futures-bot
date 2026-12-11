@@ -1103,13 +1103,21 @@ async def validate_entry_at_execution(
 ) -> tuple[bool, str]:
     """Load the latest permitted snapshot, then run the pure entry calculator."""
     payload = context if isinstance(context, Mapping) else {}
+    nested_context = payload.get("meta")
+    wait_authority = (
+        payload.get("entry_authority") == "WAIT"
+        or (
+            isinstance(nested_context, Mapping)
+            and nested_context.get("entry_authority") == "WAIT"
+        )
+    )
     from core.services.lobster_5m_policy import (
         lobster_5m_policy_enabled,
         lobster_last_entry_5m_bar_ms,
         lobster_quote_timestamp_is_fresh,
         lobster_5m_state_entry_authorized,
     )
-    if lobster_5m_policy_enabled(symbol):
+    if lobster_5m_policy_enabled(symbol) and not wait_authority:
         nested = payload.get("meta")
         lobster_context = nested if isinstance(nested, Mapping) else payload
         is_manual = bool(
