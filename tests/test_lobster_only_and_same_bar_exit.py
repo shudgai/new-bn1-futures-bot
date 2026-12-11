@@ -270,7 +270,7 @@ def test_lobster_margin_sizing_preserves_non_8006_runtime(monkeypatch):
     ) < 100.0
 
 
-def test_8006_wait_authority_margin_is_capped_at_half_wallet(monkeypatch):
+def test_8006_wait_authority_margin_uses_85_percent_wallet_budget(monkeypatch):
     from core.engine import TradingEngine
     import core.config as config
 
@@ -282,5 +282,26 @@ def test_8006_wait_authority_margin_is_capped_at_half_wallet(monkeypatch):
         1_000.0, 600.0, 5, "LOBSTER/USDT",
     ) == pytest.approx(expected)
     assert TradingEngine._wait_authority_entry_margin(
+        1_000.0, 1_000.0, 5,
+    ) == pytest.approx(expected)
+    fee_safe_available = (
+        600.0 / (1.0 + 5.0 * config.TAKER_FEE_RATE)
+    ) * 0.95
+    assert TradingEngine._wait_authority_entry_margin(
         1_000.0, 600.0, 5,
-    ) == pytest.approx(500.0)
+    ) == pytest.approx(fee_safe_available)
+
+
+def test_non_8006_wait_authority_keeps_half_wallet_limit(monkeypatch):
+    from core.engine import TradingEngine
+    import core.config as config
+
+    monkeypatch.setattr(config, "PAPER_TRADING", True)
+    monkeypatch.setattr(config, "PORT", 8008)
+
+    fee_safe_available = (
+        600.0 / (1.0 + 5.0 * config.TAKER_FEE_RATE)
+    ) * 0.95
+    assert TradingEngine._wait_authority_entry_margin(
+        1_000.0, 600.0, 5,
+    ) == pytest.approx(min(500.0, fee_safe_available))

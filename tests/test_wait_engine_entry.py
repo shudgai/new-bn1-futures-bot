@@ -464,7 +464,11 @@ def test_startup_does_not_recover_wait_position_with_quantity_mismatch(tmp_path)
     assert state_machine.current_position is None
 
 
-def test_wait_entry_uses_shared_submit_lock_and_half_wallet_cap(tmp_path):
+def test_wait_entry_uses_shared_submit_lock_and_8006_85_percent_cap(
+    tmp_path, monkeypatch,
+):
+    from core import config
+    monkeypatch.setattr(config, "PORT", 8006)
     authority = WaitEntryAuthority(tmp_path / "wait.json")
     engine = _engine(authority)
     trigger = _claimed_trigger(authority)
@@ -491,11 +495,11 @@ def test_wait_entry_uses_shared_submit_lock_and_half_wallet_cap(tmp_path):
     submitted = engine.account.calls[0]
     from core.config import TAKER_FEE_RATE
     expected_amount = min(
-        200.0 * 0.50,
+        200.0 * 0.85,
         (180.0 / (1.0 + 5.0 * TAKER_FEE_RATE)) * 0.95,
     )
     assert submitted["amount_usdt"] == pytest.approx(expected_amount)
-    assert submitted["amount_usdt"] <= 200.0 * 0.50
+    assert submitted["amount_usdt"] <= 200.0 * 0.85
     assert submitted["entry_context"]["source"] == "WAIT_1M"
     assert submitted["entry_context"]["entry_authority"] == "WAIT"
     assert submitted["entry_context"]["is_manual"] is False
@@ -745,7 +749,11 @@ def test_wait_engine_quarantines_other_unknown_claims_before_account_submit(tmp_
     )
 
 
-def test_kc2bar_engine_entry_uses_durable_claim_and_half_wallet_cap(tmp_path):
+def test_kc2bar_engine_entry_uses_durable_claim_and_8006_85_percent_cap(
+    tmp_path, monkeypatch,
+):
+    from core import config
+    monkeypatch.setattr(config, "PORT", 8006)
     authority = WaitEntryAuthority(tmp_path / "wait.json")
     engine = _engine(authority)
     signal = {
@@ -795,10 +803,10 @@ def test_kc2bar_engine_entry_uses_durable_claim_and_half_wallet_cap(tmp_path):
     submitted = engine.account.calls[0]
     from core.config import TAKER_FEE_RATE
     expected_amount = min(
-        200.0 * 0.50,
+        200.0 * 0.85,
         (180.0 / (1.0 + 5.0 * TAKER_FEE_RATE)) * 0.95,
     )
     assert submitted["amount_usdt"] == pytest.approx(expected_amount)
-    assert submitted["amount_usdt"] <= 200.0 * 0.50
+    assert submitted["amount_usdt"] <= 200.0 * 0.85
     assert submitted["entry_context"]["source"] == "KC2BAR_1M"
     assert submitted["entry_context"]["entry_authority"] == "KC2BAR"
