@@ -207,6 +207,7 @@ def test_new_exchange_position_resets_only_prior_exit_tracking():
         "highest_pnl_pct": 0.05,
         "breakeven_locked": True,
         "peak_trailing_state": {"peak": 105.0},
+        "lobster_intrabar_exit_state_v1": {"pending_reason": "STALE"},
         "sl": 98.0,
         "initial_sl": 97.0,
     }
@@ -229,6 +230,7 @@ def test_new_exchange_position_resets_only_prior_exit_tracking():
     assert metadata["highest_pnl_pct"] == 0.0
     assert metadata["breakeven_locked"] is False
     assert "peak_trailing_state" not in metadata
+    assert "lobster_intrabar_exit_state_v1" not in metadata
     assert metadata["sl"] == 98.0
     assert metadata["initial_sl"] == 97.0
 

@@ -643,7 +643,7 @@ def lobster_5m_ema7_1m_midline_exit_evidence(
     if frame_3m is None and isinstance(attrs, dict):
         frame_3m = attrs.get("df_3m")
     return evaluate_lobster_kc_exit(
-        frame_1m, side, position, frame_3m=frame_3m,
+        frame_1m, side, position, frame_3m=frame_3m, now_ms=now_ms,
     )
 
 
@@ -926,6 +926,44 @@ def lobster_close_authority_problem(
             if ENABLE_PROFIT_LOCK
             else "BLOCKED_LOBSTER_PROFIT_LOCK_DISABLED"
         )
+
+    from core.services.lobster_kc_exit_monitor import (
+        LOBSTER_LIVE_EXIT_STATE_KEY,
+        EXIT_REASONS,
+    )
+    live_exit_reasons = {
+        EXIT_REASONS["INTRABAR_SPIKE"],
+        EXIT_REASONS["PEAK_RETRACE"],
+    }
+    if reason_upper in live_exit_reasons:
+        position_data = (
+            dict(position) if isinstance(position, dict)
+            else position.to_dict() if callable(getattr(position, "to_dict", None))
+            else vars(position) if position is not None else {}
+        )
+        position_extra = dict(position_data.get("extra") or {})
+        if isinstance(metadata, dict):
+            position_extra.update(metadata)
+        state = position_extra.get(LOBSTER_LIVE_EXIT_STATE_KEY)
+        try:
+            live_entry_price = float(state.get("entry_price") or 0.0)
+            held_entry_price = float(position_data.get("entry_price") or 0.0)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            live_entry_price = held_entry_price = 0.0
+        if (
+            isinstance(state, dict)
+            and state.get("pending_reason") == reason_upper
+            and state.get("side") == str(side or "").upper()
+            and math.isclose(
+                live_entry_price,
+                held_entry_price,
+                rel_tol=1e-12,
+                abs_tol=0.0,
+            )
+            and live_entry_price > 0
+        ):
+            return None
+        return "BLOCKED_LOBSTER_INTRABAR_EXIT_UNCONFIRMED"
 
     if reason_upper not in LOBSTER_TREND_EXIT_REASONS:
         from core.services.exits.authorized_position_exit import (

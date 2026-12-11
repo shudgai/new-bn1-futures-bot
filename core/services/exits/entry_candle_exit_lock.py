@@ -24,6 +24,7 @@ _RESET_EXIT_STATE_KEYS = (
     "profit_true_pivot_exit_pending_v1",
     "channel_peak_profit_exit_state",
     "lobster_1m_kc_exit_state_v1",
+    "lobster_intrabar_exit_state_v1",
     "open_timestamp",
     "entry_kline_open_time",
 )

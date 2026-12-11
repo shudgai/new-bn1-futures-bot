@@ -1624,16 +1624,59 @@ def _lobster_5m_position_policy_intent(
         frame_15m=frame_15m,
         now_ms=quote_timestamp or attrs.get("snapshot_ms"),
     )
-    from core.services.lobster_kc_exit_monitor import LOBSTER_EXIT_STATE_KEY
-    monitor_state = (
-        position.extra.get(LOBSTER_EXIT_STATE_KEY)
-        if isinstance(position.extra, dict) else None
+    from core.services.lobster_kc_exit_monitor import (
+        LOBSTER_EXIT_STATE_KEY,
+        LOBSTER_LIVE_EXIT_STATE_KEY,
     )
+    position_extra = position.extra if isinstance(position.extra, dict) else {}
+    position.extra = position_extra
+    monitor_state = position_extra.get(LOBSTER_EXIT_STATE_KEY)
+    live_state = position_extra.get(LOBSTER_LIVE_EXIT_STATE_KEY)
+    if isinstance(monitor_state, dict) and isinstance(live_state, dict):
+        monitor_state[LOBSTER_LIVE_EXIT_STATE_KEY] = dict(live_state)
     account_meta = getattr(account, "position_meta", None)
-    if isinstance(monitor_state, dict) and isinstance(account_meta, dict):
+    if isinstance(account_meta, dict):
         symbol_meta = account_meta.setdefault(symbol, {})
-        if isinstance(symbol_meta, dict) and symbol_meta.get(LOBSTER_EXIT_STATE_KEY) != monitor_state:
-            symbol_meta[LOBSTER_EXIT_STATE_KEY] = dict(monitor_state)
+        changed = False
+
+        def persisted_state_value(value):
+            if not isinstance(value, dict):
+                return value
+            return {
+                key: persisted_state_value(item)
+                for key, item in value.items()
+                if key != "quote_timestamp_ms"
+            }
+
+        if isinstance(symbol_meta, dict):
+            for key, value in (
+                (LOBSTER_EXIT_STATE_KEY, monitor_state),
+                (LOBSTER_LIVE_EXIT_STATE_KEY, live_state),
+            ):
+                if isinstance(value, dict):
+                    previous = symbol_meta.get(key)
+                    if persisted_state_value(previous) != persisted_state_value(value):
+                        changed = True
+                    symbol_meta[key] = dict(value)
+            if isinstance(live_state, dict):
+                for key in ("highest_price", "lowest_price"):
+                    value = live_state.get(key)
+                    if value is not None and symbol_meta.get(key) != value:
+                        symbol_meta[key] = value
+                        changed = True
+        account_position = getattr(account, "positions", {}).get(symbol)
+        if isinstance(account_position, dict) and isinstance(live_state, dict):
+            account_extra = account_position.get("extra")
+            if not isinstance(account_extra, dict):
+                account_extra = {}
+                account_position["extra"] = account_extra
+            account_extra[LOBSTER_LIVE_EXIT_STATE_KEY] = dict(live_state)
+            if isinstance(monitor_state, dict):
+                account_extra[LOBSTER_EXIT_STATE_KEY] = dict(monitor_state)
+            for key in ("highest_price", "lowest_price"):
+                if live_state.get(key) is not None:
+                    account_position[key] = live_state[key]
+        if changed:
             save_account = getattr(account, "save_state", None)
             if callable(save_account):
                 save_account()

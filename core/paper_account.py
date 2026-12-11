@@ -727,6 +727,20 @@ class PaperAccount:
 
         entry_context = dict(entry_context or {})
         entry_context.setdefault("account_balance", float(self.get_wallet_balance()))
+        if symbol not in self.positions:
+            from core.services.post_exit_reentry_guard import (
+                same_1m_exit_lock_problem,
+            )
+            exit_bar_problem = same_1m_exit_lock_problem(
+                self, symbol, now_ms=int(time.time() * 1000),
+            )
+            if exit_bar_problem:
+                self.open_reject_reasons[symbol] = exit_bar_problem
+                self.log(
+                    f"ENTRY_GATE {symbol} {exit_bar_problem}",
+                    "WARNING",
+                )
+                return False
         signal_id = entry_context.get("signal_id") or CentralEntryGate.generate_signal_id(symbol, side, str(reason or "OPEN"))
         entry_context["signal_id"] = signal_id
         entry_method_authority = entry_context.get("entry_method_authority")
@@ -1799,6 +1813,11 @@ class PaperAccount:
             from core.services.exits.hard_stop_service import NEW_POSITION_LOSS_POLICY
 
             entry_context["position_loss_policy"] = NEW_POSITION_LOSS_POLICY
+            if is_lobster_policy_active:
+                entry_context.pop("lobster_1m_kc_exit_state_v1", None)
+                entry_context.pop("lobster_intrabar_exit_state_v1", None)
+                entry_context.pop("highest_price", None)
+                entry_context.pop("lowest_price", None)
             pos = {
                 "symbol": symbol,
                 "side": side,
@@ -1820,6 +1839,9 @@ class PaperAccount:
                 "trend_lock_state": {"side": side, "outer_rail_touched": False},
                 **entry_context,
             }
+            if is_lobster_policy_active:
+                pos["highest_price"] = execution_price
+                pos["lowest_price"] = execution_price
             if entry_mode == "CHANNEL_SWING":
                 initialize_atr_protection(pos, execution_price, side, atr, initial_stop=structural_stop)
                 entry_context.update({key: pos[key] for key in
@@ -1838,6 +1860,15 @@ class PaperAccount:
                 "trend_lock_state": pos["trend_lock_state"],
                 **entry_context,
             }
+            if is_lobster_policy_active:
+                self.position_meta[symbol]["highest_price"] = execution_price
+                self.position_meta[symbol]["lowest_price"] = execution_price
+            from core.services.post_exit_reentry_guard import (
+                record_lobster_reentry_fill,
+            )
+            record_lobster_reentry_fill(
+                self, symbol, side, entry_context,
+            )
             if (entry_mode not in ('CHANNEL_SWING', 'WILD_SWING')
                     and not trend_managed):
                 # 自動掛出 50% Limit TP1
@@ -2684,6 +2715,12 @@ class PaperAccount:
                 "reason": close_reason,
                 **{key: pos.get(key) for key in ENTRY_CONTEXT_KEYS},
             })
+            from core.services.post_exit_reentry_guard import (
+                record_post_exit_1m_lock,
+            )
+            record_post_exit_1m_lock(
+                self, symbol, side, close_reason, profit_exit_ms,
+            )
             from core.gates.master_gate_funnel import record_position_close
             record_position_close(symbol, side, close_reason)
             log_level = "SUCCESS" if net_pnl >= 0 else "DANGER"

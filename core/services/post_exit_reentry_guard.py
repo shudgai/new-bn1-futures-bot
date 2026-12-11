@@ -1,9 +1,16 @@
 """Persisted post-exit authorization shared by paper and demo accounts."""
 
 import math
+import time
 from typing import Any, Optional
 
 from core.config import CONFIRM_CLOSE_BARS, MID_SLOPE_LOOKBACK, REENTRY_COOLDOWN_BARS
+
+POST_EXIT_STATE_KEY = "post_exit_reentry_state_v1"
+_LOBSTER_COOLDOWN_EXIT_REASONS = frozenset({
+    "EXIT_BY_LOBSTER_INTRABAR_2ATR_SPIKE",
+    "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
+})
 
 
 _NORMAL_FLIP_EXIT_TOKENS = (
@@ -36,6 +43,433 @@ def _normalize_ms(ts: Any) -> float:
     if not math.isfinite(val) or val <= 0:
         return 0.0
     return val * 1000.0 if val < 1e11 else val
+
+
+def _canonical_symbol(symbol: str) -> str:
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    return to_canonical_display_symbol(symbol)
+
+
+def _persistent_symbol_state(
+    account: Any, symbol: str, *, create: bool,
+) -> dict[str, Any] | None:
+    store = getattr(account, "entry_filter_last", None)
+    if not isinstance(store, dict):
+        return None
+    root = store.get(POST_EXIT_STATE_KEY)
+    if not isinstance(root, dict):
+        if not create:
+            return None
+        root = store[POST_EXIT_STATE_KEY] = {}
+    key = _canonical_symbol(symbol)
+    state = root.get(key)
+    if not isinstance(state, dict):
+        if not create:
+            return None
+        state = root[key] = {
+            "version": 1,
+            "last_exit_1m_open_time": 0,
+            "exit_timestamp_ms": 0,
+            "closed_side": "",
+            "exit_reason": "",
+            "cooldown_required": False,
+            "cooldown_count": 0,
+            "wave_direction": "",
+            "wave_id": 0,
+            "re_entry_count_in_wave": 0,
+            "last_gate_reason": "",
+        }
+    return state
+
+
+def _last_close_trade(account: Any, symbol: str) -> dict[str, Any] | None:
+    from core.symbol_aliases import to_canonical_display_symbol
+
+    canonical = to_canonical_display_symbol(symbol)
+    trade = getattr(account, "last_closed_trades", {}).get(symbol)
+    if not isinstance(trade, dict):
+        for key, candidate in getattr(account, "last_closed_trades", {}).items():
+            if (
+                isinstance(candidate, dict)
+                and to_canonical_display_symbol(str(candidate.get("symbol") or key)) == canonical
+            ):
+                trade = candidate
+                break
+    if isinstance(trade, dict):
+        action = str(trade.get("action") or "").upper()
+        if not action.startswith("PARTIAL_CLOSE"):
+            return trade
+    for candidate in reversed(getattr(account, "trades", []) or []):
+        if not isinstance(candidate, dict):
+            continue
+        if to_canonical_display_symbol(str(candidate.get("symbol") or "")) != canonical:
+            continue
+        action = str(candidate.get("action") or "").upper()
+        if action.startswith("CLOSE_") and not action.startswith("PARTIAL_CLOSE"):
+            return candidate
+    return None
+
+
+def record_post_exit_1m_lock(
+    account: Any,
+    symbol: str,
+    side: Any,
+    reason: Any,
+    close_timestamp_ms: Any,
+) -> None:
+    """Persist the exit-minute lock and the exit facts used by re-entry gates."""
+    timestamp_ms = _normalize_ms(close_timestamp_ms) or int(time.time() * 1000)
+    side_value = str(getattr(side, "value", side) or "").upper()
+    if side_value not in {"LONG", "SHORT"}:
+        return
+    exit_reason = str(reason or "")
+    state = _persistent_symbol_state(account, symbol, create=True)
+    if state is None:
+        return
+    state.update({
+        "last_exit_1m_open_time": int(timestamp_ms // 60_000 * 60_000),
+        "exit_timestamp_ms": int(timestamp_ms),
+        "closed_side": side_value,
+        "exit_reason": exit_reason,
+        "cooldown_required": (
+            _canonical_symbol(symbol) == "LOBSTER/USDT"
+            and exit_reason.upper() in _LOBSTER_COOLDOWN_EXIT_REASONS
+        ),
+        "cooldown_count": 0,
+        "last_gate_reason": "",
+    })
+    if _canonical_symbol(symbol) == "LOBSTER/USDT":
+        frame_5m_cache = getattr(account, "_macro_trend_frame_5m", {})
+        frame_5m = frame_5m_cache.get(symbol) if isinstance(frame_5m_cache, dict) else None
+        _sync_lobster_wave_state(state, frame_5m)
+
+
+def _current_1m_open_ms(
+    frame_1m: Any = None,
+    *,
+    now_ms: Any = None,
+    current_bar_open_ms: Any = None,
+) -> int:
+    explicit = _normalize_ms(current_bar_open_ms)
+    if explicit > 0:
+        return int(explicit // 60_000 * 60_000)
+    observed = _normalize_ms(now_ms)
+    if observed <= 0 and frame_1m is not None:
+        attrs = getattr(frame_1m, "attrs", {}) or {}
+        observed = _normalize_ms(
+            attrs.get("snapshot_ms") if isinstance(attrs, dict) else None
+        )
+    if observed <= 0:
+        observed = time.time() * 1000.0
+    return int(observed // 60_000 * 60_000)
+
+
+def same_1m_exit_lock_problem(
+    account: Any,
+    symbol: str,
+    frame_1m: Any = None,
+    *,
+    now_ms: Any = None,
+    current_bar_open_ms: Any = None,
+) -> Optional[str]:
+    """Block every entry during the exact 1m candle that contained its close."""
+    state = _persistent_symbol_state(account, symbol, create=False)
+    if state is None:
+        trade = _last_close_trade(account, symbol)
+        if trade is None:
+            return None
+        exit_ms = _normalize_ms(
+            trade.get("timestamp_ms") or trade.get("id")
+            or getattr(account, "last_closed_at", {}).get(symbol)
+        )
+        if exit_ms <= 0:
+            return None
+        state = _persistent_symbol_state(account, symbol, create=True)
+        if state is None:
+            return None
+        state.update({
+            "last_exit_1m_open_time": int(exit_ms // 60_000 * 60_000),
+            "exit_timestamp_ms": int(exit_ms),
+            "closed_side": str(trade.get("side") or "").upper(),
+            "exit_reason": str(trade.get("reason") or ""),
+            "cooldown_required": (
+                _canonical_symbol(symbol) == "LOBSTER/USDT"
+                and str(trade.get("reason") or "").upper()
+                in _LOBSTER_COOLDOWN_EXIT_REASONS
+            ),
+        })
+    exit_bar = int(state.get("last_exit_1m_open_time") or 0)
+    if exit_bar <= 0:
+        exit_ms = _normalize_ms(state.get("exit_timestamp_ms"))
+        if exit_ms <= 0:
+            return None
+        exit_bar = int(exit_ms // 60_000 * 60_000)
+        state["last_exit_1m_open_time"] = exit_bar
+    current_bar = _current_1m_open_ms(
+        frame_1m, now_ms=now_ms, current_bar_open_ms=current_bar_open_ms,
+    )
+    if current_bar == exit_bar:
+        state["last_gate_reason"] = "BLOCKED_SAME_1M_BAR_POST_EXIT"
+        return "BLOCKED_SAME_1M_BAR_POST_EXIT"
+    return None
+
+
+def _closed_frame_1m(frame: Any):
+    if frame is None:
+        return None
+    from core.services.candle_data import closed_entry_candles
+
+    closed = closed_entry_candles(frame)
+    if closed.empty or not {"timestamp", "close", "kc_middle"}.issubset(closed.columns):
+        return None
+    stamps = [_normalize_ms(value) for value in closed["timestamp"].tolist()]
+    if any(value <= 0 for value in stamps):
+        return None
+    if len(stamps) > 1 and any(
+        current - previous != 60_000
+        for previous, current in zip(stamps, stamps[1:])
+    ):
+        return None
+    return closed.assign(_timestamp_ms=stamps)
+
+
+def _lobster_recovery_count(
+    frame_1m: Any,
+    side: str,
+    exit_bar_open_ms: int,
+) -> tuple[int, str]:
+    closed = _closed_frame_1m(frame_1m)
+    if closed is None or len(closed) < 3:
+        return 0, "BLOCKED_LOBSTER_REENTRY_1M_DATA_INVALID"
+    valid_rows: list[tuple[int, float, float]] = []
+    for _, row in closed.iterrows():
+        try:
+            stamp = int(row["_timestamp_ms"])
+            close = float(row["close"])
+            middle = float(row["kc_middle"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return 0, "BLOCKED_LOBSTER_REENTRY_1M_DATA_INVALID"
+        if not all(math.isfinite(value) and value > 0 for value in (close, middle)):
+            return 0, "BLOCKED_LOBSTER_REENTRY_1M_DATA_INVALID"
+        valid_rows.append((stamp, close, middle))
+    count = 0
+    for index in range(1, len(valid_rows)):
+        stamp, close, middle = valid_rows[index]
+        previous_middle = valid_rows[index - 1][2]
+        if stamp <= exit_bar_open_ms:
+            continue
+        safe = close > middle and middle > previous_middle if side == "LONG" else (
+            close < middle and middle < previous_middle
+        )
+        if safe:
+            count += 1
+        else:
+            count = 0
+    return min(count, 2), ""
+
+
+def _lobster_wave(frame_5m: Any) -> tuple[str, int] | None:
+    from core.services.candle_data import closed_entry_candles
+
+    closed = closed_entry_candles(frame_5m)
+    if closed.empty or not {"timestamp", "close"}.issubset(closed.columns) or len(closed) < 8:
+        return None
+    try:
+        closes = closed["close"].astype(float)
+        stamps = [_normalize_ms(value) for value in closed["timestamp"].tolist()]
+        ema = closes.ewm(span=7, adjust=False).mean().tolist()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if any(not math.isfinite(value) or value <= 0 for value in ema) or any(
+        value <= 0 for value in stamps
+    ):
+        return None
+    directions = [
+        1 if ema[index] > ema[index - 1] else -1 if ema[index] < ema[index - 1] else 0
+        for index in range(1, len(ema))
+    ]
+    latest = next((value for value in reversed(directions) if value), 0)
+    if latest == 0:
+        return None
+    wave_start = 0
+    prior = 0
+    for index, direction in enumerate(directions, start=1):
+        if direction and prior and direction != prior:
+            wave_start = int(stamps[index])
+        if direction:
+            prior = direction
+    return ("UP" if latest > 0 else "DOWN", wave_start)
+
+
+def _sync_lobster_wave_state(
+    state: dict[str, Any], frame_5m: Any,
+) -> tuple[str, int] | None:
+    wave = _lobster_wave(frame_5m)
+    if wave is None:
+        return None
+    direction, wave_id = wave
+    old_direction = str(state.get("wave_direction") or "")
+    old_wave_id = int(state.get("wave_id") or 0)
+    if old_direction and (
+        old_direction != direction
+        or (old_wave_id and wave_id and old_wave_id != wave_id)
+    ):
+        state["re_entry_count_in_wave"] = 0
+    state.update({"wave_direction": direction, "wave_id": wave_id})
+    return wave
+
+
+def lobster_auto_entry_reentry_problem(
+    account: Any,
+    symbol: str,
+    side: str,
+    frame_1m: Any,
+    frame_5m: Any = None,
+    *,
+    entry_authority: Any = None,
+    now_ms: Any = None,
+    current_bar_open_ms: Any = None,
+) -> Optional[str]:
+    """Final Lobster auto-entry check; WAIT gets only the common exit-bar lock."""
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+
+    if not lobster_5m_policy_enabled(symbol):
+        return None
+    side_upper = str(side or "").upper()
+    if side_upper not in {"LONG", "SHORT"}:
+        return "BLOCKED_LOBSTER_REENTRY_SIDE_INVALID"
+    same_bar_problem = same_1m_exit_lock_problem(
+        account, symbol, frame_1m,
+        now_ms=now_ms, current_bar_open_ms=current_bar_open_ms,
+    )
+    if same_bar_problem:
+        return same_bar_problem
+    if str(entry_authority or "").upper() == "WAIT":
+        return None
+    state = _persistent_symbol_state(account, symbol, create=False)
+    if state is None:
+        return None
+    closed_side = str(state.get("closed_side") or "").upper()
+    if side_upper != closed_side:
+        return None
+
+    exit_bar = int(state.get("last_exit_1m_open_time") or 0)
+    if state.get("cooldown_required"):
+        recovered, problem = _lobster_recovery_count(
+            frame_1m, side_upper, exit_bar,
+        )
+        state["cooldown_count"] = recovered
+        if problem:
+            state["last_gate_reason"] = problem
+            return problem
+        if recovered < 2:
+            reason = f"BLOCKED_LOBSTER_1M_KC_REENTRY_COOLDOWN_{recovered}_OF_2"
+            state["last_gate_reason"] = reason
+            return reason
+
+    if frame_5m is None:
+        attrs = getattr(frame_1m, "attrs", {}) or {}
+        frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+    wave = _sync_lobster_wave_state(state, frame_5m)
+    if wave is None:
+        state["last_gate_reason"] = "BLOCKED_LOBSTER_REENTRY_5M_EMA7_WAVE_INVALID"
+        return state["last_gate_reason"]
+    count = int(state.get("re_entry_count_in_wave") or 0)
+    if count >= 2:
+        reason = "BLOCKED_LOBSTER_MAX_REENTRY_PER_5M_EMA7_WAVE"
+        state["last_gate_reason"] = reason
+        return reason
+    state["last_gate_reason"] = ""
+    return None
+
+
+def record_lobster_reentry_fill(
+    account: Any,
+    symbol: str,
+    side: str,
+    entry_context: Any,
+) -> None:
+    """Count only confirmed non-WAIT same-side Lobster re-entry fills."""
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+
+    context = entry_context if isinstance(entry_context, dict) else {}
+    nested = context.get("meta")
+    nested = nested if isinstance(nested, dict) else {}
+    authority = str(
+        context.get("entry_authority") or nested.get("entry_authority") or ""
+    ).upper()
+    if (
+        not lobster_5m_policy_enabled(symbol)
+        or authority == "WAIT"
+        or context.get("manual_entry") is True
+        or context.get("is_manual") is True
+        or nested.get("manual_entry") is True
+        or nested.get("is_manual") is True
+        or str(context.get("source") or "").upper() == "MANUAL"
+        or str(nested.get("source") or "").upper() == "MANUAL"
+    ):
+        return
+    state = _persistent_symbol_state(account, symbol, create=False)
+    side_upper = str(side or "").upper()
+    if (
+        state is None
+        or side_upper not in {"LONG", "SHORT"}
+        or str(state.get("closed_side") or "").upper() != side_upper
+        or int(state.get("exit_timestamp_ms") or 0) <= 0
+    ):
+        return
+    frame_1m = None
+    for key in ("raw_df", "entry_gate_frame", "frame"):
+        frame_1m = context.get(key)
+        if frame_1m is None:
+            frame_1m = nested.get(key)
+        if frame_1m is not None:
+            break
+    frame_5m = nested.get("frame_5m")
+    if frame_5m is None:
+        frame_5m = context.get("frame_5m")
+    if frame_5m is None and frame_1m is not None:
+        attrs = getattr(frame_1m, "attrs", {}) or {}
+        frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+    if _sync_lobster_wave_state(state, frame_5m) is None:
+        return
+    state["re_entry_count_in_wave"] = min(
+        2, int(state.get("re_entry_count_in_wave") or 0) + 1,
+    )
+    state["last_gate_reason"] = ""
+
+
+def lobster_reentry_status(account: Any, symbol: str) -> dict[str, Any]:
+    state = _persistent_symbol_state(account, symbol, create=False)
+    if state is None:
+        return {"status": "READY", "label": "重開防護：待首次平倉"}
+    count = min(2, int(state.get("re_entry_count_in_wave") or 0))
+    if state.get("cooldown_required") and int(state.get("cooldown_count") or 0) < 2:
+        current_bar = _current_1m_open_ms()
+        last_exit_bar = int(state.get("last_exit_1m_open_time") or 0)
+        if current_bar == last_exit_bar:
+            return {"status": "SAME_BAR_LOCK", "label": "平倉當根：禁止所有開倉"}
+        recovered = int(state.get("cooldown_count") or 0)
+        return {
+            "status": "KC_COOLDOWN",
+            "count": recovered,
+            "threshold": 2,
+            "label": f"同方向冷卻中 ({recovered}/2)：等待1M KC中軌站穩",
+        }
+    if count >= 2:
+        return {
+            "status": "WAVE_LIMIT",
+            "count": count,
+            "threshold": 2,
+            "label": "本5M EMA7波段接回已達上限 (2/2)",
+        }
+    return {
+        "status": "READY",
+        "count": count,
+        "threshold": 2,
+        "label": f"重開防護：本波段接回 {count}/2",
+    }
 
 
 def lobster_post_exit_reentry_problem(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from typing import Any
 
 import pandas as pd
@@ -12,8 +13,11 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 LOBSTER_EXIT_STATE_KEY = "lobster_1m_kc_exit_state_v1"
+LOBSTER_LIVE_EXIT_STATE_KEY = "lobster_intrabar_exit_state_v1"
 
 EXIT_REASONS = {
+    "INTRABAR_SPIKE": "EXIT_BY_LOBSTER_INTRABAR_2ATR_SPIKE",
+    "PEAK_RETRACE": "EXIT_BY_LOBSTER_PEAK_RETRACE_22ATR",
     "LONG_BODY": "EXIT_BY_LOBSTER_1M_KC_LONG_BODY_FAST",
     "MEDIUM_2BAR": "EXIT_BY_LOBSTER_1M_KC_MEDIUM_2BAR",
     "SMALL_3BAR": "EXIT_BY_LOBSTER_1M_KC_SMALL_3BAR",
@@ -21,11 +25,18 @@ EXIT_REASONS = {
 }
 
 _PATH_LABELS = {
+    EXIT_REASONS["INTRABAR_SPIKE"]: "盤中插針瞬殺",
+    EXIT_REASONS["PEAK_RETRACE"]: "跨分鐘浮盈回吐",
     EXIT_REASONS["LONG_BODY"]: "長K快平",
     EXIT_REASONS["MEDIUM_2BAR"]: "中K連2平倉",
     EXIT_REASONS["SMALL_3BAR"]: "小K觀察超時",
     EXIT_REASONS["3M_MIDLINE"]: "破3M中軌平倉",
 }
+
+_LIVE_EXIT_REASONS = frozenset({
+    EXIT_REASONS["INTRABAR_SPIKE"],
+    EXIT_REASONS["PEAK_RETRACE"],
+})
 
 
 def _position_data(position: Any) -> dict[str, Any]:
@@ -48,6 +59,18 @@ def _milliseconds(value: Any) -> int | None:
     if not math.isfinite(stamp) or stamp <= 0:
         return None
     return int(stamp * 1000.0 if stamp < 1e11 else stamp)
+
+
+def _quote_is_fresh(frame: Any, now_ms: Any) -> tuple[bool, int | None]:
+    attrs = getattr(frame, "attrs", {}) or {}
+    timestamp = _milliseconds(
+        now_ms or (attrs.get("snapshot_ms") if isinstance(attrs, dict) else None)
+    )
+    if timestamp is None:
+        return False, None
+    age_ms = int(time.time() * 1000) - timestamp
+    return 0 <= age_ms <= 3_000, timestamp
+
 
 
 def _closed_frame(frame: Any, interval_ms: int) -> pd.DataFrame:
@@ -143,6 +166,16 @@ def _state_for(position_data: dict[str, Any], side: str) -> dict[str, Any]:
     return state
 
 
+def _position_identity(position_data: dict[str, Any]) -> str:
+    return str(
+        position_data.get("position_uid")
+        or position_data.get("position_id")
+        or position_data.get("open_timestamp_ms")
+        or position_data.get("open_timestamp")
+        or ""
+    )
+
+
 def _evidence(state: dict[str, Any], reason: str) -> dict[str, Any]:
     return {
         "reason": reason,
@@ -154,12 +187,191 @@ def _evidence(state: dict[str, Any], reason: str) -> dict[str, Any]:
     }
 
 
+def evaluate_lobster_intrabar_exit(
+    frame_1m: Any,
+    side: str,
+    position: Any,
+    current_price: Any,
+    *,
+    now_ms: Any = None,
+) -> dict[str, Any] | None:
+    """Evaluate live 1m safety exits using only closed-bar ATR."""
+    side_upper = str(side or "").upper()
+    if side_upper not in {"LONG", "SHORT"} or position is None:
+        return None
+    try:
+        fresh, quote_time_ms = _quote_is_fresh(frame_1m, now_ms)
+        if not fresh or quote_time_ms is None:
+            return None
+        import pandas as pd
+
+        if not isinstance(frame_1m, pd.DataFrame) or frame_1m.empty:
+            return None
+        position_data = _position_data(position)
+        extra = position_data.get("extra")
+        if not isinstance(extra, dict):
+            extra = {}
+            position_data["extra"] = extra
+        state = extra.get(LOBSTER_LIVE_EXIT_STATE_KEY)
+        position_id = _position_identity(position_data)
+        if (
+            not isinstance(state, dict)
+            or state.get("side") != side_upper
+            or state.get("position_id") != position_id
+        ):
+            state = {
+                "version": 1,
+                "side": side_upper,
+                "position_id": position_id,
+                "pending_reason": "",
+                "entry_price": None,
+                "highest_price": None,
+                "lowest_price": None,
+                "last_body_atr": None,
+                "last_body_pct": None,
+                "quote_timestamp_ms": None,
+            }
+            extra[LOBSTER_LIVE_EXIT_STATE_KEY] = state
+        pending_reason = str(state.get("pending_reason") or "")
+        if pending_reason in _LIVE_EXIT_REASONS:
+            return {
+                "reason": pending_reason,
+                "path": _PATH_LABELS[pending_reason],
+                "body_atr": state.get("last_body_atr"),
+                "body_pct": state.get("last_body_pct"),
+                "quote_timestamp_ms": state.get("quote_timestamp_ms"),
+                "highest_price": state.get("highest_price"),
+                "lowest_price": state.get("lowest_price"),
+            }
+
+        closed = _closed_frame(frame_1m, 60_000)
+        if len(closed) < 15:
+            return None
+        atr = _atr14(closed)
+        if atr is None:
+            return None
+        entry_price = float(position_data.get("entry_price") or 0.0)
+        price = float(current_price)
+        if not all(math.isfinite(value) and value > 0 for value in (entry_price, price)):
+            return None
+        state["entry_price"] = entry_price
+
+        highest = float(
+            state.get("highest_price") or extra.get("highest_price") or entry_price
+        )
+        lowest = float(
+            state.get("lowest_price") or extra.get("lowest_price") or entry_price
+        )
+        highest = max(highest, entry_price, price)
+        lowest = min(lowest, entry_price, price)
+        state.update({"highest_price": highest, "lowest_price": lowest})
+        extra["highest_price"] = max(
+            float(extra.get("highest_price") or entry_price), highest,
+        )
+        extra["lowest_price"] = min(
+            float(extra.get("lowest_price") or entry_price), lowest,
+        )
+
+        live = frame_1m.iloc[-1]
+        if bool(live.get("is_closed", True)):
+            return None
+        live_values = _valid_bar(live)
+        if live_values is None:
+            return None
+        live_open_ms = _milliseconds(live.get("timestamp"))
+        if (
+            live_open_ms is None
+            or live_open_ms // 60_000 != quote_time_ms // 60_000
+        ):
+            return None
+        opened = live_values[0]
+        open_timestamp_ms = _milliseconds(
+            position_data.get("open_timestamp_ms")
+            or position_data.get("open_timestamp")
+            or position_data.get("entry_timestamp")
+            or position_data.get("entry_kline_open_time")
+        )
+        if open_timestamp_ms is None or live_open_ms < open_timestamp_ms // 60_000 * 60_000:
+            return None
+
+        adverse_body = opened - price if side_upper == "LONG" else price - opened
+        body_pct = adverse_body / opened
+        if (
+            adverse_body >= 2.0 * atr
+            and body_pct >= 0.005
+            and ((side_upper == "LONG" and price < opened)
+                 or (side_upper == "SHORT" and price > opened))
+        ):
+            reason = EXIT_REASONS["INTRABAR_SPIKE"]
+        else:
+            peak_move_pct = (
+                (highest - entry_price) / entry_price
+                if side_upper == "LONG"
+                else (entry_price - lowest) / entry_price
+            )
+            retrace = highest - price if side_upper == "LONG" else price - lowest
+            retrace_pct = retrace / highest if side_upper == "LONG" else retrace / lowest
+            reason = (
+                EXIT_REASONS["PEAK_RETRACE"]
+                if peak_move_pct >= 0.005
+                and retrace >= 2.2 * atr
+                and retrace_pct >= 0.006
+                else ""
+            )
+
+        if not reason:
+            state["quote_timestamp_ms"] = quote_time_ms
+            return None
+
+        evidence_body = (
+            adverse_body
+            if reason == EXIT_REASONS["INTRABAR_SPIKE"]
+            else retrace
+        )
+        evidence_body_pct = (
+            body_pct
+            if reason == EXIT_REASONS["INTRABAR_SPIKE"]
+            else retrace_pct
+        )
+        state.update({
+            "pending_reason": reason,
+            "last_body_atr": round(evidence_body / atr, 4),
+            "last_body_pct": round(evidence_body_pct, 6),
+            "quote_timestamp_ms": quote_time_ms,
+            "last_path": _PATH_LABELS[reason],
+            "trigger_price": price,
+            "atr": atr,
+        })
+        evidence = {
+            "reason": reason,
+            "path": _PATH_LABELS[reason],
+            "body_atr": state["last_body_atr"],
+            "body_pct": state["last_body_pct"],
+            "quote_timestamp_ms": quote_time_ms,
+            "highest_price": highest,
+            "lowest_price": lowest,
+            "atr": atr,
+            "trigger_price": price,
+        }
+        logger.warning(
+            "LOBSTER_EXIT_PATH side=%s path=%s body_atr=%.4f body_pct=%.6f "
+            "price=%.12g quote_timestamp_ms=%s",
+            side_upper, _PATH_LABELS[reason], evidence_body / atr, evidence_body_pct,
+            price, quote_time_ms,
+        )
+        return evidence
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        logger.exception("LOBSTER_INTRABAR_EXIT_EVALUATION_FAILED side=%s", side_upper)
+        return None
+
+
 def evaluate_lobster_kc_exit(
     frame_1m: Any,
     side: str,
     position: Any,
     *,
     frame_3m: Any = None,
+    now_ms: Any = None,
 ) -> dict[str, Any] | None:
     """Evaluate one newly closed 1m bar and persist its observation state."""
     side_upper = str(side or "").upper()
@@ -167,11 +379,22 @@ def evaluate_lobster_kc_exit(
         return None
     try:
         position_data = _position_data(position)
-        state = _state_for(position_data, side_upper)
-        pending_reason = str(state.get("pending_reason") or "")
+        extra = position_data.get("extra")
+        existing_state = (
+            extra.get(LOBSTER_EXIT_STATE_KEY)
+            if isinstance(extra, dict) else None
+        )
+        pending_reason = (
+            str(existing_state.get("pending_reason") or "")
+            if isinstance(existing_state, dict) else ""
+        )
         if pending_reason in _PATH_LABELS:
-            return _evidence(state, pending_reason)
+            return _evidence(existing_state, pending_reason)
 
+        fresh, _ = _quote_is_fresh(frame_1m, now_ms)
+        if not fresh:
+            return None
+        state = _state_for(position_data, side_upper)
         closed = _closed_frame(frame_1m, 60_000)
         if len(closed) < 15:
             return None
@@ -196,29 +419,29 @@ def evaluate_lobster_kc_exit(
             return None
 
         opened, high, low, close, middle = current_values
-        previous_middle = previous_values[4]
         body = abs(close - opened)
         body_atr = body / atr
         adverse_color = close < opened if side_upper == "LONG" else close > opened
         doji = close == opened
         safe_side = close >= middle if side_upper == "LONG" else close <= middle
-        adverse_slope = (
-            middle < previous_middle if side_upper == "LONG"
-            else middle > previous_middle
-        )
-        precondition = adverse_slope or not safe_side
+        precondition = close < middle if side_upper == "LONG" else close > middle
 
         state["last_close_time_ms"] = close_time_ms
         state["last_body_atr"] = round(body_atr, 4)
         state["last_close"] = close
         state["last_kc_middle"] = middle
 
-        if precondition and adverse_color and body_atr >= 1.2:
+        body_pct = body / opened
+        if (
+            precondition and adverse_color and body_atr >= 1.2
+            and body_pct >= 0.003
+        ):
             reason = EXIT_REASONS["LONG_BODY"]
             state.update({
                 "active": True,
                 "pending_reason": reason,
                 "last_path": _PATH_LABELS[reason],
+                "last_body_pct": round(body_pct, 6),
             })
             logger.info(
                 "LOBSTER_EXIT_PATH side=%s path=%s body_atr=%.4f close_time_ms=%s",
@@ -313,6 +536,19 @@ def exit_monitor_status(state: Any, *, has_position: bool) -> dict[str, Any]:
         return {"status": "FLAT", "label": "無持倉"}
     if not isinstance(state, dict):
         return {"status": "PROTECTING", "label": "1M KC中軌：趨勢保護中"}
+
+    live_state = state.get(LOBSTER_LIVE_EXIT_STATE_KEY)
+    if isinstance(live_state, dict):
+        live_reason = str(live_state.get("pending_reason") or "")
+        if live_reason in _LIVE_EXIT_REASONS:
+            ratio = live_state.get("last_body_atr")
+            ratio_text = f" ({float(ratio):.1f}x ATR)" if ratio is not None else ""
+            return {
+                "status": "EXIT_PENDING",
+                "reason": live_reason,
+                "body_atr": ratio,
+                "label": f"觸發平倉：{_PATH_LABELS[live_reason]}{ratio_text} 立即平倉",
+            }
 
     reason = str(state.get("pending_reason") or "")
     if reason in _PATH_LABELS:

@@ -1435,8 +1435,9 @@ class BinanceTestnetAccount:
             total_fee = open_fee + close_fee
             net_pnl = raw_pnl - total_fee
             self.realized_pnl += net_pnl
+            close_timestamp_ms = int(time.time() * 1000)
             self.trades.insert(0, {
-                "id": int(time.time() * 1000),
+                "id": close_timestamp_ms,
                 "time": get_taipei_now_str("%m/%d %H:%M:%S"),
                 "symbol": symbol,
                 "action": f"CLOSE_{position['side']}",
@@ -1456,11 +1457,18 @@ class BinanceTestnetAccount:
             self.last_closed_trades[symbol] = {
                 "side": str(position["side"]).lower(),
                 "price": float(close_price),
-                "bar_index": int(time.time() * 1000 // 60_000),
+                "bar_index": int(close_timestamp_ms // 60_000),
                 "time": time.time(),
-                "timestamp_ms": int(time.time() * 1000),
+                "timestamp_ms": close_timestamp_ms,
                 "reason": str(exit_reason),
             }
+            from core.services.post_exit_reentry_guard import (
+                record_post_exit_1m_lock,
+            )
+            record_post_exit_1m_lock(
+                self, symbol, position["side"], exit_reason, close_timestamp_ms,
+            )
+            self.position_meta.pop(symbol, None)
             self.save_state()
             self.log(
                 f"🏁 Binance Demo Trading 已平倉 [{position['side']}] {symbol} | {exit_reason} | "
@@ -2796,6 +2804,18 @@ class BinanceTestnetAccount:
         is_authority_entry = entry_context.get("entry_authority") in {
             "WAIT", "KC2BAR",
         }
+        from core.services.post_exit_reentry_guard import (
+            same_1m_exit_lock_problem,
+        )
+        exit_bar_problem = same_1m_exit_lock_problem(
+            self, symbol, now_ms=int(time.time() * 1000),
+        )
+        if exit_bar_problem:
+            self.log(
+                f"ENTRY_GATE {symbol} {exit_bar_problem}",
+                "WARNING",
+            )
+            return False
         try:
             await asyncio.sleep(0.5)
             await self._sync_exchange_balance()
@@ -3486,6 +3506,11 @@ class BinanceTestnetAccount:
             return False
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         lobster_policy_active = lobster_5m_policy_enabled(symbol)
+        if lobster_policy_active:
+            entry_context.pop("lobster_1m_kc_exit_state_v1", None)
+            entry_context.pop("lobster_intrabar_exit_state_v1", None)
+            entry_context.pop("highest_price", None)
+            entry_context.pop("lowest_price", None)
         entry_mode = str(dict(entry_context or {}).get("entry_mode") or "").upper()
         if entry_mode == "CHANNEL_SWING":
             if not valid_entry_atr(atr):
@@ -3986,7 +4011,16 @@ class BinanceTestnetAccount:
                     sl=0.0, stop_loss=0.0, atr_sl=0.0,
                     initial_sl=0.0, initial_risk=0.0,
                 )
+            if lobster_policy_active:
+                meta["highest_price"] = float(execution_price)
+                meta["lowest_price"] = float(execution_price)
             self.position_meta[symbol] = meta
+            from core.services.post_exit_reentry_guard import (
+                record_lobster_reentry_fill,
+            )
+            record_lobster_reentry_fill(
+                self, symbol, side, entry_context,
+            )
             # 「金額」用實際成交的 qty×成交價÷槓桿算，不要直接沿用呼叫端
             # 傳入的 amount_usdt（原本打算下的預算）——限價單部分成交時
             # （見 check_pending_limit_orders/cancel_pending_limit 的部分
@@ -4941,6 +4975,8 @@ class BinanceTestnetAccount:
             )
             return False
         lobster_authorized_exit = bool(lobster_midline_candidate and close_problem is None)
+        if lobster_authorized_exit:
+            urgent_safety_exit = True
         lobster_verified_v2_lock = (
             str(close_reason).upper() == "EXIT_BY_NET_ROE_PROFIT_LOCK"
             and close_problem is None
@@ -5043,6 +5079,7 @@ class BinanceTestnetAccount:
         pv_exit_approved = (math_reason == "PEAK_VALLEY_LOW_LATENCY_EXIT_APPROVED")
         # 若全域關閉自動停損，非手動呼叫一律拒絕自動平倉
         if (DISABLE_STOP_LOSS and not is_manual and not emergency_exit
+                and not lobster_authorized_exit
                 and math_reason != "PROFIT_CONFIRMED_TRUE_PIVOT_APPROVED"
                 and not pv_exit_approved):
             reject_key = (symbol, close_reason)
@@ -5052,6 +5089,7 @@ class BinanceTestnetAccount:
                 self.log(f"⏸️ [自動停損已停用] 拒絕自動平倉 {symbol} ({close_reason})", "INFO")
             return False
         if (not is_manual and ONLY_CLOSE_ON_PROFIT and not emergency_exit
+                and not lobster_authorized_exit
                 and math_reason != "PROFIT_CONFIRMED_TRUE_PIVOT_APPROVED"
                 and not pv_exit_approved):
             position = self.positions[symbol]
@@ -5283,6 +5321,12 @@ class BinanceTestnetAccount:
                 "exchange_order_id": order.get("id"),
                 **{key: position.get(key) for key in ENTRY_CONTEXT_KEYS},
             })
+            from core.services.post_exit_reentry_guard import (
+                record_post_exit_1m_lock,
+            )
+            record_post_exit_1m_lock(
+                self, symbol, position["side"], close_reason, profit_exit_ms,
+            )
             self.position_meta.pop(symbol, None)
             self.positions.pop(symbol, None)
             self.pending_limit_orders.pop(symbol, None)

@@ -264,6 +264,7 @@ class PositionStateMachine:
         calc_margin = margin if margin > 0 else (qty * entry_price / max(leverage, 1.0))
         extra_dict = dict(extra or {})
         extra_dict.pop("lobster_1m_kc_exit_state_v1", None)
+        extra_dict.pop("lobster_intrabar_exit_state_v1", None)
         from core.services.lobster_5m_policy import lobster_5m_policy_enabled
         if lobster_5m_policy_enabled(self.symbol):
             for key in (
@@ -273,6 +274,8 @@ class PositionStateMachine:
                 "peak_net_roi", "locked_roi_floor", "peak_net_roe", "turbo_peak_trailing",
             ):
                 extra_dict.pop(key, None)
+            extra_dict["highest_price"] = float(entry_price)
+            extra_dict["lowest_price"] = float(entry_price)
             take_profit_price = 0.0
         else:
             extra_dict.setdefault("partial_tp_done", False)
@@ -371,6 +374,9 @@ class PositionStateMachine:
             _pos_extra = self.current_position.extra or {}
             _pos_extra.pop("turbo_peak_trailing", None)
             _pos_extra.pop("lobster_1m_kc_exit_state_v1", None)
+            _pos_extra.pop("lobster_intrabar_exit_state_v1", None)
+            _pos_extra.pop("highest_price", None)
+            _pos_extra.pop("lowest_price", None)
             self.last_exit_position_uid = str(
                 getattr(self, "position_uid", "")
                 or _pos_extra.get("position_uid")

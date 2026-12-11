@@ -65,7 +65,9 @@ def _dual_exit_frames(side: str):
 
 
 def _lobster_exit_frame(side: str, ratio: float = 0.8) -> tuple[int, pd.DataFrame]:
-    base = 1_800_000_000_000
+    snapshot_ms = int(time.time() * 1000)
+    current_minute = snapshot_ms // 60_000 * 60_000
+    base = current_minute - 15 * 60_000
     body = 6.5 * ratio / (14.0 - ratio)
     rows = [
         {
@@ -95,7 +97,9 @@ def _lobster_exit_frame(side: str, ratio: float = 0.8) -> tuple[int, pd.DataFram
         "kc_lower": middle - 1.0,
         "is_closed": True,
     })
-    return base, _df(rows, 60_000)
+    frame = _df(rows, 60_000)
+    frame.attrs["snapshot_ms"] = snapshot_ms
+    return base, frame
 
 
 def _append_lobster_exit_bar(

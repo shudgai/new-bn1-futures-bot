@@ -114,6 +114,17 @@ def evaluate_lobster_three_layer_exit(
     if not isinstance(extra, dict):
         extra = {}
 
+    from core.services.lobster_kc_exit_monitor import evaluate_lobster_intrabar_exit
+    live_evidence = evaluate_lobster_intrabar_exit(
+        frame_1m, side, position, current_price, now_ms=now_ms,
+    )
+    if live_evidence is not None:
+        return str(live_evidence["reason"]), 1.0, {
+            "stage": 0,
+            "exit_reason": live_evidence["reason"],
+            **live_evidence,
+        }
+
     from core.config import ENABLE_PROFIT_LOCK
     if ENABLE_PROFIT_LOCK:
         lock_position = (
@@ -156,7 +167,8 @@ def evaluate_lobster_three_layer_exit(
     )
     evidence = lobster_5m_ema7_1m_midline_exit_evidence(
         frame_1m, side, position,
-        frame_5m=frame_5m, frame_15m=frame_15m, now_ms=now_ms,
+        frame_3m=frame_3m, frame_5m=frame_5m, frame_15m=frame_15m,
+        now_ms=now_ms,
     )
     if evidence is not None:
         reason = str(evidence.get("reason") or LOBSTER_DUAL_MIDLINE_EXIT_REASON)

@@ -46,3 +46,10 @@
 - **Modification Description**: Replaced a stale test phrase that did not match the existing prompt wording with assertions for the current symmetric 3M/1M entry conditions and WAIT response. Deployed the closed-1m KC/ATR exit monitor and updated dashboard status.
 - **Trigger Reason & Requirement**: User requested correction of the remaining test failure, followed by deployment, restart, and commit.
 - **Verification & Test Status**: Isolated focused suite passed (54 passed); legacy 5m-exit replacement regressions passed (13 passed). Compile checks and `git diff --check` passed. User-level `binance-8006.service` is active after restart and `/api/status` returned HTTP 200; no order was submitted.
+
+### [2026-12-11 12:07:47 UTC+8] - Modification Phase: Add intrabar exit authority and WAIT re-entry exception coverage
+- **Author**: shudgai999 / Copilot
+- **Target Files & Lines**: `core/services/lobster_kc_exit_monitor.py`; `core/services/lobster_5m_policy.py`; `core/services/post_exit_reentry_guard.py`; `core/services/entry_firewall.py`; related account lifecycle modules and focused tests.
+- **Modification Description**: Persist symmetric intrabar spike/profit-retrace evidence and enforce the exit-minute lock for all entries. Restrict KC recovery and EMA7-wave re-entry limits to automatic entries; WAIT remains exempt from those two filters and subject to the same-minute lock. Add regression coverage for automatic cooldown and persisted live-exit authority.
+- **Trigger Reason & Requirement**: User clarified the final boundary between universal same-minute entry blocking and automatic-only re-entry restrictions.
+- **Verification & Test Status**: Focused exit and re-entry tests reported 17 passed; pytest returned nonzero because its isolation guard detected `data/paper_account.json` changing during the test session. `data/wait_entry_state.json` is also modified in the worktree. Python compilation and `git diff --check` passed. Neither state file was restored or overwritten. WAIT implementation/safety gates remain unverified; no deployment, restart, or commit performed.

@@ -170,6 +170,8 @@ WILD_SWING_KLINE_WS_IDLE_TIMEOUT_SECONDS = 45.0
 WILD_SWING_TICKER_WS_IDLE_TIMEOUT_SECONDS = 45.0
 WILD_SWING_KLINE_WS_MAX_AGE_SECONDS = 15.0
 WILD_SWING_KLINE_CACHE_LIMIT = 200
+STARTUP_KLINE_WARMUP_BARS = 100
+STARTUP_KLINE_CACHE_TTL_SECONDS = 3.0
 
 
 def configure_binance_execution_mode(exchange, use_demo_trading: bool) -> None:
@@ -406,6 +408,7 @@ class TradingEngine:
         self._wild_swing_kline_fallback_logged: set[str] = set()
         self._wild_swing_kline_rest_cache: Dict[tuple[str, str], list] = {}
         self._wild_swing_kline_rest_last_attempt: Dict[tuple[str, str], float] = {}
+        self._startup_kline_cache: Dict[tuple[str, str], dict] = {}
         # 歷史係數降分 log 節流：同一個 symbol 在績效數據沒變的情況下，
         # 每輪主迴圈都會重算出同樣的係數/分數，導致同一則訊息每 5~10 秒
         # 就重複印一次（實測 ZEC/USDT 這樣連續洗了好幾分鐘）。只記錄狀態
@@ -639,6 +642,7 @@ class TradingEngine:
                 await self.account.cancel_pending_limit(symbol, "已切換為無 MA5 結構進場")
         await self._load_execution_symbols()
         await self._validate_mainstream_symbols()
+        await self._warmup_startup_klines()
         self.is_running = True
         if PAPER_TRADING:
             self.account.log(f"▶️ 8006 機器人啟動【紙上模擬模式 PAPER TRADING】不連接真實交易所，純本地模擬（{len(DEFAULT_SYMBOLS)}幣雙向交易）")
@@ -674,6 +678,106 @@ class TradingEngine:
         self.mark_price_task = asyncio.create_task(self._mark_price_exit_loop())
         # 啟動時檢查既有歷史；摘要未變時會由 digest 快取直接略過。
         self.request_trade_analysis()
+
+    async def _warmup_startup_klines(self) -> None:
+        """Fetch and validate closed startup history before strategy tasks run."""
+        from core.services.technical_indicators import compute_keltner_channels
+
+        self._startup_kline_cache = {}
+        symbols = list(dict.fromkeys([
+            *DEFAULT_SYMBOLS,
+            *getattr(self.account, "positions", {}).keys(),
+        ]))
+        if not symbols:
+            raise RuntimeError("Startup K-line warmup has no monitored symbols")
+
+        semaphore = asyncio.Semaphore(6)
+
+        async def warm_symbol_timeframe(symbol: str, timeframe: str) -> None:
+            async with semaphore:
+                frame = await fetch_market_klines(
+                    self.exchange,
+                    symbol,
+                    timeframe=timeframe,
+                    limit=STARTUP_KLINE_WARMUP_BARS + 2,
+                    keep_live=True,
+                )
+
+            closed = closed_entry_candles(frame)
+            if len(closed) < STARTUP_KLINE_WARMUP_BARS:
+                raise ValueError(
+                    f"{timeframe} has {len(closed)} verified closed bars; "
+                    f"{STARTUP_KLINE_WARMUP_BARS} required"
+                )
+
+            warm_closed = closed.tail(STARTUP_KLINE_WARMUP_BARS).copy()
+            kc = compute_keltner_channels(warm_closed)
+            latest_kc = kc[["kc_middle", "kc_upper", "kc_lower", "atr"]].tail(2)
+            if not all(
+                math.isfinite(float(value))
+                for value in latest_kc.to_numpy().ravel()
+            ):
+                raise ValueError(f"{timeframe} KC values are not ready")
+
+            indicators = {
+                "kc_middle": float(kc["kc_middle"].iloc[-1]),
+                "kc_upper": float(kc["kc_upper"].iloc[-1]),
+                "kc_lower": float(kc["kc_lower"].iloc[-1]),
+                "atr": float(kc["atr"].iloc[-1]),
+            }
+            if timeframe == "5m":
+                ema7 = warm_closed["close"].ewm(span=7, adjust=False).mean()
+                if not all(math.isfinite(float(value)) for value in ema7.tail(2)):
+                    raise ValueError("5m EMA7 values are not ready")
+                indicators["ema7"] = float(ema7.iloc[-1])
+
+            cache_key = (to_binance_usdm_symbol(symbol), timeframe)
+            self._startup_kline_cache[cache_key] = {
+                "frame": frame.copy(),
+                "closed": warm_closed,
+                "fetched_at": time.monotonic(),
+                "indicators": indicators,
+            }
+
+        jobs = [
+            (symbol, timeframe)
+            for symbol in symbols
+            for timeframe in ("1m", "3m", "5m")
+        ]
+        results = await asyncio.gather(
+            *(warm_symbol_timeframe(symbol, timeframe) for symbol, timeframe in jobs),
+            return_exceptions=True,
+        )
+        failures = []
+        for (symbol, timeframe), result in zip(jobs, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, Exception):
+                failures.append((symbol, timeframe, result))
+        if failures:
+            self._startup_kline_cache.clear()
+            details = "; ".join(
+                f"{symbol} {timeframe}: {type(error).__name__}: {error}"
+                for symbol, timeframe, error in failures
+            )
+            self.account.log(f"STARTUP_KLINE_WARMUP_FAILED {details}", "ERROR")
+            raise RuntimeError(f"Startup K-line warmup failed: {details}")
+
+        for symbol in symbols:
+            summaries = []
+            for timeframe in ("1m", "3m", "5m"):
+                entry = self._startup_kline_cache[
+                    (to_binance_usdm_symbol(symbol), timeframe)
+                ]
+                summary = f"{timeframe}:{len(entry['closed'])}"
+                if timeframe == "5m":
+                    summary += f",EMA7={entry['indicators']['ema7']:.8g}"
+                summaries.append(summary)
+            self.account.log(
+                f"STARTUP_KLINE_WARMUP_READY symbol={symbol} "
+                f"{' '.join(summaries)} KC=READY",
+                "INFO",
+            )
 
     def start_market_data(self) -> None:
         """Keep ticker and WILD_SWING candle streams alive independently."""
@@ -1147,6 +1251,41 @@ class TradingEngine:
         """Use cached WILD_SWING candles and throttle any REST fallback."""
         from core.symbol_aliases import is_meme_breakout_symbol
 
+        def startup_cache_frame() -> Optional[pd.DataFrame]:
+            entry = getattr(self, "_startup_kline_cache", {}).get(
+                (to_binance_usdm_symbol(symbol), timeframe),
+            )
+            interval_ms = {"1m": 60_000, "3m": 180_000, "5m": 300_000}.get(timeframe)
+            if not entry or interval_ms is None:
+                return None
+            if time.monotonic() - entry["fetched_at"] > STARTUP_KLINE_CACHE_TTL_SECONDS:
+                return None
+
+            now_ms = time.time() * 1000.0
+            current_bar_open_ms = int(now_ms // interval_ms) * interval_ms
+            expected_closed_open_ms = current_bar_open_ms - interval_ms
+            latest_closed = float(entry["closed"]["timestamp"].iloc[-1])
+            if latest_closed < 100_000_000_000:
+                latest_closed *= 1000.0
+            if latest_closed != expected_closed_open_ms:
+                return None
+
+            row_limit = max(1, int(limit))
+            if keep_live:
+                frame = entry["frame"]
+                if frame.empty or "is_closed" not in frame.columns:
+                    return None
+                live = frame.loc[~frame["is_closed"].astype(bool)]
+                if live.empty:
+                    return None
+                latest_live = float(live["timestamp"].iloc[-1])
+                if latest_live < 100_000_000_000:
+                    latest_live *= 1000.0
+                if latest_live != current_bar_open_ms:
+                    return None
+                return frame.tail(row_limit).copy()
+            return entry["closed"].tail(row_limit).copy()
+
         if is_meme_breakout_symbol(symbol):
             candles = getattr(self, "_wild_swing_kline_cache", {}).get(symbol)
             if timeframe == "1m":
@@ -1180,6 +1319,10 @@ class TradingEngine:
                     except (TypeError, ValueError):
                         pass
 
+                cached_frame = startup_cache_frame()
+                if cached_frame is not None:
+                    return cached_frame
+
                 fallback_logged = getattr(
                     self, "_wild_swing_kline_fallback_logged", None,
                 )
@@ -1192,6 +1335,10 @@ class TradingEngine:
                         "啟用每幣 3 秒 REST 節流",
                         "WARNING",
                     )
+            else:
+                cached_frame = startup_cache_frame()
+                if cached_frame is not None:
+                    return cached_frame
 
             return await self._fetch_wild_swing_rest_klines(
                 symbol,
@@ -1200,6 +1347,10 @@ class TradingEngine:
                 keep_live,
                 fallback_rows=candles if timeframe == "1m" else None,
             )
+
+        cached_frame = startup_cache_frame()
+        if cached_frame is not None:
+            return cached_frame
 
         return await fetch_market_klines(
             self.exchange, symbol, timeframe=timeframe, limit=limit, keep_live=keep_live,

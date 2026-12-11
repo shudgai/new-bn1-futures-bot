@@ -890,14 +890,85 @@ async def validate_account_entry(account, symbol, side, context):
     context = context if isinstance(context, dict) else {}
     source_name = str(context.get("source") or "").upper()
     initial_meta = context.get("meta")
+    initial_meta = initial_meta if isinstance(initial_meta, dict) else {}
     lobster_entry_authority_hint = str(
         context.get("entry_authority")
-        or (
-            initial_meta.get("entry_authority")
-            if isinstance(initial_meta, dict) else ""
-        )
+        or initial_meta.get("entry_authority")
         or ""
     ).upper()
+    if lobster_entry_authority_hint == "WAIT":
+        from core.services.post_exit_reentry_guard import (
+            same_1m_exit_lock_problem,
+        )
+        wait_frame = None
+        for key in ("raw_df", "entry_gate_frame", "frame"):
+            wait_frame = context.get(key)
+            if wait_frame is None:
+                wait_frame = initial_meta.get(key)
+            if wait_frame is not None:
+                break
+        if wait_frame is None:
+            wait_frame = getattr(account, "_channel_exit_frames", {}).get(symbol)
+        wait_quote_timestamp = (
+            context.get("quote_timestamp")
+            or context.get("quote_timestamp_ms")
+            or initial_meta.get("quote_timestamp")
+            or initial_meta.get("quote_timestamp_ms")
+        )
+        wait_lock_problem = same_1m_exit_lock_problem(
+            account, symbol, wait_frame, now_ms=wait_quote_timestamp,
+        )
+        if wait_lock_problem:
+            raise ValueError("[FORBIDDEN_ENTRY] " + wait_lock_problem)
+    manual_entry_hint = (
+        context.get("manual_entry") in (True, "true", "TRUE")
+        or context.get("is_manual") in (True, "true", "TRUE")
+        or initial_meta.get("manual_entry") in (True, "true", "TRUE")
+        or initial_meta.get("is_manual") in (True, "true", "TRUE")
+        or source_name == "MANUAL"
+        or str(initial_meta.get("source") or "").upper() == "MANUAL"
+        or lobster_entry_authority_hint == "MANUAL"
+    )
+    from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+    if (
+        lobster_5m_policy_enabled(symbol)
+        and lobster_entry_authority_hint != "WAIT"
+        and not manual_entry_hint
+    ):
+        frame_1m = None
+        for key in ("raw_df", "entry_gate_frame", "frame"):
+            frame_1m = context.get(key)
+            if frame_1m is None:
+                frame_1m = initial_meta.get(key)
+            if frame_1m is not None:
+                break
+        if frame_1m is None:
+            frame_1m = getattr(account, "_channel_exit_frames", {}).get(symbol)
+        frame_attrs = getattr(frame_1m, "attrs", {}) or {}
+        frame_5m = context.get("frame_5m")
+        if frame_5m is None:
+            frame_5m = initial_meta.get("frame_5m")
+        if frame_5m is None and isinstance(frame_attrs, dict):
+            frame_5m = frame_attrs.get("df_5m")
+        quote_timestamp = (
+            context.get("quote_timestamp")
+            or context.get("quote_timestamp_ms")
+            or initial_meta.get("quote_timestamp")
+            or initial_meta.get("quote_timestamp_ms")
+        )
+        from core.services.post_exit_reentry_guard import (
+            lobster_auto_entry_reentry_problem,
+        )
+        reentry_problem = lobster_auto_entry_reentry_problem(
+            account,
+            symbol,
+            str(getattr(side, "value", side) or "").upper(),
+            frame_1m,
+            frame_5m,
+            now_ms=quote_timestamp,
+        )
+        if reentry_problem:
+            raise ValueError("[FORBIDDEN_ENTRY] " + reentry_problem)
     if (
         not context.get("entry_method_authority")
         and source_name in {"", "TEST", "NORMAL", "MANUAL", "PAPER", "PAPER_ACCOUNT"}
@@ -1612,6 +1683,17 @@ async def validate_account_entry(account, symbol, side, context):
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_QUOTE_INVALID") from exc
         if not quote_fresh:
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_QUOTE_STALE")
+        from core.services.post_exit_reentry_guard import (
+            same_1m_exit_lock_problem,
+        )
+        same_bar_problem = same_1m_exit_lock_problem(
+            account,
+            symbol,
+            fresh_frame,
+            current_bar_open_ms=live_candle.get("timestamp"),
+        )
+        if same_bar_problem:
+            raise ValueError("[FORBIDDEN_ENTRY] " + same_bar_problem)
         live_candle["high"] = max(float(live_candle["high"]), quote)
         live_candle["low"] = min(float(live_candle["low"]), quote)
         position_verified = isinstance(getattr(account, "positions", None), dict)
