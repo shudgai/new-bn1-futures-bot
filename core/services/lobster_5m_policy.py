@@ -341,7 +341,7 @@ def evaluate_lobster_3m1m_entry(
     frame_1m, frame_3m=None, quote=None, *, frame_5m=None,
     quote_timestamp=None, symbol=None, last_entry_5m_bar_ms=0,
 ):
-    """Authorize the 5m EMA7 + aligned closed 3m/1m KC state entry."""
+    """Require a confirmed two-bar 5m EMA7 reversal plus aligned closed 3m/1m KC."""
     try:
         import pandas as pd
         from core.config import (
@@ -414,9 +414,17 @@ def evaluate_lobster_3m1m_entry(
             ema_values = closes_5m.ewm(
                 span=int(LOBSTER_ENTRY_EMA_PERIOD), adjust=False,
             ).mean()
+            ema_before_turn = float(ema_values.iloc[-3])
+            ema_pre_turn = float(ema_values.iloc[-4])
+            ema_turn = float(ema_values.iloc[-2])
             ema_prev = float(ema_values.iloc[-2])
             ema_curr = float(ema_values.iloc[-1])
+            close_turn_5m = float(closes_5m.iloc[-2])
             close_5m = float(closes_5m.iloc[-1])
+            prior_slope_pct = (
+                ema_before_turn - ema_pre_turn
+            ) / ema_pre_turn
+            turn_slope_pct = (ema_turn - ema_before_turn) / ema_before_turn
             slope_pct = (ema_curr - ema_prev) / ema_prev
             row_1m = closed_1m.iloc[-1]
             row_5m = closed_5m.iloc[-1]
@@ -436,15 +444,16 @@ def evaluate_lobster_3m1m_entry(
             return None, "BLOCKED_LOBSTER_ENTRY_DATA_INVALID", {}
         values = (
             prev_mid_3m, curr_mid_3m, prev_mid_1m, curr_mid_1m,
-            ema_prev, ema_curr, close_5m, slope_pct, width_1m, width_5m,
-            atr_1m, quote_value,
+            ema_pre_turn, ema_before_turn, ema_turn, ema_prev, ema_curr,
+            close_turn_5m, close_5m, prior_slope_pct, turn_slope_pct,
+            slope_pct, width_1m, width_5m, atr_1m, quote_value,
         )
         if (
             not all(math.isfinite(value) for value in values)
             or any(value <= 0 for value in (
                 prev_mid_3m, curr_mid_3m, prev_mid_1m, curr_mid_1m,
-                ema_prev, ema_curr, close_5m, width_1m, width_5m, atr_1m,
-                quote_value,
+                ema_pre_turn, ema_before_turn, ema_turn, ema_prev, ema_curr,
+                close_turn_5m, close_5m, width_1m, width_5m, atr_1m, quote_value,
             ))
             or width_1m <= 0 or width_5m <= 0 or atr_1m <= 0
         ):
@@ -456,6 +465,14 @@ def evaluate_lobster_3m1m_entry(
             "dir_3m": dir_3m,
             "dir_1m": dir_1m,
             "ema7_5m": ema_curr,
+            "prior_ema7_slope_pct": prior_slope_pct,
+            "turn_ema7_slope_pct": turn_slope_pct,
+            "turn_ema7_5m": ema_turn,
+            "turn_close_5m": close_turn_5m,
+            "turn_bar_id_5m": _normalize_timestamp_ms(
+                closed_5m.iloc[-2]["timestamp"],
+            ),
+            "reversal_confirmation_bars": 2,
             "prev_ema7_5m": ema_prev,
             "ema7_slope_pct": slope_pct,
             "min_ema7_slope_pct": MIN_EMA7_SLOPE_PCT,
@@ -499,7 +516,28 @@ def evaluate_lobster_3m1m_entry(
 
         long_macro = close_5m > ema_curr and slope_pct >= MIN_EMA7_SLOPE_PCT
         short_macro = close_5m < ema_curr and slope_pct <= -MIN_EMA7_SLOPE_PCT
-        side_hint = "LONG" if long_macro else "SHORT" if short_macro else None
+        long_reversal_confirmed = (
+            prior_slope_pct <= 0
+            and turn_slope_pct > 0
+            and close_turn_5m > ema_turn
+            and close_5m > close_turn_5m
+            and long_macro
+        )
+        short_reversal_confirmed = (
+            prior_slope_pct >= 0
+            and turn_slope_pct < 0
+            and close_turn_5m < ema_turn
+            and close_5m < close_turn_5m
+            and short_macro
+        )
+        evidence["reversal_confirmed"] = (
+            long_reversal_confirmed or short_reversal_confirmed
+        )
+        side_hint = (
+            "LONG" if long_reversal_confirmed
+            else "SHORT" if short_reversal_confirmed
+            else None
+        )
         if side_hint == "LONG" and quote_value > (
             float(row_1m["kc_upper"])
             + LOBSTER_MAX_1M_KC_EXTENSION_ATR * atr_1m
@@ -511,6 +549,8 @@ def evaluate_lobster_3m1m_entry(
         ):
             return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
         if side_hint is None:
+            if long_macro or short_macro:
+                return None, "WAIT_5M_EMA7_REVERSAL_CONFIRMATION", evidence
             return None, "WAIT_5M_EMA7_TREND_OR_SLOPE", evidence
 
         if dir_3m not in {"UP", "DOWN"} or dir_1m != dir_3m:

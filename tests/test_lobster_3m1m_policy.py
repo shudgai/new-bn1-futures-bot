@@ -66,8 +66,9 @@ def _lobster_entry_frames(
     *,
     width_1m_pct: float = 0.02,
     width_5m_pct: float = 0.02,
-    five_minute_step: float = 0.1,
+    five_minute_step: float = 0.2,
     opposite_candle_color: bool = False,
+    five_minute_pattern: str = "confirmed_reversal",
 ):
     snapshot_ms = int(time.time() * 1000)
     base = (snapshot_ms // 300_000) * 300_000 - 300_000
@@ -107,10 +108,53 @@ def _lobster_entry_frames(
 
     frame_1m = make_kc_frame(60_000, last_1m_open, direction_1m, width_1m_pct)
     frame_3m = make_kc_frame(180_000, last_3m_open, direction_3m, 0.02)
-    closes_5m = [
-        100.0 + index * five_minute_step * (1 if side == "LONG" else -1)
-        for index in range(20)
-    ]
+    if five_minute_pattern == "continuation":
+        closes_5m = [
+            100.0 + index * five_minute_step * (1 if side == "LONG" else -1)
+            for index in range(20)
+        ]
+    elif five_minute_pattern == "single_turn":
+        if side == "LONG":
+            closes_5m = (
+                [100.0] * 16
+                + [100.0, 100.0 - five_minute_step,
+                   100.0 - 2 * five_minute_step,
+                   100.0 + 2 * five_minute_step]
+            )
+        else:
+            closes_5m = (
+                [100.0] * 16
+                + [100.0, 100.0 + five_minute_step,
+                   100.0 + 2 * five_minute_step,
+                   100.0 - 2 * five_minute_step]
+            )
+    elif five_minute_pattern == "second_not_progressing":
+        if side == "LONG":
+            closes_5m = (
+                [100.0] * 16
+                + [100.0, 100.0 - five_minute_step,
+                   100.0 + 1.5 * five_minute_step,
+                   100.0 + 1.45 * five_minute_step]
+            )
+        else:
+            closes_5m = (
+                [100.0] * 16
+                + [100.0, 100.0 + five_minute_step,
+                   100.0 - 1.5 * five_minute_step,
+                   100.0 - 1.45 * five_minute_step]
+            )
+    elif side == "LONG":
+        closes_5m = (
+            [100.0] * 16
+            + [100.0, 100.0 - five_minute_step,
+               100.0, 100.0 + five_minute_step]
+        )
+    else:
+        closes_5m = (
+            [100.0] * 16
+            + [100.0, 100.0 + five_minute_step,
+               100.0, 100.0 - five_minute_step]
+        )
     rows_5m = []
     for index, close in enumerate(closes_5m):
         middle = 100.0
@@ -182,6 +226,63 @@ def test_5m_entry_does_not_require_same_color_1m_candle(side, monkeypatch):
         symbol="龙虾/USDT",
     )
     assert evaluated_side == side
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_5m_entry_requires_a_confirmed_two_bar_reversal(side, monkeypatch):
+    import core.config
+    from core.services.lobster_5m_policy import evaluate_lobster_3m1m_entry
+
+    monkeypatch.setattr(core.config, "PORT", 8006)
+    direction = "UP" if side == "LONG" else "DOWN"
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        side, direction, direction,
+    )
+    confirmed_side, _, confirmed = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    assert confirmed_side == side
+    assert confirmed["reversal_confirmed"] is True
+    assert confirmed["reversal_confirmation_bars"] == 2
+    assert confirmed["turn_bar_id_5m"] < confirmed["bar_id_5m"]
+
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        side, direction, direction, five_minute_pattern="continuation",
+    )
+    continuation_side, reason, evidence = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    assert continuation_side is None
+    assert reason == "WAIT_5M_EMA7_REVERSAL_CONFIRMATION"
+    assert evidence["reversal_confirmed"] is False
+
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        side, direction, direction, five_minute_pattern="single_turn",
+    )
+    one_bar_side, reason, evidence = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    assert one_bar_side is None
+    assert reason == "WAIT_5M_EMA7_REVERSAL_CONFIRMATION"
+    assert evidence["reversal_confirmed"] is False
+
+    _, frame_1m, frame_3m, frame_5m, quote, snapshot_ms = _lobster_entry_frames(
+        side, direction, direction, five_minute_pattern="second_not_progressing",
+    )
+    stagnant_side, reason, evidence = evaluate_lobster_3m1m_entry(
+        frame_1m, frame_3m, quote,
+        frame_5m=frame_5m, quote_timestamp=snapshot_ms,
+        symbol="龙虾/USDT",
+    )
+    assert stagnant_side is None
+    assert reason == "WAIT_5M_EMA7_REVERSAL_CONFIRMATION"
+    assert evidence["reversal_confirmed"] is False
 
 
 @pytest.mark.parametrize("timeframe", ["1m", "5m"])

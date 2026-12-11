@@ -33,3 +33,9 @@
 - **Change**: LOBSTER now ignores partial profit locks, break-even/profit floors, all 1m structure and live-waterfall closes. The sole active market-structure close reads the latest two closed native 5m KC middle values using the chart label's direction rule: close LONG on DOWN; close SHORT on UP; FLAT holds both. Existing hard-stop/account safety remains. Legacy partial/BE state is cleared and, when available, the original hard stop is restored.
 - **Verification**: Focused exit, gate, runner, and WAIT tests passed (112 passed); `compileall` and `git diff --check` passed. Tests cover symmetric closed-5m exits and contradictory 1m/forming-5m values.
 - **Restart**: `binance-8006.service` is active; application startup completed and Uvicorn is listening on port 8006.
+
+### [2026-12-11] Require confirmed 5m EMA7 reversal before Lobster entry
+- **Target**: `core/services/lobster_5m_policy.py`, `tests/test_lobster_3m1m_policy.py`.
+- **Change**: For the Lobster 8006 general entry path, require a completed 5m EMA7 turn and a second completed 5m candle that continues in the same direction, closes beyond the turn candle's close, and remains on the directional side of EMA7. Preserve the existing 3m/1m KC alignment, minimum EMA7 slope, and final entry revalidation. Long and short checks are symmetric; otherwise return `WAIT_5M_EMA7_REVERSAL_CONFIRMATION`.
+- **Verification**: Isolated focused entry and submission-gate tests passed (16 passed). `python3 -m compileall -q core` and `git diff --check` passed.
+- **Deployment**: Not committed, deployed, or restarted.
