@@ -21,6 +21,11 @@ LOBSTER_SAFETY_EXIT_REASONS = frozenset({
 })
 
 
+KC_PEAK_MIN_NET_ROE = 0.03
+LOBSTER_EARLY_START_MAX_SLOPE_TOL = 0.0001
+LOBSTER_PEAK_EXIT_MIN_HOLD_BARS = 2
+
+
 def lobster_5m_policy_enabled(symbol: str) -> bool:
     """Enable by default only for Lobster on the binance-8006 service."""
     from core.symbol_aliases import is_lobster_symbol
@@ -534,9 +539,30 @@ def evaluate_lobster_3m1m_entry(
         )
         long_macro = close_5m > ema_curr and slope_pct >= adaptive_min_slope
         short_macro = close_5m < ema_curr and slope_pct <= -adaptive_min_slope
+        early_long_macro = (
+            close_5m > ema_curr
+            and slope_pct >= -LOBSTER_EARLY_START_MAX_SLOPE_TOL
+            and dir_3m == "UP" and dir_1m == "UP"
+            and float(row_1m["close"]) > float(row_1m["open"])
+        )
+        early_short_macro = (
+            close_5m < ema_curr
+            and slope_pct <= LOBSTER_EARLY_START_MAX_SLOPE_TOL
+            and dir_3m == "DOWN" and dir_1m == "DOWN"
+            and float(row_1m["close"]) < float(row_1m["open"])
+        )
         evidence["adaptive_min_ema7_slope_pct"] = adaptive_min_slope
-        evidence["reversal_confirmed"] = bool(long_macro or short_macro)
-        side_hint = "LONG" if long_macro else "SHORT" if short_macro else None
+        evidence["early_start_authorized"] = bool(
+            (early_long_macro and not long_macro) or (early_short_macro and not short_macro)
+        )
+        evidence["reversal_confirmed"] = bool(
+            long_macro or short_macro or early_long_macro or early_short_macro
+        )
+        side_hint = (
+            "LONG" if (long_macro or early_long_macro)
+            else "SHORT" if (short_macro or early_short_macro)
+            else None
+        )
         if side_hint == "LONG" and quote_value > (
             float(row_1m["kc_upper"])
             + max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
