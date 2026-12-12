@@ -165,33 +165,20 @@ def evaluate_lobster_tick_emergency_exit(
             "pnl_pct": pnl_pct,
         }
 
-    # 1.5 盤中單根大瀑布 / 反向大瀑布即時熔斷（單根反向實體 >= 1.5x 1M ATR 且貫穿 1M KC 中軌，立即市價全平）
-    if frame_1m is not None and len(frame_1m) > 0 and atr_1m > 0 and mid_1m > 0:
-        try:
-            live_open = float(frame_1m["open"].iloc[-1])
-        except (KeyError, TypeError, ValueError, IndexError):
-            live_open = 0.0
-        if math.isfinite(live_open) and live_open > 0:
-            if side_u == "LONG" and (live_open - current_price) >= 1.5 * atr_1m and current_price < mid_1m:
-                return {
-                    "reason": "EMERGENCY_WATERFALL_LONG",
-                    "zh_label": "大瀑布即時平多",
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                    "drop_atr": (live_open - current_price) / atr_1m,
-                }
-            if side_u == "SHORT" and (current_price - live_open) >= 1.5 * atr_1m and current_price > mid_1m:
-                return {
-                    "reason": "EMERGENCY_WATERFALL_SHORT",
-                    "zh_label": "反向大瀑布即時平空",
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                    "pump_atr": (current_price - live_open) / atr_1m,
-                }
-
-    # 2. 唯一一套五階抗洗盤移動停利（peak_net_roi_pct >= 3.0% 啟動，保證金淨報酬率基準）
+    # 2. 唯一一套五階移動鎖利（peak_net_roi_pct >= 3.0% 啟動，5x 槓桿保證金淨報酬率基準，完全獨立於 5M 轉向）
     net_roi_pct = compute_position_net_roi_pct(position, current_price)
     if net_roi_pct is not None and math.isfinite(net_roi_pct):
+        pos_key = str(
+            (position.get("position_uid") or position.get("position_id") or _extract_entry_ts_ms(position))
+            if isinstance(position, dict)
+            else (getattr(position, "position_uid", "") or getattr(position, "position_id", "") or _extract_entry_ts_ms(position))
+        )
+        # 每次開立新倉強制重置歸零 Peak ROE 與鎖利階梯，嚴禁沿用上一筆殘留數據
+        if pos_key and extra.get("_peak_roi_pos_key") != pos_key:
+            extra["_peak_roi_pos_key"] = pos_key
+            extra["peak_net_roi_pct"] = 0.0
+            extra["lock_tier"] = 0
+            extra["lock_floor_pct"] = 0.0
         peak_net_roi_pct = max(float(extra.get("peak_net_roi_pct") or 0.0), net_roi_pct)
         extra["peak_net_roi_pct"] = round(peak_net_roi_pct, 4)
         extra["current_net_roi_pct"] = round(net_roi_pct, 4)
@@ -199,31 +186,17 @@ def evaluate_lobster_tick_emergency_exit(
         if peak_net_roi_pct >= TIER5_ACTIVATION_NET_ROI_PCT:
             extra["lock_tier"] = 5
             extra["lock_floor_pct"] = round(peak_net_roi_pct * TIER5_STRUCTURE_KEEP_RATIO, 4)
-            # (b) 第 5 階防閃崩硬底線（Tick 級，回吐超過 55%）
-            if net_roi_pct < peak_net_roi_pct * TIER5_FLASH_CRASH_KEEP_RATIO:
+            # 第 5 階（10%+）：盤中即時自最高浮盈回吐超過 40%（< peak * 0.60）立即市價全平
+            if net_roi_pct < peak_net_roi_pct * TIER5_STRUCTURE_KEEP_RATIO:
                 return {
-                    "reason": f"EMERGENCY_TIER5_FLASH_CRASH_{side_u}",
-                    "zh_label": f"5階閃崩硬底線{side_zh}",
+                    "reason": f"EMERGENCY_TIER5_TRAIL_{side_u}",
+                    "zh_label": f"5階鎖利(10%+回吐40%){side_zh}",
                     "reduce_only": True,
                     "order_type": "MARKET",
                     "lock_tier": 5,
                     "peak_net_roi_pct": peak_net_roi_pct,
                     "net_roi_pct": net_roi_pct,
                 }
-            # (a) 第 5 階結構回吐止盈（回吐達 40% 且已收線 1M 收盤破 1M KC 中軌）
-            if net_roi_pct < peak_net_roi_pct * TIER5_STRUCTURE_KEEP_RATIO and closed_1m is not None and mid_1m > 0:
-                last_close_1m = float(closed_1m["close"].iloc[-1])
-                broke_mid_closed = (last_close_1m < mid_1m) if side_u == "LONG" else (last_close_1m > mid_1m)
-                if broke_mid_closed:
-                    return {
-                        "reason": f"EMERGENCY_TIER5_MIDLINE_TRAIL_{side_u}",
-                        "zh_label": f"5階破軌回吐40%止盈{side_zh}",
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                        "lock_tier": 5,
-                        "peak_net_roi_pct": peak_net_roi_pct,
-                        "net_roi_pct": net_roi_pct,
-                    }
         else:
             for tier_idx, low_b, high_b, floor_pct in FIVE_TIER_LOCK_BANDS:
                 if low_b <= peak_net_roi_pct < high_b:
