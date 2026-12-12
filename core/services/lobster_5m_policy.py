@@ -1019,7 +1019,12 @@ def lobster_close_authority_problem(
         return None if hard_stop_reason(
             position_data, current_price, metadata=metadata,
         ) is not None else "BLOCKED_LOBSTER_HARD_STOP_NOT_REACHED"
-    if "CIRCUIT_BREAKER" in reason_upper:
+    if (
+        "CIRCUIT_BREAKER" in reason_upper
+        or reason_upper.startswith("EMERGENCY_")
+        or reason_upper.startswith("EARLY_ENTRY_SL_")
+        or reason_upper == "EARLY_BREAKOUT_FAKEOUT_EXIT"
+    ):
         return None
 
     if reason_upper == "EXIT_BY_NET_ROE_PROFIT_LOCK":
