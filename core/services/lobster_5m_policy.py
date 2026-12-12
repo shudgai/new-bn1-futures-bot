@@ -531,10 +531,10 @@ def evaluate_lobster_3m1m_entry(
                 "min_cost_covered_move_pct": 1.5 * round_trip_cost_pct,
             }
 
-        # 5M EMA 中軌唯一方向紅綠燈：1M 收盤價必須嚴格在 5M EMA 同側且 5M EMA 剛拐頭（嚴禁錯誤側逆勢抄底/摸頂）
+        # 5M EMA 中軌唯一方向紅綠燈：1M 收盤在 5M EMA 同側且斜率順向或走平（非明顯逆向）
         adaptive_min_slope = 0.0
-        long_macro = float(row_1m["close"]) > ema_curr and slope_pct > 0.0
-        short_macro = float(row_1m["close"]) < ema_curr and slope_pct < 0.0
+        long_macro = float(row_1m["close"]) > ema_curr and slope_pct >= 0.0
+        short_macro = float(row_1m["close"]) < ema_curr and slope_pct <= 0.0
         early_long_macro = (
             close_5m > ema_curr
             and slope_pct >= -LOBSTER_EARLY_START_MAX_SLOPE_TOL
@@ -574,11 +574,15 @@ def evaluate_lobster_3m1m_entry(
                 return None, "WAIT_5M_EMA7_REVERSAL_CONFIRMATION", evidence
             return None, "WAIT_5M_EMA7_TREND_OR_SLOPE", evidence
 
-        if dir_3m not in {"UP", "DOWN"} or dir_1m != dir_3m:
-            return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
-        side = "LONG" if dir_3m == "UP" else "SHORT"
-        if side != side_hint:
-            return None, "WAIT_5M_EMA7_AND_KC_DIRECTION_MISMATCH", evidence
+        # 短線動能領先觸發（多空對稱）：1M KC 明確同向且 3M KC 不逆向（向上或走平 / 向下或走平）即可第一時間進場
+        if side_hint == "LONG":
+            if dir_1m != "UP" or dir_3m == "DOWN":
+                return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
+            side = "LONG"
+        else:
+            if dir_1m != "DOWN" or dir_3m == "UP":
+                return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
+            side = "SHORT"
 
         structure_problem = _lobster_structure_problem(
             side, row_1m, quote_value, atr_1m,

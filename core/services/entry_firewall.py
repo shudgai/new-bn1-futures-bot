@@ -1751,10 +1751,10 @@ async def validate_account_entry(account, symbol, side, context):
             if _f3 is not None and len(_f3) >= 2 and "kc_middle" in _f3.columns:
                 _m3_curr = float(_f3["kc_middle"].iloc[-1])
                 _m3_prev = float(_f3["kc_middle"].iloc[-2])
-                if side == "LONG" and _m3_curr <= _m3_prev:
-                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_LONG_3M_KC_NOT_UP")
-                if side == "SHORT" and _m3_curr >= _m3_prev:
-                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_SHORT_3M_KC_NOT_DOWN")
+                if side == "LONG" and _m3_curr < _m3_prev:
+                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_LONG_3M_KC_DOWN")
+                if side == "SHORT" and _m3_curr > _m3_prev:
+                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_SHORT_3M_KC_UP")
         logger.info(
             "WAIT_ENTRY_FIREWALL_PASS symbol=%s side=%s trigger=%s",
             symbol, side, trigger_id,
