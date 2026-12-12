@@ -3302,7 +3302,10 @@ LOBSTER_FIREWALL_ZH_LABELS: dict[str, str] = {
     "BLOCKED_LOBSTER_LONG_NO_BULL_CANDLE": "未收止跌陽線",
     "BLOCKED_LOBSTER_LONG_UPPER_WICK_CHASE": "長上影防追高",
     "BLOCKED_LOBSTER_SHORT_COUNTER_TREND_BULL": "逆勢多頭攔截",
+    "BLOCKED_LOBSTER_SHORT_1M_MID_UP": "1M中軌向上禁空",
+    "BLOCKED_LOBSTER_LONG_1M_MID_DOWN": "1M中軌向下禁多",
     "BLOCKED_LOBSTER_SHORT_3M_UP_FORBIDDEN": "3M結構向上禁空",
+    "BLOCKED_LOBSTER_LONG_3M_DOWN_FORBIDDEN": "3M結構向下禁多",
     "BLOCKED_LOBSTER_SHORT_NOT_BELOW_MID": "未跌破中軌攔截",
     "BLOCKED_LOBSTER_SHORT_NO_BEAR_CANDLE": "未收轉弱陰線",
     "BLOCKED_LOBSTER_SHORT_LOWER_WICK_CHASE": "長下影防追空",
@@ -3406,13 +3409,14 @@ def evaluate_lobster_short_market_rules(
     if (ma5_curr - ma5_prev) > 0.35 * c_atr:
         return False, "BLOCKED_LOBSTER_SHORT_COUNTER_TREND_BULL", {"ma5_slope": ma5_curr - ma5_prev}
 
-    # 1M KC 中軌斜率向下 + 3M 結構向上禁空（含 A 轉破位快速通道：破 3M 中軌 + MA1/MA3 死叉雙向下 + 連2陰線）
+    # 1M KC 中軌必須明確向下（向上或走平一律無條件禁空）
+    if not (c_mid < prev_mid):
+        return False, "BLOCKED_LOBSTER_SHORT_1M_MID_UP", {"c_mid": c_mid, "prev_mid": prev_mid}
+    # 3M 結構向上禁空（唯一例外 A 轉破位快速通道：破 3M 中軌 + 1M 中軌向下 + MA1/MA3 死叉雙向下 + 連2陰線）
     two_bear_bars = (c_close < c_open) and (prev_close < prev_open)
-    a_turn_fast_track = bool(broke_3m_mid and (ma1 < ma3) and (ma1 < ma1_prev and ma3 < ma3_prev) and two_bear_bars)
+    a_turn_fast_track = bool(broke_3m_mid and (c_mid < prev_mid) and (ma1 < ma3) and (ma1 < ma1_prev and ma3 < ma3_prev) and two_bear_bars)
     if mid_3m_up and not a_turn_fast_track:
         return False, "BLOCKED_LOBSTER_SHORT_3M_UP_FORBIDDEN", {"mid_3m_up": True}
-    if c_mid > prev_mid and not a_turn_fast_track:
-        return False, "BLOCKED_LOBSTER_SHORT_COUNTER_TREND_BULL", {"c_mid": c_mid, "prev_mid": prev_mid}
 
     return True, "PERMIT_LOBSTER_SHORT_FIREWALL", {"a_turn_fast_track": a_turn_fast_track}
 
@@ -3530,16 +3534,34 @@ def evaluate_lobster_symmetric_firewall(
             _ma3 = float(_ma3_s.iloc[-1])
             _ma3_prev = float(_ma3_s.iloc[-2])
             _mid = float(closed_1m["kc_middle"].iloc[-1])
+            _mid_prev = float(closed_1m["kc_middle"].iloc[-2])
             _atr = float(closed_1m["atr"].iloc[-1])
             _ma5_curr = float(_closes.rolling(5).mean().iloc[-1])
             _ma5_prev = float(_closes.rolling(5).mean().iloc[-2]) if len(_closes) >= 6 else _ma5_curr
             _min_gap = max(LOBSTER_LONG_MIN_MA_GAP_ATR * _atr, LOBSTER_LONG_MIN_MA_GAP_PCT * quote_val)
+            # 1M KC 中軌必須明確向上（向下或走平一律無條件禁多）
+            if not (_mid > _mid_prev):
+                code = "BLOCKED_LOBSTER_LONG_1M_MID_DOWN"
+                return False, code, lobster_firewall_zh_label(code), {"c_mid": _mid, "prev_mid": _mid_prev}
             if not (_ma1 > _ma1_prev and _ma3 > _ma3_prev):
                 code = "BLOCKED_LOBSTER_LONG_MA1_MA3_SLOPE_DOWN"
                 return False, code, lobster_firewall_zh_label(code), {"ma1": _ma1, "ma1_prev": _ma1_prev, "ma3": _ma3, "ma3_prev": _ma3_prev}
             if not (_ma1 > _ma3 and _ma1 > _mid and _ma3 > _mid):
                 code = "BLOCKED_LOBSTER_LONG_MA1_MA3_NOT_ABOVE_MID"
                 return False, code, lobster_firewall_zh_label(code), {"ma1": _ma1, "ma3": _ma3, "mid": _mid}
+            # 3M 結構向下禁多（唯一例外 V 轉突破快速通道：站上 3M 中軌 + 1M 中軌向上 + MA1/MA3 金叉雙向上 + 連2陽線）
+            if closed_3m is not None and len(closed_3m) >= 2:
+                _m3_curr = float(closed_3m["kc_middle"].iloc[-1])
+                _m3_prev = float(closed_3m["kc_middle"].iloc[-2])
+                if _m3_curr < _m3_prev:
+                    _c_open = float(closed_1m["open"].iloc[-1])
+                    _p_open = float(closed_1m["open"].iloc[-2])
+                    _p_close = float(closed_1m["close"].iloc[-2])
+                    _two_bull = (_ma1 > _c_open) and (_p_close > _p_open)
+                    _v_turn = (_ma1 > _m3_curr) and (_c_open < _m3_curr) and _two_bull
+                    if not _v_turn:
+                        code = "BLOCKED_LOBSTER_LONG_3M_DOWN_FORBIDDEN"
+                        return False, code, lobster_firewall_zh_label(code), {"m3_curr": _m3_curr, "m3_prev": _m3_prev}
             if (_ma1 - _ma3) < _min_gap:
                 code = "BLOCKED_LOBSTER_MA_ADHESION"
                 return False, code, lobster_firewall_zh_label(code), {"ma_gap": _ma1 - _ma3, "min_gap": _min_gap}
