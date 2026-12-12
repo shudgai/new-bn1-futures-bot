@@ -165,6 +165,30 @@ def evaluate_lobster_tick_emergency_exit(
             "pnl_pct": pnl_pct,
         }
 
+    # 1.5 盤中單根大瀑布 / 反向大瀑布即時熔斷（單根反向實體 >= 1.5x 1M ATR 且貫穿 1M KC 中軌，立即市價全平）
+    if frame_1m is not None and len(frame_1m) > 0 and atr_1m > 0 and mid_1m > 0:
+        try:
+            live_open = float(frame_1m["open"].iloc[-1])
+        except (KeyError, TypeError, ValueError, IndexError):
+            live_open = 0.0
+        if math.isfinite(live_open) and live_open > 0:
+            if side_u == "LONG" and (live_open - current_price) >= 1.5 * atr_1m and current_price < mid_1m:
+                return {
+                    "reason": "EMERGENCY_WATERFALL_LONG",
+                    "zh_label": "大瀑布即時平多",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "drop_atr": (live_open - current_price) / atr_1m,
+                }
+            if side_u == "SHORT" and (current_price - live_open) >= 1.5 * atr_1m and current_price > mid_1m:
+                return {
+                    "reason": "EMERGENCY_WATERFALL_SHORT",
+                    "zh_label": "反向大瀑布即時平空",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "pump_atr": (current_price - live_open) / atr_1m,
+                }
+
     # 2. 唯一一套五階抗洗盤移動停利（peak_net_roi_pct >= 3.0% 啟動，保證金淨報酬率基準）
     net_roi_pct = compute_position_net_roi_pct(position, current_price)
     if net_roi_pct is not None and math.isfinite(net_roi_pct):
