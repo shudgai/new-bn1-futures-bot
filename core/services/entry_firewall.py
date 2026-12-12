@@ -2338,8 +2338,8 @@ async def validate_account_entry(account, symbol, side, context):
         latest_atr = finite_bar_id(closed.iloc[-1]["atr"])
         if latest_atr is None or latest_atr <= 0:
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_ATR_INVALID")
-        # 最高防火牆否決權：所有 WAIT_ENTRY 轉為 龙虾/USDT 開多請求一律經過統一防火牆檢查，嚴禁繞過！
-        if lobster_5m_policy_enabled(symbol) and side == "LONG" and not manual_entry_hint:
+        # 最高防火牆否決權：所有 WAIT_ENTRY 轉為 龙虾/USDT 開多或開空請求一律經過 final_entry_gate()，嚴禁任何旁路或盤中搶跑！
+        if lobster_5m_policy_enabled(symbol) and side in {"LONG", "SHORT"} and not manual_entry_hint:
             wait_frame_3m = context.get("frame_3m") or initial_meta.get("frame_3m")
             if wait_frame_3m is None and isinstance(getattr(fresh_frame, "attrs", None), dict):
                 wait_frame_3m = fresh_frame.attrs.get("df_3m")
@@ -2347,16 +2347,26 @@ async def validate_account_entry(account, symbol, side, context):
                 cached_3m = getattr(account, "_macro_trend_frame_3m", {})
                 if isinstance(cached_3m, dict):
                     wait_frame_3m = cached_3m.get(symbol)
-            await _enforce_lobster_long_firewall_async(
-                account,
-                symbol,
-                fresh_frame,
+            wait_frame_5m = context.get("frame_5m") or initial_meta.get("frame_5m")
+            if wait_frame_5m is None and isinstance(getattr(fresh_frame, "attrs", None), dict):
+                wait_frame_5m = fresh_frame.attrs.get("df_5m")
+            _fg_ok, _fg_code, _fg_zh, _fg_det = final_entry_gate(
+                side,
+                closed,
+                wait_frame_3m,
                 quote,
-                frame_3m=wait_frame_3m,
-                wait_authority=authority,
-                except_trigger_id=trigger_id,
-                current_bar_open_ms=live_candle.get("timestamp"),
+                closed_5m=wait_frame_5m,
+                has_active_position=symbol in getattr(account, "positions", {}),
+                open_orders_count=len(getattr(account, "open_orders", {}) or {}),
+                current_bar_open_ms=int(live_candle.get("timestamp") or 0),
+                now_ms=int(time.time() * 1000),
             )
+            if not _fg_ok:
+                logger.warning(
+                    "🚫 [FINAL_ENTRY_GATE_BLOCKED] source=WAIT_ENTRY symbol=%s side=%s code=%s zh=%s",
+                    symbol, side, _fg_code, _fg_zh,
+                )
+                raise ValueError(f"[FORBIDDEN_ENTRY] {_fg_code}")
         logger.info(
             "WAIT_ENTRY_FIREWALL_PASS symbol=%s side=%s trigger=%s",
             symbol, side, trigger_id,
@@ -3306,6 +3316,8 @@ LOBSTER_FIREWALL_ZH_LABELS: dict[str, str] = {
     "BLOCKED_SMART_FLIP_HIGH_BIAS_SHORT": "高乖離防追空",
     "BLOCKED_WHIPSAW_GLOBAL_COOLDOWN": "連環雙巴熔斷冷卻",
     "BLOCKED_HARD_STOP_COOLDOWN": "止損冷卻觀察中",
+    "BLOCKED_DEAD_FISH_NARROW_CHANNEL": "死魚窄通道禁開",
+    "BLOCKED_INTRABAR_WINDOW_EXPIRED": "非收線前3秒禁開",
 }
 
 
@@ -3627,3 +3639,80 @@ def evaluate_lobster_smart_flip(
         return False, code, lobster_firewall_zh_label(code), {"m1_aligned": m1_aligned, "m3_aligned": m3_aligned}
 
     return True, f"PERMIT_SMART_FLIP_{side_u}", "允許聰明反手", {"is_smart_flip_entry": True}
+
+
+# ===========================================================================
+# 唯一最終總閘門：final_entry_gate()（嚴禁任何 bypass / 盤中搶跑 / 死魚窄通道）
+# ===========================================================================
+LOBSTER_DEAD_FISH_TOTAL_WIDTH_FEE_MULT = 3.5
+LOBSTER_OPEN_WINDOW_MAX_SEC = 3.0
+
+
+def final_entry_gate(
+    side: str,
+    closed_1m,
+    closed_3m,
+    quote_val: float,
+    *,
+    closed_5m=None,
+    has_active_position: bool = False,
+    open_orders_count: int = 0,
+    current_bar_open_ms: int = 0,
+    last_entry_1m_bar_ms: int = 0,
+    recent_entry_timestamps_ms: list[int] | None = None,
+    consecutive_sl_count: int = 0,
+    bars_since_last_exit: int = 999,
+    last_closed_side: str = "",
+    last_exit_price: float = 0.0,
+    crossed_mid_after_exit: bool = False,
+    recovered_from_data_suspended_bars: int = 999,
+    now_ms: int | None = None,
+    fee_rate: float = 0.0005,
+) -> tuple[bool, str, str, dict]:
+    """Single mandatory entry gate for ALL LONG/SHORT entries (zero bypasses allowed).
+
+    1. Enforces closed-bar open window: only within first 3 seconds of new 1M bar.
+    2. Enforces dead-fish narrow channel circuit breaker: total 1M KC width > 3.5x round-trip taker fee.
+    3. Enforces full symmetric LONG/SHORT firewall (MA1/MA3 position & slope, midline, candle color, 1.8x room).
+    """
+    # 1. 封死盤中未收盤搶跑：僅允許在新 1M K 線開盤後的前 3 秒內完成評估
+    if current_bar_open_ms > 0 and now_ms is not None:
+        elapsed_sec = (int(now_ms) - int(current_bar_open_ms)) / 1000.0
+        if elapsed_sec > LOBSTER_OPEN_WINDOW_MAX_SEC or elapsed_sec < -2.0:
+            code = "BLOCKED_INTRABAR_WINDOW_EXPIRED"
+            return False, code, lobster_firewall_zh_label(code), {"elapsed_sec": round(elapsed_sec, 3)}
+
+    # 2. 死魚橫盤總寬度熔斷：整條 1M KC 總寬度 (upper - lower) > 雙邊手續費 × 3.5
+    if closed_1m is not None and len(closed_1m) >= 1 and quote_val > 0:
+        c_upper = float(closed_1m.iloc[-1]["kc_upper"])
+        c_lower = float(closed_1m.iloc[-1]["kc_lower"])
+        total_width = max(0.0, c_upper - c_lower)
+        round_trip_fee_dist = quote_val * (2.0 * max(float(fee_rate), 0.0002))
+        if total_width <= LOBSTER_DEAD_FISH_TOTAL_WIDTH_FEE_MULT * round_trip_fee_dist:
+            code = "BLOCKED_DEAD_FISH_NARROW_CHANNEL"
+            return False, code, lobster_firewall_zh_label(code), {
+                "total_width": total_width,
+                "min_total_width": LOBSTER_DEAD_FISH_TOTAL_WIDTH_FEE_MULT * round_trip_fee_dist,
+            }
+
+    # 3. 強制執行完整多空雙向最高防火牆
+    return evaluate_lobster_symmetric_firewall(
+        side,
+        closed_1m,
+        closed_3m,
+        quote_val,
+        closed_5m=closed_5m,
+        has_active_position=has_active_position,
+        open_orders_count=open_orders_count,
+        current_1m_bar_ms=current_bar_open_ms,
+        last_entry_1m_bar_ms=last_entry_1m_bar_ms,
+        recent_entry_timestamps_ms=recent_entry_timestamps_ms,
+        consecutive_sl_count=consecutive_sl_count,
+        bars_since_last_exit=bars_since_last_exit,
+        last_closed_side=last_closed_side,
+        last_exit_price=last_exit_price,
+        crossed_mid_after_exit=crossed_mid_after_exit,
+        recovered_from_data_suspended_bars=recovered_from_data_suspended_bars,
+        now_ms=now_ms,
+        fee_rate=fee_rate,
+    )

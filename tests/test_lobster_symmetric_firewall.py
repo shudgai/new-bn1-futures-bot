@@ -295,3 +295,32 @@ def test_ma1_ma3_dual_slope_symmetric_veto():
     ])
     ok_s, code_s, zh_s, _ = evaluate_lobster_symmetric_firewall("SHORT", df_1m_short_turn, None, 1.001)
     assert ok_s is False and code_s == "BLOCKED_LOBSTER_SHORT_MA1_MA3_SLOPE_UP" and zh_s == "MA1/3向上禁空"
+
+
+def test_final_entry_gate_3s_window_and_dead_fish_3_5x_width():
+    from core.services.entry_firewall import final_entry_gate
+
+    df_1m = _make_bear_1m([1.020, 1.018, 1.016, 1.014, 1.012, 1.010, 1.008, 1.006, 1.004, 1.000])
+    df_3m = _make_3m([1.020, 1.015, 1.010])
+    bar_open_ms = 1_797_066_120_000
+
+    # 1. Intrabar 19s after open (like 17:02:19 incident) -> BLOCKED_INTRABAR_WINDOW_EXPIRED
+    ok_19s, code_19s, zh_19s, _ = final_entry_gate(
+        "SHORT", df_1m, df_3m, 1.000, current_bar_open_ms=bar_open_ms, now_ms=bar_open_ms + 19_000,
+    )
+    assert ok_19s is False and code_19s == "BLOCKED_INTRABAR_WINDOW_EXPIRED" and zh_19s == "非收線前3秒禁開"
+
+    # 2. Within first 3 seconds (1.5s) -> passes window check
+    ok_2s, code_2s, _, _ = final_entry_gate(
+        "SHORT", df_1m, df_3m, 1.000, current_bar_open_ms=bar_open_ms, now_ms=bar_open_ms + 1_500,
+    )
+    assert ok_2s is True and code_2s == "PERMIT_LOBSTER_SHORT_FIREWALL"
+
+    # 3. Dead-fish narrow channel (total width <= 3.5x round-trip fee) -> BLOCKED_DEAD_FISH_NARROW_CHANNEL
+    df_1m_dead = df_1m.copy()
+    df_1m_dead["kc_upper"] = 1.0015
+    df_1m_dead["kc_lower"] = 0.9985  # width = 0.0030 <= 3.5 * (2 * 0.0005 * 1.0) = 0.0035
+    ok_df, code_df, zh_df, _ = final_entry_gate(
+        "SHORT", df_1m_dead, df_3m, 1.000, current_bar_open_ms=bar_open_ms, now_ms=bar_open_ms + 1_000, fee_rate=0.0005,
+    )
+    assert ok_df is False and code_df == "BLOCKED_DEAD_FISH_NARROW_CHANNEL" and zh_df == "死魚窄通道禁開"

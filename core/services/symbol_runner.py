@@ -1598,20 +1598,23 @@ def _lobster_5m_position_policy_intent(
                 )
         side_enum = Side(side)
         bar_id = int(entry_evidence.get("candle_bar_id") or 0)
-        from core.services.entry_firewall import evaluate_lobster_symmetric_firewall
+        from core.services.entry_firewall import final_entry_gate
         from core.services.candle_data import closed_entry_candles as _closed_fw_candles
 
         _fw_closed_1m = _closed_fw_candles(frame)
         _fw_closed_3m = _closed_fw_candles(frame_3m) if frame_3m is not None else None
+        _fw_closed_5m = _closed_fw_candles(frame_5m) if frame_5m is not None else None
         _fw_open_orders = len(getattr(account, "open_orders", {}) or {}) if account is not None else 0
-        _fw_ok, _fw_code, _fw_zh, _fw_det = evaluate_lobster_symmetric_firewall(
+        _fw_live_bar_open_ms = bar_id + 60_000 if bar_id > 0 else 0
+        _fw_ok, _fw_code, _fw_zh, _fw_det = final_entry_gate(
             side,
             _fw_closed_1m,
             _fw_closed_3m,
             float(quote),
+            closed_5m=_fw_closed_5m,
             has_active_position=bool(position is not None and getattr(position, "is_active", False)),
             open_orders_count=_fw_open_orders,
-            current_1m_bar_ms=bar_id,
+            current_bar_open_ms=_fw_live_bar_open_ms,
             last_entry_1m_bar_ms=int(getattr(state_machine, "last_entry_1m_bar_ms", 0) or 0) if state_machine is not None else 0,
             now_ms=quote_timestamp,
         )
