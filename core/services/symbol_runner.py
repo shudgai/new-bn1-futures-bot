@@ -1511,6 +1511,31 @@ def _lobster_5m_position_policy_intent(
         from core.services.candle_data import closed_entry_candles
 
         closed_1m = closed_entry_candles(frame)
+        if state_machine is not None and not closed_1m.empty:
+            from core.services.post_exit_reentry_guard import (
+                lobster_post_exit_reentry_problem,
+            )
+
+            post_exit_problem = lobster_post_exit_reentry_problem(
+                state_machine,
+                frame,
+                signal_bar_ms=closed_1m.iloc[-1].get("timestamp"),
+                now_ms=quote_timestamp,
+            )
+            if post_exit_problem:
+                from core.services.candle_data import log_entry_gate
+
+                log_entry_gate(
+                    engine, symbol, "NONE", "SIGNAL",
+                    post_exit_problem,
+                    closed_1m.iloc[-1].get("timestamp"),
+                    gate="LOBSTER_POST_EXIT_COOLDOWN",
+                )
+                return True, TradeIntent(
+                    IntentType.NONE, symbol=symbol,
+                    reason=post_exit_problem,
+                )
+
         side, entry_reason, entry_evidence = evaluate_lobster_3m1m_entry(
             frame, frame_3m, quote, quote_timestamp=quote_timestamp,
             frame_5m=frame_5m,
@@ -1542,136 +1567,8 @@ def _lobster_5m_position_policy_intent(
                 IntentType.NONE, symbol=symbol, reason=diagnostic_reason,
                 indicators={"lobster_5m_entry_state": entry_evidence},
             )
-        if state_machine is not None and not closed_1m.empty:
-            from core.services.post_exit_reentry_guard import (
-                lobster_post_exit_reentry_problem,
-            )
-
-            post_exit_problem = lobster_post_exit_reentry_problem(
-                state_machine,
-                frame,
-                signal_bar_ms=closed_1m.iloc[-1].get("timestamp"),
-                now_ms=quote_timestamp,
-                target_side=side,
-            )
-            if post_exit_problem:
-                from core.services.candle_data import log_entry_gate
-
-                log_entry_gate(
-                    engine, symbol, side, "SIGNAL",
-                    post_exit_problem,
-                    closed_1m.iloc[-1].get("timestamp"),
-                    gate="LOBSTER_POST_EXIT_COOLDOWN",
-                )
-                return True, TradeIntent(
-                    IntentType.NONE, symbol=symbol,
-                    reason=post_exit_problem,
-                )
-        if side == "LONG":
-            from core.services.entry_firewall import evaluate_lobster_long_entry_firewall
-            from core.services.candle_data import log_entry_gate
-
-            fw_ok, fw_reason, fw_details = evaluate_lobster_long_entry_firewall(
-                account,
-                symbol,
-                frame,
-                quote,
-                frame_3m=frame_3m,
-                state_machine=state_machine,
-                wait_authority=getattr(engine, "wait_entry_authority", None),
-                now_ms=quote_timestamp,
-            )
-            if not fw_ok:
-                signal_bar = entry_evidence.get("candle_bar_id")
-                if not signal_bar and not closed_1m.empty:
-                    signal_bar = closed_1m.iloc[-1].get("timestamp")
-                log_entry_gate(
-                    engine, symbol, "LONG", "SIGNAL", str(fw_reason),
-                    signal_bar,
-                    gate="LOBSTER_LONG_FIREWALL",
-                    reason_code=str(fw_reason),
-                    entry_details=fw_details,
-                )
-                return True, TradeIntent(
-                    IntentType.NONE, symbol=symbol, reason=str(fw_reason),
-                    indicators={"lobster_5m_entry_state": {**entry_evidence, **fw_details}},
-                )
         side_enum = Side(side)
         bar_id = int(entry_evidence.get("candle_bar_id") or 0)
-        from core.services.entry_firewall import final_entry_gate
-        from core.services.candle_data import closed_entry_candles as _closed_fw_candles
-
-        _fw_closed_1m = _closed_fw_candles(frame)
-        _fw_closed_3m = _closed_fw_candles(frame_3m) if frame_3m is not None else None
-        _fw_closed_5m = _closed_fw_candles(frame_5m) if frame_5m is not None else None
-        _fw_open_orders = len(getattr(account, "open_orders", {}) or {}) if account is not None else 0
-        _fw_live_bar_open_ms = bar_id + 60_000 if bar_id > 0 else 0
-        _fw_ok, _fw_code, _fw_zh, _fw_det = final_entry_gate(
-            side,
-            _fw_closed_1m,
-            _fw_closed_3m,
-            float(quote),
-            closed_5m=_fw_closed_5m,
-            has_active_position=bool(position is not None and getattr(position, "is_active", False)),
-            open_orders_count=_fw_open_orders,
-            current_bar_open_ms=_fw_live_bar_open_ms,
-            last_entry_1m_bar_ms=int(getattr(state_machine, "last_entry_1m_bar_ms", 0) or 0) if state_machine is not None else 0,
-            now_ms=quote_timestamp,
-        )
-        if not _fw_ok:
-            from core.services.candle_data import log_entry_gate
-
-            log_entry_gate(
-                engine, symbol, side, "SIGNAL", _fw_code,
-                bar_id,
-                gate="LOBSTER_SYMMETRIC_FIREWALL",
-                reason_code=_fw_code,
-                entry_details={**_fw_det, "zh_label": _fw_zh},
-            )
-            return True, TradeIntent(
-                IntentType.NONE,
-                symbol=symbol,
-                reason=_fw_code,
-                indicators={"lobster_firewall_zh": _fw_zh, "lobster_firewall_details": _fw_det},
-            )
-        is_early_entry = str(entry_evidence.get("entry_mode") or "") == "EARLY_ENTRY"
-        size_ratio = float(entry_evidence.get("size_ratio") or 1.0) if is_early_entry else 1.0
-        effective_amount_usdt = float(amount_usdt) * size_ratio
-        extra_payload = {
-            "entry_type": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
-            "entry_authority": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
-            "lobster_entry_layer": (
-                "EARLY_ENTRY" if is_early_entry
-                else str(entry_evidence.get("entry_layer") or "TREND").upper()
-            ),
-            "lobster_5m_state_entry": {
-                **entry_evidence, "valid": True,
-            },
-            "lobster_3m1m_state_entry": {
-                **entry_evidence, "valid": True,
-            },
-            "lobster_entry_5m_bar_open_ms": int(
-                entry_evidence.get("entry_5m_bar_open_ms") or 0
-            ),
-            "last_lobster_5m_entry_bar_ms": int(
-                getattr(state_machine, "last_lobster_5m_entry_bar_ms", 0) or 0
-            ),
-            "closed_bar_timestamp": bar_id,
-            "channel_confirmation_bar_id": bar_id,
-            "raw_df": frame,
-            "frame_3m": frame_3m,
-            "frame_5m": frame_5m,
-            "quote_timestamp": quote_timestamp,
-        }
-        if is_early_entry:
-            extra_payload.update({
-                "entry_mode": "EARLY_ENTRY",
-                "early_entry_size_ratio": size_ratio,
-                "early_entry_ignition_high": float(entry_evidence.get("ignition_high") or 0.0),
-                "early_entry_ignition_low": float(entry_evidence.get("ignition_low") or 0.0),
-                "early_entry_bar_ms": int(entry_evidence.get("entry_bar_ms") or bar_id),
-                "early_entry_upgraded": False,
-            })
         return True, TradeIntent(
             intent_type=(
                 IntentType.OPEN_LONG if side_enum == Side.LONG
@@ -1680,56 +1577,37 @@ def _lobster_5m_position_policy_intent(
             symbol=symbol,
             side=side_enum,
             price=float(quote),
-            amount_usdt=effective_amount_usdt,
+            amount_usdt=float(amount_usdt),
             reason=entry_reason,
             indicators={"lobster_5m_entry_state": entry_evidence},
-            extra=extra_payload,
+            extra={
+                "entry_type": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
+                "entry_authority": "LOBSTER_5M_EMA7_3M1M_KC_MIDLINE",
+                "lobster_5m_state_entry": {
+                    **entry_evidence, "valid": True,
+                },
+                "lobster_3m1m_state_entry": {
+                    **entry_evidence, "valid": True,
+                },
+                "lobster_entry_5m_bar_open_ms": int(
+                    entry_evidence.get("entry_5m_bar_open_ms") or 0
+                ),
+                "last_lobster_5m_entry_bar_ms": int(
+                    getattr(state_machine, "last_lobster_5m_entry_bar_ms", 0) or 0
+                ),
+                "closed_bar_timestamp": bar_id,
+                "channel_confirmation_bar_id": bar_id,
+                "raw_df": frame,
+                "frame_3m": frame_3m,
+                "frame_5m": frame_5m,
+                "quote_timestamp": quote_timestamp,
+            },
         )
 
     from core.services.exits.hard_stop_service import POSITION_HARD_STOPS_ENABLED
-    from core.services.lobster_5m_policy import (
-        evaluate_lobster_early_entry_exit_risk,
-        evaluate_lobster_early_entry_upgrade,
-    )
 
     side = str(position.side.value)
     price = float(quote)
-
-    # 重啟後既有持久化 EARLY_ENTRY 持倉：嚴格停損與升級監控立即生效，不受跳過 live bar 影響
-    early_sl_reason, early_sl_details = evaluate_lobster_early_entry_exit_risk(
-        position, frame, price,
-    )
-    if early_sl_reason:
-        return True, TradeIntent(
-            intent_type=(
-                IntentType.CLOSE_LONG if position.side == Side.LONG
-                else IntentType.CLOSE_SHORT
-            ),
-            symbol=symbol,
-            side=position.side,
-            price=price,
-            reason=early_sl_reason,
-            extra={"early_entry_sl_details": early_sl_details, "close_ratio": 1.0},
-        )
-
-    up_ok, up_reason, up_details = evaluate_lobster_early_entry_upgrade(
-        position,
-        frame,
-        frame_5m,
-        price,
-        quote_timestamp=quote_timestamp or attrs.get("snapshot_ms"),
-    )
-    if up_ok:
-        pos_extra = position.extra if isinstance(position.extra, dict) else {}
-        position.extra = pos_extra
-        pos_extra["entry_mode"] = "TREND_HOLD"
-        pos_extra["early_entry_upgraded"] = True
-        pos_extra["early_entry_upgrade_reason"] = up_reason
-        pos_extra["early_entry_addon_size_ratio"] = float(up_details.get("add_size_ratio") or 0.0)
-        if up_details.get("addon_deferred_reason"):
-            pos_extra["early_entry_addon_deferred_reason"] = up_details["addon_deferred_reason"]
-        if callable(persist):
-            persist()
     from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
 
     if frame_3m is None and hasattr(engine, "data_pipeline") and hasattr(engine.data_pipeline, "get_frame"):
@@ -2195,47 +2073,6 @@ async def _run_wait_authorities(
 
     winner = arbitration["winner"]
     if winner["authority"] == "WAIT":
-        # 最高防火牆否決權（規則 1）：所有從 WAIT_ENTRY 轉為 龙虾/USDT 開多 SIGNAL 的請求，
-        # 必須先經過 entry_firewall.py 統一防火牆檢查，嚴禁任何舊權限繞過！
-        if lobster_5m_policy_enabled(symbol) and str(winner.get("side") or "").upper() == "LONG":
-            from core.services.entry_firewall import evaluate_lobster_long_entry_firewall
-            wait_frame_3m = (
-                (getattr(entry_frame, "attrs", {}) or {}).get("df_3m")
-                if isinstance(getattr(entry_frame, "attrs", None), dict)
-                else None
-            )
-            if wait_frame_3m is None:
-                for owner in (account, engine):
-                    cached_3m = getattr(owner, "_macro_trend_frame_3m", None)
-                    if isinstance(cached_3m, dict) and cached_3m.get(symbol) is not None:
-                        wait_frame_3m = cached_3m[symbol]
-                        break
-            sm_map = getattr(engine, "_step4_state_machines", None)
-            wait_sm = sm_map.get(symbol) if isinstance(sm_map, dict) else None
-            fw_ok, fw_reason, fw_details = evaluate_lobster_long_entry_firewall(
-                account,
-                symbol,
-                entry_frame,
-                current_quote,
-                frame_3m=wait_frame_3m,
-                state_machine=wait_sm,
-                wait_authority=authority,
-                except_trigger_id=winner.get("trigger_id"),
-                current_bar_open_ms=winner.get("live_bar_id"),
-            )
-            if not fw_ok:
-                log_entry_gate(
-                    engine, symbol, "LONG", "SIGNAL", str(fw_reason),
-                    winner.get("live_bar_id") or entry_frame.iloc[-1].get("timestamp"),
-                    gate="LOBSTER_LONG_FIREWALL",
-                    reason_code=str(fw_reason),
-                    entry_details=fw_details,
-                )
-                logger.warning(
-                    "WAIT_ENTRY_LOBSTER_LONG_FIREWALL_BLOCK symbol=%s trigger=%s reason=%s",
-                    symbol, winner.get("trigger_id"), fw_reason,
-                )
-                return False
         submitted = await _submit_wait_entry(
             engine, symbol, entry_frame, winner,
         )
@@ -2526,16 +2363,6 @@ async def _submit_claimed_authority(
                 symbol,
                 trigger_id,
                 filled_quantity,
-            )
-        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-        if lobster_5m_policy_enabled(symbol):
-            from core.services.post_exit_reentry_guard import record_lobster_entry_1m_bar
-            record_lobster_entry_1m_bar(
-                engine.account,
-                symbol,
-                str(candidate.get("side") or ""),
-                candidate.get("live_bar_id"),
-                state_machine=state_machine,
             )
         return synced
     failure_reason = (
@@ -2997,7 +2824,7 @@ async def _run_step4_dry_run_pipeline(
         # Preserve existing tracker sizing for every other runtime.
         dynamic_notional = paper_tracker.calculate_order_notional(
             leverage=entry_leverage,
-            order_fraction=0.90,
+            order_fraction=0.98,
         )
 
     # 3a. 統一持倉來源：若 Step4 狀態機為空手，但 PaperAccount/交易所帳本仍有未平倉位，
@@ -4768,7 +4595,6 @@ async def _run_step4_dry_run_pipeline(
                     frame,
                     signal_bar_ms=(lobster_signal or {}).get("candle_bar_id"),
                     now_ms=_entry_quote_timestamp,
-                    target_side=intent.side.value if intent.side else None,
                 )
                 if reentry_problem:
                     logger.info(
@@ -4794,14 +4620,7 @@ async def _run_step4_dry_run_pipeline(
                     "EXIT_BY_LOBSTER_1M_KC_SMALL_3BAR",
                     "EXIT_BY_LOBSTER_3M_KC_MIDLINE_BREAK",
                 ))
-                same_side_long_reentry = (
-                    intent.side == Side.LONG and last_closed_side == "LONG"
-                )
-                if (
-                    lobster_normal_exit
-                    and not same_side_long_reentry
-                    and sm.status != PositionStatus.CIRCUIT_BREAKER
-                ):
+                if lobster_normal_exit and sm.status != PositionStatus.CIRCUIT_BREAKER:
                     lobster_post_exit_reversal_ready = True
                     sm.cooldown_remaining_bars = 0
                     if sm.status == PositionStatus.COOLDOWN:
@@ -4960,69 +4779,6 @@ async def _run_step4_dry_run_pipeline(
                         )
                         return
                     engine.account._step4_entry_in_progress.add(canonical_symbol)
-
-                # 最高開多防火牆（規則 1-5）：Step 4 送出 龙虾/USDT 開多前最終不可繞過驗證
-                from core.services.lobster_5m_policy import lobster_5m_policy_enabled
-                if lobster_5m_policy_enabled(symbol) and intent.side == Side.LONG:
-                    from core.services.entry_firewall import (
-                        evaluate_lobster_long_entry_firewall,
-                    )
-                    from core.services.post_exit_reentry_guard import (
-                        record_lobster_entry_1m_bar,
-                    )
-                    _fw_frame_3m = (intent.extra or {}).get("frame_3m")
-                    if _fw_frame_3m is None and isinstance(getattr(frame, "attrs", None), dict):
-                        _fw_frame_3m = frame.attrs.get("df_3m")
-                    _fw_open_orders_count = None
-                    _fw_acct = getattr(engine, "account", None)
-                    if (
-                        _fw_acct is not None
-                        and hasattr(_fw_acct, "last_sync_at")
-                        and getattr(_fw_acct, "exchange", None) is not None
-                        and callable(getattr(_fw_acct.exchange, "fetch_open_orders", None))
-                    ):
-                        try:
-                            _ex_orders = await _fw_acct.exchange.fetch_open_orders(
-                                to_binance_usdm_symbol(symbol)
-                            )
-                            _fw_open_orders_count = len(_ex_orders or [])
-                        except Exception:
-                            _fw_open_orders_count = 1
-                    _fw_ok, _fw_reason, _fw_details = evaluate_lobster_long_entry_firewall(
-                        _fw_acct,
-                        symbol,
-                        frame,
-                        float(quote),
-                        frame_3m=_fw_frame_3m,
-                        state_machine=sm,
-                        wait_authority=getattr(engine, "wait_entry_authority", None),
-                        open_orders_count=_fw_open_orders_count,
-                        now_ms=_entry_quote_timestamp,
-                        current_bar_open_ms=current_bar_open_ms,
-                    )
-                    if not _fw_ok:
-                        if isinstance(_fw_acct, PaperAccount):
-                            _clear_lobster_entry_progress(engine, symbol)
-                            _fw_acct._step4_entry_in_progress.discard(canonical_symbol)
-                        logger.warning(
-                            "🛡️ [STEP4_LOBSTER_LONG_FIREWALL_VETO] symbol=%s reason=%s details=%s",
-                            symbol, _fw_reason, _fw_details,
-                        )
-                        audit_entry_block(
-                            "LOBSTER_LONG_FIREWALL",
-                            str(_fw_reason),
-                            "LONG",
-                            entry_details=_fw_details,
-                        )
-                        return
-                    # 同根 1M K 線最多允許觸發一次開倉動作（先鎖定再送單）
-                    record_lobster_entry_1m_bar(
-                        _fw_acct,
-                        symbol,
-                        "LONG",
-                        current_bar_open_ms,
-                        state_machine=sm,
-                    )
 
                 try:
                     result = await gateway.execute_intent(intent, position=sm.current_position, current_price=quote)
@@ -5245,61 +5001,6 @@ async def _run_step4_dry_run_pipeline(
                 current_price=intent.price,
             ):
                 return
-            # 狀態同步（規則 5）：「陽線（綠K）不平多、陰線（紅K）不平空」平倉防護，
-            # 被擋下時直接 return，絕不錯誤觸發平倉完成或冷卻鎖死！
-            reason_upper_pre = str(intent.reason or "").upper()
-            is_urgent_or_manual_close = (
-                "MANUAL" in reason_upper_pre
-                or "手動" in str(intent.reason or "")
-                or any(
-                    tok in reason_upper_pre
-                    for tok in (
-                        "CIRCUIT_BREAKER", "HARD_STOP", "STOP_LOSS",
-                        "WATERFALL", "EMERGENCY", "INTRABAR_2ATR_SPIKE",
-                    )
-                )
-            )
-            if (
-                lobster_policy_active
-                and not is_urgent_or_manual_close
-                and position_before is not None
-                and frame is not None
-                and not frame.empty
-            ):
-                from core.services.candle_data import closed_entry_candles as _closed_for_exit_color
-
-                _c_df = _closed_for_exit_color(frame)
-                _last_c = _c_df.iloc[-1] if not _c_df.empty else frame.iloc[-1]
-                _c_o = float(_last_c.get("open", 0.0) or 0.0)
-                _c_c = float(_last_c.get("close", 0.0) or 0.0)
-                _live_r = frame.iloc[-1]
-                _live_o = float(_live_r.get("open", 0.0) or 0.0)
-                _live_is_unclosed = not bool(_live_r.get("is_closed", True))
-                _q_px = float(quote or 0.0)
-                _blocked_by_color = False
-                if position_before.side == Side.LONG and (
-                    (_c_o > 0 and _c_c > _c_o)
-                    or (_live_is_unclosed and _live_o > 0 and _q_px > _live_o)
-                ):
-                    _blocked_by_color = True
-                elif position_before.side == Side.SHORT and (
-                    (_c_o > 0 and _c_c < _c_o)
-                    or (_live_is_unclosed and _live_o > 0 and _q_px < _live_o)
-                ):
-                    _blocked_by_color = True
-                if _blocked_by_color:
-                    # 清除暫存 pending_reason，不更動冷卻狀態，維持持倉 OPEN
-                    from core.services.lobster_kc_exit_monitor import LOBSTER_EXIT_STATE_KEY
-                    if isinstance(getattr(position_before, "extra", None), dict):
-                        _mon_st = position_before.extra.get(LOBSTER_EXIT_STATE_KEY)
-                        if isinstance(_mon_st, dict) and _mon_st.get("pending_reason"):
-                            _mon_st["pending_reason"] = ""
-                    logger.info(
-                        "🛡️ [STEP4_CANDLE_COLOR_CLOSE_BLOCKED] symbol=%s side=%s reason=%s closed_o=%.6f closed_c=%.6f live_o=%.6f quote=%.6f — 陽線不平多/陰線不平空，不觸發冷卻",
-                        symbol, position_before.side.value, intent.reason,
-                        _c_o, _c_c, _live_o, _q_px,
-                    )
-                    return
             current_pos_amt = (
                 float(sm.current_position.qty)
                 if sm.current_position and sm.current_position.is_active
@@ -5643,17 +5344,6 @@ async def _run_step4_dry_run_pipeline(
                         pass
                     sm.position_uid = ""
                     exec_guard.record_close(closed_side)
-                    # 同步寫入 post_exit_reentry_guard（含平倉價、方向與平倉時間，確保路徑 A/B 與 2 根同向冷卻同步）
-                    if hasattr(engine, "account") and engine.account is not None and closed_side in ("LONG", "SHORT"):
-                        from core.services.post_exit_reentry_guard import record_post_exit_1m_lock
-                        record_post_exit_1m_lock(
-                            engine.account,
-                            symbol,
-                            closed_side,
-                            intent.reason,
-                            int(getattr(sm, "last_closed_timestamp_ms", 0) or now_ms),
-                            exit_price=float(intent.price or 0.0),
-                        )
                     if persist_enabled:
                         sm.save()
                     if exec_store is not None:
