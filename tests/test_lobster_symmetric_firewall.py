@@ -178,10 +178,30 @@ def test_layer1_tick_emergency_exit_and_layer2_smart_flip():
     ev_hs = evaluate_lobster_tick_emergency_exit(pos_long, df_1m, df_3m_up, 0.990)
     assert ev_hs is not None and ev_hs["reason"] == "EMERGENCY_HARD_STOP_LONG" and ev_hs["zh_label"] == "硬止損緊急平多"
 
-    # 2. Breakeven trail (peak >= 1.0%, falls back to <= 0%)
-    pos_be = {"side": "LONG", "entry_price": 1.000, "extra": {"peak_unrealized_pct": 0.015}}
-    ev_be = evaluate_lobster_tick_emergency_exit(pos_be, df_1m, df_3m_up, 0.9999)
-    assert ev_be is not None and ev_be["reason"] == "EMERGENCY_BREAKEVEN_TRAIL_LONG" and ev_be["zh_label"] == "移動保本平多"
+    # 2. Five-tier trailing TP: Tier 1 (3% lock 1%) on LONG & Tier 5 anti-washout + flash crash on SHORT
+    pos_t1 = {"side": "LONG", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "extra": {"peak_net_roi_pct": 4.0}}
+    ev_t1 = evaluate_lobster_tick_emergency_exit(pos_t1, df_1m, df_3m_up, 1.002)  # ~0.5% net ROI < 1.0% floor
+    assert ev_t1 is not None and ev_t1["reason"] == "EMERGENCY_TIER1_LOCK_LONG" and ev_t1["zh_label"] == "1階鎖利(3%保1%)平多"
+
+    # Tier 5 anti-washout: peak 15%, current ~8% (drawback > 40%), but closed 1M still above 1M midline -> HOLD
+    pos_t5_hold = {"side": "LONG", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "extra": {"peak_net_roi_pct": 15.0}}
+    df_1m_above_mid = _df_bars([
+        {"open": 1.015, "close": 1.017, "kc_middle": 1.010, "kc_upper": 1.030, "kc_lower": 0.990, "atr": 0.004, "is_closed": True},
+    ])
+    ev_t5_hold = evaluate_lobster_tick_emergency_exit(pos_t5_hold, df_1m_above_mid, df_3m_up, 1.017)
+    assert ev_t5_hold is None
+
+    # Tier 5 structure break: peak 15%, current ~8% (< 9%), AND closed 1M below 1M midline -> EXIT
+    df_1m_below_mid = _df_bars([
+        {"open": 1.020, "close": 1.017, "kc_middle": 1.019, "kc_upper": 1.035, "kc_lower": 0.995, "atr": 0.004, "is_closed": True},
+    ])
+    ev_t5_brk = evaluate_lobster_tick_emergency_exit(pos_t5_hold, df_1m_below_mid, df_3m_up, 1.017)
+    assert ev_t5_brk is not None and ev_t5_brk["reason"] == "EMERGENCY_TIER5_MIDLINE_TRAIL_LONG" and ev_t5_brk["zh_label"] == "5階破軌回吐40%止盈平多"
+
+    # Tier 5 flash crash safety net (SHORT symmetric): peak 20%, current ~5% (< 9%) -> tick-level EXIT even above midline
+    pos_t5_fc = {"side": "SHORT", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "extra": {"peak_net_roi_pct": 20.0}}
+    ev_t5_fc = evaluate_lobster_tick_emergency_exit(pos_t5_fc, df_1m_below_mid, df_3m_up, 0.989)
+    assert ev_t5_fc is not None and ev_t5_fc["reason"] == "EMERGENCY_TIER5_FLASH_CRASH_SHORT" and ev_t5_fc["zh_label"] == "5階閃崩硬底線平空"
 
     # 3. Band breach emergency exit on SHORT (price breaks above 1M KC upper)
     pos_short = {"side": "SHORT", "entry_price": 1.008, "extra": {}}
