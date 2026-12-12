@@ -323,6 +323,8 @@ def lobster_midline_exit_veto_reason(
     frame_3m: Any,
     side: str,
     exit_reason: str = "",
+    *,
+    frame_5m: Any = None,
 ) -> Optional[str]:
     """Symmetric LONG/SHORT closed-bar exit protection.
 
@@ -373,8 +375,20 @@ def lobster_midline_exit_veto_reason(
         if not (two_bars_up or strong_up):
             return "VETO_EXIT_1M_MIDLINE_NOISE_FLAT"
 
-    # 3. 3M 結構底線抱單保護（多空完全鏡像對稱）
+    # 3. 5M 順勢抗小反彈 ＋ 3M 結構底線抱單保護（多空完全鏡像對稱）
     closed_3m = _closed_rows(frame_3m)
+    closed_5m = _closed_rows(frame_5m)
+    five_m_aligned = False
+    if closed_5m is not None and len(closed_5m) >= 2:
+        col_5m = "ema7" if "ema7" in closed_5m.columns else ("kc_middle" if "kc_middle" in closed_5m.columns else "close")
+        try:
+            e5_curr = float(closed_5m[col_5m].iloc[-1])
+            e5_prev = float(closed_5m[col_5m].iloc[-2])
+            if math.isfinite(e5_curr) and math.isfinite(e5_prev):
+                five_m_aligned = (e5_curr > e5_prev) if side_u == "LONG" else (e5_curr < e5_prev)
+        except (KeyError, TypeError, ValueError, IndexError):
+            five_m_aligned = False
+
     if closed_3m is not None and len(closed_3m) >= 2:
         try:
             mid3_curr = float(closed_3m["kc_middle"].iloc[-1])
@@ -382,6 +396,12 @@ def lobster_midline_exit_veto_reason(
         except (KeyError, TypeError, ValueError, IndexError):
             mid3_curr = mid3_prev = 0.0
         if math.isfinite(mid3_curr) and math.isfinite(mid3_prev) and mid3_curr > 0:
+            # 5M 順勢且未走平時：嚴禁僅因 1M 刺破中軌就洗出場，必須 1M 收盤實體穿破 3M KC 中軌才放行
+            if five_m_aligned:
+                if side_u == "LONG" and c_close >= mid3_curr:
+                    return "VETO_EXIT_5M_TREND_HOLD_3M_INTACT"
+                if side_u == "SHORT" and c_close <= mid3_curr:
+                    return "VETO_EXIT_5M_TREND_HOLD_3M_INTACT"
             if side_u == "LONG" and mid3_curr > mid3_prev and c_close >= mid3_curr:
                 return "VETO_EXIT_LONG_3M_STRUCTURE_HOLD"
             if side_u == "SHORT" and mid3_curr < mid3_prev and c_close <= mid3_curr:
@@ -482,7 +502,7 @@ def evaluate_lobster_three_layer_exit(
     )
     if evidence is not None:
         reason = str(evidence.get("reason") or LOBSTER_DUAL_MIDLINE_EXIT_REASON)
-        veto = lobster_midline_exit_veto_reason(frame_1m, frame_3m, side, reason)
+        veto = lobster_midline_exit_veto_reason(frame_1m, frame_3m, side, reason, frame_5m=frame_5m)
         if veto is not None:
             return None, 0.0, {
                 "reason": "HOLD",
