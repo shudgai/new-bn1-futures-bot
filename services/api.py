@@ -1268,6 +1268,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     r = str(reason)
     if "WARMING_UP_DATA" in r:
         return "行情暖機中", "1M/3M/5M 已收線資料不足或不連續，資料完整前禁止開倉"
+    if "BLOCK_EMA5_FLAT" in r:
+        return "EMA5走平無動能禁開", "1M EMA5 單根變化小於 KC 寬度 0.8%（走平無動能），暫緩開倉（不冷卻、突破即解鎖）"
+    if "BLOCK_EMA5_IN_KC_CENTER" in r:
+        return "EMA5貼中軌盤整禁開", "1M EMA5 位於 KC 正中央 ±8% 盤整區或極窄死魚盤，暫緩開倉（不冷卻）"
+    if "BLOCK_DATA_NOT_READY" in r:
+        return "暖機資料未就緒", "1M/3M 有效 K 線不足 30 根或指標為空，暫緩開倉"
     if "BLOCKED_LOBSTER_ENTRY_DATA_STALE" in r:
         return "行情資料過期", "1M/3M/5M 最新已收線資料未與即時報價時間對齊，禁止使用過期訊號"
     if "NARROW_KC_RANGE" in r:

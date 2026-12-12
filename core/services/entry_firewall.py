@@ -1755,6 +1755,14 @@ async def validate_account_entry(account, symbol, side, context):
                     raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_LONG_3M_KC_DOWN")
                 if side == "SHORT" and _m3_curr > _m3_prev:
                     raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_SHORT_3M_KC_UP")
+            # 第一道數值防火牆：EMA5 位於 KC 正中央 ±8% 盤整區間禁止開新倉（暫緩不冷卻）
+            _ec_ok, _ec_code, _ec_det = evaluate_ema5_kc_center_firewall(side, closed, _f3)
+            if not _ec_ok:
+                logger.info(
+                    "🚫 [EMA5_KC_CENTER_BLOCK] symbol=%s side=%s code=%s ratio=%s",
+                    symbol, side, _ec_code, _ec_det.get("ema5_kc_center_ratio_pct", "--"),
+                )
+                raise ValueError(f"[FORBIDDEN_ENTRY] {_ec_code}")
         logger.info(
             "WAIT_ENTRY_FIREWALL_PASS symbol=%s side=%s trigger=%s",
             symbol, side, trigger_id,
@@ -2667,3 +2675,211 @@ async def validate_account_entry(account, symbol, side, context):
                         evidence=entry_frame_evidence(frame))
         snapshot.update({key: decision[key] for key in ENTRY_EVIDENCE_KEYS if key in decision})
     return decision
+
+
+# ===========================================================================
+# 第一道前置數值防火牆：EMA5 位於 KC 正中央盤整區間禁止開新倉（妖幣敏捷版）
+# 僅適用於開新倉；暫緩不寫入冷卻鎖定；絕不影響任何平倉與止盈止損邏輯
+# ===========================================================================
+EMA5_KC_CENTER_RATIO_MIN = 0.08
+EMA5_KC_MIN_WIDTH_RATIO = 0.0015
+EMA5_KC_MIN_WARMUP_BARS = 30
+MIN_EMA5_SLOPE_RATIO = 0.008
+
+
+def _compute_ema5_series(frame):
+    if frame is None or len(frame) < 2:
+        return None
+    if "ema5" in frame.columns:
+        return frame["ema5"].astype(float)
+    if "close" in frame.columns:
+        return frame["close"].astype(float).ewm(span=5, adjust=False).mean()
+    return None
+
+
+def evaluate_ema5_kc_center_firewall(
+    side: str,
+    frame_1m,
+    frame_3m,
+    *,
+    center_ratio_min: float = EMA5_KC_CENTER_RATIO_MIN,
+    min_kc_width_ratio: float = EMA5_KC_MIN_WIDTH_RATIO,
+    min_warmup_bars: int = EMA5_KC_MIN_WARMUP_BARS,
+    min_ema5_slope_ratio: float = MIN_EMA5_SLOPE_RATIO,
+) -> tuple[bool, str, dict]:
+    """Agile pre-entry numeric firewall blocking new entries when 1m EMA5 sits in KC center or is flat.
+
+    - Requires >= 30 valid bars on 1m & 3m (otherwise BLOCK_DATA_NOT_READY -> WAIT_ENTRY).
+    - Blocks extreme dead-fish squeeze (kc_width / kc_mid < min_kc_width_ratio).
+    - Blocks 1m EMA5 inside ±8% KC center (abs(ema5 - kc_mid) / kc_width < center_ratio_min).
+    - Blocks flat 1m EMA5 (abs(ema5 - prev_ema5) / kc_width < min_ema5_slope_ratio -> BLOCK_EMA5_FLAT).
+    - Current bar [-1] only; allows doji; requires strict slope (> for LONG, < for SHORT); stateless (no cooldown).
+    """
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return False, "BLOCK_DATA_NOT_READY", {"ema5_kc_center_ratio_pct": "--", "ema5_slope_ratio_pct": "--"}
+
+    if frame_1m is None or frame_3m is None or len(frame_1m) < min_warmup_bars or len(frame_3m) < min_warmup_bars:
+        return False, "BLOCK_DATA_NOT_READY", {"ema5_kc_center_ratio_pct": "--", "ema5_slope_ratio_pct": "--", "reason": "WARMUP_BARS_INSUFFICIENT"}
+
+    ema5_1m_s = _compute_ema5_series(frame_1m)
+    ema5_3m_s = _compute_ema5_series(frame_3m)
+    if ema5_1m_s is None or ema5_3m_s is None:
+        return False, "BLOCK_DATA_NOT_READY", {"ema5_kc_center_ratio_pct": "--", "ema5_slope_ratio_pct": "--", "reason": "EMA5_MISSING"}
+
+    try:
+        close_1m = float(frame_1m["close"].iloc[-1])
+        ema5_1m = float(ema5_1m_s.iloc[-1])
+        prev_ema5_1m = float(ema5_1m_s.iloc[-2])
+        kc_upper_1m = float(frame_1m["kc_upper"].iloc[-1])
+        kc_mid_1m = float(frame_1m["kc_middle"].iloc[-1])
+        kc_lower_1m = float(frame_1m["kc_lower"].iloc[-1])
+        ema5_3m = float(ema5_3m_s.iloc[-1])
+        kc_mid_3m = float(frame_3m["kc_middle"].iloc[-1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, "BLOCK_DATA_NOT_READY", {"ema5_kc_center_ratio_pct": "--", "ema5_slope_ratio_pct": "--", "reason": "COLUMNS_INVALID"}
+
+    vals = (close_1m, ema5_1m, prev_ema5_1m, kc_upper_1m, kc_mid_1m, kc_lower_1m, ema5_3m, kc_mid_3m)
+    kc_width = kc_upper_1m - kc_lower_1m
+    if not all(math.isfinite(v) for v in vals) or kc_mid_1m <= 0 or kc_width <= 0:
+        return False, "BLOCK_DATA_NOT_READY", {"ema5_kc_center_ratio_pct": "--", "ema5_slope_ratio_pct": "--", "reason": "NAN_OR_NONPOSITIVE"}
+
+    ema5_mid_dist = abs(ema5_1m - kc_mid_1m)
+    center_ratio = ema5_mid_dist / kc_width
+    kc_width_ratio = kc_width / kc_mid_1m
+    ema5_slope_ratio = abs(ema5_1m - prev_ema5_1m) / kc_width
+    details = {
+        "ema5_kc_center_ratio": round(center_ratio, 4),
+        "ema5_kc_center_ratio_pct": f"{center_ratio * 100.0:.1f}%",
+        "ema5_slope_ratio": round(ema5_slope_ratio, 5),
+        "ema5_slope_ratio_pct": f"{ema5_slope_ratio * 100.0:.2f}%",
+        "kc_width_ratio": round(kc_width_ratio, 6),
+        "cooldown_applied": False,
+    }
+
+    # 1. 極窄死魚盤過濾
+    if kc_width_ratio < min_kc_width_ratio:
+        return False, "BLOCK_EMA5_IN_KC_CENTER", {**details, "sub_reason": "DEAD_FISH_NARROW_KC"}
+
+    # 2. 正中央 ±8% 貼合區攔截（暫緩不冷卻）
+    if center_ratio < center_ratio_min:
+        return False, "BLOCK_EMA5_IN_KC_CENTER", {**details, "sub_reason": "EMA5_IN_CENTER_BAND"}
+
+    # 2.5 橫盤走平攔截（單根變化小於 KC 寬度 0.8% 或完全走平，暫緩不冷卻、當根秒解鎖）
+    if ema5_slope_ratio < min_ema5_slope_ratio or ema5_1m == prev_ema5_1m:
+        return False, "BLOCK_EMA5_FLAT", {**details, "sub_reason": "EMA5_SLOPE_FLAT"}
+
+    # 3. 多空放行必要條件（允許十字星，方向嚴格向上/向下，3m 方向不逆勢）
+    if side_u == "LONG":
+        if not (close_1m > ema5_1m > kc_mid_1m and ema5_1m > prev_ema5_1m):
+            return False, "BLOCK_EMA5_IN_KC_CENTER", {**details, "sub_reason": "1M_LONG_ALIGNMENT_FAIL"}
+        if not (ema5_3m >= kc_mid_3m):
+            return False, "BLOCK_EMA5_IN_KC_CENTER", {**details, "sub_reason": "3M_COUNTER_TREND_LONG"}
+        return True, "PERMIT_EMA5_OUTSIDE_KC_CENTER", details
+    else:
+        if not (close_1m < ema5_1m < kc_mid_1m and ema5_1m < prev_ema5_1m):
+            return False, "BLOCK_EMA5_IN_KC_CENTER", {**details, "sub_reason": "1M_SHORT_ALIGNMENT_FAIL"}
+        if not (ema5_3m <= kc_mid_3m):
+            return False, "BLOCK_EMA5_IN_KC_CENTER", {**details, "sub_reason": "3M_COUNTER_TREND_SHORT"}
+        return True, "PERMIT_EMA5_OUTSIDE_KC_CENTER", details
+
+
+# ===========================================================================
+# 鎖利後趨勢延續接回（TTL=3 根 1M、單波段上限 2 次）＆ 飽滿突破豁免 1.8 倍空間
+# ===========================================================================
+PROFIT_LOCK_REENTRY_TTL_BARS = 3
+PROFIT_LOCK_REENTRY_MAX_PER_WAVE = 2
+DEAD_FISH_TOTAL_WIDTH_FEE_MULT = 3.5
+
+
+def is_full_body_breakout_bar(row, side: str) -> bool:
+    """Return True if closed 1M bar is a full-body breakout (body > 35% kc_width & wick < 0.8 * body)."""
+    side_u = str(side or "").upper()
+    try:
+        o = float(row["open"])
+        c = float(row["close"])
+        h = float(row["high"])
+        l = float(row["low"])
+        kc_w = float(row["kc_upper"]) - float(row["kc_lower"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if kc_w <= 0:
+        return False
+    body = abs(c - o)
+    if body <= 0.35 * kc_w:
+        return False
+    if side_u == "LONG":
+        return (c > o) and ((h - c) < 0.8 * body)
+    if side_u == "SHORT":
+        return (c < o) and ((c - l) < 0.8 * body)
+    return False
+
+
+def evaluate_profit_lock_reentry(
+    side: str,
+    closed_1m,
+    closed_5m,
+    quote_val: float,
+    *,
+    last_exit_reason: str,
+    last_exit_price: float,
+    bars_since_last_exit: int,
+    re_entry_count_in_wave: int,
+    fee_rate: float = 0.0005,
+) -> tuple[bool, str, str, dict]:
+    """Symmetric profit-lock trend continuation re-entry (exempts 1.8x room limit, keeps 3.5x dead-fish width)."""
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return False, "BLOCKED_INVALID_SIDE", "無效方向", {}
+    if str(last_exit_reason or "").upper() != "PROFIT_LOCK_EXIT":
+        return False, "BLOCKED_REENTRY_NOT_PROFIT_LOCK", "非鎖利平倉禁接回", {}
+    if bars_since_last_exit < 1 or bars_since_last_exit > PROFIT_LOCK_REENTRY_TTL_BARS:
+        return False, "BLOCKED_REENTRY_TTL_EXPIRED", "延續接回視窗已過期", {"bars_since_exit": bars_since_last_exit}
+    if re_entry_count_in_wave >= PROFIT_LOCK_REENTRY_MAX_PER_WAVE:
+        return False, "BLOCKED_REENTRY_WAVE_LIMIT", "單波段延續接回已達2次上限", {"re_entry_count_in_wave": re_entry_count_in_wave}
+    if closed_1m is None or len(closed_1m) < 4:
+        return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
+
+    row = closed_1m.iloc[-1]
+    prev = closed_1m.iloc[-2]
+    o, c, h, l = float(row["open"]), float(row["close"]), float(row["high"]), float(row["low"])
+    mid, upper, lower = float(row["kc_middle"]), float(row["kc_upper"]), float(row["kc_lower"])
+    prev_mid = float(prev["kc_middle"])
+    round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
+
+    # 保留 3.5 倍死魚窄通道總寬度底線
+    if (upper - lower) <= DEAD_FISH_TOTAL_WIDTH_FEE_MULT * round_trip_fee:
+        return False, "BLOCKED_DEAD_FISH_NARROW_CHANNEL", "死魚窄通道禁開", {}
+
+    # 防追價價格紀律：±0.5 倍雙邊手續費
+    if last_exit_price > 0:
+        if side_u == "LONG" and quote_val > last_exit_price + 0.5 * round_trip_fee:
+            return False, "BLOCKED_REENTRY_PRICE_CHASE", "延續接回價偏離過遠等待", {}
+        if side_u == "SHORT" and quote_val < last_exit_price - 0.5 * round_trip_fee:
+            return False, "BLOCKED_REENTRY_PRICE_CHASE", "延續接回價偏離過遠等待", {}
+
+    # 趨勢與均線同向（MA1/MA3 雙線同向站上/跌破 1M KC 中軌 + 順向實體影線 <= 1.2x）
+    closes = closed_1m["close"].astype(float)
+    ma1, ma1_p = float(closes.iloc[-1]), float(closes.iloc[-2])
+    ma3_s = closes.rolling(3).mean()
+    ma3, ma3_p = float(ma3_s.iloc[-1]), float(ma3_s.iloc[-2])
+    body = abs(c - o)
+    if side_u == "LONG":
+        if not (mid > prev_mid and ma1 > ma3 and ma1 > ma1_p and ma3 > ma3_p and ma1 > mid and ma3 > mid and c > o and (h - c) <= 1.2 * max(body, 1e-12)):
+            return False, "BLOCKED_REENTRY_TREND_NOT_ALIGNED", "延續接回趨勢未對齊", {}
+    else:
+        if not (mid < prev_mid and ma1 < ma3 and ma1 < ma1_p and ma3 < ma3_p and ma1 < mid and ma3 < mid and c < o and (c - l) <= 1.2 * max(body, 1e-12)):
+            return False, "BLOCKED_REENTRY_TREND_NOT_ALIGNED", "延續接回趨勢未對齊", {}
+
+    if closed_5m is not None and len(closed_5m) >= 2:
+        col5 = "ema7" if "ema7" in closed_5m.columns else ("kc_middle" if "kc_middle" in closed_5m.columns else "close")
+        e5_c, e5_p = float(closed_5m[col5].iloc[-1]), float(closed_5m[col5].iloc[-2])
+        if side_u == "LONG" and e5_c < e5_p:
+            return False, "BLOCKED_LOBSTER_5M_EMA_STEEP_DOWN_LONG", "5M中軌仍向下壓制禁多", {}
+        if side_u == "SHORT" and e5_c > e5_p:
+            return False, "BLOCKED_LOBSTER_5M_EMA_STEEP_UP_SHORT", "5M中軌仍向上支撐禁空", {}
+
+    return True, f"PERMIT_PROFIT_LOCK_REENTRY_{side_u}", "允許鎖利延續接回", {
+        "exempt_1_8x_room": True,
+        "next_re_entry_count_in_wave": re_entry_count_in_wave + 1,
+    }

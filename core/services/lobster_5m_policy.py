@@ -584,6 +584,13 @@ def evaluate_lobster_3m1m_entry(
                 return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
             side = "SHORT"
 
+        # 第一道前置數值防火牆（排在 Qwen-VL 與資金計算之前）：EMA5 位於 KC 正中央 ±8% 禁開（暫緩不冷卻）
+        from core.services.entry_firewall import evaluate_ema5_kc_center_firewall
+        _ec_ok, _ec_code, _ec_det = evaluate_ema5_kc_center_firewall(side, closed_1m, closed_3m)
+        evidence.update(_ec_det)
+        if not _ec_ok:
+            return None, _ec_code, evidence
+
         structure_problem = _lobster_structure_problem(
             side, row_1m, quote_value, atr_1m,
         )
