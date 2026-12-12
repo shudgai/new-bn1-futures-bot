@@ -5,16 +5,14 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Optional, Tuple
 
-# 唯一一套五階抗洗盤移動停利（已徹底清除舊版 7 階 LADDER_TIERS 與舊現貨比例鎖利）
-FIVE_TIER_LOCK_BANDS: Tuple[Tuple[int, float, float, float], ...] = (
-    (1, 3.0, 5.0, 1.0),
-    (2, 5.0, 7.0, 2.0),
-    (3, 7.0, 8.0, 4.0),
-    (4, 8.0, 10.0, 5.0),
-)
-TIER5_ACTIVATION_NET_ROI_PCT = 10.0
-TIER5_STRUCTURE_KEEP_RATIO = 0.60   # 回吐 40% + 收盤破 1M KC 中軌
-TIER5_FLASH_CRASH_KEEP_RATIO = 0.45  # 盤中閃崩回吐 55% 硬底線
+# 8% 以上高檔趨勢鎖利階梯（已徹底移除 3%/5%/7% 低檔洗盤鎖利，8% 以下放手抱波段）
+HIGH_TIER1_ACTIVATION_PCT = 8.0   # 8% <= peak < 10% -> 保 5%
+HIGH_TIER1_FLOOR_PCT = 5.0
+HIGH_TIER2_ACTIVATION_PCT = 10.0  # 10% <= peak < 15% -> 回吐 35% (keep 0.65)
+HIGH_TIER2_KEEP_RATIO = 0.65
+HIGH_TIER3_ACTIVATION_PCT = 15.0  # peak >= 15% -> 回吐 25% (keep 0.75)
+HIGH_TIER3_KEEP_RATIO = 0.75
+DOUBLE_PEAK_TIGHT_KEEP_RATIO = 0.80  # 雙頂/雙底動能衰竭收緊至回吐 20% (keep 0.80)
 
 
 def compute_position_net_roi_pct(
@@ -165,7 +163,7 @@ def evaluate_lobster_tick_emergency_exit(
             "pnl_pct": pnl_pct,
         }
 
-    # 2. 唯一一套五階移動鎖利（peak_net_roi_pct >= 3.0% 啟動，5x 槓桿保證金淨報酬率基準，完全獨立於 5M 轉向）
+    # 2. 8% 以上高檔階梯式移動鎖利（8% 以下不啟動移動鎖利，放手抱過第一峰洗盤）
     net_roi_pct = compute_position_net_roi_pct(position, current_price)
     if net_roi_pct is not None and math.isfinite(net_roi_pct):
         pos_key = str(
@@ -173,46 +171,87 @@ def evaluate_lobster_tick_emergency_exit(
             if isinstance(position, dict)
             else (getattr(position, "position_uid", "") or getattr(position, "position_id", "") or _extract_entry_ts_ms(position))
         )
-        # 每次開立新倉強制重置歸零 Peak ROE 與鎖利階梯，嚴禁沿用上一筆殘留數據
+        # 每次開立新倉強制重置歸零 Peak ROE 與鎖利階梯
         if pos_key and extra.get("_peak_roi_pos_key") != pos_key:
             extra["_peak_roi_pos_key"] = pos_key
             extra["peak_net_roi_pct"] = 0.0
             extra["lock_tier"] = 0
             extra["lock_floor_pct"] = 0.0
-        peak_net_roi_pct = max(float(extra.get("peak_net_roi_pct") or 0.0), net_roi_pct)
+            extra["peak_price"] = entry_price
+            extra["double_peak_weakening"] = False
+
+        prev_peak = float(extra.get("peak_net_roi_pct") or 0.0)
+        peak_net_roi_pct = max(prev_peak, net_roi_pct)
         extra["peak_net_roi_pct"] = round(peak_net_roi_pct, 4)
         extra["current_net_roi_pct"] = round(net_roi_pct, 4)
+
+        # 偵測雙頂/雙底動能衰竭：Peak >= 8% 後，已收線 1M 極值未能再創前高/前低且回落
+        if peak_net_roi_pct >= HIGH_TIER1_ACTIVATION_PCT and closed_1m is not None and len(closed_1m) >= 3:
+            if side_u == "LONG":
+                prev_peak_px = max(float(extra.get("peak_price") or entry_price), current_price)
+                extra["peak_price"] = prev_peak_px
+                h_last = float(closed_1m["high"].iloc[-1])
+                h_prev = float(closed_1m["high"].iloc[-2])
+                if h_last < prev_peak_px and h_last < h_prev and net_roi_pct < peak_net_roi_pct * 0.90:
+                    extra["double_peak_weakening"] = True
+            else:
+                prev_trough_px = min(float(extra.get("peak_price") or entry_price), current_price)
+                extra["peak_price"] = prev_trough_px
+                l_last = float(closed_1m["low"].iloc[-1])
+                l_prev = float(closed_1m["low"].iloc[-2])
+                if l_last > prev_trough_px and l_last > l_prev and net_roi_pct < peak_net_roi_pct * 0.90:
+                    extra["double_peak_weakening"] = True
+
         side_zh = "平多" if side_u == "LONG" else "平空"
-        if peak_net_roi_pct >= TIER5_ACTIVATION_NET_ROI_PCT:
-            extra["lock_tier"] = 5
-            extra["lock_floor_pct"] = round(peak_net_roi_pct * TIER5_STRUCTURE_KEEP_RATIO, 4)
-            # 第 5 階（10%+）：盤中即時自最高浮盈回吐超過 40%（< peak * 0.60）立即市價全平
-            if net_roi_pct < peak_net_roi_pct * TIER5_STRUCTURE_KEEP_RATIO:
+        if peak_net_roi_pct >= HIGH_TIER1_ACTIVATION_PCT:
+            # 雙頂/雙底動能衰竭自動收緊至回吐 20% 搶先逃頂/抄底
+            if extra.get("double_peak_weakening") and net_roi_pct < peak_net_roi_pct * DOUBLE_PEAK_TIGHT_KEEP_RATIO:
+                extra["lock_tier"] = 4
+                extra["lock_floor_pct"] = round(peak_net_roi_pct * DOUBLE_PEAK_TIGHT_KEEP_RATIO, 4)
                 return {
-                    "reason": f"EMERGENCY_TIER5_TRAIL_{side_u}",
-                    "zh_label": f"5階鎖利(10%+回吐40%){side_zh}",
+                    "reason": f"EMERGENCY_DOUBLE_PEAK_TIGHT_TRAIL_{side_u}",
+                    "zh_label": f"雙峰動能衰竭收緊20%{side_zh}",
                     "reduce_only": True,
                     "order_type": "MARKET",
-                    "lock_tier": 5,
                     "peak_net_roi_pct": peak_net_roi_pct,
                     "net_roi_pct": net_roi_pct,
                 }
-        else:
-            for tier_idx, low_b, high_b, floor_pct in FIVE_TIER_LOCK_BANDS:
-                if low_b <= peak_net_roi_pct < high_b:
-                    extra["lock_tier"] = tier_idx
-                    extra["lock_floor_pct"] = floor_pct
-                    if net_roi_pct < floor_pct:
-                        return {
-                            "reason": f"EMERGENCY_TIER{tier_idx}_LOCK_{side_u}",
-                            "zh_label": f"{tier_idx}階鎖利({int(low_b)}%保{int(floor_pct)}%){side_zh}",
-                            "reduce_only": True,
-                            "order_type": "MARKET",
-                            "lock_tier": tier_idx,
-                            "peak_net_roi_pct": peak_net_roi_pct,
-                            "net_roi_pct": net_roi_pct,
-                        }
-                    break
+            if peak_net_roi_pct >= HIGH_TIER3_ACTIVATION_PCT:
+                extra["lock_tier"] = 3
+                extra["lock_floor_pct"] = round(peak_net_roi_pct * HIGH_TIER3_KEEP_RATIO, 4)
+                if net_roi_pct < peak_net_roi_pct * HIGH_TIER3_KEEP_RATIO:
+                    return {
+                        "reason": f"EMERGENCY_HIGH_TIER3_TRAIL_{side_u}",
+                        "zh_label": f"高檔鎖利(15%+回吐25%){side_zh}",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "peak_net_roi_pct": peak_net_roi_pct,
+                        "net_roi_pct": net_roi_pct,
+                    }
+            elif peak_net_roi_pct >= HIGH_TIER2_ACTIVATION_PCT:
+                extra["lock_tier"] = 2
+                extra["lock_floor_pct"] = round(peak_net_roi_pct * HIGH_TIER2_KEEP_RATIO, 4)
+                if net_roi_pct < peak_net_roi_pct * HIGH_TIER2_KEEP_RATIO:
+                    return {
+                        "reason": f"EMERGENCY_HIGH_TIER2_TRAIL_{side_u}",
+                        "zh_label": f"高檔鎖利(10%+回吐35%){side_zh}",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "peak_net_roi_pct": peak_net_roi_pct,
+                        "net_roi_pct": net_roi_pct,
+                    }
+            else:
+                extra["lock_tier"] = 1
+                extra["lock_floor_pct"] = HIGH_TIER1_FLOOR_PCT
+                if net_roi_pct < HIGH_TIER1_FLOOR_PCT:
+                    return {
+                        "reason": f"EMERGENCY_HIGH_TIER1_LOCK_{side_u}",
+                        "zh_label": f"高檔鎖利(8%保5%){side_zh}",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "peak_net_roi_pct": peak_net_roi_pct,
+                        "net_roi_pct": net_roi_pct,
+                    }
 
     # 3. 極端反向穿軌熔斷（1M 外軌或 3M 中軌緩衝）
     closed_3m = _closed_rows(frame_3m)

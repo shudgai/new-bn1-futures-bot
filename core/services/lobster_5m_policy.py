@@ -531,14 +531,10 @@ def evaluate_lobster_3m1m_entry(
                 "min_cost_covered_move_pct": 1.5 * round_trip_cost_pct,
             }
 
-        long_macro = close_5m > ema_curr and slope_pct >= MIN_EMA7_SLOPE_PCT
-        short_macro = close_5m < ema_curr and slope_pct <= -MIN_EMA7_SLOPE_PCT
-        adaptive_min_slope = (
-            min(MIN_EMA7_SLOPE_PCT, 0.15 * (atr_1m / max(close_5m, 1e-9)))
-            if atr_1m > 0 and close_5m > 0 else MIN_EMA7_SLOPE_PCT
-        )
-        long_macro = close_5m > ema_curr and slope_pct >= adaptive_min_slope
-        short_macro = close_5m < ema_curr and slope_pct <= -adaptive_min_slope
+        # 移除 0.05% 過高斜率延遲門檻：只要 5M EMA 剛拐頭（> 0 / < 0）即判定轉向成立
+        adaptive_min_slope = 0.0
+        long_macro = (float(row_1m["close"]) > ema_curr or close_5m > ema_curr) and slope_pct > 0.0
+        short_macro = (float(row_1m["close"]) < ema_curr or close_5m < ema_curr) and slope_pct < 0.0
         early_long_macro = (
             close_5m > ema_curr
             and slope_pct >= -LOBSTER_EARLY_START_MAX_SLOPE_TOL
