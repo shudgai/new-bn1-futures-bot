@@ -214,9 +214,9 @@ def test_layer1_tick_emergency_exit_and_layer2_smart_flip():
 def test_ma1_ma3_midline_breakout_and_3bar_fakeout_exit():
     from core.services.exits.lobster_three_layer_exit import evaluate_lobster_tick_emergency_exit
 
-    # MA1/MA3 not both above 1M KC midline -> blocked with MA1/3未站上中軌禁多
+    # MA1/MA3 rising but not both above 1M KC midline -> blocked with MA1/3未站上中軌禁多
     df_1m_below = _df_bars([
-        {"open_time": 1_700_000_000_000 + i * 60_000, "open": 0.998, "high": 1.000, "low": 0.997, "close": 0.999, "kc_middle": 1.002, "kc_upper": 1.020, "kc_lower": 0.980, "atr": 0.004, "is_closed": True}
+        {"open_time": 1_700_000_000_000 + i * 60_000, "open": 0.993 + i * 0.001, "high": 0.995 + i * 0.001, "low": 0.992 + i * 0.001, "close": 0.994 + i * 0.001, "kc_middle": 1.002, "kc_upper": 1.020, "kc_lower": 0.980, "atr": 0.004, "is_closed": True}
         for i in range(6)
     ])
     ok_l, code_l, zh_l, _ = evaluate_lobster_symmetric_firewall("LONG", df_1m_below, None, 0.999)
@@ -277,3 +277,21 @@ def test_kc_room_1_8x_dual_price_and_smart_flip_exempt():
     # Smart flip after band breach is exempt from 1M KC room limit
     ok_sf, code_sf, _, _ = evaluate_lobster_smart_flip("SHORT", "EMERGENCY_BAND_BREACH_LONG", df_1m_tight, df_3m_dn, 1.000)
     assert ok_sf is True and code_sf == "PERMIT_SMART_FLIP_SHORT"
+
+
+def test_ma1_ma3_dual_slope_symmetric_veto():
+    # LONG: MA1/MA3 above midline, but MA1 turned down -> MA1/3向下禁多
+    df_1m_long_turn = _df_bars([
+        {"open_time": 1_700_000_000_000 + i * 60_000, "open": c - 0.001, "high": c + 0.001, "low": c - 0.002, "close": c, "kc_middle": 0.990, "kc_upper": 1.030, "kc_lower": 0.970, "atr": 0.004, "is_closed": True}
+        for i, c in enumerate([1.000, 1.002, 1.004, 1.006, 1.008, 1.007])
+    ])
+    ok_l, code_l, zh_l, _ = evaluate_lobster_symmetric_firewall("LONG", df_1m_long_turn, None, 1.007)
+    assert ok_l is False and code_l == "BLOCKED_LOBSTER_LONG_MA1_MA3_SLOPE_DOWN" and zh_l == "MA1/3向下禁多"
+
+    # SHORT: MA1/MA3 below midline and MA1 < MA3, but MA1 turned up -> MA1/3向上禁空
+    df_1m_short_turn = _df_bars([
+        {"open_time": 1_700_000_000_000 + i * 60_000, "open": c + 0.001, "high": c + 0.002, "low": c - 0.001, "close": c, "kc_middle": 1.020, "kc_upper": 1.040, "kc_lower": 0.970, "atr": 0.004, "is_closed": True}
+        for i, c in enumerate([1.010, 1.008, 1.006, 1.004, 1.000, 1.001])
+    ])
+    ok_s, code_s, zh_s, _ = evaluate_lobster_symmetric_firewall("SHORT", df_1m_short_turn, None, 1.001)
+    assert ok_s is False and code_s == "BLOCKED_LOBSTER_SHORT_MA1_MA3_SLOPE_UP" and zh_s == "MA1/3向上禁空"

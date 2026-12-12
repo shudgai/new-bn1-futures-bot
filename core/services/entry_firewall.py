@@ -3284,6 +3284,8 @@ LOBSTER_FIREWALL_ZH_LABELS: dict[str, str] = {
     "BLOCKED_LOBSTER_MA_ADHESION": "均線黏合攔截",
     "BLOCKED_LOBSTER_LONG_MA1_MA3_NOT_ABOVE_MID": "MA1/3未站上中軌禁多",
     "BLOCKED_LOBSTER_SHORT_MA1_MA3_NOT_BELOW_MID": "MA1/3未跌破中軌禁空",
+    "BLOCKED_LOBSTER_LONG_MA1_MA3_SLOPE_DOWN": "MA1/3向下禁多",
+    "BLOCKED_LOBSTER_SHORT_MA1_MA3_SLOPE_UP": "MA1/3向上禁空",
     "BLOCKED_LOBSTER_5M_EMA_STEEP_DOWN_LONG": "5M中軌仍向下壓制禁多",
     "BLOCKED_LOBSTER_5M_EMA_STEEP_UP_SHORT": "5M中軌仍向上支撐禁空",
     "BLOCKED_LOBSTER_LONG_NOT_ABOVE_MID": "未站穩中軌攔截",
@@ -3370,15 +3372,20 @@ def evaluate_lobster_short_market_rules(
     if room_quote <= min_room or room_close <= min_room:
         return False, "BLOCKED_LOBSTER_KC_ROOM_BELOW_FEE_1_8X", {"room_quote": room_quote, "room_close": room_close, "min_room": min_room}
 
-    # 1. MA1 + MA3 雙線過軌（放寬 MA5，僅需 MA1 < MA3 且兩線都已收盤跌破 1M KC 中軌之下）
+    # 1. MA1 + MA3 雙線過軌＋雙線斜率鐵律（放寬 MA5，MA1 < MA3 且雙線皆向下且跌破 1M KC 中軌）
     closes_1m = closed_1m["close"].astype(float)
     ma1 = float(closes_1m.iloc[-1])
-    ma3 = float(closes_1m.rolling(3).mean().iloc[-1])
+    ma1_prev = float(closes_1m.iloc[-2])
+    ma3_series = closes_1m.rolling(3).mean()
+    ma3 = float(ma3_series.iloc[-1])
+    ma3_prev = float(ma3_series.iloc[-2])
     ma5_curr = float(closes_1m.rolling(5).mean().iloc[-1])
     ma5_prev = float(closes_1m.rolling(5).mean().iloc[-2]) if len(closes_1m) >= 6 else ma5_curr
     min_gap = max(LOBSTER_LONG_MIN_MA_GAP_ATR * c_atr, LOBSTER_LONG_MIN_MA_GAP_PCT * quote_val)
     if ma1 >= ma3:
         return False, "BLOCKED_LOBSTER_SHORT_COUNTER_TREND_BULL", {"ma1": ma1, "ma3": ma3}
+    if not (ma1 < ma1_prev and ma3 < ma3_prev):
+        return False, "BLOCKED_LOBSTER_SHORT_MA1_MA3_SLOPE_UP", {"ma1": ma1, "ma1_prev": ma1_prev, "ma3": ma3, "ma3_prev": ma3_prev}
     if not (ma1 < c_mid and ma3 < c_mid):
         return False, "BLOCKED_LOBSTER_SHORT_MA1_MA3_NOT_BELOW_MID", {"ma1": ma1, "ma3": ma3, "c_mid": c_mid}
     if (ma3 - ma1) < min_gap:
@@ -3387,9 +3394,9 @@ def evaluate_lobster_short_market_rules(
     if (ma5_curr - ma5_prev) > 0.35 * c_atr:
         return False, "BLOCKED_LOBSTER_SHORT_COUNTER_TREND_BULL", {"ma5_slope": ma5_curr - ma5_prev}
 
-    # 1M KC 中軌斜率向下 + 3M 結構向上禁空（含 A 轉破位快速通道）
+    # 1M KC 中軌斜率向下 + 3M 結構向上禁空（含 A 轉破位快速通道：破 3M 中軌 + MA1/MA3 死叉雙向下 + 連2陰線）
     two_bear_bars = (c_close < c_open) and (prev_close < prev_open)
-    a_turn_fast_track = bool(broke_3m_mid and (ma1 < ma3) and two_bear_bars)
+    a_turn_fast_track = bool(broke_3m_mid and (ma1 < ma3) and (ma1 < ma1_prev and ma3 < ma3_prev) and two_bear_bars)
     if mid_3m_up and not a_turn_fast_track:
         return False, "BLOCKED_LOBSTER_SHORT_3M_UP_FORBIDDEN", {"mid_3m_up": True}
     if c_mid > prev_mid and not a_turn_fast_track:
@@ -3502,16 +3509,22 @@ def evaluate_lobster_symmetric_firewall(
 
     # 6. 多空市場結構濾網
     if side_u == "LONG":
-        # 提早進場規則：放寬 MA5，改以已收線 MA1 > MA3 且兩線都站上 1M KC 中軌之上
+        # 提早進場規則：放寬 MA5，改以已收線 MA1 > MA3、雙線斜率皆向上且站上 1M KC 中軌之上
         if closed_1m is not None and len(closed_1m) >= 5:
             _closes = closed_1m["close"].astype(float)
             _ma1 = float(_closes.iloc[-1])
-            _ma3 = float(_closes.rolling(3).mean().iloc[-1])
+            _ma1_prev = float(_closes.iloc[-2])
+            _ma3_s = _closes.rolling(3).mean()
+            _ma3 = float(_ma3_s.iloc[-1])
+            _ma3_prev = float(_ma3_s.iloc[-2])
             _mid = float(closed_1m["kc_middle"].iloc[-1])
             _atr = float(closed_1m["atr"].iloc[-1])
             _ma5_curr = float(_closes.rolling(5).mean().iloc[-1])
             _ma5_prev = float(_closes.rolling(5).mean().iloc[-2]) if len(_closes) >= 6 else _ma5_curr
             _min_gap = max(LOBSTER_LONG_MIN_MA_GAP_ATR * _atr, LOBSTER_LONG_MIN_MA_GAP_PCT * quote_val)
+            if not (_ma1 > _ma1_prev and _ma3 > _ma3_prev):
+                code = "BLOCKED_LOBSTER_LONG_MA1_MA3_SLOPE_DOWN"
+                return False, code, lobster_firewall_zh_label(code), {"ma1": _ma1, "ma1_prev": _ma1_prev, "ma3": _ma3, "ma3_prev": _ma3_prev}
             if not (_ma1 > _ma3 and _ma1 > _mid and _ma3 > _mid):
                 code = "BLOCKED_LOBSTER_LONG_MA1_MA3_NOT_ABOVE_MID"
                 return False, code, lobster_firewall_zh_label(code), {"ma1": _ma1, "ma3": _ma3, "mid": _mid}
