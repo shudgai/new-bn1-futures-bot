@@ -251,6 +251,32 @@
             transform: translateY(-1px);
         }
 
+        .lobster-reentry-banner {
+            font-size: 12px;
+            font-weight: 600;
+            padding: 8px 12px;
+            border-radius: 8px;
+            margin: 0 0 16px;
+            border: 1px solid var(--border);
+            background: #f1f5f9;
+            color: #334155;
+        }
+        .lobster-reentry-banner.blocked {
+            background: rgba(239, 68, 68, 0.10);
+            border-color: rgba(239, 68, 68, 0.35);
+            color: #b91c1c;
+        }
+        .lobster-reentry-banner.cooling {
+            background: rgba(245, 158, 11, 0.12);
+            border-color: rgba(245, 158, 11, 0.35);
+            color: #b45309;
+        }
+        .lobster-reentry-banner.ready {
+            background: rgba(5, 150, 105, 0.10);
+            border-color: rgba(5, 150, 105, 0.30);
+            color: #047857;
+        }
+
         .coin-name {
             font-size: 12px;
             font-weight: 700;
@@ -1088,6 +1114,12 @@
                     </div>
                 </div>
 
+                <!-- LOBSTER POST-EXIT REENTRY GUARD STATUS -->
+                <div v-if="lobsterReentryLabel" :class="['lobster-reentry-banner', lobsterReentryStatusClass]"
+                    :title="lobsterReentryLabel">
+                    <span style="font-weight:700; margin-right:6px;">龙虾/USDT 重開防護</span>{{ lobsterReentryLabel }}
+                </div>
+
                 <!-- STATS OVERVIEW -->
                 <div class="stats-grid stats-grid-6">
                     <div class="stat-box">
@@ -1447,8 +1479,8 @@
                     </div>
                     <div class="chart-header-actions">
                         <span class="badge" style="background:var(--primary-bg); color:var(--primary)"
-                            title="顯示 1 分鐘 K 線、MA3/MA5/MA15 與 1M KC 通道；黑線為 1M KC 中軌">1M
-                            K線 | MA3/MA5/MA15 與 KC通道</span>
+                            title="顯示 1 分鐘 K 線、MA3/MA5/MA15、1M KC 通道（黑線中軌）與 5M EMA 中軌（咖啡線）">1M
+                            K線 | MA3/MA5/MA15 與 KC通道 | 咖啡線 5M EMA中軌</span>
                         <span class="badge"
                             :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }"
                             title="Binance API 1分鐘使用權重 (限制2400)">API Weight: {{ bot.api_weight_1m || 0 }}</span>
@@ -1686,6 +1718,21 @@
                         WAIT: '等待判定',
                     }[this.chartMarketMode];
                 },
+                lobsterReentryStatus() {
+                    return ((this.bot.lobster_reentry_status || {}).status) || '';
+                },
+                lobsterReentryLabel() {
+                    return ((this.bot.lobster_reentry_status || {}).label) || '';
+                },
+                lobsterReentryStatusClass() {
+                    const map = {
+                        SAME_BAR_LOCK: 'blocked',
+                        KC_COOLDOWN: 'cooling',
+                        WAVE_LIMIT: 'blocked',
+                        READY: 'ready'
+                    };
+                    return map[this.lobsterReentryStatus] || 'ready';
+                },
                 sortedVolatility() {
                     const stats = this.bot.volatility_stats || {};
                     const byScore = this.bot.leverage_by_score || {};
@@ -1888,6 +1935,8 @@
                     ctx.kcUpperSeries = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
                     // v9.2/v9.3: KC 中軌（黑線）= 深黑色 #111111 粗實線
                     ctx.kcMiddleSeries = chart.addLineSeries({ color: '#111111', lineWidth: 3, lineStyle: 0, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
+                    // 5M EMA 中軌線（咖啡線）= 咖啡色 #8b4513 實線
+                    ctx.kcMiddle5mSeries = chart.addLineSeries({ color: '#8b4513', lineWidth: 2, lineStyle: 0, title: '5M EMA中軌', lastValueVisible: true, crosshairMarkerVisible: false });
                     ctx.kcLowerSeries = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
                     this._charts = this._charts || {};
                     this._charts[symbol] = ctx;
@@ -1940,6 +1989,7 @@
 
                         const kcUpper = [];
                         const kcMiddle = [];
+                        const kcMiddle5m = [];
                         const kcLower = [];
                         const tradeMarkers = [];
 
@@ -1951,6 +2001,7 @@
 
                             if (d.kc_upper !== null) kcUpper.push({ time: d.time, value: d.kc_upper });
                             if (d.kc_middle !== null && d.kc_middle !== undefined) kcMiddle.push({ time: d.time, value: d.kc_middle });
+                            if (d.kc_middle_5m_mapped !== null && d.kc_middle_5m_mapped !== undefined) kcMiddle5m.push({ time: d.time, value: d.kc_middle_5m_mapped });
                             if (d.kc_lower !== null) kcLower.push({ time: d.time, value: d.kc_lower });
                             const positionGroups = {};
                             [...(d.trade_markers || [])]
@@ -1996,7 +2047,7 @@
                         const precision = referencePrice < 0.01 ? 8 : referencePrice < 1 ? 6 : referencePrice < 100 ? 4 : 2;
                         const priceFormat = { type: 'price', precision, minMove: 10 ** -precision };
                         [ctx.candlestickSeries, ctx.ma3Series, ctx.ma5Series, ctx.ma15Series,
-                        ctx.kcUpperSeries, ctx.kcMiddleSeries, ctx.kcLowerSeries]
+                        ctx.kcUpperSeries, ctx.kcMiddleSeries, ctx.kcMiddle5mSeries, ctx.kcLowerSeries]
                             .filter(Boolean)
                             .forEach(series => series.applyOptions({ priceFormat }));
 
@@ -2005,7 +2056,7 @@
                         const previousBarTime = candles.length > 1 ? candles[candles.length - 2].time : 0;
                         const historySignature = JSON.stringify([
                             symbol, candles.slice(0, -1), ma3.slice(0, -1), ma5.slice(0, -1), ma15.slice(0, -1),
-                            kcUpper.slice(0, -1), kcMiddle.slice(0, -1), kcLower.slice(0, -1)
+                            kcUpper.slice(0, -1), kcMiddle.slice(0, -1), kcMiddle5m.slice(0, -1), kcLower.slice(0, -1)
                         ]);
                         const fullRefresh = ctx.historySignature !== historySignature;
                         if (fullRefresh) {
@@ -2016,6 +2067,7 @@
 
                             ctx.kcUpperSeries.setData(kcUpper);
                             ctx.kcMiddleSeries.setData(kcMiddle);
+                            if (ctx.kcMiddle5mSeries) ctx.kcMiddle5mSeries.setData(kcMiddle5m);
                             ctx.kcLowerSeries.setData(kcLower);
                             ctx.historySignature = historySignature;
                         } else {
@@ -2024,7 +2076,7 @@
                                 [
                                     [ctx.ma3Series, ma3], [ctx.ma5Series, ma5], [ctx.ma15Series, ma15],
                                     [ctx.kcUpperSeries, kcUpper],
-                                    [ctx.kcMiddleSeries, kcMiddle], [ctx.kcLowerSeries, kcLower],
+                                    [ctx.kcMiddleSeries, kcMiddle], [ctx.kcMiddle5mSeries, kcMiddle5m], [ctx.kcLowerSeries, kcLower],
                                 ].forEach(([series, values]) => {
                                     if (series && values.length > 0) series.update(values[values.length - 1]);
                                 });
@@ -2036,6 +2088,7 @@
                                 ctx.ma15Series.setData(ma15);
                                 ctx.kcUpperSeries.setData(kcUpper);
                                 ctx.kcMiddleSeries.setData(kcMiddle);
+                                if (ctx.kcMiddle5mSeries) ctx.kcMiddle5mSeries.setData(kcMiddle5m);
                                 ctx.kcLowerSeries.setData(kcLower);
                                 ctx.historySignature = historySignature;
                             }

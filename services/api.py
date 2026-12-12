@@ -1268,6 +1268,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     r = str(reason)
     if "WARMING_UP_DATA" in r:
         return "行情暖機中", "1M/3M/5M 已收線資料不足或不連續，資料完整前禁止開倉"
+    from core.services.entry_firewall import LOBSTER_FIREWALL_ZH_LABELS
+    for fw_code, fw_zh in LOBSTER_FIREWALL_ZH_LABELS.items():
+        if fw_code in r:
+            return fw_zh, f"({r}) 龙虾/USDT 多空雙向最高防火牆攔截：{fw_zh}"
     if "BLOCKED_LOBSTER_ENTRY_DATA_STALE" in r:
         return "行情資料過期", "1M/3M/5M 最新已收線資料未與即時報價時間對齊，禁止使用過期訊號"
     if "NARROW_KC_RANGE" in r:
@@ -1282,6 +1286,58 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "同根5M已開過倉", "本根 5M K 線已有成功開倉紀錄，等待下一根 5M"
     if "LOBSTER_POST_EXIT_COOLDOWN" in r or "LOBSTER_POST_EXIT" in r:
         return "平倉後冷卻中", "等待平倉後新的已收線 1M K 訊號，避免即時反手"
+    if "BLOCKED_SAME_1M_BAR_POST_EXIT" in r:
+        return "跨方向同根K線鎖定", "任一方向平倉後，當根 1M K 線未收線前禁止任何方向立即進場（雙向冷卻鎖）"
+    if "BLOCKED_LOBSTER_CHASE_SHORT_NEAR_LOWER" in r:
+        return "貼近1M下軌禁追空", "最新價距 1M KC 下軌 <= 0.35×ATR14 或已跌破下軌，過超賣嚴禁追空"
+    if "BLOCKED_LOBSTER_SHORT_RETEST_MIDLINE_REQUIRED" in r:
+        return "等回踩中軌帶拒空收線", "順勢空漏單補進：須等 1M KC 中軌 ±0.25×ATR14 帶觸碰 + 拒空收線（收黑）才允許開空"
+    if "BLOCKED_LOBSTER_SHORT_RETEST_DATA_INVALID" in r:
+        return "空單驗證資料無效", "1M KC/ATR 資料無法驗證回踩中軌帶條件，Fail-Closed 禁止開空"
+    if "BLOCKED_LOBSTER_BOTTOM_LONG_SUPPRESSED" in r:
+        return "5M/3M均線壓制禁買多", "底部剛止跌但價格仍受 5M EMA7 或 3M KC 中軌壓制，禁止單根 1M 反彈陽線買多；須 1M 收盤站上 1M 中軌，且站上 5M EMA7+0.1×ATR14 或 3M 中軌轉升"
+    if "BLOCKED_LOBSTER_LONG_FIREWALL_DATA_INVALID" in r:
+        return "開多防火牆資料無效", f"({r}) 1M 已收線 K 線 / 均線 / KC / ATR 或即時報價資料缺失無效，Fail-Closed 禁止開多"
+    if "BLOCKED_LOBSTER_LONG_MA_NOT_BULLISH" in r:
+        return "1M均線非多頭排列", f"({r}) 1M 短期均線(MA5)未大於中期均線(MA15)，禁止開多"
+    if "BLOCKED_LOBSTER_LONG_MA_ADHESION_CHOP" in r:
+        return "1M均線黏合無開口", f"({r}) 1M 快慢均線間距過窄緊密黏合，未拉出有效多頭開口，禁止盤整刷單"
+    if "BLOCKED_LOBSTER_LONG_MA_TANGLE_CHOP" in r:
+        return "1M均線糾纏刷單", f"({r}) 近 6 根 1M K 線內均線頻繁交錯糾纏，未形成明確多頭發散，禁止開多"
+    if "BLOCKED_LOBSTER_LONG_MA_KC_OVERLAP_FLAT" in r:
+        return "均線與1M中軌重疊走平", f"({r}) 1M 快慢均線與 1M KC 中軌重疊且中軌走平，禁止橫盤刷單"
+    if "BLOCKED_LOBSTER_LONG_1M_KC_STEEP_DOWN" in r:
+        return "1M中軌陡峭下彎禁多", f"({r}) 1M KC 中軌持續陡峭下彎，嚴禁下跌半山腰接刀開多"
+    if "BLOCKED_LOBSTER_LONG_1M_KC_MIDLINE_NOT_UP" in r:
+        return "1M/3M中軌未向上", f"({r}) 1M KC 中軌未向上，且未滿足 3M KC 中軌明確向上且價格穩站 3M 中軌之上的回踩底線條件"
+    if "BLOCKED_LOBSTER_LONG_POST_EXIT_PATH_A_WAIT_RECLAIM_1M_MID" in r:
+        return "平多破中軌等收盤站回", f"({r}) 路徑 A：平多後價格曾跌破 1M KC 中軌，須至少 1 根 1M 收盤重新站穩 1M KC 中軌之上"
+    if "BLOCKED_LOBSTER_LONG_POST_EXIT_PATH_B_WAIT_PULLBACK_OR_BREAKOUT" in r:
+        return "平多高位等回踩或突破", f"({r}) 路徑 B：平多後未破中軌，須回踩靠近中軌收陽轉強，或有效突破前次平多價才允許再評估"
+    if "BLOCKED_LOBSTER_LONG_PREV_1M_NOT_BULLISH" in r:
+        return "前根1M非陽線禁接刀", f"({r}) 前一根已收線 1M K 線非陽線(Close<=Open)，嚴禁連續陰線中直接接刀"
+    if "BLOCKED_LOBSTER_LONG_PRICE_BELOW_BULL_BODY_50PCT" in r:
+        return "跌破陽線實體50%", f"({r}) 當前最新價低於前一根 1M 陽線實體中點(50%)，止跌動能未守穩禁止開多"
+    if "BLOCKED_LOBSTER_LONG_ANTI_CHASE_SPIKE" in r:
+        return "爆拉針防追高攔截", f"({r}) 前一根 1M 陽線或現價過度遠離 1M KC 中軌/上緣屬異常爆拉針，防高點追高"
+    if "BLOCKED_LOBSTER_LONG_UPPER_WICK_TOO_LONG" in r:
+        return "上影線過長防尖峰", f"({r}) 前一根 1M 陽線上影線大於實體 1.5 倍，避免買在短線尖峰"
+    if "BLOCKED_LOBSTER_LONG_KC_ROOM_BELOW_FEE_2_5X" in r:
+        return "上軌空間不足手續費2.5倍", f"({r}) 1M KC 上軌距開倉價不足雙邊預估手續費的 2.5 倍，無利潤空間禁止開多"
+    if "BLOCKED_LOBSTER_LONG_POSITION_ALREADY_OPEN" in r:
+        return "已有持倉禁重複開多", f"({r}) 目前已有持倉或平倉鎖作用中，嚴禁重複開多"
+    if "BLOCKED_LOBSTER_LONG_OPEN_ORDERS_PRESENT" in r:
+        return "仍有未成交委託單", f"({r}) 目前仍有未成交委託單(open_orders>0)，嚴禁重複開多"
+    if "BLOCKED_LOBSTER_LONG_SAME_1M_BAR_DUPLICATE" in r:
+        return "同根1M已觸發開倉", f"({r}) 同一根 1M K 線內最多只允許觸發一次開倉動作，杜絕重複開多"
+    if "BLOCKED_LOBSTER_LONG_SAME_SIDE_COOLDOWN" in r:
+        return "平多後2根1M冷卻中", f"({r}) 平多出場後強制啟動至少 2 根完整 1M K 線同向冷卻期"
+    if "BLOCKED_LOBSTER_LONG_FLIP_WAIT_CLOSE_ABOVE_1M_MID" in r:
+        return "平空反多等收盤站上中軌", f"({r}) 平空後轉多須價格已收盤站上 1M KC 中軌且前一根為有效陽線"
+    if "BLOCKED_LOBSTER_DATA_RECOVERY_WAIT_1M_CLOSE" in r:
+        return "數據恢復等1根1M收線", f"({r}) 剛從 WAIT_DATA_SUSPENDED 恢復，須等待至少 1 根完整 1M K 線收線確認指標穩定"
+    if "EXIT_BY_LOBSTER_EARLY_SHORT_TAKE_PROFIT" in r:
+        return "高檔反轉空止盈", "高檔反轉空浮盈達 1.2×ATR14 且曾觸及 1M KC 下軌，出現停檔反彈（回升>0.4×ATR14 或 1M 收陽實體/長下影線）立即止盈平空"
     if "PRIORITY_EXIT_P0_PROFIT_LOCK" in r or "STAGED_PROFIT_LOCK" in r:
         return "階梯鎖利平倉", "浮盈跌破階梯保底鎖利線，P0最高優先級立即市價平倉鎖利"
     if "BLOCKED_SAME_CANDLE_ANTI_CHOP" in r:
@@ -1462,6 +1518,15 @@ async def get_status(response: Response):
     available_bal = account_balance["available_balance"]
     realized_val = account_balance["realized_pnl"]
 
+    try:
+        from core.services.post_exit_reentry_guard import lobster_reentry_status
+
+        lobster_reentry_status_payload = lobster_reentry_status(
+            engine.account, "龙虾/USDT"
+        )
+    except Exception:
+        lobster_reentry_status_payload = {}
+
     payload = numpy_safe({
         "is_running": engine.is_running,
         "api_weight_1m": getattr(engine, 'api_weight_1m', 0),
@@ -1550,7 +1615,8 @@ async def get_status(response: Response):
         "total_trades": len(hist_trades),
         "trade_dates": sorted({trade_date_str(t) for t in hist_trades}, reverse=True),
         "logs": visible_system_logs(),
-        "chart_metrics": get_chart_metrics()
+        "chart_metrics": get_chart_metrics(),
+        "lobster_reentry_status": lobster_reentry_status_payload
     })
     return JSONResponse(content=payload, headers=headers)
 
@@ -2322,8 +2388,12 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
         has_active_pos = bool(active_pos and abs(float(active_pos.get("amount") or 0.0)) > 0)
 
         if not has_active_pos:
-            for s in ("SHORT", "LONG", "NONE"):
-                val = gate_diagnostics.get((symbol, s, "SIGNAL")) or gate_diagnostics.get((symbol, s, "EXECUTION"))
+            for s in ("LONG", "SHORT", "NONE"):
+                val = (
+                    gate_diagnostics.get((symbol, s, "SIGNAL"))
+                    or gate_diagnostics.get((symbol, s, "EXECUTION"))
+                    or gate_diagnostics.get((symbol, s, "WAIT_ENTRY"))
+                )
                 if val and len(val) >= 2 and any(kw in str(val[1]) for kw in ("WAIT_", "BLOCKED_", "REJECT_", "VETO_", "CHOP")):
                     latest_reason = str(val[1])
                     latest_side = s

@@ -91,6 +91,222 @@ def _bar_ts_ms(frame: Any) -> int:
     return bar_id
 
 
+LOBSTER_EXIT_EFFECTIVE_SLOPE_ATR_MULT = 0.05
+LOBSTER_EXIT_EFFECTIVE_SLOPE_PCT = 0.0003
+LOBSTER_EMERGENCY_HARD_STOP_PCT = 0.009
+LOBSTER_EMERGENCY_HARD_STOP_ATR_MULT = 1.5
+LOBSTER_BREAKEVEN_ACTIVATE_PCT = 0.010
+LOBSTER_PROFIT_TRAIL_ACTIVATE_PCT = 0.020
+LOBSTER_PROFIT_TRAIL_DRAWBACK_RATIO = 0.40
+
+
+def evaluate_lobster_tick_emergency_exit(
+    position: Any,
+    frame_1m: Any,
+    frame_3m: Any,
+    current_price: float,
+) -> Optional[Dict[str, Any]]:
+    """Layer 1 highest-priority tick-level emergency exit (ignores all hold protections)."""
+    side_u = str(
+        position.get("side") if isinstance(position, dict) else getattr(position.side, "value", position.side)
+    ).upper()
+    if side_u not in {"LONG", "SHORT"} or not (math.isfinite(current_price) and current_price > 0):
+        return None
+    entry_price = float(
+        (position.get("entry_price") if isinstance(position, dict) else getattr(position, "entry_price", 0.0)) or 0.0
+    )
+    if entry_price <= 0:
+        return None
+    extra = position.get("extra") if isinstance(position, dict) else getattr(position, "extra", None)
+    if not isinstance(extra, dict):
+        extra = {}
+
+    pnl_pct = (
+        (current_price - entry_price) / entry_price if side_u == "LONG"
+        else (entry_price - current_price) / entry_price
+    )
+    peak_pct = max(float(extra.get("peak_unrealized_pct") or 0.0), pnl_pct)
+    extra["peak_unrealized_pct"] = peak_pct
+
+    closed_1m = _closed_rows(frame_1m)
+    atr_1m = float(closed_1m["atr"].iloc[-1]) if (closed_1m is not None and "atr" in closed_1m.columns) else 0.0
+    mid_1m = float(closed_1m["kc_middle"].iloc[-1]) if (closed_1m is not None and "kc_middle" in closed_1m.columns) else 0.0
+    upper_1m = float(closed_1m["kc_upper"].iloc[-1]) if (closed_1m is not None and "kc_upper" in closed_1m.columns) else 0.0
+    lower_1m = float(closed_1m["kc_lower"].iloc[-1]) if (closed_1m is not None and "kc_lower" in closed_1m.columns) else 0.0
+
+    # 1. 盤中即時硬止損（0.9% 或 1.5x 1M ATR）
+    loss_dist = (entry_price - current_price) if side_u == "LONG" else (current_price - entry_price)
+    atr_stop_hit = atr_1m > 0 and loss_dist >= LOBSTER_EMERGENCY_HARD_STOP_ATR_MULT * atr_1m
+    if pnl_pct <= -LOBSTER_EMERGENCY_HARD_STOP_PCT or atr_stop_hit:
+        return {
+            "reason": f"EMERGENCY_HARD_STOP_{side_u}",
+            "zh_label": "硬止損緊急平多" if side_u == "LONG" else "硬止損緊急平空",
+            "reduce_only": True,
+            "order_type": "MARKET",
+            "pnl_pct": pnl_pct,
+        }
+
+    # 2. 移動保本（浮盈曾 >= 1.0%）與利潤回吐熔斷（浮盈曾 >= 2.0% 且回吐 > 40% 且破 1M 中軌）
+    if peak_pct >= LOBSTER_PROFIT_TRAIL_ACTIVATE_PCT and mid_1m > 0:
+        drawback = (peak_pct - pnl_pct) / peak_pct if peak_pct > 0 else 0.0
+        broke_mid = (current_price < mid_1m) if side_u == "LONG" else (current_price > mid_1m)
+        if drawback > LOBSTER_PROFIT_TRAIL_DRAWBACK_RATIO and broke_mid:
+            return {
+                "reason": f"EMERGENCY_BREAKEVEN_TRAIL_{side_u}",
+                "zh_label": "移動保本平多" if side_u == "LONG" else "移動保本平空",
+                "reduce_only": True,
+                "order_type": "MARKET",
+                "peak_pct": peak_pct,
+                "pnl_pct": pnl_pct,
+            }
+    # 保本線 = 開倉均價 ± 雙邊手續費（約 0.10%）
+    if peak_pct >= LOBSTER_BREAKEVEN_ACTIVATE_PCT and pnl_pct <= 0.001:
+        return {
+            "reason": f"EMERGENCY_BREAKEVEN_TRAIL_{side_u}",
+            "zh_label": "移動保本平多" if side_u == "LONG" else "移動保本平空",
+            "reduce_only": True,
+            "order_type": "MARKET",
+            "peak_pct": peak_pct,
+            "pnl_pct": pnl_pct,
+        }
+
+    # 3. 極端反向穿軌熔斷（1M 外軌或 3M 中軌緩衝）
+    closed_3m = _closed_rows(frame_3m)
+    mid_3m = float(closed_3m["kc_middle"].iloc[-1]) if (closed_3m is not None and "kc_middle" in closed_3m.columns) else 0.0
+    buf_3m = 0.001 * mid_3m if mid_3m > 0 else 0.0
+    if side_u == "LONG":
+        if (lower_1m > 0 and current_price < lower_1m) or (mid_3m > 0 and current_price < mid_3m - buf_3m):
+            return {
+                "reason": "EMERGENCY_BAND_BREACH_LONG",
+                "zh_label": "穿軌熔斷平多",
+                "reduce_only": True,
+                "order_type": "MARKET",
+                "allow_smart_flip": True,
+            }
+    else:
+        if (upper_1m > 0 and current_price > upper_1m) or (mid_3m > 0 and current_price > mid_3m + buf_3m):
+            return {
+                "reason": "EMERGENCY_BAND_BREACH_SHORT",
+                "zh_label": "穿軌熔斷平空",
+                "reduce_only": True,
+                "order_type": "MARKET",
+                "allow_smart_flip": True,
+            }
+
+    # 第二層（提早進場專屬保護）：開倉後 3 根 1M K 線內收盤重新跌破/站回 1M KC 中軌 -> 假突破快速撤退
+    entry_ts_ms = _extract_entry_ts_ms(position)
+    if closed_1m is not None and mid_1m > 0:
+        last_close = float(closed_1m["close"].iloc[-1])
+        broke_back = (side_u == "LONG" and last_close < mid_1m) or (side_u == "SHORT" and last_close > mid_1m)
+        if broke_back:
+            if extra.get("is_smart_flip_entry"):
+                return {
+                    "reason": "EMERGENCY_SMART_FLIP_FAKEOUT_EXIT",
+                    "zh_label": "反手假突破撤退",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                }
+            if entry_ts_ms > 0 and "open_time" in closed_1m.columns:
+                bars_since_entry = int((closed_1m["open_time"].astype(float) > entry_ts_ms).sum())
+                if 1 <= bars_since_entry <= 3:
+                    return {
+                        "reason": "EARLY_BREAKOUT_FAKEOUT_EXIT",
+                        "zh_label": "假突破快速撤退",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "bars_since_entry": bars_since_entry,
+                    }
+    return None
+_PEAK_VALLEY_EXEMPT_REASONS = frozenset({
+    "KC_OUTER_PEAK_TURN",
+    "KC_OUTER_VALLEY_TURN",
+    "EXIT_BY_VERIFIED_OUTER_KC_PEAK",
+    "EXIT_BY_VERIFIED_OUTER_KC_VALLEY",
+    "EXIT_BY_NET_ROE_PROFIT_LOCK",
+})
+
+
+def _closed_rows(frame: Any):
+    if frame is None or len(frame) == 0:
+        return None
+    if hasattr(frame, "columns") and "is_closed" in frame.columns:
+        closed = frame[frame["is_closed"] != False]  # noqa: E712
+        return closed if len(closed) > 0 else None
+    return frame
+
+
+def lobster_midline_exit_veto_reason(
+    frame_1m: Any,
+    frame_3m: Any,
+    side: str,
+    exit_reason: str = "",
+) -> Optional[str]:
+    """Symmetric LONG/SHORT closed-bar exit protection.
+
+    1. Closed 1M bar confirmation only (no intrabar tick front-running).
+    2. Candle color protection: green bar never closes LONG; red bar never closes SHORT.
+    3. Effective 1M KC midline slope threshold (2 consecutive bars OR >= effective threshold).
+    4. 3M KC midline structure hold protection (exempts verified peak/valley take-profit).
+    """
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return None
+    if str(exit_reason or "").upper() in _PEAK_VALLEY_EXEMPT_REASONS:
+        return None
+
+    closed_1m = _closed_rows(frame_1m)
+    if closed_1m is None or len(closed_1m) < 3:
+        return "VETO_EXIT_INSUFFICIENT_CLOSED_1M"
+
+    try:
+        c_open = float(closed_1m["open"].iloc[-1])
+        c_close = float(closed_1m["close"].iloc[-1])
+        m1 = float(closed_1m["kc_middle"].iloc[-1])
+        m2 = float(closed_1m["kc_middle"].iloc[-2])
+        m3 = float(closed_1m["kc_middle"].iloc[-3])
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+    except (KeyError, TypeError, ValueError, IndexError):
+        return "VETO_EXIT_INVALID_CLOSED_1M"
+
+    # 4. K 線顏色平倉防護：收陽線（綠K）不平多，收陰線（紅K）不平空
+    if side_u == "LONG" and c_close > c_open:
+        return "VETO_EXIT_LONG_BULL_CANDLE"
+    if side_u == "SHORT" and c_close < c_open:
+        return "VETO_EXIT_SHORT_BEAR_CANDLE"
+
+    # 2. 有效斜率門檻：須連 2 根同向移動，或單根變化幅度大於有效斜率閾值
+    min_delta = max(
+        LOBSTER_EXIT_EFFECTIVE_SLOPE_ATR_MULT * max(atr_1m, 0.0),
+        LOBSTER_EXIT_EFFECTIVE_SLOPE_PCT * abs(m2),
+    )
+    if side_u == "LONG":
+        two_bars_down = (m1 < m2) and (m2 < m3)
+        strong_down = (m2 - m1) >= min_delta
+        if not (two_bars_down or strong_down):
+            return "VETO_EXIT_1M_MIDLINE_NOISE_FLAT"
+    else:
+        two_bars_up = (m1 > m2) and (m2 > m3)
+        strong_up = (m1 - m2) >= min_delta
+        if not (two_bars_up or strong_up):
+            return "VETO_EXIT_1M_MIDLINE_NOISE_FLAT"
+
+    # 3. 3M 結構底線抱單保護（多空完全鏡像對稱）
+    closed_3m = _closed_rows(frame_3m)
+    if closed_3m is not None and len(closed_3m) >= 2:
+        try:
+            mid3_curr = float(closed_3m["kc_middle"].iloc[-1])
+            mid3_prev = float(closed_3m["kc_middle"].iloc[-2])
+        except (KeyError, TypeError, ValueError, IndexError):
+            mid3_curr = mid3_prev = 0.0
+        if math.isfinite(mid3_curr) and math.isfinite(mid3_prev) and mid3_curr > 0:
+            if side_u == "LONG" and mid3_curr > mid3_prev and c_close >= mid3_curr:
+                return "VETO_EXIT_LONG_3M_STRUCTURE_HOLD"
+            if side_u == "SHORT" and mid3_curr < mid3_prev and c_close <= mid3_curr:
+                return "VETO_EXIT_SHORT_3M_STRUCTURE_HOLD"
+
+    return None
+
+
 def evaluate_lobster_three_layer_exit(
     frame_1m: Any,
     position: Any,
@@ -113,6 +329,17 @@ def evaluate_lobster_three_layer_exit(
     extra = position.get("extra") if isinstance(position, dict) else getattr(position, "extra", None)
     if not isinstance(extra, dict):
         extra = {}
+
+    # 第一層（最高優先級）：盤中即時緊急熔斷（無視一切防護規則，立即市價全平）
+    emergency_ev = evaluate_lobster_tick_emergency_exit(
+        position, frame_1m, frame_3m, float(current_price or 0.0),
+    )
+    if emergency_ev is not None:
+        return str(emergency_ev["reason"]), 1.0, {
+            "stage": -1,
+            "exit_reason": emergency_ev["reason"],
+            **emergency_ev,
+        }
 
     from core.services.lobster_kc_exit_monitor import evaluate_lobster_intrabar_exit
     live_evidence = evaluate_lobster_intrabar_exit(
@@ -172,6 +399,14 @@ def evaluate_lobster_three_layer_exit(
     )
     if evidence is not None:
         reason = str(evidence.get("reason") or LOBSTER_DUAL_MIDLINE_EXIT_REASON)
+        veto = lobster_midline_exit_veto_reason(frame_1m, frame_3m, side, reason)
+        if veto is not None:
+            return None, 0.0, {
+                "reason": "HOLD",
+                "veto_reason": veto,
+                "blocked_exit_reason": reason,
+                "profit_lock_enabled": ENABLE_PROFIT_LOCK,
+            }
         return reason, 1.0, {
             "stage": 2,
             "exit_reason": reason,
