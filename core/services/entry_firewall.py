@@ -3697,9 +3697,15 @@ def final_entry_gate(
     2. Enforces dead-fish narrow channel circuit breaker: total 1M KC width > 3.5x round-trip taker fee.
     3. Enforces full symmetric LONG/SHORT firewall (MA1/MA3 position & slope, midline, candle color, 1.8x room).
     """
-    # 1. 封死盤中未收盤搶跑：僅允許在新 1M K 線開盤後的前 3 秒內完成評估
+    # 1. 封死盤中未收盤搶跑：僅允許在新 1M K 線開盤後的前 10 秒內完成評估（統一秒/毫秒單位）
     if current_bar_open_ms > 0 and now_ms is not None:
-        elapsed_sec = (int(now_ms) - int(current_bar_open_ms)) / 1000.0
+        _now_val = float(now_ms)
+        _bar_val = float(current_bar_open_ms)
+        if _now_val < 1e11:
+            _now_val *= 1000.0
+        if _bar_val < 1e11:
+            _bar_val *= 1000.0
+        elapsed_sec = (_now_val - _bar_val) / 1000.0
         if elapsed_sec > LOBSTER_OPEN_WINDOW_MAX_SEC or elapsed_sec < -2.0:
             code = "BLOCKED_INTRABAR_WINDOW_EXPIRED"
             return False, code, lobster_firewall_zh_label(code), {"elapsed_sec": round(elapsed_sec, 3)}
