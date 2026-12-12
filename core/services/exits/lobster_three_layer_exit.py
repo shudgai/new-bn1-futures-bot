@@ -184,6 +184,32 @@ def evaluate_lobster_tick_emergency_exit(
         peak_net_roi_pct = max(prev_peak, net_roi_pct)
         extra["peak_net_roi_pct"] = round(peak_net_roi_pct, 4)
         extra["current_net_roi_pct"] = round(net_roi_pct, 4)
+        # 同步寫入前端介面讀取的 net_roi_profit_lock_state，確保 Dashboard 即時顯示最新鎖利階數與底線
+        _ui_tier = (
+            4 if (peak_net_roi_pct >= HIGH_TIER1_ACTIVATION_PCT and extra.get("double_peak_weakening"))
+            else 3 if peak_net_roi_pct >= HIGH_TIER3_ACTIVATION_PCT
+            else 2 if peak_net_roi_pct >= HIGH_TIER2_ACTIVATION_PCT
+            else 1 if peak_net_roi_pct >= HIGH_TIER1_ACTIVATION_PCT
+            else 0
+        )
+        _ui_floor = (
+            round(peak_net_roi_pct * DOUBLE_PEAK_TIGHT_KEEP_RATIO, 2) if _ui_tier == 4
+            else round(peak_net_roi_pct * HIGH_TIER3_KEEP_RATIO, 2) if _ui_tier == 3
+            else round(peak_net_roi_pct * HIGH_TIER2_KEEP_RATIO, 2) if _ui_tier == 2
+            else HIGH_TIER1_FLOOR_PCT if _ui_tier == 1
+            else 0.0
+        )
+        extra["net_roi_profit_lock_state"] = {
+            "active": _ui_tier > 0,
+            "tier": _ui_tier,
+            "peak_net_roi": round(peak_net_roi_pct, 2),
+            "current_net_roi": round(net_roi_pct, 2),
+            "locked_roi_floor": _ui_floor,
+            "rule": (
+                f"高檔鎖利第{_ui_tier}階（峰值 +{peak_net_roi_pct:.2f}% / 鎖利底線 +{_ui_floor:.2f}%）"
+                if _ui_tier > 0 else f"未啟動（峰值 +{peak_net_roi_pct:.2f}% / 需達 +8.0%）"
+            ),
+        }
 
         # 偵測雙頂/雙底動能衰竭：Peak >= 8% 後，已收線 1M 極值未能再創前高/前低且回落
         if peak_net_roi_pct >= HIGH_TIER1_ACTIVATION_PCT and closed_1m is not None and len(closed_1m) >= 3:
@@ -455,10 +481,8 @@ def evaluate_lobster_three_layer_exit(
             **live_evidence,
         }
 
-    # 舊版 2.5% Net ROE 鎖利已徹底移除；全面由上方第一層 8%+ 高檔階梯鎖利統一控管
+    # 舊版 2.5% Net ROE 鎖利已徹底移除；全面由上方第一層 8%+ 高檔階梯鎖利統一控管（保留已同步的 net_roi_profit_lock_state 供前端顯示）
     ENABLE_PROFIT_LOCK = False
-    for key in ("peak_net_roe", "locked_roi_floor", "net_roi_profit_lock_state"):
-        extra.pop(key, None)
 
     from core.services.lobster_5m_policy import (
         LOBSTER_DUAL_MIDLINE_EXIT_REASON,
