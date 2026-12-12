@@ -5060,6 +5060,8 @@ async def _run_step4_dry_run_pipeline(
                     or "WATERFALL" in reason_upper
                     or "OPPOSITE_KC_BAND_BREACH" in reason_upper
                     or "CIRCUIT_BREAKER" in reason_upper
+                    or reason_upper.startswith("EMERGENCY_")
+                    or reason_upper == "EARLY_BREAKOUT_FAKEOUT_EXIT"
                 )
 
                 # 開倉後，只要中軌及大週期沒變方向就不要平倉（僅保留極端硬止損與手動平倉）
