@@ -1722,6 +1722,39 @@ async def validate_account_entry(account, symbol, side, context):
         latest_atr = finite_bar_id(closed.iloc[-1]["atr"])
         if latest_atr is None or latest_atr <= 0:
             raise ValueError("[FORBIDDEN_ENTRY] WAIT_ATR_INVALID")
+        # 核心趨勢紅綠燈（5M EMA 中軌一票否決紅線 + 3M/1M KC 中軌同向）：徹底封死逆勢抄底/摸頂後門
+        from core.services.lobster_5m_policy import lobster_5m_policy_enabled
+        if lobster_5m_policy_enabled(symbol) and side in {"LONG", "SHORT"}:
+            _f5 = context.get("frame_5m") or initial_meta.get("frame_5m")
+            if _f5 is None and isinstance(getattr(fresh_frame, "attrs", None), dict):
+                _f5 = fresh_frame.attrs.get("df_5m")
+            if _f5 is None:
+                _c5 = getattr(account, "_macro_trend_frame_5m", {})
+                if isinstance(_c5, dict):
+                    _f5 = _c5.get(symbol)
+            _f3 = context.get("frame_3m") or initial_meta.get("frame_3m")
+            if _f3 is None and isinstance(getattr(fresh_frame, "attrs", None), dict):
+                _f3 = fresh_frame.attrs.get("df_3m")
+            if _f3 is None:
+                _c3 = getattr(account, "_macro_trend_frame_3m", {})
+                if isinstance(_c3, dict):
+                    _f3 = _c3.get(symbol)
+            _c1_close = float(closed.iloc[-1]["close"])
+            if _f5 is not None and len(_f5) >= 2:
+                _col5 = "kc_middle" if "kc_middle" in _f5.columns else ("ema7" if "ema7" in _f5.columns else "close")
+                _e5_curr = float(_f5[_col5].iloc[-1])
+                _e5_prev = float(_f5[_col5].iloc[-2])
+                if side == "LONG" and (_c1_close <= _e5_curr or _e5_curr < _e5_prev):
+                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_LONG_BELOW_5M_EMA")
+                if side == "SHORT" and (_c1_close >= _e5_curr or _e5_curr > _e5_prev):
+                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_SHORT_ABOVE_5M_EMA")
+            if _f3 is not None and len(_f3) >= 2 and "kc_middle" in _f3.columns:
+                _m3_curr = float(_f3["kc_middle"].iloc[-1])
+                _m3_prev = float(_f3["kc_middle"].iloc[-2])
+                if side == "LONG" and _m3_curr <= _m3_prev:
+                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_LONG_3M_KC_NOT_UP")
+                if side == "SHORT" and _m3_curr >= _m3_prev:
+                    raise ValueError("[FORBIDDEN_ENTRY] BLOCKED_SHORT_3M_KC_NOT_DOWN")
         logger.info(
             "WAIT_ENTRY_FIREWALL_PASS symbol=%s side=%s trigger=%s",
             symbol, side, trigger_id,

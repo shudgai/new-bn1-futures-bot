@@ -455,41 +455,10 @@ def evaluate_lobster_three_layer_exit(
             **live_evidence,
         }
 
-    from core.config import ENABLE_PROFIT_LOCK
-    if ENABLE_PROFIT_LOCK:
-        lock_position = (
-            position if isinstance(position, dict)
-            else position.to_dict() if callable(getattr(position, "to_dict", None))
-            else vars(position)
-        )
-        lock_extra = lock_position.get("extra")
-        if not isinstance(lock_extra, dict):
-            lock_extra = {}
-            lock_position["extra"] = lock_extra
-        from core.services.exits.net_roe_profit_lock import evaluate_net_roe_profit_lock
-
-        should_exit, reason, lock_details = evaluate_net_roe_profit_lock(
-            lock_position, current_price, side,
-        )
-        if not isinstance(position, dict):
-            position_extra = getattr(position, "extra", None)
-            if isinstance(position_extra, dict):
-                position_extra.update(lock_extra)
-            else:
-                position.extra = lock_extra
-        if should_exit and reason == "EXIT_BY_NET_ROE_PROFIT_LOCK":
-            return reason, 1.0, {
-                "stage": 1,
-                "exit_reason": reason,
-                "lock_type": "NET_ROE_5_POINT_STAGES_V2",
-                "floor_net_roe_pct": lock_details.get("profit_lock_floor"),
-                "current_net_roe_pct": lock_details.get("current_net_roe"),
-                **lock_details,
-                "bar_id": _bar_ts_ms(frame_1m),
-            }
-    else:
-        for key in ("peak_net_roe", "locked_roi_floor", "net_roi_profit_lock_state"):
-            extra.pop(key, None)
+    # 舊版 2.5% Net ROE 鎖利已徹底移除；全面由上方第一層 8%+ 高檔階梯鎖利統一控管
+    ENABLE_PROFIT_LOCK = False
+    for key in ("peak_net_roe", "locked_roi_floor", "net_roi_profit_lock_state"):
+        extra.pop(key, None)
 
     from core.services.lobster_5m_policy import (
         LOBSTER_DUAL_MIDLINE_EXIT_REASON,

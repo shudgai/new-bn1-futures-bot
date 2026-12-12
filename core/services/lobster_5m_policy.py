@@ -531,10 +531,10 @@ def evaluate_lobster_3m1m_entry(
                 "min_cost_covered_move_pct": 1.5 * round_trip_cost_pct,
             }
 
-        # 移除 0.05% 過高斜率延遲門檻：只要 5M EMA 剛拐頭（> 0 / < 0）即判定轉向成立
+        # 5M EMA 中軌唯一方向紅綠燈：1M 收盤價必須嚴格在 5M EMA 同側且 5M EMA 剛拐頭（嚴禁錯誤側逆勢抄底/摸頂）
         adaptive_min_slope = 0.0
-        long_macro = (float(row_1m["close"]) > ema_curr or close_5m > ema_curr) and slope_pct > 0.0
-        short_macro = (float(row_1m["close"]) < ema_curr or close_5m < ema_curr) and slope_pct < 0.0
+        long_macro = float(row_1m["close"]) > ema_curr and slope_pct > 0.0
+        short_macro = float(row_1m["close"]) < ema_curr and slope_pct < 0.0
         early_long_macro = (
             close_5m > ema_curr
             and slope_pct >= -LOBSTER_EARLY_START_MAX_SLOPE_TOL

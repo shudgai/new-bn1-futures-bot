@@ -2669,9 +2669,9 @@
                         if (Number(net.tier || 0) >= 1 && floor > 0) {
                             return `已鎖 +${floor.toFixed(2)}% (峰值 +${peak.toFixed(2)}%)`;
                         }
-                        return `未啟動（峰值 +${peak.toFixed(2)}% / 需達 +2.5%）`;
+                        return `未啟動（峰值 +${peak.toFixed(2)}% / 需達 +8.0%）`;
                     }
-                    if (net.rule) return Number(net.locked_roi_floor || 0) > 0 ? pos.profit_lock_display_label : '未啟動（淨 ROE 峰值未達 +2.5%）';
+                    if (net.rule) return Number(net.locked_roi_floor || 0) > 0 ? pos.profit_lock_display_label : '未啟動（淨 ROE 峰值未達 +8.0%）';
                     if (gross && gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '狀態不一致，待確認';
                     if (pos.profit_lock_display_label) return pos.profit_lock_display_label;
                     const state = pos.staged_profit_lock_state || {};
@@ -2691,7 +2691,7 @@
                     if (floor > 0 && amount > 0) {
                         return `+${amount.toFixed(2)} USDT / +${floor.toFixed(2)}%`;
                     }
-                    return `未啟動（峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}% / 需達 +2.5%）`;
+                    return `未啟動（峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}% / 需達 +8.0%）`;
                 },
                 getLockedProfitStatusTitle(pos, symbol) {
                     if (!pos) return '';
