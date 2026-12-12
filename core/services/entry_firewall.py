@@ -3320,7 +3320,7 @@ LOBSTER_FIREWALL_ZH_LABELS: dict[str, str] = {
     "BLOCKED_WHIPSAW_GLOBAL_COOLDOWN": "連環雙巴熔斷冷卻",
     "BLOCKED_HARD_STOP_COOLDOWN": "止損冷卻觀察中",
     "BLOCKED_DEAD_FISH_NARROW_CHANNEL": "死魚窄通道禁開",
-    "BLOCKED_INTRABAR_WINDOW_EXPIRED": "非收線前3秒禁開",
+    "BLOCKED_INTRABAR_WINDOW_EXPIRED": "非收線前10秒禁開",
 }
 
 
@@ -3667,7 +3667,7 @@ def evaluate_lobster_smart_flip(
 # 唯一最終總閘門：final_entry_gate()（嚴禁任何 bypass / 盤中搶跑 / 死魚窄通道）
 # ===========================================================================
 LOBSTER_DEAD_FISH_TOTAL_WIDTH_FEE_MULT = 3.5
-LOBSTER_OPEN_WINDOW_MAX_SEC = 3.0
+LOBSTER_OPEN_WINDOW_MAX_SEC = 10.0
 
 
 def final_entry_gate(

@@ -308,7 +308,7 @@ def test_final_entry_gate_3s_window_and_dead_fish_3_5x_width():
     ok_19s, code_19s, zh_19s, _ = final_entry_gate(
         "SHORT", df_1m, df_3m, 1.000, current_bar_open_ms=bar_open_ms, now_ms=bar_open_ms + 19_000,
     )
-    assert ok_19s is False and code_19s == "BLOCKED_INTRABAR_WINDOW_EXPIRED" and zh_19s == "非收線前3秒禁開"
+    assert ok_19s is False and code_19s == "BLOCKED_INTRABAR_WINDOW_EXPIRED" and zh_19s == "非收線前10秒禁開"
 
     # 2. Within first 3 seconds (1.5s) -> passes window check
     ok_2s, code_2s, _, _ = final_entry_gate(
