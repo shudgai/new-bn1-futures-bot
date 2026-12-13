@@ -524,11 +524,11 @@ def evaluate_lobster_3m1m_entry(
         from core.config import SLIPPAGE_PCT, TAKER_FEE_RATE
         round_trip_cost_pct = 2.0 * (max(0.0, float(TAKER_FEE_RATE)) + max(0.0, float(SLIPPAGE_PCT)))
         expected_move_pct = (atr_1m / quote_value) if quote_value > 0 else 0.0
-        if round_trip_cost_pct > 0 and expected_move_pct < 1.5 * round_trip_cost_pct:
+        if round_trip_cost_pct > 0 and expected_move_pct < 1.0 * round_trip_cost_pct:
             return None, "BLOCKED_LOW_EXPECTED_VOLATILITY_COST_COVERAGE", {
                 **evidence,
                 "expected_move_pct": expected_move_pct,
-                "min_cost_covered_move_pct": 1.5 * round_trip_cost_pct,
+                "min_cost_covered_move_pct": 1.0 * round_trip_cost_pct,
             }
 
         # 5M EMA 中軌唯一方向紅綠燈：1M 收盤在 5M EMA 同側且斜率順向或走平（非明顯逆向）
@@ -595,11 +595,13 @@ def evaluate_lobster_3m1m_entry(
             if _ema5_val is not None and math.isfinite(_ema5_val) and _ema5_val > 0.0:
                 _tick_tol = max(0.10 * atr_1m, 0.0005 * _ema5_val)
                 _c1_val = float(row_1m["close"])
-                if side_hint == "LONG" and not (_c1_val > _ema5_val and quote_value >= (_ema5_val - _tick_tol)):
+                _ib_long = bool(_ch_b_relay_meta.get("intrabar_break")) and side_hint == "LONG"
+                _ib_short = bool(_ch_b_relay_meta.get("intrabar_break")) and side_hint == "SHORT"
+                if side_hint == "LONG" and not ((_c1_val > _ema5_val or _ib_long) and quote_value >= (_ema5_val - _tick_tol)):
                     return None, "BLOCK_LONG_PRICE_BELOW_EMA5", {
                         **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
                     }
-                if side_hint == "SHORT" and not (_c1_val < _ema5_val and quote_value <= (_ema5_val + _tick_tol)):
+                if side_hint == "SHORT" and not ((_c1_val < _ema5_val or _ib_short) and quote_value <= (_ema5_val + _tick_tol)):
                     return None, "BLOCK_SHORT_PRICE_ABOVE_EMA5", {
                         **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
                     }

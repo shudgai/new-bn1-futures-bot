@@ -35,20 +35,26 @@ def test_channel_a_early_ignition_with_converging_htf(side):
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_channel_b_strong_htf_breakout_with_anti_noise_buffer(side):
-    # HTF = 1.000, ch_b_buf = max(0.15*0.004=0.0006, 0.0008*1.0=0.0008) = 0.0008
+def test_channel_b_zero_buffer_and_3pct_center_and_intrabar_breakout(side):
+    # 極速早進場：breakout_buffer = 0，剛站上/跌破棕色線即刻搶進
     df_5m = _df([{"kc_middle": 1.010}, {"kc_middle": 1.005}, {"kc_middle": 1.000}]) if side == "LONG" else _df([{"kc_middle": 0.990}, {"kc_middle": 0.995}, {"kc_middle": 1.000}])
-    # 1. Tick barely above/below HTF by 0.0002 (< 0.0008 buffer) -> NOT Channel B
+    # 1. 剛突破棕色線（無額外緩衝）即直接由通道 B 放行
     barely_px = 1.0002 if side == "LONG" else 0.9998
-    df_1m_barely = _bars_1m(side, close=barely_px, ema5=1.0001 if side == "LONG" else 0.9999, ema5_prev=0.9999 if side == "LONG" else 1.0001, mid=1.000, mid_prev=0.9999 if side == "LONG" else 1.0001)
-    ok_b1, code_b1, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m_barely, df_5m, barely_px)
-    assert ok_b1 is False and code_b1 == "BLOCK_EMA5_IN_KC_CENTER_5PCT"
+    df_1m_barely = _bars_1m(side, close=barely_px, ema5=1.0001 if side == "LONG" else 0.9999, ema5_prev=0.9999 if side == "LONG" else 1.0001, mid=1.000, mid_prev=1.0001 if side == "LONG" else 0.9999)
+    ok_b1, code_b1, _, det_b1 = evaluate_symmetric_dual_channel_early_entry(side, df_1m_barely, df_5m, barely_px)
+    assert ok_b1 is True and code_b1 == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_b1["ch_b_buf"] == 0.0
 
-    # 2. Clean breakout beyond ±0.0008 buffer -> Channel B PERMIT!
-    strong_px = 1.0020 if side == "LONG" else 0.9980
-    df_1m_strong = _bars_1m(side, close=strong_px, ema5=1.001 if side == "LONG" else 0.999, ema5_prev=0.999 if side == "LONG" else 1.001, mid=1.000, mid_prev=0.999 if side == "LONG" else 1.001)
-    ok_b2, code_b2, _, det_b2 = evaluate_symmetric_dual_channel_early_entry(side, df_1m_strong, df_5m, strong_px)
-    assert ok_b2 is True and code_b2 == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_b2["channel"] == "B"
+    # 2. 未破棕色線且 EMA5 位於 ±3% 盤整區 -> BLOCK_EMA5_IN_KC_CENTER_3PCT
+    df_5m_far = _df([{"kc_middle": 1.050}, {"kc_middle": 1.050}, {"kc_middle": 1.050}]) if side == "LONG" else _df([{"kc_middle": 0.950}, {"kc_middle": 0.950}, {"kc_middle": 0.950}])
+    df_1m_center = _bars_1m(side, close=1.0005 if side == "LONG" else 0.9995, ema5=1.0002 if side == "LONG" else 0.9998, ema5_prev=0.9999 if side == "LONG" else 1.0001, mid=1.000, mid_prev=0.9999 if side == "LONG" else 1.0001)
+    ok_c, code_c, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m_center, df_5m_far, 1.0005 if side == "LONG" else 0.9995)
+    assert ok_c is False and code_c == "BLOCK_EMA5_IN_KC_CENTER_3PCT"
+
+    # 3. 盤中即時報價強勢突破棕色線且超過 ema5 ± tick_tol -> 免等收線直接搶進
+    df_1m_pre = _bars_1m(side, close=0.9995 if side == "LONG" else 1.0005, ema5=0.9998 if side == "LONG" else 1.0002, ema5_prev=0.9997 if side == "LONG" else 1.0003, mid=1.000, mid_prev=1.0001 if side == "LONG" else 0.9999)
+    ib_quote = 1.0030 if side == "LONG" else 0.9970
+    ok_ib, code_ib, _, det_ib = evaluate_symmetric_dual_channel_early_entry(side, df_1m_pre, df_5m, ib_quote)
+    assert ok_ib is True and code_ib == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_ib["intrabar_break"] is True
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
@@ -140,10 +146,10 @@ def test_ema5_position_guard_tick_tol_wick_and_nan_fallback(side):
     ok3, code3, _, _ = evaluate_symmetric_dual_channel_early_entry(side, base_df1, df5, quote_broken)
     assert ok3 is False and code3 == expected_block
 
-    # 4. 已收線收盤價在 EMA5 錯誤側 -> 攔截
+    # 4. 已收線收盤價在 EMA5 錯誤側（且未達盤中強勢突破 ema5 ± tick_tol）-> 攔截
     df1_bad_close = base_df1.copy()
     df1_bad_close.loc[2, "close"] = ema5_val - 0.02 * s
-    ok4, code4, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_bad_close, df5, ema5_val + 0.10 * s)
+    ok4, code4, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_bad_close, df5, ema5_val + 0.02 * s)
     assert ok4 is False and code4 == expected_block
 
     # 5. EMA5 為 NaN -> 安全降級跳過此檢查（不誤擋）

@@ -2681,7 +2681,7 @@ async def validate_account_entry(account, symbol, side, context):
 # 第一道前置數值防火牆：EMA5 位於 KC 正中央盤整區間禁止開新倉（妖幣敏捷版）
 # 僅適用於開新倉；暫緩不寫入冷卻鎖定；絕不影響任何平倉與止盈止損邏輯
 # ===========================================================================
-EMA5_KC_CENTER_RATIO_MIN = 0.05
+EMA5_KC_CENTER_RATIO_MIN = 0.03
 EMA5_KC_MIN_WIDTH_RATIO = 0.0015
 EMA5_KC_MIN_WARMUP_BARS = 30
 MIN_EMA5_SLOPE_RATIO = 0.008
@@ -3004,9 +3004,9 @@ def evaluate_structure_break_flip(
 # ===========================================================================
 # 多空嚴格對稱「雙通道早進場」（通道 A 早期點火 + 通道 B 強勢突破棕色線兜底）
 # ===========================================================================
-DUAL_CH_EMA5_CENTER_MIN = 0.05
-DUAL_CH_B_BREAK_ATR_MULT = 0.15
-DUAL_CH_B_BREAK_PCT = 0.0008
+DUAL_CH_EMA5_CENTER_MIN = 0.03
+DUAL_CH_B_BREAK_ATR_MULT = 0.0
+DUAL_CH_B_BREAK_PCT = 0.0
 
 
 def evaluate_symmetric_dual_channel_early_entry(
@@ -3077,32 +3077,13 @@ def evaluate_symmetric_dual_channel_early_entry(
     if not all(math.isfinite(v) for v in (c1, mid1, mid1_prev, u1, l1)) or kc_w <= 0:
         return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
 
-    # 2. 極端低波動成本底線（通道 A 與通道 B 皆須滿足）
+    # 2. 極端低波動成本底線放寬至 1.0 × 雙邊手續費（通道 A 與通道 B 皆須滿足）
     round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
-    if kc_w < 2.0 * round_trip_fee:
+    if kc_w < 1.0 * round_trip_fee:
         return False, "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR", "1M通道寬度不足覆蓋基本手續費", {
             "kc_width": kc_w,
-            "min_cost_width": 2.0 * round_trip_fee,
+            "min_cost_width": 1.0 * round_trip_fee,
         }
-
-    # 3. 多空嚴格對稱 EMA5 位置硬性確認（收盤價 ＋ 即時報價微緩衝 tick_tol，EMA5 缺失時安全降級跳過）
-    if ema5_valid:
-        tick_tol = max(0.10 * atr1, 0.0005 * ema5)
-        if side_u == "LONG" and not (c1 > ema5 and quote_val >= (ema5 - tick_tol)):
-            return False, "BLOCK_LONG_PRICE_BELOW_EMA5", "收盤或即時價位於EMA5下方禁多", {
-                "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
-            }
-        if side_u == "SHORT" and not (c1 < ema5 and quote_val <= (ema5 + tick_tol)):
-            return False, "BLOCK_SHORT_PRICE_ABOVE_EMA5", "收盤或即時價位於EMA5上方禁空", {
-                "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
-            }
-
-    # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）
-    m1_up = (mid1 - mid1_prev) > 0.0
-    m1_dn = (mid1 - mid1_prev) < 0.0
-    e5_up = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) > 0.0)
-    e5_dn = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) < 0.0)
-    ema5_center_ratio = (abs(ema5 - mid1) / kc_w) if ema5_valid else 1.0
 
     # 取得大週期結構線（棕色線 frame_5m["kc_middle"]），無效時自動降級 Fallback
     htf_valid = False
@@ -3117,6 +3098,29 @@ def evaluate_symmetric_dual_channel_early_entry(
                     htf_valid = True
             except (KeyError, TypeError, ValueError, IndexError):
                 htf_valid = False
+
+    # 3. 多空嚴格對稱 EMA5 位置硬性確認（含微緩衝 tick_tol 與盤中突破棕色線免等收線搶進）
+    intrabar_htf_break_long = False
+    intrabar_htf_break_short = False
+    if ema5_valid:
+        tick_tol = max(0.10 * atr1, 0.0005 * ema5)
+        intrabar_htf_break_long = bool(htf_valid and quote_val > htf_curr and quote_val > (ema5 + tick_tol))
+        intrabar_htf_break_short = bool(htf_valid and quote_val < htf_curr and quote_val < (ema5 - tick_tol))
+        if side_u == "LONG" and not ((c1 > ema5 or intrabar_htf_break_long) and quote_val >= (ema5 - tick_tol)):
+            return False, "BLOCK_LONG_PRICE_BELOW_EMA5", "收盤或即時價位於EMA5下方禁多", {
+                "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
+            }
+        if side_u == "SHORT" and not ((c1 < ema5 or intrabar_htf_break_short) and quote_val <= (ema5 + tick_tol)):
+            return False, "BLOCK_SHORT_PRICE_ABOVE_EMA5", "收盤或即時價位於EMA5上方禁空", {
+                "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
+            }
+
+    # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）
+    m1_up = (mid1 - mid1_prev) > 0.0
+    m1_dn = (mid1 - mid1_prev) < 0.0
+    e5_up = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) > 0.0)
+    e5_dn = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) < 0.0)
+    ema5_center_ratio = (abs(ema5 - mid1) / kc_w) if ema5_valid else 1.0
 
     # 15M KC 中軌逆勢判定（供通道 B 標記 counter_15m_trend，縮短橫盤超時至 4 根）
     counter_15m_trend = False
@@ -3153,35 +3157,36 @@ def evaluate_symmetric_dual_channel_early_entry(
         and (body1 > 2.5 * atr1 or (lower_wick1 > 2.5 * max(body1, 0.2 * atr1) and lower_wick1 > 1.2 * atr1))
     )
     if htf_valid:
-        c_prev2 = float(closes_1m.iloc[-3]) if len(closes_1m) >= 3 else c1
-        fresh_break_long = c1 > (htf_curr + ch_b_buf) and (c_prev2 <= (htf_curr + ch_b_buf) or float(closes_1m.iloc[-2]) <= (htf_curr + ch_b_buf) or (c1 > htf_curr + ch_b_buf and m1_ge_flat))
-        fresh_break_short = c1 < (htf_curr - ch_b_buf) and (c_prev2 >= (htf_curr - ch_b_buf) or float(closes_1m.iloc[-2]) >= (htf_curr - ch_b_buf) or (c1 < htf_curr - ch_b_buf and m1_le_flat))
+        fresh_break_long = (c1 > (htf_curr + ch_b_buf)) or intrabar_htf_break_long
+        fresh_break_short = (c1 < (htf_curr - ch_b_buf)) or intrabar_htf_break_short
         _ch_b_meta = {
             "channel": "B",
             "ch_b_buf": ch_b_buf,
             "relay_exempt_1m_band": True,
             "counter_15m_trend": counter_15m_trend,
             "stagnant_bar_limit": 4 if counter_15m_trend else 8,
+            "intrabar_break": intrabar_htf_break_long if side_u == "LONG" else intrabar_htf_break_short,
         }
-        if side_u == "LONG" and fresh_break_long and m1_ge_flat and e5_up and not extreme_blowoff_long:
-            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B突破棕色線接力開多", _ch_b_meta
-        if side_u == "SHORT" and fresh_break_short and m1_le_flat and e5_dn and not extreme_blowoff_short:
-            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B跌破棕色線接力開空", _ch_b_meta
+        # 極速早進場：取消額外緩衝，允許 1M 中軌尚在微幅轉折，只要 EMA5 同向（或盤中強勢破線）且非極端天地針即搶進
+        if side_u == "LONG" and fresh_break_long and (e5_up or intrabar_htf_break_long) and not extreme_blowoff_long:
+            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B極速突破棕色線開多", _ch_b_meta
+        if side_u == "SHORT" and fresh_break_short and (e5_dn or intrabar_htf_break_short) and not extreme_blowoff_short:
+            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B極速跌破棕色線開空", _ch_b_meta
 
-    # ── 通道 A（早期趨勢點火：±5% 盤整過濾 ＋ 大週期走平/順勢/連2根收斂）──
+    # ── 通道 A（極速早期趨勢點火：±3% 盤整過濾 ＋ 大週期未劇烈反向加速即放行）──
     if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:
-        return False, "BLOCK_EMA5_IN_KC_CENTER_5PCT", "EMA5貼中軌±5%盤整禁開", {"center_ratio": round(ema5_center_ratio, 4)}
+        return False, "BLOCK_EMA5_IN_KC_CENTER_3PCT", "EMA5貼中軌±3%盤整禁開", {"center_ratio": round(ema5_center_ratio, 4)}
 
     htf_ok = True
     if htf_valid:
         s_curr = htf_curr - htf_prev
         s_prev = htf_prev - htf_prev2
         if side_u == "LONG":
-            # 走平/向上，或微幅向下但跌幅連續收斂
-            htf_ok = (s_curr >= 0.0) or (s_prev < 0.0 and abs(s_curr) < abs(s_prev))
+            # 僅在棕色線出現劇烈反向加速下殺（連續向下且加速 > 1.5 倍）時攔截
+            htf_ok = not (s_curr < 0.0 and s_prev < 0.0 and abs(s_curr) > 1.5 * abs(s_prev))
         else:
-            # 走平/向下，或微幅向上但漲幅連續收斂
-            htf_ok = (s_curr <= 0.0) or (s_prev > 0.0 and abs(s_curr) < abs(s_prev))
+            # 僅在棕色線出現劇烈反向加速拉升（連續向上且加速 > 1.5 倍）時攔截
+            htf_ok = not (s_curr > 0.0 and s_prev > 0.0 and abs(s_curr) > 1.5 * abs(s_prev))
     if not htf_ok:
         code = "BLOCKED_HTF_STRONG_OPPOSING_LONG" if side_u == "LONG" else "BLOCKED_HTF_STRONG_OPPOSING_SHORT"
         return False, code, "大週期強勢逆向禁開", {}
