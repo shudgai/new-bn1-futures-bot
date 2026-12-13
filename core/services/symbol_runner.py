@@ -5401,6 +5401,16 @@ async def _run_step4_dry_run_pipeline(
                         symbol, intent.price, realized_pnl, paper_tracker.current_balance, paper_tracker.peak_balance,
                         paper_tracker.max_drawdown_pct * 100, intent.reason, sm.status.value, sm.cooldown_remaining_bars,
                     )
+                    try:
+                        from core.services.entry_firewall import record_trade_exit_outcome
+                        _closed_side_str = (
+                            "LONG" if "LONG" in str(intent.reason or "").upper()
+                            else "SHORT" if "SHORT" in str(intent.reason or "").upper()
+                            else str(getattr(intent, "side", "") or "")
+                        )
+                        record_trade_exit_outcome(symbol, _closed_side_str, float(realized_pnl))
+                    except Exception:
+                        pass
                     # ── [TREND_REVERSAL_COOLDOWN_EXEMPT] 大週期反轉豁免冷卻 ──
                     # 若平倉原因為大週期趨勢真正反轉（HTF_CYCLE_END / DUAL_TREND_REVERSAL），
                     # 豁免冷卻並重置 re_entry_count_in_wave，讓反手窗口立刻生效

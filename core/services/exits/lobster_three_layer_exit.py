@@ -355,8 +355,28 @@ def evaluate_lobster_tick_emergency_exit(
             extra["htf_hold_status"] = "HOLD_CONSOLIDATION_HTF_PROTECTED"
             return None
 
-        # 第二層：大週期結構線順勢護航（5M 棕色線仍順勢且收盤未破結構防線時，過濾 1M 洗盤繼續抱單）
-        if htf_valid and htf_line is not None:
+        # 第二層：大週期結構線順勢護航（5M 棕色線仍順勢且收盤未破結構防線時，過濾 1M 小回踩洗盤繼續抱單）
+        # 但若 1M 已明確實體破中軌（±0.15%）＋ EMA5 拐頭 ＋ 變色 K 棒，且已出現顯著浮虧（ROE <= -1.2%），
+        # 放行至第三層提早逃生，避免被滯後 5M 斜率死鎖一路硬扛到 1M 反側外軌潰敗（-4U ~ -7U）
+        o_1m = float(last_row.get("open")) if (hasattr(last_row, "get") and last_row.get("open") is not None) else ma1
+        ema5_s = closed_1m["ema5"].astype(float) if "ema5" in closed_1m.columns else closes_1m.ewm(span=5, adjust=False).mean()
+        ema5_curr = float(ema5_s.iloc[-1])
+        ema5_prev = float(ema5_s.iloc[-2]) if len(ema5_s) >= 2 else ema5_curr
+        _early_escape_long = (
+            side_u == "LONG"
+            and ma1 < mid_1m * (1.0 - 0.0015)
+            and ema5_curr <= ema5_prev
+            and ma1 < o_1m
+            and net_roi_pct <= -1.2
+        )
+        _early_escape_short = (
+            side_u == "SHORT"
+            and ma1 > mid_1m * (1.0 + 0.0015)
+            and ema5_curr >= ema5_prev
+            and ma1 > o_1m
+            and net_roi_pct <= -1.2
+        )
+        if htf_valid and htf_line is not None and not (_early_escape_long or _early_escape_short):
             htf_slope_val = htf_line - htf_prev
             htf_trend_aligned = (side_u == "LONG" and htf_slope_val > 0.0 and ma1 >= (htf_line - htf_buffer)) or (
                 side_u == "SHORT" and htf_slope_val < 0.0 and ma1 <= (htf_line + htf_buffer)
@@ -366,10 +386,6 @@ def evaluate_lobster_tick_emergency_exit(
                 return None
 
         # 第三層（1M 結構鬆動 ＋ EMA5 走平/拐頭 ＋ K 線變色確認，多空嚴格對稱）
-        o_1m = float(last_row.get("open")) if (hasattr(last_row, "get") and last_row.get("open") is not None) else ma1
-        ema5_s = closed_1m["ema5"].astype(float) if "ema5" in closed_1m.columns else closes_1m.ewm(span=5, adjust=False).mean()
-        ema5_curr = float(ema5_s.iloc[-1])
-        ema5_prev = float(ema5_s.iloc[-2]) if len(ema5_s) >= 2 else ema5_curr
 
         if side_u == "LONG" and ma1 < mid_1m and ema5_curr <= ema5_prev:
             # 綠 K（陽線）或十字線代表買盤延續，禁止平多、繼續抱單
