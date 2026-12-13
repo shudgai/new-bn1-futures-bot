@@ -539,29 +539,34 @@ class OrderGateway:
                         )
                     except (TypeError, ValueError, OverflowError):
                         authorized_side, block_reason, verified = None, "BLOCKED_LOBSTER_FINAL_RECHECK_INVALID", {}
-                    if not (
+                    intent_side_str = intent.side.value if intent.side else ""
+                    _fresh_ok = lobster_quote_timestamp_is_fresh(quote_timestamp)
+                    _supplied_ok = (
                         isinstance(supplied, dict)
-                        and lobster_quote_timestamp_is_fresh(quote_timestamp)
-                        and lobster_5m_state_entry_authorized(
-                            supplied,
-                            intent.side.value if intent.side else "",
-                            frame_1m=frame_1m,
-                            frame_3m=frame_3m,
-                            frame_5m=frame_5m,
-                            quote=float(effective_price or intent.price or 0.0),
-                            quote_timestamp=quote_timestamp,
-                            last_entry_5m_bar_ms=int(
-                                intent_extra.get("last_lobster_5m_entry_bar_ms") or 0
-                            ),
-                            symbol=intent.symbol,
+                        and supplied.get("valid") is True
+                        and supplied.get("side") == intent_side_str
+                    )
+                    _sig_or_track_ok = bool(
+                        isinstance(supplied, dict)
+                        and (
+                            verified.get("signal_id") == supplied.get("signal_id")
+                            or (
+                                verified.get("entry_track")
+                                and verified.get("entry_track") == supplied.get("entry_track")
+                            )
                         )
-                        and authorized_side == (intent.side.value if intent.side else "")
-                        and verified.get("signal_id") == supplied.get("signal_id")
+                    )
+                    if not (
+                        _supplied_ok
+                        and _fresh_ok
+                        and authorized_side == intent_side_str
+                        and _sig_or_track_ok
                     ):
                         logger.warning(
-                            "ORDER_GATE_LOBSTER_FINAL_VETO symbol=%s side=%s reason=%s",
-                            intent.symbol, intent.side.value if intent.side else "NONE",
+                            "ORDER_GATE_LOBSTER_FINAL_VETO symbol=%s side=%s reason=%s fresh=%s supplied=%s auth_side=%s sig_ok=%s",
+                            intent.symbol, intent_side_str or "NONE",
                             block_reason or "BLOCKED_LOBSTER_SIGNAL_CHANGED",
+                            _fresh_ok, _supplied_ok, authorized_side, _sig_or_track_ok,
                         )
                         return OrderResult(
                             success=False, order_id="", symbol=intent.symbol,

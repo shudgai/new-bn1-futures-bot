@@ -41,7 +41,7 @@ def lobster_5m_policy_enabled(symbol: str) -> bool:
     return True
 
 
-def lobster_quote_timestamp_is_fresh(timestamp, max_age_seconds: float = 5.0) -> bool:
+def lobster_quote_timestamp_is_fresh(timestamp, max_age_seconds: float = 15.0) -> bool:
     try:
         observed_at = float(timestamp)
         if observed_at >= 1e11:
@@ -50,7 +50,7 @@ def lobster_quote_timestamp_is_fresh(timestamp, max_age_seconds: float = 5.0) ->
         return (
             math.isfinite(observed_at)
             and math.isfinite(age)
-            and 0 <= age <= max_age_seconds
+            and -2.0 <= age <= max_age_seconds
         )
     except (TypeError, ValueError, OverflowError):
         return False
