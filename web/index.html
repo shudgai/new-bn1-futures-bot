@@ -1479,8 +1479,8 @@
                     </div>
                     <div class="chart-header-actions">
                         <span class="badge" style="background:var(--primary-bg); color:var(--primary)"
-                            title="顯示 1 分鐘 K 線、MA3/MA5/MA15、1M KC 通道（黑線中軌）與 5M EMA 中軌（正黃線）">1M
-                            K線 | MA3/MA5/MA15 與 KC通道 | 正黃線 5M EMA中軌</span>
+                            title="顯示 1 分鐘 K 線、MA3/MA5(深金黃)/MA15、1M KC 通道（黑線中軌）與 5M EMA 中軌（咖啡線）">1M
+                            K線 | MA3/MA5(金黃)/MA15 與 KC通道 | 咖啡線 5M EMA中軌</span>
                         <span class="badge"
                             :style="{ background: bot.api_weight_1m > 1200 ? '#fef2f2' : 'var(--primary-bg)', color: bot.api_weight_1m > 1200 ? '#ef4444' : 'var(--primary)' }"
                             title="Binance API 1分鐘使用權重 (限制2400)">API Weight: {{ bot.api_weight_1m || 0 }}</span>
@@ -1935,8 +1935,8 @@
                     ctx.kcUpperSeries = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
                     // v9.2/v9.3: KC 中軌（黑線）= 深黑色 #111111 粗實線
                     ctx.kcMiddleSeries = chart.addLineSeries({ color: '#111111', lineWidth: 3, lineStyle: 0, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
-                    // 5M EMA 中軌線（正黃線）= 正黃色 #ca8a04 粗實線
-                    ctx.kcMiddle5mSeries = chart.addLineSeries({ color: '#ca8a04', lineWidth: 3, lineStyle: 0, title: '5M EMA中軌', lastValueVisible: true, crosshairMarkerVisible: false });
+                    // 5M EMA 中軌線（咖啡線）= 咖啡色 #8b4513 粗實線（與金黃色 EMA5 清楚區分）
+                    ctx.kcMiddle5mSeries = chart.addLineSeries({ color: '#8b4513', lineWidth: 3, lineStyle: 0, title: '5M EMA中軌', lastValueVisible: true, crosshairMarkerVisible: false });
                     ctx.kcLowerSeries = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: '', lastValueVisible: false, crosshairMarkerVisible: false });
                     this._charts = this._charts || {};
                     this._charts[symbol] = ctx;

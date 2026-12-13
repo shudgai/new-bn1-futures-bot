@@ -687,6 +687,41 @@ def positions_with_triggers():
                 net_lock_state = update_net_roi_profit_lock_state(
                     pos, current_price, merged.get("side"),
                 ) or {}
+        if not net_lock_state:
+            _extra_lock = (pos.get("extra") or {}).get("net_roi_profit_lock_state")
+            if isinstance(_extra_lock, dict) and _extra_lock:
+                net_lock_state = dict(_extra_lock)
+            else:
+                from core.services.exits.lobster_three_layer_exit import (
+                    SEVEN_TIER_FIXED_BANDS,
+                    SEVEN_TIER_TRAIL_BANDS,
+                    compute_position_net_roi_pct,
+                )
+                _curr_roi = compute_position_net_roi_pct(merged, float(current_price or 0.0))
+                if _curr_roi is not None and math.isfinite(_curr_roi):
+                    _pk = max(float(pos.get("peak_net_roi") or 0.0), _curr_roi)
+                    _t, _fl = 0, 0.0
+                    for _ti, _lo, _hi, _f in SEVEN_TIER_FIXED_BANDS:
+                        if _lo <= _pk < _hi:
+                            _t, _fl = _ti, _f
+                            break
+                    if _t == 0 and _pk >= 10.0:
+                        for _ti, _lo, _hi, _sk, *_ in SEVEN_TIER_TRAIL_BANDS:
+                            if _lo <= _pk < _hi:
+                                _t, _fl = _ti, round(_pk * _sk, 2)
+                                break
+                    net_lock_state = {
+                        "active": _t > 0,
+                        "tier": _t,
+                        "peak_net_roi": round(_pk, 2),
+                        "current_net_roi": round(_curr_roi, 2),
+                        "locked_roi_floor": _fl,
+                        "initial_margin": float(merged.get("margin") or 0.0),
+                        "rule": (
+                            f"無硬止損模式｜第{_t}階鎖利（峰值 +{_pk:.2f}% / 底線 +{_fl:.2f}%）"
+                            if _t > 0 else f"無硬止損模式｜未啟動（峰值 +{_pk:.2f}% / 需達 +3.0%）"
+                        ),
+                    }
         pos["net_roi_profit_lock_state"] = net_lock_state
         # Keep the flattened fields the chart consumes aligned with the shared
         # lock state; older persisted values can otherwise mask a live lock.
