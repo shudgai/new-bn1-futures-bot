@@ -693,9 +693,8 @@ def positions_with_triggers():
                 net_lock_state = dict(_extra_lock)
             else:
                 from core.services.exits.lobster_three_layer_exit import (
-                    SEVEN_TIER_FIXED_BANDS,
-                    SEVEN_TIER_TRAIL_BANDS,
                     compute_position_net_roi_pct,
+                    compute_step_lock_tier_and_floor,
                 )
                 _curr_roi = compute_position_net_roi_pct(merged, float(current_price or 0.0))
                 if _curr_roi is not None and math.isfinite(_curr_roi):
@@ -709,16 +708,7 @@ def positions_with_triggers():
                         _curr_roi,
                         float(_hist_roi) if (_hist_roi is not None and math.isfinite(_hist_roi)) else 0.0,
                     )
-                    _t, _fl = 0, 0.0
-                    for _ti, _lo, _hi, _f in SEVEN_TIER_FIXED_BANDS:
-                        if _lo <= _pk < _hi:
-                            _t, _fl = _ti, _f
-                            break
-                    if _t == 0 and _pk >= 10.0:
-                        for _ti, _lo, _hi, _sk, *_ in SEVEN_TIER_TRAIL_BANDS:
-                            if _lo <= _pk < _hi:
-                                _t, _fl = _ti, round(_pk * _sk, 2)
-                                break
+                    _t, _ms, _fl = compute_step_lock_tier_and_floor(_pk)
                     net_lock_state = {
                         "active": _t > 0,
                         "tier": _t,
@@ -727,7 +717,7 @@ def positions_with_triggers():
                         "locked_roi_floor": _fl,
                         "initial_margin": float(merged.get("margin") or 0.0),
                         "rule": (
-                            f"無硬止損模式｜第{_t}階鎖利（峰值 +{_pk:.2f}% / 底線 +{_fl:.2f}%）"
+                            f"無硬止損模式｜第{_t}階鎖利({int(_ms)}%保{int(_fl)}%)（峰值 +{_pk:.2f}% / 底線 +{_fl:.2f}%）"
                             if _t > 0 else f"無硬止損模式｜未啟動（峰值 +{_pk:.2f}% / 需達 +3.0%）"
                         ),
                     }

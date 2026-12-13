@@ -25,25 +25,26 @@ def test_no_percentage_hard_stop_when_3m_structure_intact():
 
 
 def test_seven_tier_progressive_trailing_tp_symmetric():
+    from core.services.exits.lobster_three_layer_exit import compute_step_lock_tier_and_floor
+
     df_1m_above = _df([{"open": 1.01, "close": 1.015, "kc_middle": 1.010, "kc_upper": 1.03, "kc_lower": 0.99, "is_closed": True}])
-    df_1m_below = _df([{"open": 1.02, "close": 1.015, "kc_middle": 1.018, "kc_upper": 1.03, "kc_lower": 0.99, "is_closed": True}])
     df_3m = _df([{"kc_middle": 1.000}, {"kc_middle": 1.005}])
+
+    # Formula check: 10%->5%, 13%->8%, 16%->11%, 19%->14%, 22%->17%
+    assert compute_step_lock_tier_and_floor(10.5) == (5, 10.0, 5.0)
+    assert compute_step_lock_tier_and_floor(13.5) == (6, 13.0, 8.0)
+    assert compute_step_lock_tier_and_floor(19.2) == (8, 19.0, 14.0)
+    assert compute_step_lock_tier_and_floor(22.0) == (9, 22.0, 17.0)
 
     # Tier 1: 3% lock 1%
     pos_t1 = {"side": "LONG", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": "t1", "extra": {"_peak_roi_pos_key": "t1", "peak_net_roi_pct": 4.0}}
     ev1 = evaluate_lobster_tick_emergency_exit(pos_t1, df_1m_above, df_3m, 1.002)  # ~0.5% < 1.0%
-    assert ev1 is not None and ev1["reason"] == "EMERGENCY_7TIER_1_LONG" and ev1["zh_label"] == "1階鎖利(3%保1%)平多"
+    assert ev1 is not None and ev1["reason"] == "EMERGENCY_STEP_LOCK_T1_LONG" and ev1["zh_label"] == "1階鎖利(3%保1%)平多"
 
-    # Tier 6 (20%~40%): peak 30%, current ~20% (< 21.6% = 30%*0.72) -> HOLD if closed 1M still above midline, EXIT if below midline
-    pos_t6 = {"side": "LONG", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": "t6", "extra": {"_peak_roi_pos_key": "t6", "peak_net_roi_pct": 30.0}}
-    assert evaluate_lobster_tick_emergency_exit(pos_t6, df_1m_above, df_3m, 1.041) is None
-    ev6 = evaluate_lobster_tick_emergency_exit(pos_t6, df_1m_below, df_3m, 1.041)
-    assert ev6 is not None and ev6["reason"] == "EMERGENCY_7TIER_6_TRAIL_LONG" and ev6["zh_label"] == "6階破軌回吐28%平多"
-
-    # Tier 7 (40%+): SHORT symmetric flash crash (> 30% drawback -> < 70% of 50% = 35%)
-    pos_t7 = {"side": "SHORT", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": "t7", "extra": {"_peak_roi_pos_key": "t7", "peak_net_roi_pct": 50.0}}
-    ev7 = evaluate_lobster_tick_emergency_exit(pos_t7, df_1m_above, df_3m, 0.935)  # ~32% < 35%
-    assert ev7 is not None and ev7["reason"] == "EMERGENCY_7TIER_7_FLASH_SHORT" and ev7["zh_label"] == "7階閃崩硬底線平空"
+    # Peak 19.2% (19% lock 14%): current ~13.5% < 14% -> immediate EXIT on SHORT
+    pos_s = {"side": "SHORT", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": "t8", "extra": {"_peak_roi_pos_key": "t8", "peak_net_roi_pct": 19.2}}
+    ev8 = evaluate_lobster_tick_emergency_exit(pos_s, df_1m_above, df_3m, 0.972)  # ~13.5% < 14.0%
+    assert ev8 is not None and ev8["reason"] == "EMERGENCY_STEP_LOCK_T8_SHORT" and ev8["zh_label"] == "8階鎖利(19%保14%)平空"
 
 
 def test_pure_3m_structure_break_symmetric():

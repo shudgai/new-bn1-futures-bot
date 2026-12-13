@@ -8,19 +8,29 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Optional, Tuple
 
-# 唯一一套 7 階漸進收緊抗洗盤移動停利（無任何百分比硬止損，已徹底清除所有舊版鎖利）
+# 唯一一套階梯移動停利（10% 前固定 4 階；10% 起每 +3% 升一階、回吐 5% 盤中即時全平）
 SEVEN_TIER_FIXED_BANDS: Tuple[Tuple[int, float, float, float], ...] = (
     (1, 3.0, 5.0, 1.0),
     (2, 5.0, 7.0, 2.0),
     (3, 7.0, 8.0, 4.0),
     (4, 8.0, 10.0, 5.0),
 )
-# (tier, min_peak, max_peak, structure_keep_ratio, flash_crash_keep_ratio, struct_drawback_pct, flash_drawback_pct)
-SEVEN_TIER_TRAIL_BANDS: Tuple[Tuple[int, float, float, float, float, int, int], ...] = (
-    (5, 10.0, 20.0, 0.60, 0.45, 40, 55),
-    (6, 20.0, 40.0, 0.72, 0.58, 28, 42),
-    (7, 40.0, 1e9, 0.82, 0.70, 18, 30),
-)
+STEP_LOCK_START_PCT = 10.0
+STEP_LOCK_INCREMENT_PCT = 3.0
+STEP_LOCK_DRAWBACK_PCT = 5.0
+
+
+def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
+    """Return (tier, milestone_pct, floor_pct) for margin Net ROI %."""
+    if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 3.0:
+        return 0, 0.0, 0.0
+    for t_idx, lo, hi, fl in SEVEN_TIER_FIXED_BANDS:
+        if lo <= peak_net_roi_pct < hi:
+            return t_idx, lo, fl
+    steps = int((peak_net_roi_pct - STEP_LOCK_START_PCT) // STEP_LOCK_INCREMENT_PCT)
+    milestone = STEP_LOCK_START_PCT + steps * STEP_LOCK_INCREMENT_PCT
+    floor = round(milestone - STEP_LOCK_DRAWBACK_PCT, 2)
+    return 5 + steps, milestone, floor
 
 
 def _extract_entry_ts_ms(position: Any) -> int:
@@ -140,19 +150,7 @@ def evaluate_lobster_tick_emergency_exit(
         extra["peak_net_roi_pct"] = round(peak_net_roi_pct, 4)
         extra["current_net_roi_pct"] = round(net_roi_pct, 4)
 
-        _tier = 0
-        _floor = 0.0
-        for t_idx, lo, hi, fl in SEVEN_TIER_FIXED_BANDS:
-            if lo <= peak_net_roi_pct < hi:
-                _tier, _floor = t_idx, fl
-                break
-        if _tier == 0 and peak_net_roi_pct >= 10.0:
-            for t_idx, lo, hi, s_keep, f_keep, s_db, f_db in SEVEN_TIER_TRAIL_BANDS:
-                if lo <= peak_net_roi_pct < hi:
-                    _tier = t_idx
-                    _floor = round(peak_net_roi_pct * s_keep, 2)
-                    break
-
+        _tier, _milestone, _floor = compute_step_lock_tier_and_floor(peak_net_roi_pct)
         re_cnt = int(extra.get("re_entry_count_in_wave") or 0)
         extra["lock_tier"] = _tier
         extra["lock_floor_pct"] = _floor
@@ -164,58 +162,24 @@ def evaluate_lobster_tick_emergency_exit(
             "locked_roi_floor": _floor,
             "re_entry_count_in_wave": re_cnt,
             "rule": (
-                f"無硬止損模式｜第{_tier}階鎖利（峰值 +{peak_net_roi_pct:.2f}% / 底線 +{_floor:.2f}% / 接回 {re_cnt}/2）"
+                f"無硬止損模式｜第{_tier}階鎖利({int(_milestone)}%保{int(_floor)}%)（峰值 +{peak_net_roi_pct:.2f}% / 底線 +{_floor:.2f}% / 接回 {re_cnt}/2）"
                 if _tier > 0
                 else f"無硬止損模式｜未啟動（峰值 +{peak_net_roi_pct:.2f}% / 需達 +3.0% / 接回 {re_cnt}/2）"
             ),
         }
 
-        # 第 1~4 階：盤中即時跌破保底鎖利線即市價全平
-        for t_idx, lo, hi, fl in SEVEN_TIER_FIXED_BANDS:
-            if lo <= peak_net_roi_pct < hi:
-                if net_roi_pct < fl:
-                    return {
-                        "reason": f"EMERGENCY_7TIER_{t_idx}_{side_u}",
-                        "zh_label": f"{t_idx}階鎖利({int(lo)}%保{int(fl)}%){side_zh}",
-                        "exit_category": "PROFIT_LOCK_EXIT",
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                        "lock_tier": t_idx,
-                        "peak_net_roi_pct": peak_net_roi_pct,
-                        "net_roi_pct": net_roi_pct,
-                    }
-                break
-
-        # 第 5~7 階：漸進收緊（(b) 閃崩硬底線 Tick 級；(a) 破軌回吐結構止盈需已收線 1M 破中軌）
-        if peak_net_roi_pct >= 10.0:
-            for t_idx, lo, hi, s_keep, f_keep, s_db, f_db in SEVEN_TIER_TRAIL_BANDS:
-                if lo <= peak_net_roi_pct < hi:
-                    if net_roi_pct < peak_net_roi_pct * f_keep:
-                        return {
-                            "reason": f"EMERGENCY_7TIER_{t_idx}_FLASH_{side_u}",
-                            "zh_label": f"{t_idx}階閃崩硬底線{side_zh}",
-                            "exit_category": "PROFIT_LOCK_EXIT",
-                            "reduce_only": True,
-                            "order_type": "MARKET",
-                            "lock_tier": t_idx,
-                            "peak_net_roi_pct": peak_net_roi_pct,
-                            "net_roi_pct": net_roi_pct,
-                        }
-                    if net_roi_pct < peak_net_roi_pct * s_keep and closed_1m is not None and mid_1m > 0:
-                        last_close_1m = float(closed_1m["close"].iloc[-1])
-                        broke_mid = (last_close_1m < mid_1m) if side_u == "LONG" else (last_close_1m > mid_1m)
-                        if broke_mid:
-                            return {
-                                "reason": f"EMERGENCY_7TIER_{t_idx}_TRAIL_{side_u}",
-                                "zh_label": f"{t_idx}階破軌回吐{s_db}%{side_zh}",
-                                "exit_category": "PROFIT_LOCK_EXIT",
-                                "reduce_only": True,
-                                "order_type": "MARKET",
-                                "lock_tier": t_idx,
-                                "peak_net_roi_pct": peak_net_roi_pct,
-                                "net_roi_pct": net_roi_pct,
-                            }
-                    break
+        # 全階梯統一：盤中即時跌破當前鎖利底線立即市價全平（10%+ 每+3%升一階、回吐5%）
+        if _tier > 0 and net_roi_pct < _floor:
+            return {
+                "reason": f"EMERGENCY_STEP_LOCK_T{_tier}_{side_u}",
+                "zh_label": f"{_tier}階鎖利({int(_milestone)}%保{int(_floor)}%){side_zh}",
+                "exit_category": "PROFIT_LOCK_EXIT",
+                "reduce_only": True,
+                "order_type": "MARKET",
+                "lock_tier": _tier,
+                "peak_net_roi_pct": peak_net_roi_pct,
+                "net_roi_pct": net_roi_pct,
+            }
 
     # ── 出口 B1（Tick 級潰敗熔斷，無百分比硬止損）：盤中即時價強勢穿破 1M KC 反側外軌立即市價全平 ──
     if closed_1m is not None and len(closed_1m) >= 1:
