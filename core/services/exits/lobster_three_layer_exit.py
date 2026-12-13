@@ -217,7 +217,28 @@ def evaluate_lobster_tick_emergency_exit(
                             }
                     break
 
-    # ── 出口 B（無硬止損）：純 3M 趨勢結構破位離場（以已正式收線 K 線判定，防單根插針）──
+    # ── 出口 B1（Tick 級潰敗熔斷，無百分比硬止損）：盤中即時價強勢穿破 1M KC 反側外軌立即市價全平 ──
+    if closed_1m is not None and len(closed_1m) >= 1:
+        upper_1m = float(closed_1m["kc_upper"].iloc[-1]) if "kc_upper" in closed_1m.columns else 0.0
+        lower_1m = float(closed_1m["kc_lower"].iloc[-1]) if "kc_lower" in closed_1m.columns else 0.0
+        if side_u == "LONG" and lower_1m > 0 and current_price < lower_1m:
+            return {
+                "reason": "EMERGENCY_1M_OUTER_COLLAPSE_LONG",
+                "zh_label": "破1M下軌潰敗平多",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+        if side_u == "SHORT" and upper_1m > 0 and current_price > upper_1m:
+            return {
+                "reason": "EMERGENCY_1M_OUTER_COLLAPSE_SHORT",
+                "zh_label": "破1M上軌潰敗平空",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+
+    # ── 出口 B2（已收線 3M 趨勢結構破位離場，防單根插針）──
     if closed_1m is not None and len(closed_1m) >= 1 and closed_3m is not None and len(closed_3m) >= 2:
         last_close_1m = float(closed_1m["close"].iloc[-1])
         mid3_curr = float(closed_3m["kc_middle"].iloc[-1])

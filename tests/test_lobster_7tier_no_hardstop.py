@@ -91,3 +91,15 @@ def test_profit_lock_reentry_and_full_body_breakout():
         re_entry_count_in_wave=2,
     )
     assert ok_lim is False and code_lim == "BLOCKED_REENTRY_WAVE_LIMIT" and zh_lim == "單波段延續接回已達2次上限"
+
+
+def test_tick_1m_outer_band_collapse_symmetric():
+    df_1m = _df([{"open": 1.00, "close": 1.00, "kc_middle": 1.00, "kc_upper": 1.02, "kc_lower": 0.98, "is_closed": True}])
+    df_3m = _df([{"kc_middle": 0.97}, {"kc_middle": 0.98}])
+    pos_l = {"side": "LONG", "entry_price": 1.00, "qty": 100.0, "leverage": 5.0, "position_uid": "c1", "extra": {}}
+    ev_l = evaluate_lobster_tick_emergency_exit(pos_l, df_1m, df_3m, 0.979)
+    assert ev_l is not None and ev_l["reason"] == "EMERGENCY_1M_OUTER_COLLAPSE_LONG" and ev_l["zh_label"] == "破1M下軌潰敗平多"
+
+    pos_s = {"side": "SHORT", "entry_price": 1.00, "qty": 100.0, "leverage": 5.0, "position_uid": "c2", "extra": {}}
+    ev_s = evaluate_lobster_tick_emergency_exit(pos_s, df_1m, df_3m, 1.021)
+    assert ev_s is not None and ev_s["reason"] == "EMERGENCY_1M_OUTER_COLLAPSE_SHORT" and ev_s["zh_label"] == "破1M上軌潰敗平空"
