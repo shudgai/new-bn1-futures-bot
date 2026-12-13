@@ -3020,11 +3020,21 @@ def evaluate_symmetric_dual_channel_early_entry(
     cooldown_until_ts: float = 0.0,
     now_ts: float | None = None,
     fee_rate: float = 0.0005,
+    position_amt: float = 0.0,
+    has_pending_exit: bool = False,
+    closed_15m=None,
 ) -> tuple[bool, str, str, dict]:
     """Symmetric LONG/SHORT dual-channel early entry (Channel A early ignition OR Channel B HTF breakout)."""
     side_u = str(side or "").upper()
     if side_u not in {"LONG", "SHORT"}:
         return False, "BLOCK_DATA_NOT_READY", "無效方向", {}
+
+    # 0. 淨空倉前置硬鎖（防狀態衝突與 STEP4_MANUAL_REVIEW_HALT）
+    if abs(float(position_amt or 0.0)) > 1e-12 or bool(has_pending_exit):
+        return False, "BLOCKED_NON_FLAT_POSITION_LOCK", "仍有持倉或未結算平倉單禁開新倉", {
+            "position_amt": float(position_amt or 0.0),
+            "has_pending_exit": bool(has_pending_exit),
+        }
 
     # 1. 同根 K 棒禁重開 ＋ 時間戳冷卻（嚴禁布林旗標）
     if current_bar_ts > 0 and last_exit_bar_ts == current_bar_ts:
@@ -3046,19 +3056,53 @@ def evaluate_symmetric_dual_channel_early_entry(
     atr1 = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
     if not math.isfinite(atr1) or atr1 < 0:
         atr1 = 0.0
+    ema5_raw = closed_1m["ema5"].iloc[-1] if "ema5" in closed_1m.columns else None
+    try:
+        ema5_f = float(ema5_raw) if ema5_raw is not None else float("nan")
+    except (TypeError, ValueError):
+        ema5_f = float("nan")
+    ema5_valid = math.isfinite(ema5_f) and ema5_f > 0.0
     ema5_s = closed_1m["ema5"].astype(float) if "ema5" in closed_1m.columns else closes_1m.ewm(span=5, adjust=False).mean()
-    ema5 = float(ema5_s.iloc[-1])
-    ema5_prev = float(ema5_s.iloc[-2])
+    try:
+        ema5 = float(ema5_s.iloc[-1])
+    except (TypeError, ValueError):
+        ema5 = float("nan")
+    try:
+        ema5_prev = float(ema5_s.iloc[-2])
+    except (TypeError, ValueError):
+        ema5_prev = float("nan")
+    if "ema5" not in closed_1m.columns and math.isfinite(ema5) and ema5 > 0.0:
+        ema5_valid = True
 
-    if not all(math.isfinite(v) for v in (c1, mid1, mid1_prev, u1, l1, ema5, ema5_prev)) or kc_w <= 0:
+    if not all(math.isfinite(v) for v in (c1, mid1, mid1_prev, u1, l1)) or kc_w <= 0:
         return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
+
+    # 2. 極端低波動成本底線（通道 A 與通道 B 皆須滿足）
+    round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
+    if kc_w < 2.0 * round_trip_fee:
+        return False, "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR", "1M通道寬度不足覆蓋基本手續費", {
+            "kc_width": kc_w,
+            "min_cost_width": 2.0 * round_trip_fee,
+        }
+
+    # 3. 多空嚴格對稱 EMA5 位置硬性確認（收盤價 ＋ 即時報價微緩衝 tick_tol，EMA5 缺失時安全降級跳過）
+    if ema5_valid:
+        tick_tol = max(0.10 * atr1, 0.0005 * ema5)
+        if side_u == "LONG" and not (c1 > ema5 and quote_val >= (ema5 - tick_tol)):
+            return False, "BLOCK_LONG_PRICE_BELOW_EMA5", "收盤或即時價位於EMA5下方禁多", {
+                "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
+            }
+        if side_u == "SHORT" and not (c1 < ema5 and quote_val <= (ema5 + tick_tol)):
+            return False, "BLOCK_SHORT_PRICE_ABOVE_EMA5", "收盤或即時價位於EMA5上方禁空", {
+                "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
+            }
 
     # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）
     m1_up = (mid1 - mid1_prev) > 0.0
     m1_dn = (mid1 - mid1_prev) < 0.0
-    e5_up = (ema5 - ema5_prev) > 0.0
-    e5_dn = (ema5 - ema5_prev) < 0.0
-    ema5_center_ratio = abs(ema5 - mid1) / kc_w
+    e5_up = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) > 0.0)
+    e5_dn = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) < 0.0)
+    ema5_center_ratio = (abs(ema5 - mid1) / kc_w) if ema5_valid else 1.0
 
     # 取得大週期結構線（棕色線 frame_5m["kc_middle"]），無效時自動降級 Fallback
     htf_valid = False
@@ -3074,7 +3118,20 @@ def evaluate_symmetric_dual_channel_early_entry(
             except (KeyError, TypeError, ValueError, IndexError):
                 htf_valid = False
 
-    round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
+    # 15M KC 中軌逆勢判定（供通道 B 標記 counter_15m_trend，縮短橫盤超時至 4 根）
+    counter_15m_trend = False
+    if closed_15m is not None and len(closed_15m) >= 2 and "kc_middle" in closed_15m.columns:
+        try:
+            _m15_c = float(closed_15m["kc_middle"].iloc[-1])
+            _m15_p = float(closed_15m["kc_middle"].iloc[-2])
+            if math.isfinite(_m15_c) and math.isfinite(_m15_p):
+                if side_u == "LONG" and (_m15_c - _m15_p) < 0.0:
+                    counter_15m_trend = True
+                elif side_u == "SHORT" and (_m15_c - _m15_p) > 0.0:
+                    counter_15m_trend = True
+        except (KeyError, TypeError, ValueError, IndexError):
+            counter_15m_trend = False
+
     ch_b_buf = max(DUAL_CH_B_BREAK_ATR_MULT * atr1, DUAL_CH_B_BREAK_PCT * htf_curr) if htf_valid else 0.0
 
     # ── 通道 B（強勢突破大週期結構線接力開倉，多空嚴格對稱，含防毛刺緩衝與極端天地針過濾）──
@@ -3096,14 +3153,20 @@ def evaluate_symmetric_dual_channel_early_entry(
         and (body1 > 2.5 * atr1 or (lower_wick1 > 2.5 * max(body1, 0.2 * atr1) and lower_wick1 > 1.2 * atr1))
     )
     if htf_valid:
-        # 確認為剛突破後 1~2 根 K 棒內（或前 2 根內剛站上/跌破棕色線）
         c_prev2 = float(closes_1m.iloc[-3]) if len(closes_1m) >= 3 else c1
         fresh_break_long = c1 > (htf_curr + ch_b_buf) and (c_prev2 <= (htf_curr + ch_b_buf) or float(closes_1m.iloc[-2]) <= (htf_curr + ch_b_buf) or (c1 > htf_curr + ch_b_buf and m1_ge_flat))
         fresh_break_short = c1 < (htf_curr - ch_b_buf) and (c_prev2 >= (htf_curr - ch_b_buf) or float(closes_1m.iloc[-2]) >= (htf_curr - ch_b_buf) or (c1 < htf_curr - ch_b_buf and m1_le_flat))
+        _ch_b_meta = {
+            "channel": "B",
+            "ch_b_buf": ch_b_buf,
+            "relay_exempt_1m_band": True,
+            "counter_15m_trend": counter_15m_trend,
+            "stagnant_bar_limit": 4 if counter_15m_trend else 8,
+        }
         if side_u == "LONG" and fresh_break_long and m1_ge_flat and e5_up and not extreme_blowoff_long:
-            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B突破棕色線接力開多", {"channel": "B", "ch_b_buf": ch_b_buf, "relay_exempt_1m_band": True}
+            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B突破棕色線接力開多", _ch_b_meta
         if side_u == "SHORT" and fresh_break_short and m1_le_flat and e5_dn and not extreme_blowoff_short:
-            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B跌破棕色線接力開空", {"channel": "B", "ch_b_buf": ch_b_buf, "relay_exempt_1m_band": True}
+            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B跌破棕色線接力開空", _ch_b_meta
 
     # ── 通道 A（早期趨勢點火：±5% 盤整過濾 ＋ 大週期走平/順勢/連2根收斂）──
     if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:

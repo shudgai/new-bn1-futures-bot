@@ -339,8 +339,9 @@ def evaluate_lobster_tick_emergency_exit(
                     "cooldown_until_ts": compute_htf_cooldown_until_ts(),
                 }
 
-            # 3. 橫盤超時 ＋ 大週期結構線斜率鈍化提前平倉
-            if cons_bars >= CONSOLIDATION_MAX_BARS and slope_stalled:
+            # 3. 橫盤超時 ＋ 大週期結構線斜率鈍化提前平倉（逆 15M 大趨勢單由 8 根縮短為 4 根）
+            _cons_limit = 4 if bool(extra.get("counter_15m_trend", False)) else CONSOLIDATION_MAX_BARS
+            if cons_bars >= _cons_limit and slope_stalled:
                 return {
                     "reason": f"EMERGENCY_HTF_SLOPE_STALL_EXIT_{side_u}",
                     "zh_label": f"橫盤超時斜率走平{side_zh}",

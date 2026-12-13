@@ -564,10 +564,11 @@ def evaluate_lobster_3m1m_entry(
         from core.services.entry_firewall import evaluate_symmetric_dual_channel_early_entry
         _ch_b_relay_ok = False
         _ch_b_relay_meta = {}
+        _closed_15m_arg = frame_15m.iloc[:-1] if (frame_15m is not None and len(frame_15m) >= 3) else None
         _probe_sides = [side_hint] if side_hint in {"LONG", "SHORT"} else ["LONG", "SHORT"]
         for _ps in _probe_sides:
             _dc_ok, _dc_code, _dc_msg, _dc_meta = evaluate_symmetric_dual_channel_early_entry(
-                _ps, closed_1m, closed_5m, quote_value,
+                _ps, closed_1m, closed_5m, quote_value, closed_15m=_closed_15m_arg,
             )
             if _dc_ok and _dc_meta.get("channel") == "B":
                 _ch_b_relay_ok = True
@@ -575,7 +576,33 @@ def evaluate_lobster_3m1m_entry(
                 side_hint = _ps
                 evidence["dual_channel_code"] = _dc_code
                 evidence["dual_channel_relay"] = True
+                evidence["counter_15m_trend"] = bool(_dc_meta.get("counter_15m_trend", False))
+                evidence["stagnant_bar_limit"] = int(_dc_meta.get("stagnant_bar_limit", 8))
                 break
+
+        # 多空嚴格對稱 EMA5 位置硬性確認（收盤價 ＋ 即時報價微緩衝 tick_tol，通道 A / B 皆須滿足）
+        if side_hint in {"LONG", "SHORT"}:
+            _ema5_val = None
+            try:
+                if "ema5" in closed_1m.columns:
+                    _raw_e5 = closed_1m["ema5"].iloc[-1]
+                    if _raw_e5 is not None:
+                        _ema5_val = float(_raw_e5)
+                else:
+                    _ema5_val = float(closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean().iloc[-1])
+            except (TypeError, ValueError, KeyError, IndexError):
+                _ema5_val = None
+            if _ema5_val is not None and math.isfinite(_ema5_val) and _ema5_val > 0.0:
+                _tick_tol = max(0.10 * atr_1m, 0.0005 * _ema5_val)
+                _c1_val = float(row_1m["close"])
+                if side_hint == "LONG" and not (_c1_val > _ema5_val and quote_value >= (_ema5_val - _tick_tol)):
+                    return None, "BLOCK_LONG_PRICE_BELOW_EMA5", {
+                        **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
+                    }
+                if side_hint == "SHORT" and not (_c1_val < _ema5_val and quote_value <= (_ema5_val + _tick_tol)):
+                    return None, "BLOCK_SHORT_PRICE_ABOVE_EMA5", {
+                        **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
+                    }
 
         if not _ch_b_relay_ok:
             if side_hint == "LONG" and quote_value > (

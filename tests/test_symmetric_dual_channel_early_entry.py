@@ -104,3 +104,97 @@ def test_channel_b_relay_flat_1m_mid_and_extreme_blowoff_filter(side):
     df1_blowoff.loc[2, "close"] = 100.0 + 1.0 * s
     ok2, code2, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_blowoff, df5, float(df1_blowoff["close"].iloc[-1]))
     assert code2 != f"PERMIT_EARLY_CHANNEL_B_{side}"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_ema5_position_guard_tick_tol_wick_and_nan_fallback(side):
+    """多空對稱 EMA5 位置硬性確認：收盤不合格攔截、即時價大幅破線攔截、tick_tol 內微回踩放行、影線回踩收盤合格放行、NaN 降級放行。"""
+    s = 1.0 if side == "LONG" else -1.0
+    expected_block = "BLOCK_LONG_PRICE_BELOW_EMA5" if side == "LONG" else "BLOCK_SHORT_PRICE_ABOVE_EMA5"
+    df5 = pd.DataFrame({"kc_middle": [100.0 + 0.3 * s, 100.0 + 0.2 * s, 100.0 + 0.1 * s]})
+    base_df1 = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.10 * s],
+        "high": [100.2, 100.2, 100.55 if s > 0 else 100.30],  # SHORT 含上影線穿過 ema5
+        "low": [99.8, 99.8, 99.70 if s > 0 else 99.45],      # LONG 含下影線穿過 ema5
+        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.42 * s],
+        "kc_middle": [100.0, 100.0, 100.0],
+        "kc_upper": [100.4, 100.4, 100.4],
+        "kc_lower": [99.6, 99.6, 99.6],
+        "ema5": [100.0, 100.05 if s > 0 else 99.95, 100.0 + 0.25 * s],
+        "atr": [0.3, 0.3, 0.3],
+    })
+    ema5_val = float(base_df1["ema5"].iloc[-1])
+    # tick_tol = max(0.10 * 0.3, 0.0005 * ~100) = ~0.05
+
+    # 1. 影線回踩穿過 EMA5 但收盤合格且即時價合格 -> 放行
+    ok, code, _, _ = evaluate_symmetric_dual_channel_early_entry(side, base_df1, df5, float(base_df1["close"].iloc[-1]))
+    assert ok is True and code == f"PERMIT_EARLY_CHANNEL_B_{side}"
+
+    # 2. 即時報價微回踩在 tick_tol (0.05) 內 -> 放行
+    quote_within_tol = ema5_val - 0.03 * s
+    ok2, code2, _, _ = evaluate_symmetric_dual_channel_early_entry(side, base_df1, df5, quote_within_tol)
+    assert ok2 is True and code2 == f"PERMIT_EARLY_CHANNEL_B_{side}"
+
+    # 3. 即時報價大幅破 EMA5 超出 tick_tol -> 攔截
+    quote_broken = ema5_val - 0.12 * s
+    ok3, code3, _, _ = evaluate_symmetric_dual_channel_early_entry(side, base_df1, df5, quote_broken)
+    assert ok3 is False and code3 == expected_block
+
+    # 4. 已收線收盤價在 EMA5 錯誤側 -> 攔截
+    df1_bad_close = base_df1.copy()
+    df1_bad_close.loc[2, "close"] = ema5_val - 0.02 * s
+    ok4, code4, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_bad_close, df5, ema5_val + 0.10 * s)
+    assert ok4 is False and code4 == expected_block
+
+    # 5. EMA5 為 NaN -> 安全降級跳過此檢查（不誤擋）
+    df1_nan_ema5 = base_df1.copy()
+    df1_nan_ema5.loc[2, "ema5"] = float("nan")
+    ok5, code5, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_nan_ema5, df5, float(base_df1["close"].iloc[-1]))
+    assert ok5 is True and code5 == f"PERMIT_EARLY_CHANNEL_B_{side}"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_safety_hardenings_non_flat_cost_floor_and_counter_15m(side):
+    """淨空倉硬鎖、極端低波動成本底線、逆 15M 大趨勢縮短橫盤超時至 4 根。"""
+    s = 1.0 if side == "LONG" else -1.0
+    df1 = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.05 * s],
+        "high": [100.2, 100.2, 100.50 if s > 0 else 100.05],
+        "low": [99.8, 99.8, 99.95 if s > 0 else 99.50],
+        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.42 * s],
+        "kc_middle": [100.0, 100.0, 100.0],
+        "kc_upper": [100.4, 100.4, 100.4],
+        "kc_lower": [99.6, 99.6, 99.6],
+        "ema5": [100.0, 100.05 if s > 0 else 99.95, 100.0 + 0.25 * s],
+        "atr": [0.3, 0.3, 0.3],
+    })
+    df5 = pd.DataFrame({"kc_middle": [100.0 + 0.3 * s, 100.0 + 0.2 * s, 100.0 + 0.1 * s]})
+    df15_counter = pd.DataFrame({"kc_middle": [100.0, 100.0 - 0.2 * s]})
+
+    # 1. 淨空倉硬鎖
+    ok_pos, code_pos, _, _ = evaluate_symmetric_dual_channel_early_entry(
+        side, df1, df5, float(df1["close"].iloc[-1]), position_amt=10.0,
+    )
+    assert ok_pos is False and code_pos == "BLOCKED_NON_FLAT_POSITION_LOCK"
+
+    ok_pend, code_pend, _, _ = evaluate_symmetric_dual_channel_early_entry(
+        side, df1, df5, float(df1["close"].iloc[-1]), has_pending_exit=True,
+    )
+    assert ok_pend is False and code_pend == "BLOCKED_NON_FLAT_POSITION_LOCK"
+
+    # 2. 極端低波動成本底線
+    df1_narrow = df1.copy()
+    df1_narrow["kc_upper"] = 100.01
+    df1_narrow["kc_lower"] = 99.99
+    ok_low, code_low, _, _ = evaluate_symmetric_dual_channel_early_entry(
+        side, df1_narrow, df5, float(df1["close"].iloc[-1]), fee_rate=0.0005,
+    )
+    assert ok_low is False and code_low == "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR"
+
+    # 3. 逆 15M 大趨勢標記 counter_15m_trend=True 且 stagnant_bar_limit=4
+    ok_15, code_15, _, meta_15 = evaluate_symmetric_dual_channel_early_entry(
+        side, df1, df5, float(df1["close"].iloc[-1]), closed_15m=df15_counter,
+    )
+    assert ok_15 is True and code_15 == f"PERMIT_EARLY_CHANNEL_B_{side}"
+    assert meta_15["counter_15m_trend"] is True
+    assert meta_15["stagnant_bar_limit"] == 4
