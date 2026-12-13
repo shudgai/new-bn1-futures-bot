@@ -524,11 +524,19 @@ def evaluate_lobster_3m1m_entry(
         from core.config import SLIPPAGE_PCT, TAKER_FEE_RATE
         round_trip_cost_pct = 2.0 * (max(0.0, float(TAKER_FEE_RATE)) + max(0.0, float(SLIPPAGE_PCT)))
         expected_move_pct = (atr_1m / quote_value) if quote_value > 0 else 0.0
-        if round_trip_cost_pct > 0 and expected_move_pct < 1.0 * round_trip_cost_pct:
+        if round_trip_cost_pct > 0 and expected_move_pct < 2.0 * round_trip_cost_pct:
             return None, "BLOCKED_LOW_EXPECTED_VOLATILITY_COST_COVERAGE", {
                 **evidence,
                 "expected_move_pct": expected_move_pct,
-                "min_cost_covered_move_pct": 1.0 * round_trip_cost_pct,
+                "min_cost_covered_move_pct": 2.0 * round_trip_cost_pct,
+            }
+
+        from core.services.entry_firewall import check_consecutive_loss_cooldown
+        _cl_active, _cl_rem = check_consecutive_loss_cooldown(symbol or "龙虾/USDT")
+        if _cl_active:
+            return None, "COOLDOWN_CONSECUTIVE_LOSS", {
+                **evidence,
+                "cooldown_remaining_sec": _cl_rem,
             }
 
         # 5M EMA 中軌唯一方向紅綠燈：1M 收盤在 5M EMA 同側且斜率順向或走平（非明顯逆向）

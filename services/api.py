@@ -1318,8 +1318,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "仍有持倉或未結算平倉單禁開新倉", "本地持倉尚未完全歸零或仍有未結算平倉單，禁止新開倉"
     if "PERMIT_EARLY_CHANNEL_B" in r:
         return "通道B強勢突破棕色線開倉", "單根收盤強勢突破棕色線（含防毛刺緩衝）且 1M 中軌與 EMA5 同向"
-    if "BLOCK_EMA5_IN_KC_CENTER_3PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_5PCT" in r:
-        return "EMA5貼中軌±3%盤整禁開", "1M EMA5 位於 1M KC 中軌 ±5% 窄幅盤整區，暫緩開倉"
+    if "COOLDOWN_CONSECUTIVE_LOSS" in r:
+        return "連虧冷卻保護(15m)", "連續 2 筆虧損或 15 分鐘內多空雙巴，強制進入 15 分鐘冷卻保護"
+    if "BLOCK_EMA5_IN_KC_CENTER_8PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_3PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_5PCT" in r:
+        return "EMA5貼中軌±8%盤整禁開", "1M EMA5 位於 1M KC 中軌 ±8% 窄幅盤整區，暫緩開倉"
     if "BLOCKED_HTF_STRONG_OPPOSING" in r:
         return "大週期強勢逆向禁開", "大週期棕色線仍強勢逆向且斜率未收斂，禁止逆勢開倉"
     if "BLOCKED_COOLDOWN_UNTIL_TS" in r:

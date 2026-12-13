@@ -355,7 +355,16 @@ def evaluate_lobster_tick_emergency_exit(
             extra["htf_hold_status"] = "HOLD_CONSOLIDATION_HTF_PROTECTED"
             return None
 
-        # 非盤整區 或 大週期結構線無效（Fallback）：沿用原本 1M KC 中軌 ±0.08% 緩衝 + MA1/MA3 交叉逃命
+        # 大週期結構線順勢護航：當 5M 棕色線仍順勢且收盤未破結構防線時，禁止單根 1M 中軌死叉／金叉洗盤割肉
+        if htf_valid and htf_line is not None and htf_buf is not None:
+            htf_trend_aligned = (side_u == "LONG" and htf_slope > 0.0 and c_1m >= (htf_line - htf_buf)) or (
+                side_u == "SHORT" and htf_slope < 0.0 and c_1m <= (htf_line + htf_buf)
+            )
+            if htf_trend_aligned:
+                extra["htf_hold_status"] = "HOLD_HTF_TREND_PROTECTED"
+                return None
+
+        # 非盤整區且大週期結構線未順勢護航（或無效 Fallback）：沿用 1M KC 中軌 ±0.08% 緩衝 + MA1/MA3 交叉逃命
         if side_u == "LONG" and ma1 < mid_1m * (1.0 - 0.0008) and ma1 < ma3:
             return {
                 "reason": "EMERGENCY_1M_MID_CROSS_LONG",

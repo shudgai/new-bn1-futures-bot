@@ -2681,7 +2681,7 @@ async def validate_account_entry(account, symbol, side, context):
 # 第一道前置數值防火牆：EMA5 位於 KC 正中央盤整區間禁止開新倉（妖幣敏捷版）
 # 僅適用於開新倉；暫緩不寫入冷卻鎖定；絕不影響任何平倉與止盈止損邏輯
 # ===========================================================================
-EMA5_KC_CENTER_RATIO_MIN = 0.03
+EMA5_KC_CENTER_RATIO_MIN = 0.08
 EMA5_KC_MIN_WIDTH_RATIO = 0.0015
 EMA5_KC_MIN_WARMUP_BARS = 30
 MIN_EMA5_SLOPE_RATIO = 0.008
@@ -3004,9 +3004,63 @@ def evaluate_structure_break_flip(
 # ===========================================================================
 # 多空嚴格對稱「雙通道早進場」（通道 A 早期點火 + 通道 B 強勢突破棕色線兜底）
 # ===========================================================================
-DUAL_CH_EMA5_CENTER_MIN = 0.03
-DUAL_CH_B_BREAK_ATR_MULT = 0.0
-DUAL_CH_B_BREAK_PCT = 0.0
+DUAL_CH_EMA5_CENTER_MIN = 0.08
+DUAL_CH_B_BREAK_ATR_MULT = 0.15
+DUAL_CH_B_BREAK_PCT = 0.0008
+CONSECUTIVE_LOSS_COOLDOWN_SEC = 900.0
+CONSECUTIVE_LOSS_LIMIT = 2
+
+_CONSEC_LOSS_STATE: dict[str, dict] = {}
+
+
+def record_trade_exit_outcome(
+    symbol: str,
+    side: str,
+    net_pnl: float,
+    *,
+    now_ts: float | None = None,
+) -> dict:
+    """記錄平倉淨損益，連續 2 筆虧損或 15 分鐘內多空雙巴虧損即觸發 15 分鐘冷卻（獲利單歸零）。"""
+    sym = str(symbol or "DEFAULT").upper()
+    side_u = str(side or "").upper()
+    now_v = float(now_ts if now_ts is not None else time.time())
+    st = _CONSEC_LOSS_STATE.setdefault(sym, {
+        "consecutive_losses": 0,
+        "last_loss_side": "",
+        "last_loss_ts": 0.0,
+        "cooldown_until_ts": 0.0,
+    })
+    if float(net_pnl) > 0.0:
+        st["consecutive_losses"] = 0
+        st["last_loss_side"] = ""
+        st["last_loss_ts"] = 0.0
+        st["cooldown_until_ts"] = 0.0
+        return dict(st)
+    if float(net_pnl) < 0.0:
+        prev_side = str(st.get("last_loss_side") or "")
+        prev_ts = float(st.get("last_loss_ts") or 0.0)
+        whipsaw_flip = bool(prev_side and side_u and prev_side != side_u and (now_v - prev_ts) <= CONSECUTIVE_LOSS_COOLDOWN_SEC)
+        st["consecutive_losses"] = int(st.get("consecutive_losses") or 0) + 1
+        st["last_loss_side"] = side_u
+        st["last_loss_ts"] = now_v
+        if st["consecutive_losses"] >= CONSECUTIVE_LOSS_LIMIT or whipsaw_flip:
+            st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + CONSECUTIVE_LOSS_COOLDOWN_SEC)
+    return dict(st)
+
+
+def check_consecutive_loss_cooldown(
+    symbol: str,
+    *,
+    now_ts: float | None = None,
+) -> tuple[bool, float]:
+    """回傳 (is_cooling_down, remaining_seconds)。"""
+    sym = str(symbol or "DEFAULT").upper()
+    now_v = float(now_ts if now_ts is not None else time.time())
+    st = _CONSEC_LOSS_STATE.get(sym) or {}
+    until_ts = float(st.get("cooldown_until_ts") or 0.0)
+    if until_ts > now_v:
+        return True, round(until_ts - now_v, 1)
+    return False, 0.0
 
 
 def evaluate_symmetric_dual_channel_early_entry(
@@ -3023,6 +3077,7 @@ def evaluate_symmetric_dual_channel_early_entry(
     position_amt: float = 0.0,
     has_pending_exit: bool = False,
     closed_15m=None,
+    consecutive_loss_cooldown_until_ts: float = 0.0,
 ) -> tuple[bool, str, str, dict]:
     """Symmetric LONG/SHORT dual-channel early entry (Channel A early ignition OR Channel B HTF breakout)."""
     side_u = str(side or "").upper()
@@ -3040,6 +3095,10 @@ def evaluate_symmetric_dual_channel_early_entry(
     if current_bar_ts > 0 and last_exit_bar_ts == current_bar_ts:
         return False, "BLOCKED_SAME_BAR_REENTRY", "同根K棒平倉後禁重開", {}
     now_val = float(now_ts if now_ts is not None else time.time())
+    if float(consecutive_loss_cooldown_until_ts or 0.0) > now_val:
+        return False, "COOLDOWN_CONSECUTIVE_LOSS", "連續虧損觸發15分鐘冷卻保護", {
+            "cooldown_remaining_sec": round(float(consecutive_loss_cooldown_until_ts) - now_val, 1),
+        }
     if float(cooldown_until_ts or 0.0) > now_val:
         return False, "BLOCKED_COOLDOWN_UNTIL_TS", "冷卻時間未到暫緩反手", {"cooldown_remaining_sec": round(float(cooldown_until_ts) - now_val, 1)}
 
@@ -3077,12 +3136,12 @@ def evaluate_symmetric_dual_channel_early_entry(
     if not all(math.isfinite(v) for v in (c1, mid1, mid1_prev, u1, l1)) or kc_w <= 0:
         return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
 
-    # 2. 極端低波動成本底線放寬至 1.0 × 雙邊手續費（通道 A 與通道 B 皆須滿足）
+    # 2. 極端低波動成本底線恢復至 2.0 × 雙邊手續費（通道 A 與通道 B 皆須滿足，擋掉死魚震盪）
     round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
-    if kc_w < 1.0 * round_trip_fee:
-        return False, "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR", "1M通道寬度不足覆蓋基本手續費", {
+    if kc_w < 2.0 * round_trip_fee:
+        return False, "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR", "1M通道寬度不足覆蓋2倍雙邊手續費", {
             "kc_width": kc_w,
-            "min_cost_width": 1.0 * round_trip_fee,
+            "min_cost_width": 2.0 * round_trip_fee,
         }
 
     # 取得大週期結構線（棕色線 frame_5m["kc_middle"]），無效時自動降級 Fallback
@@ -3099,18 +3158,16 @@ def evaluate_symmetric_dual_channel_early_entry(
             except (KeyError, TypeError, ValueError, IndexError):
                 htf_valid = False
 
-    # 3. 多空嚴格對稱 EMA5 位置硬性確認（含微緩衝 tick_tol 與盤中突破棕色線免等收線搶進）
+    # 3. 多空嚴格對稱 EMA5 位置硬性確認（關閉盤中未收線搶進，一律以已收線收盤價 ＋ 即時報價微緩衝 tick_tol 判定）
     intrabar_htf_break_long = False
     intrabar_htf_break_short = False
     if ema5_valid:
         tick_tol = max(0.10 * atr1, 0.0005 * ema5)
-        intrabar_htf_break_long = bool(htf_valid and quote_val > htf_curr and quote_val > (ema5 + tick_tol))
-        intrabar_htf_break_short = bool(htf_valid and quote_val < htf_curr and quote_val < (ema5 - tick_tol))
-        if side_u == "LONG" and not ((c1 > ema5 or intrabar_htf_break_long) and quote_val >= (ema5 - tick_tol)):
+        if side_u == "LONG" and not (c1 > ema5 and quote_val >= (ema5 - tick_tol)):
             return False, "BLOCK_LONG_PRICE_BELOW_EMA5", "收盤或即時價位於EMA5下方禁多", {
                 "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
             }
-        if side_u == "SHORT" and not ((c1 < ema5 or intrabar_htf_break_short) and quote_val <= (ema5 + tick_tol)):
+        if side_u == "SHORT" and not (c1 < ema5 and quote_val <= (ema5 + tick_tol)):
             return False, "BLOCK_SHORT_PRICE_ABOVE_EMA5", "收盤或即時價位於EMA5上方禁空", {
                 "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
             }
@@ -3200,9 +3257,9 @@ def evaluate_symmetric_dual_channel_early_entry(
                 "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_b, "channel": "B",
             }
 
-    # ── 通道 A（極速早期趨勢點火：±3% 盤整過濾 ＋ 大週期未劇烈反向加速即放行）──
+    # ── 通道 A（早期趨勢點火：±8% 盤整過濾 ＋ 大週期未劇烈反向加速即放行）──
     if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:
-        return False, "BLOCK_EMA5_IN_KC_CENTER_3PCT", "EMA5貼中軌±3%盤整禁開", {"center_ratio": round(ema5_center_ratio, 4)}
+        return False, "BLOCK_EMA5_IN_KC_CENTER_8PCT", "EMA5貼中軌±8%盤整禁開", {"center_ratio": round(ema5_center_ratio, 4)}
 
     htf_ok = True
     if htf_valid:

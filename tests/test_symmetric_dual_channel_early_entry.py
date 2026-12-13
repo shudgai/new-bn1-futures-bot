@@ -35,27 +35,29 @@ def test_channel_a_early_ignition_with_converging_htf(side):
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_channel_b_zero_buffer_and_3pct_center_and_intrabar_breakout(side):
-    # 極速早進場：breakout_buffer = 0，剛站上/跌破棕色線即刻搶進
+def test_channel_b_buffer_8pct_center_and_no_intrabar_rush(side):
+    # 止血版：±8% 盤整禁開、通道 B 恢復防毛刺緩衝 (0.15*ATR / 0.0008)、關閉盤中未收線搶進
     df_5m = _df([{"kc_middle": 1.010}, {"kc_middle": 1.005}, {"kc_middle": 1.000}]) if side == "LONG" else _df([{"kc_middle": 0.990}, {"kc_middle": 0.995}, {"kc_middle": 1.000}])
-    # 1. 剛突破棕色線（無額外緩衝）即直接由通道 B 放行
+    # 1. 僅微幅超出棕色線 0.0002 (< 0.0008 緩衝) -> 不得觸發通道 B，落入 ±8% 盤整攔截
     barely_px = 1.0002 if side == "LONG" else 0.9998
     df_1m_barely = _bars_1m(side, close=barely_px, ema5=1.0001 if side == "LONG" else 0.9999, ema5_prev=0.9999 if side == "LONG" else 1.0001, mid=1.000, mid_prev=1.0001 if side == "LONG" else 0.9999)
-    df_1m_barely.loc[1, "close"] = 0.9995 if side == "LONG" else 1.0005  # 前一根尚在棕色線內，當根剛突破
-    ok_b1, code_b1, _, det_b1 = evaluate_symmetric_dual_channel_early_entry(side, df_1m_barely, df_5m, barely_px)
-    assert ok_b1 is True and code_b1 == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_b1["ch_b_buf"] == 0.0
+    df_1m_barely.loc[1, "close"] = 0.9995 if side == "LONG" else 1.0005
+    ok_b1, code_b1, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m_barely, df_5m, barely_px)
+    assert ok_b1 is False and code_b1 == "BLOCK_EMA5_IN_KC_CENTER_8PCT"
 
-    # 2. 未破棕色線且 EMA5 位於 ±3% 盤整區 -> BLOCK_EMA5_IN_KC_CENTER_3PCT
-    df_5m_far = _df([{"kc_middle": 1.050}, {"kc_middle": 1.050}, {"kc_middle": 1.050}]) if side == "LONG" else _df([{"kc_middle": 0.950}, {"kc_middle": 0.950}, {"kc_middle": 0.950}])
-    df_1m_center = _bars_1m(side, close=1.0005 if side == "LONG" else 0.9995, ema5=1.0002 if side == "LONG" else 0.9998, ema5_prev=0.9999 if side == "LONG" else 1.0001, mid=1.000, mid_prev=0.9999 if side == "LONG" else 1.0001)
-    ok_c, code_c, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m_center, df_5m_far, 1.0005 if side == "LONG" else 0.9995)
-    assert ok_c is False and code_c == "BLOCK_EMA5_IN_KC_CENTER_3PCT"
+    # 2. 有效突破棕色線超過緩衝 (0.0020 > 0.0008) -> 通道 B 放行
+    strong_px = 1.0020 if side == "LONG" else 0.9980
+    df_1m_strong = _bars_1m(side, close=strong_px, ema5=1.0010 if side == "LONG" else 0.9990, ema5_prev=0.9995 if side == "LONG" else 1.0005, mid=1.000, mid_prev=1.0001 if side == "LONG" else 0.9999)
+    df_1m_strong.loc[1, "close"] = 0.9995 if side == "LONG" else 1.0005
+    ok_b2, code_b2, _, det_b2 = evaluate_symmetric_dual_channel_early_entry(side, df_1m_strong, df_5m, strong_px)
+    assert ok_b2 is True and code_b2 == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_b2["ch_b_buf"] >= 0.0008
 
-    # 3. 盤中即時報價強勢突破棕色線且超過 ema5 ± tick_tol -> 免等收線直接搶進
+    # 3. 盤中未收線（已收線收盤仍在 EMA5 錯誤側）-> 關閉盤中搶進，攔截
     df_1m_pre = _bars_1m(side, close=0.9995 if side == "LONG" else 1.0005, ema5=0.9998 if side == "LONG" else 1.0002, ema5_prev=0.9997 if side == "LONG" else 1.0003, mid=1.000, mid_prev=1.0001 if side == "LONG" else 0.9999)
     ib_quote = 1.0030 if side == "LONG" else 0.9970
-    ok_ib, code_ib, _, det_ib = evaluate_symmetric_dual_channel_early_entry(side, df_1m_pre, df_5m, ib_quote)
-    assert ok_ib is True and code_ib == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_ib["intrabar_break"] is True
+    ok_ib, code_ib, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m_pre, df_5m, ib_quote)
+    expected_ema_blk = "BLOCK_LONG_PRICE_BELOW_EMA5" if side == "LONG" else "BLOCK_SHORT_PRICE_ABOVE_EMA5"
+    assert ok_ib is False and code_ib == expected_ema_blk
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
@@ -280,3 +282,31 @@ def test_ema5_momentum_exemption_and_channel_b_2bar_freshness(side):
     })
     ok3, code3, _, meta3 = evaluate_symmetric_dual_channel_early_entry(side, df1_stale, df5_stale, float(df1_stale["close"].iloc[-1]))
     assert ok3 is True and code3 == f"PERMIT_EARLY_CHANNEL_A_{side}" and meta3.get("channel") == "A"
+
+
+def test_consecutive_loss_and_whipsaw_cooldown_lifecycle():
+    """連虧 2 筆觸發 15 分鐘冷卻、獲利單歸零、entry_firewall 回傳 COOLDOWN_CONSECUTIVE_LOSS。"""
+    from core.services.entry_firewall import record_trade_exit_outcome, check_consecutive_loss_cooldown
+    sym = "TEST_COOLDOWN/USDT"
+    record_trade_exit_outcome(sym, "LONG", +1.0, now_ts=1000.0)
+    assert check_consecutive_loss_cooldown(sym, now_ts=1001.0)[0] is False
+
+    record_trade_exit_outcome(sym, "LONG", -2.0, now_ts=1100.0)
+    assert check_consecutive_loss_cooldown(sym, now_ts=1101.0)[0] is False
+
+    # 第 2 筆連虧（反向 SHORT 雙巴）-> 觸發 900s 冷卻
+    st = record_trade_exit_outcome(sym, "SHORT", -1.5, now_ts=1200.0)
+    active, rem = check_consecutive_loss_cooldown(sym, now_ts=1250.0)
+    assert active is True and rem == 850.0
+
+    # 帶入 evaluate_symmetric_dual_channel_early_entry -> COOLDOWN_CONSECUTIVE_LOSS
+    df_1m = _bars_1m("LONG", close=1.005, ema5=1.003, ema5_prev=1.001, mid=1.000, mid_prev=0.999)
+    df_5m = _df([{"kc_middle": 1.000}, {"kc_middle": 1.000}, {"kc_middle": 1.000}])
+    ok, code, _, _ = evaluate_symmetric_dual_channel_early_entry(
+        "LONG", df_1m, df_5m, 1.005, now_ts=1250.0, consecutive_loss_cooldown_until_ts=st["cooldown_until_ts"],
+    )
+    assert ok is False and code == "COOLDOWN_CONSECUTIVE_LOSS"
+
+    # 獲利單歸零
+    record_trade_exit_outcome(sym, "LONG", +3.0, now_ts=2200.0)
+    assert check_consecutive_loss_cooldown(sym, now_ts=2201.0)[0] is False
