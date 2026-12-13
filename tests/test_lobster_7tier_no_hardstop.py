@@ -47,17 +47,24 @@ def test_seven_tier_progressive_trailing_tp_symmetric():
 
 
 def test_pure_3m_structure_break_symmetric():
-    df_1m_dn = _df([{"open": 1.00, "close": 0.990, "kc_middle": 0.995, "is_closed": True}])
-    df_3m_dn = _df([{"kc_middle": 1.000}, {"kc_middle": 0.995}])
+    # Exit B2: 1M closed close breaks 1M KC midline ±0.08% buffer + MA1/MA3 dead/golden cross
+    df_1m_dn = _df([
+        {"open": 1.005, "close": 1.002, "kc_middle": 1.000, "kc_upper": 1.020, "kc_lower": 0.980, "is_closed": True},
+        {"open": 1.002, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.020, "kc_lower": 0.980, "is_closed": True},
+        {"open": 1.000, "close": 0.998, "kc_middle": 1.000, "kc_upper": 1.020, "kc_lower": 0.980, "is_closed": True},
+    ])
     pos_l = {"side": "LONG", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": "b1", "extra": {}}
-    ev_l = evaluate_lobster_tick_emergency_exit(pos_l, df_1m_dn, df_3m_dn, 0.990)
-    assert ev_l is not None and ev_l["reason"] == "EMERGENCY_3M_STRUCTURE_BREAK_LONG" and ev_l["zh_label"] == "3M結構破位平多"
+    ev_l = evaluate_lobster_tick_emergency_exit(pos_l, df_1m_dn, None, 0.998)
+    assert ev_l is not None and ev_l["reason"] == "EMERGENCY_1M_MID_CROSS_LONG" and ev_l["zh_label"] == "破中軌死叉平多"
 
-    df_1m_up = _df([{"open": 1.00, "close": 1.010, "kc_middle": 1.005, "is_closed": True}])
-    df_3m_up = _df([{"kc_middle": 1.000}, {"kc_middle": 1.005}])
+    df_1m_up = _df([
+        {"open": 0.995, "close": 0.998, "kc_middle": 1.000, "kc_upper": 1.020, "kc_lower": 0.980, "is_closed": True},
+        {"open": 0.998, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.020, "kc_lower": 0.980, "is_closed": True},
+        {"open": 1.000, "close": 1.002, "kc_middle": 1.000, "kc_upper": 1.020, "kc_lower": 0.980, "is_closed": True},
+    ])
     pos_s = {"side": "SHORT", "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": "b2", "extra": {}}
-    ev_s = evaluate_lobster_tick_emergency_exit(pos_s, df_1m_up, df_3m_up, 1.010)
-    assert ev_s is not None and ev_s["reason"] == "EMERGENCY_3M_STRUCTURE_BREAK_SHORT" and ev_s["zh_label"] == "3M結構破位平空"
+    ev_s = evaluate_lobster_tick_emergency_exit(pos_s, df_1m_up, None, 1.002)
+    assert ev_s is not None and ev_s["reason"] == "EMERGENCY_1M_MID_CROSS_SHORT" and ev_s["zh_label"] == "破中軌金叉平空"
 
 
 def test_profit_lock_reentry_and_full_body_breakout():
@@ -98,8 +105,32 @@ def test_tick_1m_outer_band_collapse_symmetric():
     df_3m = _df([{"kc_middle": 0.97}, {"kc_middle": 0.98}])
     pos_l = {"side": "LONG", "entry_price": 1.00, "qty": 100.0, "leverage": 5.0, "position_uid": "c1", "extra": {}}
     ev_l = evaluate_lobster_tick_emergency_exit(pos_l, df_1m, df_3m, 0.979)
-    assert ev_l is not None and ev_l["reason"] == "EMERGENCY_1M_OUTER_COLLAPSE_LONG" and ev_l["zh_label"] == "破1M下軌潰敗平多"
+    assert ev_l is not None and ev_l["reason"] == "EMERGENCY_1M_OUTER_COLLAPSE_LONG" and ev_l["zh_label"] == "穿軌潰敗平多"
 
     pos_s = {"side": "SHORT", "entry_price": 1.00, "qty": 100.0, "leverage": 5.0, "position_uid": "c2", "extra": {}}
     ev_s = evaluate_lobster_tick_emergency_exit(pos_s, df_1m, df_3m, 1.021)
-    assert ev_s is not None and ev_s["reason"] == "EMERGENCY_1M_OUTER_COLLAPSE_SHORT" and ev_s["zh_label"] == "破1M上軌潰敗平空"
+    assert ev_s is not None and ev_s["reason"] == "EMERGENCY_1M_OUTER_COLLAPSE_SHORT" and ev_s["zh_label"] == "穿軌潰敗平空"
+
+
+def test_early_1m_doji_breakout_and_structure_break_flip():
+    from core.services.entry_firewall import (
+        evaluate_early_1m_breakout_entry,
+        evaluate_structure_break_flip,
+    )
+
+    # Doji continuation on LONG (prev bar bullish, current bar open==close above 1M midline)
+    df_doji = _df([
+        {"open": 0.996, "high": 0.999, "low": 0.995, "close": 0.998, "kc_middle": 0.997, "kc_upper": 1.020, "kc_lower": 0.975, "is_closed": True},
+        {"open": 0.998, "high": 1.002, "low": 0.997, "close": 1.001, "kc_middle": 0.998, "kc_upper": 1.021, "kc_lower": 0.976, "is_closed": True},
+        {"open": 1.001, "high": 1.006, "low": 1.000, "close": 1.005, "kc_middle": 1.000, "kc_upper": 1.023, "kc_lower": 0.978, "is_closed": True},
+        {"open": 1.006, "high": 1.007, "low": 1.005, "close": 1.006, "kc_middle": 1.002, "kc_upper": 1.025, "kc_lower": 0.980, "is_closed": True},
+    ])
+    ok_d, code_d, zh_d, det_d = evaluate_early_1m_breakout_entry("LONG", df_doji, 1.006)
+    assert ok_d is True and code_d == "PERMIT_EARLY_1M_LONG" and zh_d == "十字星延續確認" and det_d["doji_confirmed"] is True
+
+    # Structure break flip with 1.5x room & whipsaw 4-bar cooldown
+    ok_f, code_f, zh_f, det_f = evaluate_structure_break_flip("LONG", df_doji, 1.006)
+    assert ok_f is True and code_f == "PERMIT_STRUCTURE_BREAK_FLIP_LONG" and zh_f == "破軌反手開多" and det_f["count_in_15m_limit"] is False
+
+    ok_w, code_w, zh_w, _ = evaluate_structure_break_flip("LONG", df_doji, 1.006, whipsaw_cooldown_bars=4)
+    assert ok_w is False and code_w == "BLOCKED_WHIPSAW_COOLDOWN_4BARS" and zh_w == "震盪雙巴冷卻4根"

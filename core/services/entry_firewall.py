@@ -2883,3 +2883,102 @@ def evaluate_profit_lock_reentry(
         "exempt_1_8x_room": True,
         "next_re_entry_count_in_wave": re_entry_count_in_wave + 1,
     }
+
+
+def evaluate_early_1m_breakout_entry(
+    side: str,
+    closed_1m,
+    quote_val: float,
+    *,
+    tick_size: float = 1e-5,
+    fee_rate: float = 0.0005,
+) -> tuple[bool, str, str, dict]:
+    """Agile 1M fast-line (MA1) breakout entry (with doji continuation tolerance & full-body 1.8x exemption)."""
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"} or closed_1m is None or len(closed_1m) < 4:
+        return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
+
+    row = closed_1m.iloc[-1]
+    prev = closed_1m.iloc[-2]
+    o, c, h, l = float(row["open"]), float(row["close"]), float(row["high"]), float(row["low"])
+    po, pc = float(prev["open"]), float(prev["close"])
+    mid, upper, lower = float(row["kc_middle"]), float(row["kc_upper"]), float(row["kc_lower"])
+    prev_mid = float(prev["kc_middle"])
+    round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
+
+    # 死魚橫盤總寬度底線：3.5 倍手續費
+    if (upper - lower) <= DEAD_FISH_TOTAL_WIDTH_FEE_MULT * round_trip_fee:
+        return False, "BLOCKED_DEAD_FISH_NARROW_CHANNEL", "死魚窄通道禁開", {}
+
+    closes = closed_1m["close"].astype(float)
+    ma1, ma1_p = float(closes.iloc[-1]), float(closes.iloc[-2])
+    ma3 = float(closes.rolling(3).mean().iloc[-1])
+    body = abs(c - o)
+    is_doji = body <= max(tick_size, 1e-9)
+
+    if side_u == "LONG":
+        if not (mid > prev_mid and ma1 > ma3 and ma1 > ma1_p and ma1 > mid):
+            return False, "BLOCKED_EARLY_1M_LONG_NOT_ALIGNED", "1M快線未站上中軌禁多", {}
+        if is_doji:
+            if not (pc > po and c > mid):
+                return False, "BLOCKED_LOBSTER_LONG_NO_BULL_CANDLE", "未收止跌陽線", {}
+            confirm_tag = "十字星延續確認"
+        else:
+            if not (c > o and (h - c) <= 1.5 * body):
+                return False, "BLOCKED_LOBSTER_LONG_NO_BULL_CANDLE", "未收止跌陽線", {}
+            confirm_tag = "實體陽線確認"
+        if not is_full_body_breakout_bar(row, "LONG") and (upper - quote_val) <= 1.8 * round_trip_fee:
+            return False, "BLOCKED_LOBSTER_KC_ROOM_BELOW_FEE_1_8X", "通道空間不足1.8倍手續費", {}
+        return True, "PERMIT_EARLY_1M_LONG", confirm_tag, {"doji_confirmed": is_doji}
+    else:
+        if not (mid < prev_mid and ma1 < ma3 and ma1 < ma1_p and ma1 < mid):
+            return False, "BLOCKED_EARLY_1M_SHORT_NOT_ALIGNED", "1M快線未跌破中軌禁空", {}
+        if is_doji:
+            if not (pc < po and c < mid):
+                return False, "BLOCKED_LOBSTER_SHORT_NO_BEAR_CANDLE", "未收轉弱陰線", {}
+            confirm_tag = "十字星延續確認"
+        else:
+            if not (c < o and (c - l) <= 1.5 * body):
+                return False, "BLOCKED_LOBSTER_SHORT_NO_BEAR_CANDLE", "未收轉弱陰線", {}
+            confirm_tag = "實體陰線確認"
+        if not is_full_body_breakout_bar(row, "SHORT") and (quote_val - lower) <= 1.8 * round_trip_fee:
+            return False, "BLOCKED_LOBSTER_KC_ROOM_BELOW_FEE_1_8X", "通道空間不足1.8倍手續費", {}
+        return True, "PERMIT_EARLY_1M_SHORT", confirm_tag, {"doji_confirmed": is_doji}
+
+
+def evaluate_structure_break_flip(
+    target_side: str,
+    closed_1m,
+    quote_val: float,
+    *,
+    whipsaw_cooldown_bars: int = 0,
+    fee_rate: float = 0.0005,
+) -> tuple[bool, str, str, dict]:
+    """Symmetric trend-following flip after STRUCTURE_BREAK_EXIT (1.5x fee room, exempt from 15m open_count)."""
+    side_u = str(target_side or "").upper()
+    if whipsaw_cooldown_bars > 0:
+        return False, "BLOCKED_WHIPSAW_COOLDOWN_4BARS", "震盪雙巴冷卻4根", {"remaining": whipsaw_cooldown_bars}
+    if side_u not in {"LONG", "SHORT"} or closed_1m is None or len(closed_1m) < 3:
+        return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
+
+    row = closed_1m.iloc[-1]
+    prev = closed_1m.iloc[-2]
+    mid, upper, lower = float(row["kc_middle"]), float(row["kc_upper"]), float(row["kc_lower"])
+    prev_mid = float(prev["kc_middle"])
+    closes = closed_1m["close"].astype(float)
+    ma1 = float(closes.iloc[-1])
+    ma3 = float(closes.rolling(3).mean().iloc[-1])
+    round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
+
+    if side_u == "LONG":
+        if not (ma1 > ma3 and mid >= prev_mid):
+            return False, "BLOCKED_FLIP_NOT_ALIGNED", "反手方向未對齊", {}
+        if (upper - quote_val) <= 1.5 * round_trip_fee:
+            return False, "BLOCKED_FLIP_ROOM_BELOW_1_5X", "反手空間不足1.5倍手續費", {}
+        return True, "PERMIT_STRUCTURE_BREAK_FLIP_LONG", "破軌反手開多", {"count_in_15m_limit": False}
+    else:
+        if not (ma1 < ma3 and mid <= prev_mid):
+            return False, "BLOCKED_FLIP_NOT_ALIGNED", "反手方向未對齊", {}
+        if (quote_val - lower) <= 1.5 * round_trip_fee:
+            return False, "BLOCKED_FLIP_ROOM_BELOW_1_5X", "反手空間不足1.5倍手續費", {}
+        return True, "PERMIT_STRUCTURE_BREAK_FLIP_SHORT", "破軌反手開空", {"count_in_15m_limit": False}

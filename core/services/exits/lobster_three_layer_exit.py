@@ -224,7 +224,7 @@ def evaluate_lobster_tick_emergency_exit(
         if side_u == "LONG" and lower_1m > 0 and current_price < lower_1m:
             return {
                 "reason": "EMERGENCY_1M_OUTER_COLLAPSE_LONG",
-                "zh_label": "破1M下軌潰敗平多",
+                "zh_label": "穿軌潰敗平多",
                 "exit_category": "STRUCTURE_BREAK_EXIT",
                 "reduce_only": True,
                 "order_type": "MARKET",
@@ -232,57 +232,29 @@ def evaluate_lobster_tick_emergency_exit(
         if side_u == "SHORT" and upper_1m > 0 and current_price > upper_1m:
             return {
                 "reason": "EMERGENCY_1M_OUTER_COLLAPSE_SHORT",
-                "zh_label": "破1M上軌潰敗平空",
+                "zh_label": "穿軌潰敗平空",
                 "exit_category": "STRUCTURE_BREAK_EXIT",
                 "reduce_only": True,
                 "order_type": "MARKET",
             }
 
-    # ── 出口 B2（已收線 3M 趨勢結構破位離場，防單根插針）──
-    if closed_1m is not None and len(closed_1m) >= 1 and closed_3m is not None and len(closed_3m) >= 2:
-        last_close_1m = float(closed_1m["close"].iloc[-1])
-        mid3_curr = float(closed_3m["kc_middle"].iloc[-1])
-        mid3_prev = float(closed_3m["kc_middle"].iloc[-2])
-
-        # 破位快速通道空單防誤平保護
-        if side_u == "SHORT" and extra.get("is_fast_track_short"):
-            entry_ts_ms = _extract_entry_ts_ms(position)
-            bars_held = int((closed_1m["open_time"].astype(float) > entry_ts_ms).sum()) if (entry_ts_ms > 0 and "open_time" in closed_1m.columns) else 2
-            if bars_held < 2:
-                if mid_1m > 0 and last_close_1m > mid_1m:
-                    return {
-                        "reason": "EMERGENCY_FAST_TRACK_FAIL_SHORT",
-                        "zh_label": "破位失敗平空",
-                        "exit_category": "STRUCTURE_BREAK_EXIT",
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                    }
-                return None
-
-        e5_down = False
-        e5_up = False
-        if closed_5m is not None and len(closed_5m) >= 2:
-            col_5m = "ema7" if "ema7" in closed_5m.columns else ("kc_middle" if "kc_middle" in closed_5m.columns else "close")
-            try:
-                e5_c = float(closed_5m[col_5m].iloc[-1])
-                e5_p = float(closed_5m[col_5m].iloc[-2])
-                e5_down = e5_c < e5_p
-                e5_up = e5_c > e5_p
-            except (KeyError, TypeError, ValueError, IndexError):
-                pass
-
-        if side_u == "LONG" and last_close_1m < mid3_curr and (mid3_curr < mid3_prev or e5_down):
+    # ── 出口 B2（提早有效破 1M KC 中軌 ±0.08% 緩衝 + MA1/MA3 交叉逃命，解決太晚平多/平空）──
+    if closed_1m is not None and len(closed_1m) >= 3 and mid_1m > 0:
+        closes_1m = closed_1m["close"].astype(float)
+        ma1 = float(closes_1m.iloc[-1])
+        ma3 = float(closes_1m.rolling(3).mean().iloc[-1])
+        if side_u == "LONG" and ma1 < mid_1m * (1.0 - 0.0008) and ma1 < ma3:
             return {
-                "reason": "EMERGENCY_3M_STRUCTURE_BREAK_LONG",
-                "zh_label": "3M結構破位平多",
+                "reason": "EMERGENCY_1M_MID_CROSS_LONG",
+                "zh_label": "破中軌死叉平多",
                 "exit_category": "STRUCTURE_BREAK_EXIT",
                 "reduce_only": True,
                 "order_type": "MARKET",
             }
-        if side_u == "SHORT" and last_close_1m > mid3_curr and (mid3_curr > mid3_prev or e5_up):
+        if side_u == "SHORT" and ma1 > mid_1m * (1.0 + 0.0008) and ma1 > ma3:
             return {
-                "reason": "EMERGENCY_3M_STRUCTURE_BREAK_SHORT",
-                "zh_label": "3M結構破位平空",
+                "reason": "EMERGENCY_1M_MID_CROSS_SHORT",
+                "zh_label": "破中軌金叉平空",
                 "exit_category": "STRUCTURE_BREAK_EXIT",
                 "reduce_only": True,
                 "order_type": "MARKET",
