@@ -1492,22 +1492,33 @@ async def get_status(response: Response):
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",
     }
-    # 備援防呆：若即時 Ticker 超過 5 秒未更新，自動以最新 1M K 線收盤價補齊 engine.tickers
+    # 雙重備援防呆：若即時 Ticker 超過 5 秒未更新，優先以 120 秒內最新 1M K 線收盤價補齊，否則即時 fetch_ticker
     _now_ts = time.time()
     if _now_ts - float(getattr(engine, "last_ticker_success_ts", 0.0) or 0.0) > 5.0:
         for _sym in visible_symbols():
+            _refreshed = False
             for _k_key, _k_entry in list(_kline_cache.items()):
                 if not isinstance(_k_key, tuple) or len(_k_key) < 2:
                     continue
                 if _k_key[0] == _sym and _k_key[1] == "1m":
                     _saved = float(_k_entry.get("saved_at") or 0.0)
                     _rows = (_k_entry.get("payload") or {}).get("data") or []
-                    if _rows and (_now_ts - _saved) <= 30.0:
+                    if _rows and (_now_ts - _saved) <= 120.0:
                         _px = float(_rows[-1].get("close") or 0.0)
                         if _px > 0:
                             engine.tickers[_sym] = _px
                             engine.last_ticker_success_ts = _now_ts
+                            _refreshed = True
                             break
+            if not _refreshed and getattr(engine, "exchange", None) is not None:
+                try:
+                    _tk = await asyncio.wait_for(engine.exchange.fetch_ticker(_sym), timeout=2.0)
+                    _px = float((_tk or {}).get("last") or (_tk or {}).get("close") or 0.0)
+                    if _px > 0:
+                        engine.tickers[_sym] = _px
+                        engine.last_ticker_success_ts = _now_ts
+                except Exception:
+                    pass
     await engine.account.update_positions(engine.tickers)
     unrealized = current_unrealized_pnl()
     active_pos_list = positions_with_triggers()
@@ -1617,22 +1628,33 @@ async def get_prices(response: Response):
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",
     }
-    # 備援防呆：若即時 Ticker 超過 5 秒未更新，自動以最新 1M K 線收盤價補齊 engine.tickers
+    # 雙重備援防呆：若即時 Ticker 超過 5 秒未更新，優先以 120 秒內最新 1M K 線收盤價補齊，否則即時 fetch_ticker
     _now_ts = time.time()
     if _now_ts - float(getattr(engine, "last_ticker_success_ts", 0.0) or 0.0) > 5.0:
         for _sym in visible_symbols():
+            _refreshed = False
             for _k_key, _k_entry in list(_kline_cache.items()):
                 if not isinstance(_k_key, tuple) or len(_k_key) < 2:
                     continue
                 if _k_key[0] == _sym and _k_key[1] == "1m":
                     _saved = float(_k_entry.get("saved_at") or 0.0)
                     _rows = (_k_entry.get("payload") or {}).get("data") or []
-                    if _rows and (_now_ts - _saved) <= 30.0:
+                    if _rows and (_now_ts - _saved) <= 120.0:
                         _px = float(_rows[-1].get("close") or 0.0)
                         if _px > 0:
                             engine.tickers[_sym] = _px
                             engine.last_ticker_success_ts = _now_ts
+                            _refreshed = True
                             break
+            if not _refreshed and getattr(engine, "exchange", None) is not None:
+                try:
+                    _tk = await asyncio.wait_for(engine.exchange.fetch_ticker(_sym), timeout=2.0)
+                    _px = float((_tk or {}).get("last") or (_tk or {}).get("close") or 0.0)
+                    if _px > 0:
+                        engine.tickers[_sym] = _px
+                        engine.last_ticker_success_ts = _now_ts
+                except Exception:
+                    pass
     await engine.account.update_positions(engine.tickers)
     unrealized = current_unrealized_pnl()
     tracker = _paper_account_tracker()
