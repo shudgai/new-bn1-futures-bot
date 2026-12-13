@@ -2865,10 +2865,10 @@ def evaluate_profit_lock_reentry(
     ma3, ma3_p = float(ma3_s.iloc[-1]), float(ma3_s.iloc[-2])
     body = abs(c - o)
     if side_u == "LONG":
-        if not (mid > prev_mid and ma1 > ma3 and ma1 > ma1_p and ma3 > ma3_p and ma1 > mid and ma3 > mid and c > o and (h - c) <= 1.2 * max(body, 1e-12)):
+        if not (mid > prev_mid and ma1 > ma3 and ma1 > ma1_p and ma3 > ma3_p and ma1 > mid and ma3 > mid and c > o and (h - c) <= 2.0 * max(body, 1e-12)):
             return False, "BLOCKED_REENTRY_TREND_NOT_ALIGNED", "延續接回趨勢未對齊", {}
     else:
-        if not (mid < prev_mid and ma1 < ma3 and ma1 < ma1_p and ma3 < ma3_p and ma1 < mid and ma3 < mid and c < o and (c - l) <= 1.2 * max(body, 1e-12)):
+        if not (mid < prev_mid and ma1 < ma3 and ma1 < ma1_p and ma3 < ma3_p and ma1 < mid and ma3 < mid and c < o and (c - l) <= 2.0 * max(body, 1e-12)):
             return False, "BLOCKED_REENTRY_TREND_NOT_ALIGNED", "延續接回趨勢未對齊", {}
 
     if closed_5m is not None and len(closed_5m) >= 2:
@@ -2904,15 +2904,20 @@ def evaluate_early_1m_breakout_entry(
     po, pc = float(prev["open"]), float(prev["close"])
     mid, upper, lower = float(row["kc_middle"]), float(row["kc_upper"]), float(row["kc_lower"])
     prev_mid = float(prev["kc_middle"])
+    curr_width = max(upper - lower, 1e-12)
+    prev_width = max(float(prev["kc_upper"]) - float(prev["kc_lower"]), 1e-12)
+    kc_expanding = curr_width > prev_width
+    kc_contracting = curr_width < prev_width
     round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
 
     # 死魚橫盤總寬度底線：3.5 倍手續費
-    if (upper - lower) <= DEAD_FISH_TOTAL_WIDTH_FEE_MULT * round_trip_fee:
+    if curr_width <= DEAD_FISH_TOTAL_WIDTH_FEE_MULT * round_trip_fee:
         return False, "BLOCKED_DEAD_FISH_NARROW_CHANNEL", "死魚窄通道禁開", {}
 
     closes = closed_1m["close"].astype(float)
     ma1, ma1_p = float(closes.iloc[-1]), float(closes.iloc[-2])
-    ma3 = float(closes.rolling(3).mean().iloc[-1])
+    ma3_s = closes.rolling(3).mean()
+    ma3, ma3_p = float(ma3_s.iloc[-1]), float(ma3_s.iloc[-2])
     body = abs(c - o)
     is_doji = body <= max(tick_size, 1e-9)
 
@@ -2924,11 +2929,17 @@ def evaluate_early_1m_breakout_entry(
                 return False, "BLOCKED_LOBSTER_LONG_NO_BULL_CANDLE", "未收止跌陽線", {}
             confirm_tag = "十字星延續確認"
         else:
-            if not (c > o and (h - c) <= 1.5 * body):
+            if not (c > o and (h - c) <= 2.5 * body):
                 return False, "BLOCKED_LOBSTER_LONG_NO_BULL_CANDLE", "未收止跌陽線", {}
             confirm_tag = "實體陽線確認"
-        if not is_full_body_breakout_bar(row, "LONG") and (upper - quote_val) <= 1.8 * round_trip_fee:
-            return False, "BLOCKED_LOBSTER_KC_ROOM_BELOW_FEE_1_8X", "通道空間不足1.8倍手續費", {}
+        # 縮口極端乖離防接刀底線
+        if kc_contracting and (quote_val - upper) > 0.8 * curr_width:
+            return False, "BLOCKED_CONTRACTING_EXTREME_LONG", "縮口極端乖離防追多", {}
+        # 妖幣通道開口噴發完全豁免外軌空間限制
+        if kc_expanding and ma3 > ma3_p:
+            return True, "PERMIT_MEME_EXPANSION_LONG", "妖幣開口破軌追多", {"doji_confirmed": is_doji, "kc_expanding": True}
+        if not is_full_body_breakout_bar(row, "LONG") and (upper - quote_val) <= 0.6 * round_trip_fee:
+            return False, "BLOCKED_LOBSTER_KC_ROOM_BELOW_FEE_0_6X", "通道空間不足0.6倍手續費", {}
         return True, "PERMIT_EARLY_1M_LONG", confirm_tag, {"doji_confirmed": is_doji}
     else:
         if not (mid < prev_mid and ma1 < ma3 and ma1 < ma1_p and ma1 < mid):
@@ -2938,11 +2949,17 @@ def evaluate_early_1m_breakout_entry(
                 return False, "BLOCKED_LOBSTER_SHORT_NO_BEAR_CANDLE", "未收轉弱陰線", {}
             confirm_tag = "十字星延續確認"
         else:
-            if not (c < o and (c - l) <= 1.5 * body):
+            if not (c < o and (c - l) <= 2.5 * body):
                 return False, "BLOCKED_LOBSTER_SHORT_NO_BEAR_CANDLE", "未收轉弱陰線", {}
             confirm_tag = "實體陰線確認"
-        if not is_full_body_breakout_bar(row, "SHORT") and (quote_val - lower) <= 1.8 * round_trip_fee:
-            return False, "BLOCKED_LOBSTER_KC_ROOM_BELOW_FEE_1_8X", "通道空間不足1.8倍手續費", {}
+        # 縮口極端乖離防接刀底線
+        if kc_contracting and (lower - quote_val) > 0.8 * curr_width:
+            return False, "BLOCKED_CONTRACTING_EXTREME_SHORT", "縮口極端乖離防追空", {}
+        # 妖幣通道開口噴發完全豁免外軌空間限制
+        if kc_expanding and ma3 < ma3_p:
+            return True, "PERMIT_MEME_EXPANSION_SHORT", "妖幣開口破軌追空", {"doji_confirmed": is_doji, "kc_expanding": True}
+        if not is_full_body_breakout_bar(row, "SHORT") and (quote_val - lower) <= 0.6 * round_trip_fee:
+            return False, "BLOCKED_LOBSTER_KC_ROOM_BELOW_FEE_0_6X", "通道空間不足0.6倍手續費", {}
         return True, "PERMIT_EARLY_1M_SHORT", confirm_tag, {"doji_confirmed": is_doji}
 
 

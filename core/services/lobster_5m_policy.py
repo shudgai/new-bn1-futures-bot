@@ -591,7 +591,12 @@ def evaluate_lobster_3m1m_entry(
         if not _ec_ok:
             return None, _ec_code, evidence
 
-        structure_problem = _lobster_structure_problem(
+        # 妖幣通道開口噴發時，豁免地板追空 / 天花板追多誤殺
+        _prev_row_1m = closed_1m.iloc[-2]
+        _kc_w_curr = float(row_1m["kc_upper"]) - float(row_1m["kc_lower"])
+        _kc_w_prev = float(_prev_row_1m["kc_upper"]) - float(_prev_row_1m["kc_lower"])
+        _meme_expanding = _kc_w_curr > _kc_w_prev
+        structure_problem = None if _meme_expanding else _lobster_structure_problem(
             side, row_1m, quote_value, atr_1m,
         )
         if structure_problem:

@@ -134,3 +134,24 @@ def test_early_1m_doji_breakout_and_structure_break_flip():
 
     ok_w, code_w, zh_w, _ = evaluate_structure_break_flip("LONG", df_doji, 1.006, whipsaw_cooldown_bars=4)
     assert ok_w is False and code_w == "BLOCKED_WHIPSAW_COOLDOWN_4BARS" and zh_w == "震盪雙巴冷卻4根"
+
+
+def test_meme_coin_kc_expansion_permits_outer_chase_and_contraction_blocks():
+    from core.services.entry_firewall import evaluate_early_1m_breakout_entry
+
+    # Expanding 1M KC channel (width 0.020 -> 0.026) + MA1<MA3 both down -> PERMIT even below kc_lower!
+    df_exp_short = _df([
+        {"open": 1.010, "high": 1.011, "low": 1.007, "close": 1.008, "kc_middle": 1.012, "kc_upper": 1.022, "kc_lower": 1.002, "is_closed": True},
+        {"open": 1.008, "high": 1.009, "low": 1.004, "close": 1.005, "kc_middle": 1.010, "kc_upper": 1.020, "kc_lower": 1.000, "is_closed": True},
+        {"open": 1.005, "high": 1.006, "low": 0.999, "close": 1.000, "kc_middle": 1.008, "kc_upper": 1.018, "kc_lower": 0.998, "is_closed": True},
+        {"open": 1.000, "high": 1.001, "low": 0.990, "close": 0.991, "kc_middle": 1.005, "kc_upper": 1.018, "kc_lower": 0.992, "is_closed": True},
+    ])
+    ok_e, code_e, zh_e, _ = evaluate_early_1m_breakout_entry("SHORT", df_exp_short, 0.991)
+    assert ok_e is True and code_e == "PERMIT_MEME_EXPANSION_SHORT" and zh_e == "妖幣開口破軌追空"
+
+    # Contracting 1M KC channel (width 0.020 -> 0.016) + price > 0.8*width below lower -> BLOCKED
+    df_con_short = df_exp_short.copy()
+    df_con_short.loc[3, "kc_upper"] = 1.013
+    df_con_short.loc[3, "kc_lower"] = 0.997  # width = 0.016 < 0.020
+    ok_c, code_c, zh_c, _ = evaluate_early_1m_breakout_entry("SHORT", df_con_short, 0.980)
+    assert ok_c is False and code_c == "BLOCKED_CONTRACTING_EXTREME_SHORT" and zh_c == "縮口極端乖離防追空"
