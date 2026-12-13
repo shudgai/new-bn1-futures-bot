@@ -1318,6 +1318,22 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "仍有持倉或未結算平倉單禁開新倉", "本地持倉尚未完全歸零或仍有未結算平倉單，禁止新開倉"
     if "PERMIT_EARLY_CHANNEL_B" in r:
         return "通道B強勢突破棕色線開倉", "單根收盤強勢突破棕色線（含防毛刺緩衝）且 1M 中軌與 EMA5 同向"
+    if "FLIP_LONG_BLOCKED_NON_REVERSAL" in r:
+        return "非結構反轉不反手開多", "平空原因為純止盈或緊急止損（非結構反轉），僅平倉不反手開多"
+    if "FLIP_SHORT_BLOCKED_NON_REVERSAL" in r:
+        return "非結構反轉不反手開空", "平多原因為純止盈或緊急止損（非結構反轉），僅平倉不反手開空"
+    if "FLIP_LONG_BLOCKED_HTF_BEARISH" in r:
+        return "5M未轉多攔截反手", "5M 中軌趨勢未轉向上或收盤未站穩緩衝上方，攔截逆勢反手開多"
+    if "FLIP_SHORT_BLOCKED_HTF_BULLISH" in r:
+        return "5M未轉空攔截反手", "5M 中軌趨勢未轉向下或收盤未跌破緩衝下方，攔截逆勢反手開空"
+    if "FLIP_LONG_BLOCKED_FIREWALL" in r:
+        return "未過防火牆攔截反手多", "反手開多未通過 ±8% 盤整/2x手續費防火牆或處於連虧冷卻期"
+    if "FLIP_SHORT_BLOCKED_FIREWALL" in r:
+        return "未過防火牆攔截反手空", "反手開空未通過 ±8% 盤整/2x手續費防火牆或處於連虧冷卻期"
+    if "PERMIT_SYMMETRIC_FLIP_LONG" in r:
+        return "結構反轉即時反手開多", "平空結構反轉且 5M 趨勢與防火牆全數通過，同根 K 線反手開多"
+    if "PERMIT_SYMMETRIC_FLIP_SHORT" in r:
+        return "結構反轉即時反手開空", "平多結構反轉且 5M 趨勢與防火牆全數通過，同根 K 線反手開空"
     if "COOLDOWN_CONSECUTIVE_LOSS" in r:
         return "連虧冷卻保護(15m)", "連續 2 筆虧損或 15 分鐘內多空雙巴，強制進入 15 分鐘冷卻保護"
     if "BLOCK_EMA5_IN_KC_CENTER_8PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_3PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_5PCT" in r:

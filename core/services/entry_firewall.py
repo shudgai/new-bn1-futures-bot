@@ -3295,3 +3295,165 @@ def evaluate_symmetric_dual_channel_early_entry(
         if htf_valid and c1 > htf_curr and (quote_val - htf_curr) <= 1.5 * round_trip_fee:
             return False, "BLOCKED_CHANNEL_A_HTF_ROOM_SHORT", "距棕色線空間不足禁空", {}
         return True, "PERMIT_EARLY_CHANNEL_A_SHORT", "通道A早期點火開空", {"channel": "A", "htf_fallback": not htf_valid}
+
+
+# ===========================================================================
+# 多空嚴格對稱「有條件即時反手開倉」（Conditional Symmetric Flip）
+# ===========================================================================
+_STRUCTURAL_REVERSAL_EXIT_KEYWORDS = (
+    "EMERGENCY_HTF_LINE_BREAK",
+    "EMERGENCY_HTF_SLOPE_STALL_EXIT",
+    "STRUCTURE_BREAK_EXIT",
+    "EMERGENCY_1M_MID_CROSS",
+    "REVERSAL",
+)
+_NON_REVERSAL_EXIT_KEYWORDS = (
+    "PROFIT_LOCK",
+    "STEP_LOCK",
+    "TRAILING",
+    "TAKE_PROFIT",
+    "HARD_SL",
+    "SPIKE_EXIT",
+    "OUTER_COLLAPSE",
+    "CIRCUIT_BREAKER",
+)
+
+
+def is_structural_reversal_exit(exit_reason: str) -> bool:
+    """僅限結構反轉平倉回傳 True；純移動鎖利或緊急風控止損回傳 False。"""
+    r = str(exit_reason or "").upper()
+    if not r:
+        return False
+    if any(k in r for k in _NON_REVERSAL_EXIT_KEYWORDS):
+        return False
+    return any(k in r for k in _STRUCTURAL_REVERSAL_EXIT_KEYWORDS)
+
+
+def evaluate_conditional_symmetric_flip(
+    exited_side: str,
+    exit_reason: str,
+    closed_1m,
+    closed_5m,
+    quote_val: float,
+    *,
+    symbol: str = "龙虾/USDT",
+    now_ts: float | None = None,
+    fee_rate: float = 0.0005,
+    consecutive_loss_cooldown_until_ts: float = 0.0,
+    closed_15m=None,
+) -> tuple[bool, str, str, dict]:
+    """多空嚴格對稱同根 K 線有條件即時反手評估（不設額外延遲冷卻，未通過則維持空手）。"""
+    exited_u = str(exited_side or "").upper()
+    if exited_u not in {"LONG", "SHORT"}:
+        return False, "BLOCK_DATA_NOT_READY", "無效原持倉方向", {}
+    target_side = "LONG" if exited_u == "SHORT" else "SHORT"
+    side_zh = "多" if target_side == "LONG" else "空"
+
+    # ① 平倉性質必須為「結構反轉平倉」
+    if not is_structural_reversal_exit(exit_reason):
+        return (
+            False,
+            f"FLIP_{target_side}_BLOCKED_NON_REVERSAL",
+            "非結構反轉平倉，僅止盈不反手",
+            {"exit_reason": str(exit_reason or ""), "target_side": target_side},
+        )
+
+    if closed_1m is None or len(closed_1m) < 3 or closed_5m is None or len(closed_5m) < 2 or quote_val <= 0:
+        return False, f"FLIP_{target_side}_BLOCKED_FIREWALL", "暖機資料未就緒，禁止反手", {}
+
+    # ② 5M 大週期趨勢與方向確認（防逆勢接刀／摸頂）
+    col_htf = "kc_middle" if "kc_middle" in closed_5m.columns else ("ema20" if "ema20" in closed_5m.columns else "")
+    if not col_htf:
+        return False, f"FLIP_{target_side}_BLOCKED_FIREWALL", "缺少5M中軌資料，禁止反手", {}
+    try:
+        htf_curr = float(closed_5m[col_htf].iloc[-1])
+        htf_prev = float(closed_5m[col_htf].iloc[-2])
+        c1 = float(closed_1m["close"].iloc[-1])
+        atr1 = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, f"FLIP_{target_side}_BLOCKED_FIREWALL", "5M中軌數值無效，禁止反手", {}
+    if not all(math.isfinite(v) and v > 0 for v in (htf_curr, htf_prev, c1)):
+        return False, f"FLIP_{target_side}_BLOCKED_FIREWALL", "5M中軌數值無效，禁止反手", {}
+    if not math.isfinite(atr1) or atr1 < 0:
+        atr1 = 0.0
+
+    htf_buf = max(DUAL_CH_B_BREAK_ATR_MULT * atr1, DUAL_CH_B_BREAK_PCT * htf_curr)
+    htf_slope = htf_curr - htf_prev
+    if target_side == "LONG":
+        if not (htf_slope >= 0.0 and c1 > (htf_curr + htf_buf)):
+            return (
+                False,
+                "FLIP_LONG_BLOCKED_HTF_BEARISH",
+                "5M中軌趨勢未轉向，攔截逆勢反手開多",
+                {"htf_slope": htf_slope, "close_1m": c1, "htf_threshold": htf_curr + htf_buf},
+            )
+    else:
+        if not (htf_slope <= 0.0 and c1 < (htf_curr - htf_buf)):
+            return (
+                False,
+                "FLIP_SHORT_BLOCKED_HTF_BULLISH",
+                "5M中軌趨勢未轉向，攔截逆勢反手開空",
+                {"htf_slope": htf_slope, "close_1m": c1, "htf_threshold": htf_curr - htf_buf},
+            )
+
+    # ③ 完整通過 entry_firewall 雙向濾網（連虧冷卻 ＋ ±8% 中心區 ＋ 2.0x 手續費 ＋ EMA5 發散）
+    now_v = float(now_ts if now_ts is not None else time.time())
+    cl_active, cl_rem = check_consecutive_loss_cooldown(symbol, now_ts=now_v)
+    if cl_active or float(consecutive_loss_cooldown_until_ts or 0.0) > now_v:
+        return (
+            False,
+            f"FLIP_{target_side}_BLOCKED_FIREWALL",
+            "未通過防火牆濾網或冷卻中",
+            {"sub_reason": "COOLDOWN_CONSECUTIVE_LOSS", "cooldown_remaining_sec": cl_rem},
+        )
+
+    # 檢查 ±8% 盤整中心區（反手必檢）
+    try:
+        mid1 = float(closed_1m["kc_middle"].iloc[-1])
+        u1 = float(closed_1m["kc_upper"].iloc[-1])
+        l1 = float(closed_1m["kc_lower"].iloc[-1])
+        kc_w = u1 - l1
+        ema5_val = float(closed_1m["ema5"].iloc[-1]) if "ema5" in closed_1m.columns else float(closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean().iloc[-1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, f"FLIP_{target_side}_BLOCKED_FIREWALL", "1M指標無效，禁止反手", {}
+    if kc_w <= 0 or (abs(ema5_val - mid1) / kc_w) < DUAL_CH_EMA5_CENTER_MIN:
+        return (
+            False,
+            f"FLIP_{target_side}_BLOCKED_FIREWALL",
+            "未通過防火牆濾網或冷卻中",
+            {"sub_reason": "BLOCK_EMA5_IN_KC_CENTER_8PCT"},
+        )
+
+    # 呼叫主防火牆（同根 K 棒反手豁免 same_bar_reentry，其餘 2.0x 手續費、EMA5 位置/斜率嚴格檢查）
+    fw_ok, fw_code, _, fw_meta = evaluate_symmetric_dual_channel_early_entry(
+        target_side,
+        closed_1m,
+        closed_5m,
+        quote_val,
+        current_bar_ts=0,
+        last_exit_bar_ts=0,
+        now_ts=now_v,
+        fee_rate=fee_rate,
+        consecutive_loss_cooldown_until_ts=consecutive_loss_cooldown_until_ts,
+        closed_15m=closed_15m,
+    )
+    if not fw_ok:
+        return (
+            False,
+            f"FLIP_{target_side}_BLOCKED_FIREWALL",
+            "未通過防火牆濾網或冷卻中",
+            {"sub_reason": fw_code, **(fw_meta or {})},
+        )
+
+    return (
+        True,
+        f"PERMIT_SYMMETRIC_FLIP_{target_side}",
+        f"結構反轉即時反手開{side_zh}",
+        {
+            "flip_side": target_side,
+            "exit_reason": str(exit_reason or ""),
+            "htf_buf": htf_buf,
+            "firewall_code": fw_code,
+            **(fw_meta or {}),
+        },
+    )
