@@ -1,0 +1,76 @@
+"""10-case symmetric LONG/SHORT pytest suite for dual-channel early entry."""
+
+import pandas as pd
+import pytest
+
+from core.services.entry_firewall import evaluate_symmetric_dual_channel_early_entry
+
+
+def _df(rows: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame(rows)
+
+
+def _bars_1m(side: str, *, close: float, ema5: float, ema5_prev: float, mid: float, mid_prev: float) -> pd.DataFrame:
+    return _df([
+        {"open": mid_prev, "close": mid_prev, "ema5": ema5_prev, "kc_middle": mid_prev, "kc_upper": mid_prev + 0.015, "kc_lower": mid_prev - 0.015, "atr": 0.004, "is_closed": True},
+        {"open": mid_prev, "close": mid_prev, "ema5": ema5_prev, "kc_middle": mid_prev, "kc_upper": mid_prev + 0.015, "kc_lower": mid_prev - 0.015, "atr": 0.004, "is_closed": True},
+        {"open": close, "close": close, "ema5": ema5, "kc_middle": mid, "kc_upper": mid + 0.015, "kc_lower": mid - 0.015, "atr": 0.004, "is_closed": True},
+    ])
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_channel_a_early_ignition_with_converging_htf(side):
+    if side == "LONG":
+        df_1m = _bars_1m(side, close=1.005, ema5=1.003, ema5_prev=1.001, mid=1.000, mid_prev=0.999)
+        # HTF still slightly down, but slope converging: -0.005 -> -0.002 -> allowed!
+        df_5m = _df([{"kc_middle": 1.020}, {"kc_middle": 1.015}, {"kc_middle": 1.013}])
+        quote = 1.005
+    else:
+        df_1m = _bars_1m(side, close=0.995, ema5=0.997, ema5_prev=0.999, mid=1.000, mid_prev=1.001)
+        # HTF still slightly up, but slope converging: +0.005 -> +0.002 -> allowed!
+        df_5m = _df([{"kc_middle": 0.980}, {"kc_middle": 0.985}, {"kc_middle": 0.987}])
+        quote = 0.995
+    ok, code, _, det = evaluate_symmetric_dual_channel_early_entry(side, df_1m, df_5m, quote)
+    assert ok is True and code == f"PERMIT_EARLY_CHANNEL_A_{side}" and det["channel"] == "A"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_channel_b_strong_htf_breakout_with_anti_noise_buffer(side):
+    # HTF = 1.000, ch_b_buf = max(0.15*0.004=0.0006, 0.0008*1.0=0.0008) = 0.0008
+    df_5m = _df([{"kc_middle": 1.010}, {"kc_middle": 1.005}, {"kc_middle": 1.000}]) if side == "LONG" else _df([{"kc_middle": 0.990}, {"kc_middle": 0.995}, {"kc_middle": 1.000}])
+    # 1. Tick barely above/below HTF by 0.0002 (< 0.0008 buffer) -> NOT Channel B
+    barely_px = 1.0002 if side == "LONG" else 0.9998
+    df_1m_barely = _bars_1m(side, close=barely_px, ema5=1.0001 if side == "LONG" else 0.9999, ema5_prev=0.9999 if side == "LONG" else 1.0001, mid=1.000, mid_prev=0.9999 if side == "LONG" else 1.0001)
+    ok_b1, code_b1, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m_barely, df_5m, barely_px)
+    assert ok_b1 is False and code_b1 == "BLOCK_EMA5_IN_KC_CENTER_5PCT"
+
+    # 2. Clean breakout beyond ±0.0008 buffer -> Channel B PERMIT!
+    strong_px = 1.0020 if side == "LONG" else 0.9980
+    df_1m_strong = _bars_1m(side, close=strong_px, ema5=1.001 if side == "LONG" else 0.999, ema5_prev=0.999 if side == "LONG" else 1.001, mid=1.000, mid_prev=0.999 if side == "LONG" else 1.001)
+    ok_b2, code_b2, _, det_b2 = evaluate_symmetric_dual_channel_early_entry(side, df_1m_strong, df_5m, strong_px)
+    assert ok_b2 is True and code_b2 == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_b2["channel"] == "B"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_5pct_center_block_and_cooldown_same_bar_guards(side):
+    df_1m = _bars_1m(side, close=1.005 if side == "LONG" else 0.995, ema5=1.003 if side == "LONG" else 0.997, ema5_prev=1.001 if side == "LONG" else 0.999, mid=1.000, mid_prev=0.999 if side == "LONG" else 1.001)
+    df_5m = _df([{"kc_middle": 1.000}, {"kc_middle": 1.000}, {"kc_middle": 1.000}])
+
+    # Same bar blocked
+    ok_sb, code_sb, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m, df_5m, 1.005 if side == "LONG" else 0.995, current_bar_ts=1000, last_exit_bar_ts=1000)
+    assert ok_sb is False and code_sb == "BLOCKED_SAME_BAR_REENTRY"
+
+    # Timestamp cooldown blocked before expiry, unlocked at expiry
+    ok_cd, code_cd, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m, df_5m, 1.005 if side == "LONG" else 0.995, cooldown_until_ts=2000.0, now_ts=1950.0)
+    assert ok_cd is False and code_cd == "BLOCKED_COOLDOWN_UNTIL_TS"
+
+    ok_un, _, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df_1m, df_5m, 1.005 if side == "LONG" else 0.995, cooldown_until_ts=2000.0, now_ts=2000.0)
+    assert ok_un is True
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_invalid_htf_fallback_allows_1m_channel_a(side):
+    df_1m = _bars_1m(side, close=1.005 if side == "LONG" else 0.995, ema5=1.003 if side == "LONG" else 0.997, ema5_prev=1.001 if side == "LONG" else 0.999, mid=1.000, mid_prev=0.999 if side == "LONG" else 1.001)
+    df_5m_nan = _df([{"kc_middle": float("nan")}, {"kc_middle": 0.0}, {"kc_middle": float("nan")}])
+    ok, code, _, det = evaluate_symmetric_dual_channel_early_entry(side, df_1m, df_5m_nan, 1.005 if side == "LONG" else 0.995)
+    assert ok is True and code == f"PERMIT_EARLY_CHANNEL_A_{side}" and det["htf_fallback"] is True

@@ -2681,7 +2681,7 @@ async def validate_account_entry(account, symbol, side, context):
 # 第一道前置數值防火牆：EMA5 位於 KC 正中央盤整區間禁止開新倉（妖幣敏捷版）
 # 僅適用於開新倉；暫緩不寫入冷卻鎖定；絕不影響任何平倉與止盈止損邏輯
 # ===========================================================================
-EMA5_KC_CENTER_RATIO_MIN = 0.08
+EMA5_KC_CENTER_RATIO_MIN = 0.05
 EMA5_KC_MIN_WIDTH_RATIO = 0.0015
 EMA5_KC_MIN_WARMUP_BARS = 30
 MIN_EMA5_SLOPE_RATIO = 0.008
@@ -2999,3 +2999,118 @@ def evaluate_structure_break_flip(
         if (quote_val - lower) <= 1.5 * round_trip_fee:
             return False, "BLOCKED_FLIP_ROOM_BELOW_1_5X", "反手空間不足1.5倍手續費", {}
         return True, "PERMIT_STRUCTURE_BREAK_FLIP_SHORT", "破軌反手開空", {"count_in_15m_limit": False}
+
+
+# ===========================================================================
+# 多空嚴格對稱「雙通道早進場」（通道 A 早期點火 + 通道 B 強勢突破棕色線兜底）
+# ===========================================================================
+DUAL_CH_EMA5_CENTER_MIN = 0.05
+DUAL_CH_B_BREAK_ATR_MULT = 0.15
+DUAL_CH_B_BREAK_PCT = 0.0008
+
+
+def evaluate_symmetric_dual_channel_early_entry(
+    side: str,
+    closed_1m,
+    closed_5m,
+    quote_val: float,
+    *,
+    current_bar_ts: int = 0,
+    last_exit_bar_ts: int = 0,
+    cooldown_until_ts: float = 0.0,
+    now_ts: float | None = None,
+    fee_rate: float = 0.0005,
+) -> tuple[bool, str, str, dict]:
+    """Symmetric LONG/SHORT dual-channel early entry (Channel A early ignition OR Channel B HTF breakout)."""
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return False, "BLOCK_DATA_NOT_READY", "無效方向", {}
+
+    # 1. 同根 K 棒禁重開 ＋ 時間戳冷卻（嚴禁布林旗標）
+    if current_bar_ts > 0 and last_exit_bar_ts == current_bar_ts:
+        return False, "BLOCKED_SAME_BAR_REENTRY", "同根K棒平倉後禁重開", {}
+    now_val = float(now_ts if now_ts is not None else time.time())
+    if float(cooldown_until_ts or 0.0) > now_val:
+        return False, "BLOCKED_COOLDOWN_UNTIL_TS", "冷卻時間未到暫緩反手", {"cooldown_remaining_sec": round(float(cooldown_until_ts) - now_val, 1)}
+
+    if closed_1m is None or len(closed_1m) < 3 or quote_val <= 0:
+        return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
+
+    closes_1m = closed_1m["close"].astype(float)
+    c1 = float(closes_1m.iloc[-1])
+    mid1 = float(closed_1m["kc_middle"].iloc[-1])
+    mid1_prev = float(closed_1m["kc_middle"].iloc[-2])
+    u1 = float(closed_1m["kc_upper"].iloc[-1])
+    l1 = float(closed_1m["kc_lower"].iloc[-1])
+    kc_w = u1 - l1
+    atr1 = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+    if not math.isfinite(atr1) or atr1 < 0:
+        atr1 = 0.0
+    ema5_s = closed_1m["ema5"].astype(float) if "ema5" in closed_1m.columns else closes_1m.ewm(span=5, adjust=False).mean()
+    ema5 = float(ema5_s.iloc[-1])
+    ema5_prev = float(ema5_s.iloc[-2])
+
+    if not all(math.isfinite(v) for v in (c1, mid1, mid1_prev, u1, l1, ema5, ema5_prev)) or kc_w <= 0:
+        return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
+
+    # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）
+    m1_up = (mid1 - mid1_prev) > 0.0
+    m1_dn = (mid1 - mid1_prev) < 0.0
+    e5_up = (ema5 - ema5_prev) > 0.0
+    e5_dn = (ema5 - ema5_prev) < 0.0
+    ema5_center_ratio = abs(ema5 - mid1) / kc_w
+
+    # 取得大週期結構線（棕色線 frame_5m["kc_middle"]），無效時自動降級 Fallback
+    htf_valid = False
+    htf_curr = htf_prev = htf_prev2 = 0.0
+    if closed_5m is not None and len(closed_5m) >= 3:
+        col_htf = "kc_middle" if "kc_middle" in closed_5m.columns else ("ema20" if "ema20" in closed_5m.columns else "")
+        if col_htf:
+            try:
+                _c, _p, _p2 = float(closed_5m[col_htf].iloc[-1]), float(closed_5m[col_htf].iloc[-2]), float(closed_5m[col_htf].iloc[-3])
+                if all(math.isfinite(v) and v > 0 for v in (_c, _p, _p2)):
+                    htf_curr, htf_prev, htf_prev2 = _c, _p, _p2
+                    htf_valid = True
+            except (KeyError, TypeError, ValueError, IndexError):
+                htf_valid = False
+
+    round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
+    ch_b_buf = max(DUAL_CH_B_BREAK_ATR_MULT * atr1, DUAL_CH_B_BREAK_PCT * htf_curr) if htf_valid else 0.0
+
+    # ── 通道 B（強勢突破大週期結構線搶進兜底，含微量防毛刺緩衝，無須等大週期斜率翻轉）──
+    if htf_valid:
+        if side_u == "LONG" and c1 > (htf_curr + ch_b_buf) and m1_up and e5_up:
+            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B強勢突破棕色線開多", {"channel": "B", "ch_b_buf": ch_b_buf}
+        if side_u == "SHORT" and c1 < (htf_curr - ch_b_buf) and m1_dn and e5_dn:
+            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B強勢跌破棕色線開空", {"channel": "B", "ch_b_buf": ch_b_buf}
+
+    # ── 通道 A（早期趨勢點火：±5% 盤整過濾 ＋ 大週期走平/順勢/連2根收斂）──
+    if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:
+        return False, "BLOCK_EMA5_IN_KC_CENTER_5PCT", "EMA5貼中軌±5%盤整禁開", {"center_ratio": round(ema5_center_ratio, 4)}
+
+    htf_ok = True
+    if htf_valid:
+        s_curr = htf_curr - htf_prev
+        s_prev = htf_prev - htf_prev2
+        if side_u == "LONG":
+            # 走平/向上，或微幅向下但跌幅連續收斂
+            htf_ok = (s_curr >= 0.0) or (s_prev < 0.0 and abs(s_curr) < abs(s_prev))
+        else:
+            # 走平/向下，或微幅向上但漲幅連續收斂
+            htf_ok = (s_curr <= 0.0) or (s_prev > 0.0 and abs(s_curr) < abs(s_prev))
+    if not htf_ok:
+        code = "BLOCKED_HTF_STRONG_OPPOSING_LONG" if side_u == "LONG" else "BLOCKED_HTF_STRONG_OPPOSING_SHORT"
+        return False, code, "大週期強勢逆向禁開", {}
+
+    if side_u == "LONG":
+        if not (m1_up and e5_up and ema5 > mid1 and c1 > mid1):
+            return False, "BLOCKED_CHANNEL_A_1M_NOT_ALIGNED_LONG", "1M中軌或EMA5未向上禁多", {}
+        if htf_valid and c1 < htf_curr and (htf_curr - quote_val) <= 1.5 * round_trip_fee:
+            return False, "BLOCKED_CHANNEL_A_HTF_ROOM_LONG", "距棕色線空間不足禁多", {}
+        return True, "PERMIT_EARLY_CHANNEL_A_LONG", "通道A早期點火開多", {"channel": "A", "htf_fallback": not htf_valid}
+    else:
+        if not (m1_dn and e5_dn and ema5 < mid1 and c1 < mid1):
+            return False, "BLOCKED_CHANNEL_A_1M_NOT_ALIGNED_SHORT", "1M中軌或EMA5未向下禁空", {}
+        if htf_valid and c1 > htf_curr and (quote_val - htf_curr) <= 1.5 * round_trip_fee:
+            return False, "BLOCKED_CHANNEL_A_HTF_ROOM_SHORT", "距棕色線空間不足禁空", {}
+        return True, "PERMIT_EARLY_CHANNEL_A_SHORT", "通道A早期點火開空", {"channel": "A", "htf_fallback": not htf_valid}
