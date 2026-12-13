@@ -19,6 +19,44 @@ STEP_LOCK_START_PCT = 10.0
 STEP_LOCK_INCREMENT_PCT = 3.0
 STEP_LOCK_DRAWBACK_PCT = 5.0
 
+# 多空對稱・防中繼洗盤與大週期結構線（棕色線 5M EMA20）預設參數
+HTF_STRUCT_BUFFER_ATR_MULT = 0.25
+HTF_STRUCT_BUFFER_PCT = 0.0012
+HTF_SPIKE_THRESHOLD_ATR_MULT = 0.80
+HTF_SPIKE_THRESHOLD_PCT = 0.0035
+CONSOLIDATION_MAX_BARS = 8
+CONSOLIDATION_EMA5_CENTER_RATIO = 0.08
+POST_HTF_BREAK_COOLDOWN_SEC = 120.0
+
+
+def reset_exit_dynamic_state(extra: Optional[Dict[str, Any]], state_machine: Any = None) -> None:
+    """Clean-reset all dynamic lock and consolidation counters immediately upon position close."""
+    if isinstance(extra, dict):
+        for key in (
+            "peak_net_roi_pct", "current_net_roi_pct", "lock_tier", "lock_floor_pct",
+            "consolidation_bars_held", "last_consolidation_bar_ts",
+            "htf_line_break_streak", "last_htf_break_bar_ts",
+            "dynamic_lock_floor_price", "net_roi_profit_lock_state",
+        ):
+            extra.pop(key, None)
+    if state_machine is not None:
+        for attr in ("consolidation_bars_held", "htf_line_break_streak"):
+            if hasattr(state_machine, attr):
+                setattr(state_machine, attr, 0)
+
+
+def is_timestamp_cooldown_active(cooldown_until_ts: float, now_ts: Optional[float] = None) -> bool:
+    """Timestamp-based anti-whipsaw cooldown (never uses a sticky boolean flag)."""
+    import time as _time
+    now_val = float(now_ts if now_ts is not None else _time.time())
+    return float(cooldown_until_ts or 0.0) > now_val
+
+
+def compute_htf_cooldown_until_ts(exit_ts: Optional[float] = None, cooldown_sec: float = POST_HTF_BREAK_COOLDOWN_SEC) -> float:
+    import time as _time
+    base = float(exit_ts if exit_ts is not None else _time.time())
+    return base + float(cooldown_sec)
+
 
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
     """Return (tier, milestone_pct, floor_pct) for margin Net ROI %."""
@@ -181,7 +219,28 @@ def evaluate_lobster_tick_emergency_exit(
                 "net_roi_pct": net_roi_pct,
             }
 
-    # ── 出口 B1（Tick 級潰敗熔斷，無百分比硬止損）：盤中即時價強勢穿破 1M KC 反側外軌立即市價全平 ──
+    # ── 出口 B1（Tick 級潰敗熔斷 + 大週期插針即時保護，免等收線，最高硬風控絕不被盤整攔截）──
+    atr_1m = float(closed_1m["atr"].iloc[-1]) if (closed_1m is not None and "atr" in closed_1m.columns) else 0.0
+    if not math.isfinite(atr_1m) or atr_1m < 0:
+        atr_1m = 0.0
+
+    # 取得大週期結構線（棕色線：frame_5m["kc_middle"]，無效時自動降級）
+    htf_line = 0.0
+    htf_prev = 0.0
+    if closed_5m is not None and len(closed_5m) >= 2:
+        col_htf = "kc_middle" if "kc_middle" in closed_5m.columns else ("ema20" if "ema20" in closed_5m.columns else "")
+        if col_htf:
+            try:
+                _hc = float(closed_5m[col_htf].iloc[-1])
+                _hp = float(closed_5m[col_htf].iloc[-2])
+                if math.isfinite(_hc) and math.isfinite(_hp) and _hc > 0 and _hp > 0:
+                    htf_line, htf_prev = _hc, _hp
+            except (KeyError, TypeError, ValueError, IndexError):
+                htf_line = htf_prev = 0.0
+    htf_valid = htf_line > 0 and htf_prev > 0
+    htf_buffer = max(HTF_STRUCT_BUFFER_ATR_MULT * atr_1m, HTF_STRUCT_BUFFER_PCT * htf_line) if htf_valid else 0.0
+    htf_spike_thresh = max(HTF_SPIKE_THRESHOLD_ATR_MULT * atr_1m, HTF_SPIKE_THRESHOLD_PCT * htf_line) if htf_valid else 0.0
+
     if closed_1m is not None and len(closed_1m) >= 1:
         upper_1m = float(closed_1m["kc_upper"].iloc[-1]) if "kc_upper" in closed_1m.columns else 0.0
         lower_1m = float(closed_1m["kc_lower"].iloc[-1]) if "kc_lower" in closed_1m.columns else 0.0
@@ -201,12 +260,101 @@ def evaluate_lobster_tick_emergency_exit(
                 "reduce_only": True,
                 "order_type": "MARKET",
             }
+        # 盤中極端反向插針貫穿大週期結構線（免等收線，多空嚴格對稱）
+        if htf_valid:
+            if side_u == "LONG" and current_price < (htf_line - htf_spike_thresh):
+                return {
+                    "reason": "EMERGENCY_HTF_SPIKE_EXIT_LONG",
+                    "zh_label": "大週期插針即時平多",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "cooldown_until_ts": compute_htf_cooldown_until_ts(),
+                }
+            if side_u == "SHORT" and current_price > (htf_line + htf_spike_thresh):
+                return {
+                    "reason": "EMERGENCY_HTF_SPIKE_EXIT_SHORT",
+                    "zh_label": "大週期插針即時平空",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "cooldown_until_ts": compute_htf_cooldown_until_ts(),
+                }
 
-    # ── 出口 B2（提早有效破 1M KC 中軌 ±0.08% 緩衝 + MA1/MA3 交叉逃命，解決太晚平多/平空）──
+    # ── 出口 B2（盤整期防中繼洗盤 ＋ 大週期結構線防線 ＋ 指標無效自動降級）──
     if closed_1m is not None and len(closed_1m) >= 3 and mid_1m > 0:
         closes_1m = closed_1m["close"].astype(float)
         ma1 = float(closes_1m.iloc[-1])
         ma3 = float(closes_1m.rolling(3).mean().iloc[-1])
+        ema5_1m = float(closed_1m["ema5"].iloc[-1]) if "ema5" in closed_1m.columns else float(closes_1m.ewm(span=5, adjust=False).mean().iloc[-1])
+        kc_w_1m = (
+            float(closed_1m["kc_upper"].iloc[-1]) - float(closed_1m["kc_lower"].iloc[-1])
+            if ("kc_upper" in closed_1m.columns and "kc_lower" in closed_1m.columns) else 0.0
+        )
+        in_consolidation = bool(kc_w_1m > 0 and (abs(ema5_1m - mid_1m) / kc_w_1m) < CONSOLIDATION_EMA5_CENTER_RATIO)
+
+        # 取得已收線 1M K 棒時間戳記（用於防重複累加去重）
+        last_row = closed_1m.iloc[-1]
+        closed_bar_ts = int(float(last_row.get("open_time") or last_row.get("timestamp") or 0)) if hasattr(last_row, "get") else 0
+
+        if in_consolidation and htf_valid:
+            # 1. 綁定 closed_bar_ts 去重累加橫盤 K 棒計數
+            if closed_bar_ts <= 0 or extra.get("last_consolidation_bar_ts") != closed_bar_ts:
+                extra["last_consolidation_bar_ts"] = closed_bar_ts
+                extra["consolidation_bars_held"] = int(extra.get("consolidation_bars_held") or 0) + 1
+            cons_bars = int(extra.get("consolidation_bars_held") or 0)
+
+            # 2. 大週期結構線突破判定（連續 2 根收盤突破 ±Buffer 或單根突破 ±2*Buffer，綁定 closed_bar_ts 去重）
+            if side_u == "LONG":
+                strong_break = ma1 < (htf_line - 2.0 * htf_buffer)
+                std_break = ma1 < (htf_line - htf_buffer)
+                slope_stalled = htf_line <= htf_prev
+            else:
+                strong_break = ma1 > (htf_line + 2.0 * htf_buffer)
+                std_break = ma1 > (htf_line + htf_buffer)
+                slope_stalled = htf_line >= htf_prev
+
+            if strong_break:
+                return {
+                    "reason": f"EMERGENCY_HTF_LINE_BREAK_{side_u}",
+                    "zh_label": f"大週期線強勢突破{side_zh}",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "cooldown_until_ts": compute_htf_cooldown_until_ts(),
+                }
+            if closed_bar_ts <= 0 or extra.get("last_htf_break_bar_ts") != closed_bar_ts:
+                extra["last_htf_break_bar_ts"] = closed_bar_ts
+                if std_break:
+                    extra["htf_line_break_streak"] = int(extra.get("htf_line_break_streak") or 0) + 1
+                else:
+                    extra["htf_line_break_streak"] = 0
+            if int(extra.get("htf_line_break_streak") or 0) >= 2:
+                return {
+                    "reason": f"EMERGENCY_HTF_LINE_BREAK_{side_u}",
+                    "zh_label": f"大週期線連續2根突破{side_zh}",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "cooldown_until_ts": compute_htf_cooldown_until_ts(),
+                }
+
+            # 3. 橫盤超時 ＋ 大週期結構線斜率鈍化提前平倉
+            if cons_bars >= CONSOLIDATION_MAX_BARS and slope_stalled:
+                return {
+                    "reason": f"EMERGENCY_HTF_SLOPE_STALL_EXIT_{side_u}",
+                    "zh_label": f"橫盤超時斜率走平{side_zh}",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "cooldown_until_ts": compute_htf_cooldown_until_ts(),
+                }
+
+            # 盤整期受大週期結構線保護繼續抱單（禁止單純因 1M KC 中軌被跨過而洗出）
+            extra["htf_hold_status"] = "HOLD_CONSOLIDATION_HTF_PROTECTED"
+            return None
+
+        # 非盤整區 或 大週期結構線無效（Fallback）：沿用原本 1M KC 中軌 ±0.08% 緩衝 + MA1/MA3 交叉逃命
         if side_u == "LONG" and ma1 < mid_1m * (1.0 - 0.0008) and ma1 < ma3:
             return {
                 "reason": "EMERGENCY_1M_MID_CROSS_LONG",

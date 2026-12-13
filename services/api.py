@@ -1302,6 +1302,14 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     r = str(reason)
     if "WARMING_UP_DATA" in r:
         return "行情暖機中", "1M/3M/5M 已收線資料不足或不連續，資料完整前禁止開倉"
+    if "EMERGENCY_HTF_LINE_BREAK" in r:
+        return "大週期線突破平倉", "盤整期收盤有效突破大週期結構線（棕色線 ±Buffer），確認結構破壞平倉"
+    if "EMERGENCY_HTF_SLOPE_STALL_EXIT" in r:
+        return "橫盤超時斜率走平平倉", "窄幅盤整超過 8 根 K 線且大週期結構線斜率鈍化/反勾，提前平倉"
+    if "EMERGENCY_HTF_SPIKE_EXIT" in r:
+        return "大週期插針即時平倉", "盤中劇烈反向貫穿大週期結構線超過插針閾值，免等收線立即市價平倉"
+    if "HOLD_CONSOLIDATION_HTF_PROTECTED" in r:
+        return "盤整期大週期線保護抱單", "EMA5 位於 1M KC ±8% 盤整區且仍受大週期結構線保護，過濾 1M 中軌洗盤"
     if "BLOCK_EMA5_FLAT" in r:
         return "EMA5走平無動能禁開", "1M EMA5 單根變化小於 KC 寬度 0.8%（走平無動能），暫緩開倉（不冷卻、突破即解鎖）"
     if "BLOCK_EMA5_IN_KC_CENTER" in r:
