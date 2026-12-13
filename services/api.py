@@ -1305,17 +1305,17 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     if "PERMIT_EARLY_CHANNEL_A" in r:
         return "通道A早期點火開倉", "符合大週期放寬條件且 1M 中軌與 EMA5 脫離 ±5% 同步發散"
     if "BLOCK_LONG_EMA5_FLAT" in r:
-        return "1M EMA5走平禁開多"
+        return "1M EMA5走平禁開多", "1M EMA5 斜率未達有效仰角門檻（橫盤走平），禁止開多"
     if "BLOCK_SHORT_EMA5_FLAT" in r:
-        return "1M EMA5走平禁開空"
+        return "1M EMA5走平禁開空", "1M EMA5 斜率未達有效俯角門檻（橫盤走平），禁止開空"
     if "BLOCK_LONG_PRICE_BELOW_EMA5" in r:
-        return "收盤或即時價位於EMA5下方禁多"
+        return "收盤或即時價位於EMA5下方禁多", "已收線收盤價或即時報價位於 1M EMA5 下方，禁止開多"
     if "BLOCK_SHORT_PRICE_ABOVE_EMA5" in r:
-        return "收盤或即時價位於EMA5上方禁空"
+        return "收盤或即時價位於EMA5上方禁空", "已收線收盤價或即時報價位於 1M EMA5 上方，禁止開空"
     if "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR" in r:
-        return "1M通道寬度不足覆蓋基本手續費"
+        return "1M通道寬度不足覆蓋基本手續費", "1M KC 通道總寬度不足覆蓋基本雙邊手續費成本，暫緩開倉"
     if "BLOCKED_NON_FLAT_POSITION_LOCK" in r:
-        return "仍有持倉或未結算平倉單禁開新倉"
+        return "仍有持倉或未結算平倉單禁開新倉", "本地持倉尚未完全歸零或仍有未結算平倉單，禁止新開倉"
     if "PERMIT_EARLY_CHANNEL_B" in r:
         return "通道B強勢突破棕色線開倉", "單根收盤強勢突破棕色線（含防毛刺緩衝）且 1M 中軌與 EMA5 同向"
     if "BLOCK_EMA5_IN_KC_CENTER_3PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_5PCT" in r:
