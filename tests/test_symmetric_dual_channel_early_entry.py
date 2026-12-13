@@ -204,3 +204,36 @@ def test_safety_hardenings_non_flat_cost_floor_and_counter_15m(side):
     assert ok_15 is True and code_15 == f"PERMIT_EARLY_CHANNEL_B_{side}"
     assert meta_15["counter_15m_trend"] is True
     assert meta_15["stagnant_bar_limit"] == 4
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_ema5_flat_slope_asymmetric_channel_a_vs_channel_b(side):
+    """多空對稱 EMA5 走平門檻：通道 A 走平攔截、通道 B 減半門檻放行、拉出有效斜率自動解鎖。"""
+    s = 1.0 if side == "LONG" else -1.0
+    expected_flat = "BLOCK_LONG_EMA5_FLAT" if side == "LONG" else "BLOCK_SHORT_EMA5_FLAT"
+    # atr=0.3 -> base_min = max(0.03*0.3=0.009, 0.00015*100=0.015) = 0.015; channel B min = 0.0075
+    # 1. 通道 A：EMA5 變化僅 0.010 (< 0.015) -> 攔截 BLOCK_*_EMA5_FLAT
+    df5_a = pd.DataFrame({"kc_middle": [105.0, 105.0, 105.0] if s > 0 else [95.0, 95.0, 95.0]})
+    df1_a_flat = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.10 * s],
+        "close": [100.0, 100.0 + 0.10 * s, 100.0 + 0.30 * s],
+        "kc_middle": [100.0, 100.0, 100.0 + 0.05 * s],
+        "kc_upper": [100.5, 100.5, 100.5],
+        "kc_lower": [99.5, 99.5, 99.5],
+        "ema5": [100.0, 100.0 + 0.19 * s, 100.0 + 0.20 * s],  # delta = 0.010 < 0.015
+        "atr": [0.3, 0.3, 0.3],
+    })
+    ok_a1, code_a1, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_a_flat, df5_a, float(df1_a_flat["close"].iloc[-1]))
+    assert ok_a1 is False and code_a1 == expected_flat
+
+    # 2. 通道 B（突破棕色線）：同樣 delta = 0.010 (> 0.0075 減半門檻) -> 立刻放行！
+    df5_b = pd.DataFrame({"kc_middle": [100.0 + 0.3 * s, 100.0 + 0.2 * s, 100.0 + 0.1 * s]})
+    ok_b, code_b, _, meta_b = evaluate_symmetric_dual_channel_early_entry(side, df1_a_flat, df5_b, float(df1_a_flat["close"].iloc[-1]))
+    assert ok_b is True and code_b == f"PERMIT_EARLY_CHANNEL_B_{side}" and meta_b["relay_exempt_1m_band"] is True
+
+    # 3. 通道 A 走平結束，拉出有效斜率 delta = 0.05 (> 0.015) -> 自動解鎖放行！
+    df1_a_unlock = df1_a_flat.copy()
+    df1_a_unlock.loc[1, "ema5"] = 100.0 + 0.15 * s
+    df1_a_unlock.loc[2, "ema5"] = 100.0 + 0.20 * s  # delta = 0.05 > 0.015
+    ok_a2, code_a2, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_a_unlock, df5_a, float(df1_a_unlock["close"].iloc[-1]))
+    assert ok_a2 is True and code_a2 == f"PERMIT_EARLY_CHANNEL_A_{side}"

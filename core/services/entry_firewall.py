@@ -3115,11 +3115,22 @@ def evaluate_symmetric_dual_channel_early_entry(
                 "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
             }
 
-    # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）
+    # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）與 EMA5 最小有效斜率門檻
     m1_up = (mid1 - mid1_prev) > 0.0
     m1_dn = (mid1 - mid1_prev) < 0.0
-    e5_up = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) > 0.0)
-    e5_dn = (not ema5_valid) or (math.isfinite(ema5_prev) and (ema5 - ema5_prev) < 0.0)
+    ema5_slope_valid = ema5_valid and math.isfinite(ema5_prev)
+    ema5_delta = (ema5 - ema5_prev) if ema5_slope_valid else 0.0
+    base_min_ema5_slope = (
+        max(0.03 * atr1, 0.00015 * ema5)
+        if (ema5_slope_valid and atr1 > 0.0)
+        else 0.0
+    )
+    min_slope_a = base_min_ema5_slope
+    min_slope_b = 0.5 * base_min_ema5_slope
+    e5_up = (not ema5_slope_valid) or (ema5_delta > min_slope_a)
+    e5_dn = (not ema5_slope_valid) or (ema5_delta < -min_slope_a)
+    e5_up_b = (not ema5_slope_valid) or (ema5_delta > min_slope_b)
+    e5_dn_b = (not ema5_slope_valid) or (ema5_delta < -min_slope_b)
     ema5_center_ratio = (abs(ema5 - mid1) / kc_w) if ema5_valid else 1.0
 
     # 15M KC 中軌逆勢判定（供通道 B 標記 counter_15m_trend，縮短橫盤超時至 4 根）
@@ -3167,11 +3178,19 @@ def evaluate_symmetric_dual_channel_early_entry(
             "stagnant_bar_limit": 4 if counter_15m_trend else 8,
             "intrabar_break": intrabar_htf_break_long if side_u == "LONG" else intrabar_htf_break_short,
         }
-        # 極速早進場：取消額外緩衝，允許 1M 中軌尚在微幅轉折，只要 EMA5 同向（或盤中強勢破線）且非極端天地針即搶進
-        if side_u == "LONG" and fresh_break_long and (e5_up or intrabar_htf_break_long) and not extreme_blowoff_long:
-            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B極速突破棕色線開多", _ch_b_meta
-        if side_u == "SHORT" and fresh_break_short and (e5_dn or intrabar_htf_break_short) and not extreme_blowoff_short:
-            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B極速跌破棕色線開空", _ch_b_meta
+        # 通道 B：爆發第一根使用減半門檻 min_slope_b = 0.5 * base_min_ema5_slope，保留 relay_exempt_1m_band
+        if side_u == "LONG" and fresh_break_long and not extreme_blowoff_long:
+            if e5_up_b or intrabar_htf_break_long:
+                return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B極速突破棕色線開多", _ch_b_meta
+            return False, "BLOCK_LONG_EMA5_FLAT", "1M EMA5走平禁開多", {
+                "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_b, "channel": "B",
+            }
+        if side_u == "SHORT" and fresh_break_short and not extreme_blowoff_short:
+            if e5_dn_b or intrabar_htf_break_short:
+                return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B極速跌破棕色線開空", _ch_b_meta
+            return False, "BLOCK_SHORT_EMA5_FLAT", "1M EMA5走平禁開空", {
+                "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_b, "channel": "B",
+            }
 
     # ── 通道 A（極速早期趨勢點火：±3% 盤整過濾 ＋ 大週期未劇烈反向加速即放行）──
     if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:
@@ -3192,13 +3211,21 @@ def evaluate_symmetric_dual_channel_early_entry(
         return False, code, "大週期強勢逆向禁開", {}
 
     if side_u == "LONG":
-        if not (m1_up and e5_up and ema5 > mid1 and c1 > mid1):
+        if not e5_up:
+            return False, "BLOCK_LONG_EMA5_FLAT", "1M EMA5走平禁開多", {
+                "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_a, "channel": "A",
+            }
+        if not (m1_up and ema5 > mid1 and c1 > mid1):
             return False, "BLOCKED_CHANNEL_A_1M_NOT_ALIGNED_LONG", "1M中軌或EMA5未向上禁多", {}
         if htf_valid and c1 < htf_curr and (htf_curr - quote_val) <= 1.5 * round_trip_fee:
             return False, "BLOCKED_CHANNEL_A_HTF_ROOM_LONG", "距棕色線空間不足禁多", {}
         return True, "PERMIT_EARLY_CHANNEL_A_LONG", "通道A早期點火開多", {"channel": "A", "htf_fallback": not htf_valid}
     else:
-        if not (m1_dn and e5_dn and ema5 < mid1 and c1 < mid1):
+        if not e5_dn:
+            return False, "BLOCK_SHORT_EMA5_FLAT", "1M EMA5走平禁開空", {
+                "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_a, "channel": "A",
+            }
+        if not (m1_dn and ema5 < mid1 and c1 < mid1):
             return False, "BLOCKED_CHANNEL_A_1M_NOT_ALIGNED_SHORT", "1M中軌或EMA5未向下禁空", {}
         if htf_valid and c1 > htf_curr and (quote_val - htf_curr) <= 1.5 * round_trip_fee:
             return False, "BLOCKED_CHANNEL_A_HTF_ROOM_SHORT", "距棕色線空間不足禁空", {}

@@ -1304,6 +1304,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "行情暖機中", "1M/3M/5M 已收線資料不足或不連續，資料完整前禁止開倉"
     if "PERMIT_EARLY_CHANNEL_A" in r:
         return "通道A早期點火開倉", "符合大週期放寬條件且 1M 中軌與 EMA5 脫離 ±5% 同步發散"
+    if "BLOCK_LONG_EMA5_FLAT" in r:
+        return "1M EMA5走平禁開多"
+    if "BLOCK_SHORT_EMA5_FLAT" in r:
+        return "1M EMA5走平禁開空"
     if "BLOCK_LONG_PRICE_BELOW_EMA5" in r:
         return "收盤或即時價位於EMA5下方禁多"
     if "BLOCK_SHORT_PRICE_ABOVE_EMA5" in r:

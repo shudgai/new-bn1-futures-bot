@@ -570,6 +570,8 @@ def evaluate_lobster_3m1m_entry(
             _dc_ok, _dc_code, _dc_msg, _dc_meta = evaluate_symmetric_dual_channel_early_entry(
                 _ps, closed_1m, closed_5m, quote_value, closed_15m=_closed_15m_arg,
             )
+            if not _dc_ok and _dc_code in {"BLOCK_LONG_EMA5_FLAT", "BLOCK_SHORT_EMA5_FLAT"} and _ps == side_hint:
+                return None, _dc_code, {**evidence, **_dc_meta}
             if _dc_ok and _dc_meta.get("channel") == "B":
                 _ch_b_relay_ok = True
                 _ch_b_relay_meta = _dc_meta
