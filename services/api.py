@@ -699,7 +699,16 @@ def positions_with_triggers():
                 )
                 _curr_roi = compute_position_net_roi_pct(merged, float(current_price or 0.0))
                 if _curr_roi is not None and math.isfinite(_curr_roi):
-                    _pk = max(float(pos.get("peak_net_roi") or 0.0), _curr_roi)
+                    _hist_px = float(
+                        (merged.get("highest_price") if str(merged.get("side") or "").upper() == "LONG" else merged.get("lowest_price"))
+                        or 0.0
+                    )
+                    _hist_roi = compute_position_net_roi_pct(merged, _hist_px) if _hist_px > 0 else None
+                    _pk = max(
+                        float(pos.get("peak_net_roi") or 0.0),
+                        _curr_roi,
+                        float(_hist_roi) if (_hist_roi is not None and math.isfinite(_hist_roi)) else 0.0,
+                    )
                     _t, _fl = 0, 0.0
                     for _ti, _lo, _hi, _f in SEVEN_TIER_FIXED_BANDS:
                         if _lo <= _pk < _hi:
