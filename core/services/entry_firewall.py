@@ -3115,22 +3115,25 @@ def evaluate_symmetric_dual_channel_early_entry(
                 "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
             }
 
-    # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）與 EMA5 最小有效斜率門檻
+    # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）與輕量 EMA5 最小有效斜率門檻 ＋ 轉向第一根強力動能豁免
     m1_up = (mid1 - mid1_prev) > 0.0
     m1_dn = (mid1 - mid1_prev) < 0.0
+    o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
     ema5_slope_valid = ema5_valid and math.isfinite(ema5_prev)
     ema5_delta = (ema5 - ema5_prev) if ema5_slope_valid else 0.0
     base_min_ema5_slope = (
-        max(0.03 * atr1, 0.00015 * ema5)
+        max(0.015 * atr1, 0.00008 * ema5)
         if (ema5_slope_valid and atr1 > 0.0)
         else 0.0
     )
     min_slope_a = base_min_ema5_slope
     min_slope_b = 0.5 * base_min_ema5_slope
-    e5_up = (not ema5_slope_valid) or (ema5_delta > min_slope_a)
-    e5_dn = (not ema5_slope_valid) or (ema5_delta < -min_slope_a)
-    e5_up_b = (not ema5_slope_valid) or (ema5_delta > min_slope_b)
-    e5_dn_b = (not ema5_slope_valid) or (ema5_delta < -min_slope_b)
+    strong_body_long = bool(atr1 > 0.0 and (c1 - o1) > 0.6 * atr1 and ema5_delta > 0.0)
+    strong_body_short = bool(atr1 > 0.0 and (o1 - c1) > 0.6 * atr1 and ema5_delta < 0.0)
+    e5_up = (not ema5_slope_valid) or (ema5_delta > min_slope_a) or strong_body_long
+    e5_dn = (not ema5_slope_valid) or (ema5_delta < -min_slope_a) or strong_body_short
+    e5_up_b = (not ema5_slope_valid) or (ema5_delta > min_slope_b) or strong_body_long
+    e5_dn_b = (not ema5_slope_valid) or (ema5_delta < -min_slope_b) or strong_body_short
     ema5_center_ratio = (abs(ema5 - mid1) / kc_w) if ema5_valid else 1.0
 
     # 15M KC 中軌逆勢判定（供通道 B 標記 counter_15m_trend，縮短橫盤超時至 4 根）
@@ -3168,8 +3171,13 @@ def evaluate_symmetric_dual_channel_early_entry(
         and (body1 > 3.0 * atr1 or (lower_wick1 > 2.5 * max(body1, 0.2 * atr1) and lower_wick1 > 1.2 * atr1))
     )
     if htf_valid:
-        fresh_break_long = (c1 > (htf_curr + ch_b_buf)) or intrabar_htf_break_long
-        fresh_break_short = (c1 < (htf_curr - ch_b_buf)) or intrabar_htf_break_short
+        # 通道 B 新鮮度限制：僅限剛突破／剛跌破大週期棕色線後 1～2 根已收線 K 棒內觸發，超過 2 根不追高追低
+        c_prev1 = float(closes_1m.iloc[-2]) if len(closes_1m) >= 2 else c1
+        c_prev2 = float(closes_1m.iloc[-3]) if len(closes_1m) >= 3 else c1
+        within_2_bars_long = (c_prev2 <= htf_curr) or (c_prev1 <= htf_curr) or (intrabar_htf_break_long and c1 <= htf_curr)
+        within_2_bars_short = (c_prev2 >= htf_curr) or (c_prev1 >= htf_curr) or (intrabar_htf_break_short and c1 >= htf_curr)
+        fresh_break_long = ((c1 > (htf_curr + ch_b_buf)) or intrabar_htf_break_long) and within_2_bars_long
+        fresh_break_short = ((c1 < (htf_curr - ch_b_buf)) or intrabar_htf_break_short) and within_2_bars_short
         _ch_b_meta = {
             "channel": "B",
             "ch_b_buf": ch_b_buf,

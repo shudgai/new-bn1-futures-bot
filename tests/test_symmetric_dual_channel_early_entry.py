@@ -41,6 +41,7 @@ def test_channel_b_zero_buffer_and_3pct_center_and_intrabar_breakout(side):
     # 1. 剛突破棕色線（無額外緩衝）即直接由通道 B 放行
     barely_px = 1.0002 if side == "LONG" else 0.9998
     df_1m_barely = _bars_1m(side, close=barely_px, ema5=1.0001 if side == "LONG" else 0.9999, ema5_prev=0.9999 if side == "LONG" else 1.0001, mid=1.000, mid_prev=1.0001 if side == "LONG" else 0.9999)
+    df_1m_barely.loc[1, "close"] = 0.9995 if side == "LONG" else 1.0005  # 前一根尚在棕色線內，當根剛突破
     ok_b1, code_b1, _, det_b1 = evaluate_symmetric_dual_channel_early_entry(side, df_1m_barely, df_5m, barely_px)
     assert ok_b1 is True and code_b1 == f"PERMIT_EARLY_CHANNEL_B_{side}" and det_b1["ch_b_buf"] == 0.0
 
@@ -211,16 +212,16 @@ def test_ema5_flat_slope_asymmetric_channel_a_vs_channel_b(side):
     """多空對稱 EMA5 走平門檻：通道 A 走平攔截、通道 B 減半門檻放行、拉出有效斜率自動解鎖。"""
     s = 1.0 if side == "LONG" else -1.0
     expected_flat = "BLOCK_LONG_EMA5_FLAT" if side == "LONG" else "BLOCK_SHORT_EMA5_FLAT"
-    # atr=0.3 -> base_min = max(0.03*0.3=0.009, 0.00015*100=0.015) = 0.015; channel B min = 0.0075
-    # 1. 通道 A：EMA5 變化僅 0.010 (< 0.015) -> 攔截 BLOCK_*_EMA5_FLAT
+    # atr=0.3 -> base_min = max(0.015*0.3=0.0045, 0.00008*100=0.008) = 0.008; channel B min = 0.004
+    # 1. 通道 A：EMA5 變化僅 0.005 (< 0.008) 且實體 0.05 (< 0.18) -> 攔截 BLOCK_*_EMA5_FLAT
     df5_a = pd.DataFrame({"kc_middle": [105.0, 105.0, 105.0] if s > 0 else [95.0, 95.0, 95.0]})
     df1_a_flat = pd.DataFrame({
-        "open": [100.0, 100.0, 100.0 + 0.10 * s],
-        "close": [100.0, 100.0 + 0.10 * s, 100.0 + 0.30 * s],
+        "open": [100.0, 100.0, 100.0 + 0.25 * s],
+        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.30 * s],
         "kc_middle": [100.0, 100.0, 100.0 + 0.05 * s],
         "kc_upper": [100.5, 100.5, 100.5],
         "kc_lower": [99.5, 99.5, 99.5],
-        "ema5": [100.0, 100.0 + 0.19 * s, 100.0 + 0.20 * s],  # delta = 0.010 < 0.015
+        "ema5": [100.0, 100.0 + 0.195 * s, 100.0 + 0.200 * s],  # delta = 0.005 (< 0.008, > 0.004)
         "atr": [0.3, 0.3, 0.3],
     })
     ok_a1, code_a1, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_a_flat, df5_a, float(df1_a_flat["close"].iloc[-1]))
@@ -237,3 +238,45 @@ def test_ema5_flat_slope_asymmetric_channel_a_vs_channel_b(side):
     df1_a_unlock.loc[2, "ema5"] = 100.0 + 0.20 * s  # delta = 0.05 > 0.015
     ok_a2, code_a2, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_a_unlock, df5_a, float(df1_a_unlock["close"].iloc[-1]))
     assert ok_a2 is True and code_a2 == f"PERMIT_EARLY_CHANNEL_A_{side}"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_ema5_momentum_exemption_and_channel_b_2bar_freshness(side):
+    """死魚走平攔截、轉向第 1 根強力實體 (>0.6 ATR) 豁免秒開、突破超過 2 根後通道 B 不再追高追低。"""
+    s = 1.0 if side == "LONG" else -1.0
+    expected_flat = "BLOCK_LONG_EMA5_FLAT" if side == "LONG" else "BLOCK_SHORT_EMA5_FLAT"
+    # atr=0.3 -> base_min = max(0.015*0.3=0.0045, 0.00008*100=0.008) = 0.008
+    df5_a = pd.DataFrame({"kc_middle": [105.0, 105.0, 105.0] if s > 0 else [95.0, 95.0, 95.0]})
+
+    # 1. 死魚走平（ema5_delta=0.003 < 0.008 且實體 0.05 < 0.6*0.3=0.18）-> 攔截
+    df1_flat = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.25 * s],
+        "close": [100.0, 100.0 + 0.10 * s, 100.0 + 0.30 * s],  # body = 0.05
+        "kc_middle": [100.0, 100.0, 100.0 + 0.05 * s],
+        "kc_upper": [100.5, 100.5, 100.5],
+        "kc_lower": [99.5, 99.5, 99.5],
+        "ema5": [100.0, 100.0 + 0.197 * s, 100.0 + 0.200 * s],  # delta = 0.003 < 0.008
+        "atr": [0.3, 0.3, 0.3],
+    })
+    ok1, code1, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_flat, df5_a, float(df1_flat["close"].iloc[-1]))
+    assert ok1 is False and code1 == expected_flat
+
+    # 2. 轉向第 1 根強力同向實體（body = 0.25 > 0.18）且 ema5_delta 同向 -> 豁免走平門檻直接放行！
+    df1_strong = df1_flat.copy()
+    df1_strong.loc[2, "open"] = 100.0 + 0.05 * s  # body = 0.25 > 0.6 * 0.3
+    ok2, code2, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_strong, df5_a, float(df1_strong["close"].iloc[-1]))
+    assert ok2 is True and code2 == f"PERMIT_EARLY_CHANNEL_A_{side}"
+
+    # 3. 價格已在棕色線同側運行超過 2 根（closes[-3], [-2], [-1] 全在棕色線外）-> 通道 B 不得再觸發，改由通道 A 處理
+    df5_stale = pd.DataFrame({"kc_middle": [100.0 + 0.10 * s, 100.0 + 0.10 * s, 100.0 + 0.10 * s]})
+    df1_stale = pd.DataFrame({
+        "open": [100.0 + 0.20 * s, 100.0 + 0.25 * s, 100.0 + 0.30 * s],
+        "close": [100.0 + 0.25 * s, 100.0 + 0.30 * s, 100.0 + 0.40 * s],
+        "kc_middle": [100.0, 100.0 + 0.02 * s, 100.0 + 0.05 * s],
+        "kc_upper": [100.5, 100.5, 100.5],
+        "kc_lower": [99.5, 99.5, 99.5],
+        "ema5": [100.0 + 0.15 * s, 100.0 + 0.20 * s, 100.0 + 0.25 * s],
+        "atr": [0.3, 0.3, 0.3],
+    })
+    ok3, code3, _, meta3 = evaluate_symmetric_dual_channel_early_entry(side, df1_stale, df5_stale, float(df1_stale["close"].iloc[-1]))
+    assert ok3 is True and code3 == f"PERMIT_EARLY_CHANNEL_A_{side}" and meta3.get("channel") == "A"
