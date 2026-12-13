@@ -3161,11 +3161,11 @@ def evaluate_symmetric_dual_channel_early_entry(
     lower_wick1 = max(0.0, min(o1, c1) - lo1)
     extreme_blowoff_long = (
         atr1 > 0.0
-        and (body1 > 2.5 * atr1 or (upper_wick1 > 2.5 * max(body1, 0.2 * atr1) and upper_wick1 > 1.2 * atr1))
+        and (body1 > 3.0 * atr1 or (upper_wick1 > 2.5 * max(body1, 0.2 * atr1) and upper_wick1 > 1.2 * atr1))
     )
     extreme_blowoff_short = (
         atr1 > 0.0
-        and (body1 > 2.5 * atr1 or (lower_wick1 > 2.5 * max(body1, 0.2 * atr1) and lower_wick1 > 1.2 * atr1))
+        and (body1 > 3.0 * atr1 or (lower_wick1 > 2.5 * max(body1, 0.2 * atr1) and lower_wick1 > 1.2 * atr1))
     )
     if htf_valid:
         fresh_break_long = (c1 > (htf_curr + ch_b_buf)) or intrabar_htf_break_long

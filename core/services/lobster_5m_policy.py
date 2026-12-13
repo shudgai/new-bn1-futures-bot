@@ -564,7 +564,8 @@ def evaluate_lobster_3m1m_entry(
         from core.services.entry_firewall import evaluate_symmetric_dual_channel_early_entry
         _ch_b_relay_ok = False
         _ch_b_relay_meta = {}
-        _closed_15m_arg = frame_15m.iloc[:-1] if (frame_15m is not None and len(frame_15m) >= 3) else None
+        _f15_raw = (getattr(frame_1m, "attrs", {}) or {}).get("frame_15m") if frame_1m is not None else None
+        _closed_15m_arg = _f15_raw.iloc[:-1] if (_f15_raw is not None and len(_f15_raw) >= 3) else None
         _probe_sides = [side_hint] if side_hint in {"LONG", "SHORT"} else ["LONG", "SHORT"]
         for _ps in _probe_sides:
             _dc_ok, _dc_code, _dc_msg, _dc_meta = evaluate_symmetric_dual_channel_early_entry(
