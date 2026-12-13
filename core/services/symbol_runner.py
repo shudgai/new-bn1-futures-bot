@@ -5064,8 +5064,8 @@ async def _run_step4_dry_run_pipeline(
                     or reason_upper == "EARLY_BREAKOUT_FAKEOUT_EXIT"
                 )
 
-                # 開倉後，只要中軌及大週期沒變方向就不要平倉（僅保留極端硬止損與手動平倉）
-                if not is_hard_disaster_stop and not is_partial_take_profit and not is_lobster_kc_exit:
+                # 開倉後，只要中軌及大週期沒變方向就不要平倉（所有 EMERGENCY_* 鎖利/潰敗/破中軌逃命無條件放行）
+                if not is_hard_disaster_stop and not is_emergency and not is_partial_take_profit and not is_lobster_kc_exit:
                     pos_side = sm.current_position.side.value if sm.current_position else ""
                     from core.services.candle_data import kc_midline_exit_hold_evidence
 
