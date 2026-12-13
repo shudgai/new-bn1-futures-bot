@@ -523,12 +523,20 @@ def evaluate_lobster_3m1m_entry(
 
         from core.config import SLIPPAGE_PCT, TAKER_FEE_RATE
         round_trip_cost_pct = 2.0 * (max(0.0, float(TAKER_FEE_RATE)) + max(0.0, float(SLIPPAGE_PCT)))
-        expected_move_pct = (atr_1m / quote_value) if quote_value > 0 else 0.0
-        if round_trip_cost_pct > 0 and expected_move_pct < 2.0 * round_trip_cost_pct:
+        try:
+            _r5_high = float(closed_1m["high"].iloc[-5:].max())
+            _r5_low = float(closed_1m["low"].iloc[-5:].min())
+            _recent_5_range = max(0.0, _r5_high - _r5_low) if (math.isfinite(_r5_high) and math.isfinite(_r5_low)) else 0.0
+        except (KeyError, TypeError, ValueError, IndexError):
+            _recent_5_range = 0.0
+        effective_vol_move = max(atr_1m, _recent_5_range * 0.35)
+        expected_move_pct = (effective_vol_move / quote_value) if quote_value > 0 else 0.0
+        if round_trip_cost_pct > 0 and expected_move_pct < 1.2 * round_trip_cost_pct:
             return None, "BLOCKED_LOW_EXPECTED_VOLATILITY_COST_COVERAGE", {
                 **evidence,
                 "expected_move_pct": expected_move_pct,
-                "min_cost_covered_move_pct": 2.0 * round_trip_cost_pct,
+                "min_cost_covered_move_pct": 1.2 * round_trip_cost_pct,
+                "effective_vol_move": effective_vol_move,
             }
 
         from core.services.entry_firewall import check_consecutive_loss_cooldown
