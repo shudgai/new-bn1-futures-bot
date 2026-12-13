@@ -3172,10 +3172,30 @@ def evaluate_symmetric_dual_channel_early_entry(
                 "close_1m": c1, "ema5_1m": ema5, "quote": quote_val, "tick_tol": tick_tol,
             }
 
+    # 3b. 多空嚴格對稱：1M KC 中軌同側位置 ＋ 陰陽線方向確認（明確不限制 1M KC 中軌斜率，避免延誤 V 轉）
+    o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+    if side_u == "LONG":
+        if not (c1 > mid1 and ((not ema5_valid) or ema5 > mid1)):
+            return False, "BLOCK_LONG_BELOW_1M_KC_MID", "價格或EMA5未站穩1M KC中軌上方禁多", {
+                "close_1m": c1, "ema5_1m": ema5, "kc_mid_1m": mid1,
+            }
+        if not (c1 > o1):
+            return False, "BLOCK_LONG_BEARISH_CANDLE", "已收線為陰線或十字線，禁止開多", {
+                "open_1m": o1, "close_1m": c1,
+            }
+    else:
+        if not (c1 < mid1 and ((not ema5_valid) or ema5 < mid1)):
+            return False, "BLOCK_SHORT_ABOVE_1M_KC_MID", "價格或EMA5未跌破1M KC中軌下方禁空", {
+                "close_1m": c1, "ema5_1m": ema5, "kc_mid_1m": mid1,
+            }
+        if not (c1 < o1):
+            return False, "BLOCK_SHORT_BULLISH_CANDLE", "已收線為陽線或十字線，禁止開空", {
+                "open_1m": o1, "close_1m": c1,
+            }
+
     # 1M 核心動能斜率（即時相鄰差值 val[-1] - val[-2]）與輕量 EMA5 最小有效斜率門檻 ＋ 轉向第一根強力動能豁免
     m1_up = (mid1 - mid1_prev) > 0.0
     m1_dn = (mid1 - mid1_prev) < 0.0
-    o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
     ema5_slope_valid = ema5_valid and math.isfinite(ema5_prev)
     ema5_delta = (ema5 - ema5_prev) if ema5_slope_valid else 0.0
     base_min_ema5_slope = (
@@ -3280,8 +3300,8 @@ def evaluate_symmetric_dual_channel_early_entry(
             return False, "BLOCK_LONG_EMA5_FLAT", "1M EMA5走平禁開多", {
                 "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_a, "channel": "A",
             }
-        if not (m1_up and ema5 > mid1 and c1 > mid1):
-            return False, "BLOCKED_CHANNEL_A_1M_NOT_ALIGNED_LONG", "1M中軌或EMA5未向上禁多", {}
+        if not (((not ema5_valid) or ema5 > mid1) and c1 > mid1):
+            return False, "BLOCK_LONG_BELOW_1M_KC_MID", "價格或EMA5未站穩1M KC中軌上方禁多", {}
         if htf_valid and c1 < htf_curr and (htf_curr - quote_val) <= 1.5 * round_trip_fee:
             return False, "BLOCKED_CHANNEL_A_HTF_ROOM_LONG", "距棕色線空間不足禁多", {}
         return True, "PERMIT_EARLY_CHANNEL_A_LONG", "通道A早期點火開多", {"channel": "A", "htf_fallback": not htf_valid}
@@ -3290,8 +3310,8 @@ def evaluate_symmetric_dual_channel_early_entry(
             return False, "BLOCK_SHORT_EMA5_FLAT", "1M EMA5走平禁開空", {
                 "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_a, "channel": "A",
             }
-        if not (m1_dn and ema5 < mid1 and c1 < mid1):
-            return False, "BLOCKED_CHANNEL_A_1M_NOT_ALIGNED_SHORT", "1M中軌或EMA5未向下禁空", {}
+        if not (((not ema5_valid) or ema5 < mid1) and c1 < mid1):
+            return False, "BLOCK_SHORT_ABOVE_1M_KC_MID", "價格或EMA5未跌破1M KC中軌下方禁空", {}
         if htf_valid and c1 > htf_curr and (quote_val - htf_curr) <= 1.5 * round_trip_fee:
             return False, "BLOCKED_CHANNEL_A_HTF_ROOM_SHORT", "距棕色線空間不足禁空", {}
         return True, "PERMIT_EARLY_CHANNEL_A_SHORT", "通道A早期點火開空", {"channel": "A", "htf_fallback": not htf_valid}
@@ -3302,7 +3322,6 @@ def evaluate_symmetric_dual_channel_early_entry(
 # ===========================================================================
 _STRUCTURAL_REVERSAL_EXIT_KEYWORDS = (
     "EMERGENCY_HTF_LINE_BREAK",
-    "EMERGENCY_HTF_SLOPE_STALL_EXIT",
     "STRUCTURE_BREAK_EXIT",
     "EMERGENCY_1M_MID_CROSS",
     "REVERSAL",
@@ -3316,6 +3335,9 @@ _NON_REVERSAL_EXIT_KEYWORDS = (
     "SPIKE_EXIT",
     "OUTER_COLLAPSE",
     "CIRCUIT_BREAKER",
+    "SLOPE_STALL",
+    "TIMEOUT",
+    "MANUAL",
 )
 
 
@@ -3341,13 +3363,38 @@ def evaluate_conditional_symmetric_flip(
     fee_rate: float = 0.0005,
     consecutive_loss_cooldown_until_ts: float = 0.0,
     closed_15m=None,
+    position_amt: float = 0.0,
+    local_ledger_cleared: bool = True,
+    current_bar_ts: int = 0,
+    last_flip_bar_ts: int = 0,
+    available_balance: float | None = None,
+    leverage: float = 5.0,
+    safety_buffer_ratio: float = 0.92,
 ) -> tuple[bool, str, str, dict]:
-    """多空嚴格對稱同根 K 線有條件即時反手評估（不設額外延遲冷卻，未通過則維持空手）。"""
+    """多空嚴格對稱同根 K 線有條件即時反手評估（含歸零檢查、單根限1次、餘額重算與峰值歸零）。"""
     exited_u = str(exited_side or "").upper()
     if exited_u not in {"LONG", "SHORT"}:
         return False, "BLOCK_DATA_NOT_READY", "無效原持倉方向", {}
     target_side = "LONG" if exited_u == "SHORT" else "SHORT"
     side_zh = "多" if target_side == "LONG" else "空"
+
+    # 0a. 前置安全確認：原持倉必須完全平倉歸零且本地帳本已清空
+    if abs(float(position_amt or 0.0)) > 1e-12 or not bool(local_ledger_cleared):
+        return (
+            False,
+            f"FLIP_{target_side}_BLOCKED_UNCLOSED_POS",
+            "原持倉尚未完全平倉歸零，攔截反手",
+            {"position_amt": float(position_amt or 0.0), "local_ledger_cleared": bool(local_ledger_cleared)},
+        )
+
+    # 0b. 單根 K 線最多反手 1 次
+    if current_bar_ts > 0 and last_flip_bar_ts == current_bar_ts:
+        return (
+            False,
+            f"FLIP_{target_side}_BLOCKED_SAME_BAR_LIMIT",
+            "單根K線已反手一次，攔截同根重複反手",
+            {"current_bar_ts": current_bar_ts},
+        )
 
     # ① 平倉性質必須為「結構反轉平倉」
     if not is_structural_reversal_exit(exit_reason):
@@ -3445,15 +3492,23 @@ def evaluate_conditional_symmetric_flip(
             {"sub_reason": fw_code, **(fw_meta or {})},
         )
 
+    recomputed_notional = None
+    if available_balance is not None and math.isfinite(float(available_balance)) and float(available_balance) > 0:
+        recomputed_notional = round(float(available_balance) * float(safety_buffer_ratio) * float(leverage), 4)
+
     return (
         True,
         f"PERMIT_SYMMETRIC_FLIP_{target_side}",
         f"結構反轉即時反手開{side_zh}",
         {
             "flip_side": target_side,
+            "chart_label": "反手買多" if target_side == "LONG" else "反手賣空",
             "exit_reason": str(exit_reason or ""),
             "htf_buf": htf_buf,
             "firewall_code": fw_code,
+            "reset_profit_lock_state": True,
+            "reset_peak_roi": 0.0,
+            "recomputed_notional": recomputed_notional,
             **(fw_meta or {}),
         },
     )

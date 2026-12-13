@@ -608,14 +608,24 @@ def evaluate_lobster_3m1m_entry(
                 _c1_val = float(row_1m["close"])
                 _ib_long = bool(_ch_b_relay_meta.get("intrabar_break")) and side_hint == "LONG"
                 _ib_short = bool(_ch_b_relay_meta.get("intrabar_break")) and side_hint == "SHORT"
-                if side_hint == "LONG" and not ((_c1_val > _ema5_val or _ib_long) and quote_value >= (_ema5_val - _tick_tol)):
-                    return None, "BLOCK_LONG_PRICE_BELOW_EMA5", {
-                        **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
-                    }
-                if side_hint == "SHORT" and not ((_c1_val < _ema5_val or _ib_short) and quote_value <= (_ema5_val + _tick_tol)):
-                    return None, "BLOCK_SHORT_PRICE_ABOVE_EMA5", {
-                        **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
-                    }
+                if side_hint == "LONG":
+                    if not ((_c1_val > _ema5_val or _ib_long) and quote_value >= (_ema5_val - _tick_tol)):
+                        return None, "BLOCK_LONG_PRICE_BELOW_EMA5", {
+                            **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
+                        }
+                    if not (_c1_val > float(row_1m["kc_middle"]) and _ema5_val > float(row_1m["kc_middle"])):
+                        return None, "BLOCK_LONG_BELOW_1M_KC_MID", evidence
+                    if not (_c1_val > float(row_1m["open"])):
+                        return None, "BLOCK_LONG_BEARISH_CANDLE", evidence
+                if side_hint == "SHORT":
+                    if not ((_c1_val < _ema5_val or _ib_short) and quote_value <= (_ema5_val + _tick_tol)):
+                        return None, "BLOCK_SHORT_PRICE_ABOVE_EMA5", {
+                            **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
+                        }
+                    if not (_c1_val < float(row_1m["kc_middle"]) and _ema5_val < float(row_1m["kc_middle"])):
+                        return None, "BLOCK_SHORT_ABOVE_1M_KC_MID", evidence
+                    if not (_c1_val < float(row_1m["open"])):
+                        return None, "BLOCK_SHORT_BULLISH_CANDLE", evidence
 
         if not _ch_b_relay_ok:
             if side_hint == "LONG" and quote_value > (

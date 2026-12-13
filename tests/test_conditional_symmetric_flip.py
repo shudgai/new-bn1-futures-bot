@@ -97,3 +97,72 @@ def test_symmetric_flip_blocked_by_firewall_or_cooldown(exited_side, target_side
     )
     assert ok3 is False and code3 == f"FLIP_{target_side}_BLOCKED_FIREWALL"
     assert meta3.get("sub_reason") == "COOLDOWN_CONSECUTIVE_LOSS"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_kc_mid_same_side_allows_opposing_slope_and_blocks_wrong_candle(side):
+    """1M KC 中軌同側即可放行（即使中軌斜率仍逆向），但紅K禁多／綠K禁空／未站上中軌禁開。"""
+    from core.services.entry_firewall import evaluate_symmetric_dual_channel_early_entry
+    s = 1.0 if side == "LONG" else -1.0
+    df1, df5, quote = _make_frames(side, htf_aligned=True)
+    # 故意讓 1M KC 中軌斜率逆向（LONG 時 mid 仍微幅向下；SHORT 時 mid 仍微幅向上）
+    df1["kc_middle"] = [1.000 + 0.002 * s, 1.000 + 0.001 * s, 1.000]
+    ok, code, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1, df5, quote)
+    assert ok is True
+
+    # 陰陽線逆勢（或十字線）-> BLOCK_LONG_BEARISH_CANDLE / BLOCK_SHORT_BULLISH_CANDLE
+    df1_doji = df1.copy()
+    df1_doji.loc[2, "open"] = df1_doji.loc[2, "close"]
+    ok_d, code_d, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_doji, df5, quote)
+    assert ok_d is False
+    assert code_d == ("BLOCK_LONG_BEARISH_CANDLE" if side == "LONG" else "BLOCK_SHORT_BULLISH_CANDLE")
+
+    # EMA5 未站上/跌破 1M KC 中軌 -> BLOCK_LONG_BELOW_1M_KC_MID / BLOCK_SHORT_ABOVE_1M_KC_MID
+    df1_mid = df1.copy()
+    df1_mid.loc[2, "ema5"] = 1.000 - 0.001 * s
+    ok_m, code_m, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_mid, df5, quote)
+    assert ok_m is False
+    assert code_m == ("BLOCK_LONG_BELOW_1M_KC_MID" if side == "LONG" else "BLOCK_SHORT_ABOVE_1M_KC_MID")
+
+
+@pytest.mark.parametrize("exited_side,target_side", [("SHORT", "LONG"), ("LONG", "SHORT")])
+def test_symmetric_flip_unclosed_same_bar_limit_and_reset_metadata(exited_side, target_side):
+    """原倉未歸零、本地帳本未清空、同根重複反手、超時/手動平倉皆攔截；放行時重算餘額並重置峰值與標記。"""
+    df1, df5, quote = _make_frames(target_side, htf_aligned=True)
+    # 1. 原持倉未歸零 / 本地帳本未清空
+    ok_u1, code_u1, _, _ = evaluate_conditional_symmetric_flip(
+        exited_side, f"EMERGENCY_HTF_LINE_BREAK_{exited_side}", df1, df5, quote,
+        symbol="TEST_FLIP_SAFE/USDT", now_ts=5000.0, position_amt=10.0,
+    )
+    assert ok_u1 is False and code_u1 == f"FLIP_{target_side}_BLOCKED_UNCLOSED_POS"
+
+    ok_u2, code_u2, _, _ = evaluate_conditional_symmetric_flip(
+        exited_side, f"EMERGENCY_HTF_LINE_BREAK_{exited_side}", df1, df5, quote,
+        symbol="TEST_FLIP_SAFE/USDT", now_ts=5000.0, local_ledger_cleared=False,
+    )
+    assert ok_u2 is False and code_u2 == f"FLIP_{target_side}_BLOCKED_UNCLOSED_POS"
+
+    # 2. 單根 K 線已反手 1 次
+    ok_sb, code_sb, _, _ = evaluate_conditional_symmetric_flip(
+        exited_side, f"EMERGENCY_HTF_LINE_BREAK_{exited_side}", df1, df5, quote,
+        symbol="TEST_FLIP_SAFE/USDT", now_ts=5000.0, current_bar_ts=1797150000, last_flip_bar_ts=1797150000,
+    )
+    assert ok_sb is False and code_sb == f"FLIP_{target_side}_BLOCKED_SAME_BAR_LIMIT"
+
+    # 3. 超時/手動平倉黑名單
+    ok_to, code_to, _, _ = evaluate_conditional_symmetric_flip(
+        exited_side, f"EMERGENCY_HTF_SLOPE_STALL_EXIT_{exited_side}", df1, df5, quote,
+        symbol="TEST_FLIP_SAFE/USDT", now_ts=5000.0,
+    )
+    assert ok_to is False and code_to == f"FLIP_{target_side}_BLOCKED_NON_REVERSAL"
+
+    # 4. 放行時回傳重算可用餘額名義倉位、重置峰值與「反手買多/反手賣空」標籤
+    ok_go, code_go, _, meta_go = evaluate_conditional_symmetric_flip(
+        exited_side, f"EMERGENCY_HTF_LINE_BREAK_{exited_side}", df1, df5, quote,
+        symbol="TEST_FLIP_SAFE/USDT", now_ts=5000.0, current_bar_ts=1797150060, last_flip_bar_ts=1797150000,
+        available_balance=120.0, leverage=5.0, safety_buffer_ratio=0.92,
+    )
+    assert ok_go is True and code_go == f"PERMIT_SYMMETRIC_FLIP_{target_side}"
+    assert meta_go["reset_profit_lock_state"] is True and meta_go["reset_peak_roi"] == 0.0
+    assert meta_go["recomputed_notional"] == round(120.0 * 0.92 * 5.0, 4)
+    assert meta_go["chart_label"] == ("反手買多" if target_side == "LONG" else "反手賣空")

@@ -1318,6 +1318,22 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "仍有持倉或未結算平倉單禁開新倉", "本地持倉尚未完全歸零或仍有未結算平倉單，禁止新開倉"
     if "PERMIT_EARLY_CHANNEL_B" in r:
         return "通道B強勢突破棕色線開倉", "單根收盤強勢突破棕色線（含防毛刺緩衝）且 1M 中軌與 EMA5 同向"
+    if "BLOCK_LONG_BELOW_1M_KC_MID" in r:
+        return "未站穩1M中軌禁多", "已收線收盤價或 EMA5 未站穩於 1M KC 中軌上方，禁止開多"
+    if "BLOCK_SHORT_ABOVE_1M_KC_MID" in r:
+        return "未跌破1M中軌禁空", "已收線收盤價或 EMA5 未跌破於 1M KC 中軌下方，禁止開空"
+    if "BLOCK_LONG_BEARISH_CANDLE" in r:
+        return "紅K/十字線禁開多", "已收線 K 棒非陽線（close <= open），禁止開多"
+    if "BLOCK_SHORT_BULLISH_CANDLE" in r:
+        return "綠K/十字線禁開空", "已收線 K 棒非陰線（close >= open），禁止開空"
+    if "FLIP_LONG_BLOCKED_SAME_BAR_LIMIT" in r:
+        return "單根已反手攔截開多", "同一根 1M K 線已反手一次，禁止同根重複反手開多"
+    if "FLIP_SHORT_BLOCKED_SAME_BAR_LIMIT" in r:
+        return "單根已反手攔截開空", "同一根 1M K 線已反手一次，禁止同根重複反手開空"
+    if "FLIP_LONG_BLOCKED_UNCLOSED_POS" in r:
+        return "原倉未歸零攔截反手多", "原持倉尚未完全平倉歸零或本地帳本未清空，禁止反手開多"
+    if "FLIP_SHORT_BLOCKED_UNCLOSED_POS" in r:
+        return "原倉未歸零攔截反手空", "原持倉尚未完全平倉歸零或本地帳本未清空，禁止反手開空"
     if "FLIP_LONG_BLOCKED_NON_REVERSAL" in r:
         return "非結構反轉不反手開多", "平空原因為純止盈或緊急止損（非結構反轉），僅平倉不反手開多"
     if "FLIP_SHORT_BLOCKED_NON_REVERSAL" in r:

@@ -14,7 +14,7 @@ def _bars_1m(side: str, *, close: float, ema5: float, ema5_prev: float, mid: flo
     return _df([
         {"open": mid_prev, "close": mid_prev, "ema5": ema5_prev, "kc_middle": mid_prev, "kc_upper": mid_prev + 0.015, "kc_lower": mid_prev - 0.015, "atr": 0.004, "is_closed": True},
         {"open": mid_prev, "close": mid_prev, "ema5": ema5_prev, "kc_middle": mid_prev, "kc_upper": mid_prev + 0.015, "kc_lower": mid_prev - 0.015, "atr": 0.004, "is_closed": True},
-        {"open": close, "close": close, "ema5": ema5, "kc_middle": mid, "kc_upper": mid + 0.015, "kc_lower": mid - 0.015, "atr": 0.004, "is_closed": True},
+        {"open": close - 0.001 if side == "LONG" else close + 0.001, "close": close, "ema5": ema5, "kc_middle": mid, "kc_upper": mid + 0.015, "kc_lower": mid - 0.015, "atr": 0.004, "is_closed": True},
     ])
 
 
