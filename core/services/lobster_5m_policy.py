@@ -559,44 +559,64 @@ def evaluate_lobster_3m1m_entry(
             else "SHORT" if (short_macro or early_short_macro)
             else None
         )
-        if side_hint == "LONG" and quote_value > (
-            float(row_1m["kc_upper"])
-            + max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
-        ):
-            return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
-        if side_hint == "SHORT" and quote_value < (
-            float(row_1m["kc_lower"])
-            - max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
-        ):
-            return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
+
+        # 雙通道早進場（通道 B：突破大週期棕色線 1~2 根內接力開倉，豁免 1M 外軌超買/天花板夾殺，多空對稱）
+        from core.services.entry_firewall import evaluate_symmetric_dual_channel_early_entry
+        _ch_b_relay_ok = False
+        _ch_b_relay_meta = {}
+        _probe_sides = [side_hint] if side_hint in {"LONG", "SHORT"} else ["LONG", "SHORT"]
+        for _ps in _probe_sides:
+            _dc_ok, _dc_code, _dc_msg, _dc_meta = evaluate_symmetric_dual_channel_early_entry(
+                _ps, closed_1m, closed_5m, quote_value,
+            )
+            if _dc_ok and _dc_meta.get("channel") == "B":
+                _ch_b_relay_ok = True
+                _ch_b_relay_meta = _dc_meta
+                side_hint = _ps
+                evidence["dual_channel_code"] = _dc_code
+                evidence["dual_channel_relay"] = True
+                break
+
+        if not _ch_b_relay_ok:
+            if side_hint == "LONG" and quote_value > (
+                float(row_1m["kc_upper"])
+                + max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
+            ):
+                return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
+            if side_hint == "SHORT" and quote_value < (
+                float(row_1m["kc_lower"])
+                - max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
+            ):
+                return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
         if side_hint is None:
             if long_macro or short_macro:
                 return None, "WAIT_5M_EMA7_REVERSAL_CONFIRMATION", evidence
             return None, "WAIT_5M_EMA7_TREND_OR_SLOPE", evidence
 
-        # 短線動能領先觸發（多空對稱）：1M KC 明確同向且 3M KC 不逆向（向上或走平 / 向下或走平）即可第一時間進場
+        # 短線動能領先觸發（多空對稱）：1M KC 明確同向且 3M KC 不逆向（通道 B 接力允許 1M 剛轉平）
         if side_hint == "LONG":
-            if dir_1m != "UP" or dir_3m == "DOWN":
+            if (not _ch_b_relay_ok) and (dir_1m != "UP" or dir_3m == "DOWN"):
                 return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
             side = "LONG"
         else:
-            if dir_1m != "DOWN" or dir_3m == "UP":
+            if (not _ch_b_relay_ok) and (dir_1m != "DOWN" or dir_3m == "UP"):
                 return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
             side = "SHORT"
 
-        # 第一道前置數值防火牆（排在 Qwen-VL 與資金計算之前）：EMA5 位於 KC 正中央 ±8% 禁開（暫緩不冷卻）
-        from core.services.entry_firewall import evaluate_ema5_kc_center_firewall
-        _ec_ok, _ec_code, _ec_det = evaluate_ema5_kc_center_firewall(side, closed_1m, closed_3m)
-        evidence.update(_ec_det)
-        if not _ec_ok:
-            return None, _ec_code, evidence
+        # 第一道前置數值防火牆（排在 Qwen-VL 與資金計算之前）：EMA5 位於 KC 正中央 ±5% 禁開（暫緩不冷卻）
+        if not _ch_b_relay_ok:
+            from core.services.entry_firewall import evaluate_ema5_kc_center_firewall
+            _ec_ok, _ec_code, _ec_det = evaluate_ema5_kc_center_firewall(side, closed_1m, closed_3m)
+            evidence.update(_ec_det)
+            if not _ec_ok:
+                return None, _ec_code, evidence
 
-        # 妖幣通道開口噴發時，豁免地板追空 / 天花板追多誤殺
+        # 妖幣通道開口噴發或通道 B 突破棕色線接力時，豁免地板追空 / 天花板追多誤殺
         _prev_row_1m = closed_1m.iloc[-2]
         _kc_w_curr = float(row_1m["kc_upper"]) - float(row_1m["kc_lower"])
         _kc_w_prev = float(_prev_row_1m["kc_upper"]) - float(_prev_row_1m["kc_lower"])
         _meme_expanding = _kc_w_curr > _kc_w_prev
-        structure_problem = None if _meme_expanding else _lobster_structure_problem(
+        structure_problem = None if (_meme_expanding or _ch_b_relay_ok) else _lobster_structure_problem(
             side, row_1m, quote_value, atr_1m,
         )
         if structure_problem:

@@ -3077,12 +3077,33 @@ def evaluate_symmetric_dual_channel_early_entry(
     round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
     ch_b_buf = max(DUAL_CH_B_BREAK_ATR_MULT * atr1, DUAL_CH_B_BREAK_PCT * htf_curr) if htf_valid else 0.0
 
-    # ── 通道 B（強勢突破大週期結構線搶進兜底，含微量防毛刺緩衝，無須等大週期斜率翻轉）──
+    # ── 通道 B（強勢突破大週期結構線接力開倉，多空嚴格對稱，含防毛刺緩衝與極端天地針過濾）──
+    # 允許 1M KC 中軌剛轉平（LONG: >= 0 / SHORT: <= 0）且豁免貼近/微幅超出 1M 外軌之夾殺
+    m1_ge_flat = (mid1 - mid1_prev) >= 0.0
+    m1_le_flat = (mid1 - mid1_prev) <= 0.0
+    o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+    h1 = float(closed_1m["high"].iloc[-1]) if "high" in closed_1m.columns else max(o1, c1)
+    lo1 = float(closed_1m["low"].iloc[-1]) if "low" in closed_1m.columns else min(o1, c1)
+    body1 = abs(c1 - o1)
+    upper_wick1 = max(0.0, h1 - max(o1, c1))
+    lower_wick1 = max(0.0, min(o1, c1) - lo1)
+    extreme_blowoff_long = (
+        atr1 > 0.0
+        and (body1 > 2.5 * atr1 or (upper_wick1 > 2.5 * max(body1, 0.2 * atr1) and upper_wick1 > 1.2 * atr1))
+    )
+    extreme_blowoff_short = (
+        atr1 > 0.0
+        and (body1 > 2.5 * atr1 or (lower_wick1 > 2.5 * max(body1, 0.2 * atr1) and lower_wick1 > 1.2 * atr1))
+    )
     if htf_valid:
-        if side_u == "LONG" and c1 > (htf_curr + ch_b_buf) and m1_up and e5_up:
-            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B強勢突破棕色線開多", {"channel": "B", "ch_b_buf": ch_b_buf}
-        if side_u == "SHORT" and c1 < (htf_curr - ch_b_buf) and m1_dn and e5_dn:
-            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B強勢跌破棕色線開空", {"channel": "B", "ch_b_buf": ch_b_buf}
+        # 確認為剛突破後 1~2 根 K 棒內（或前 2 根內剛站上/跌破棕色線）
+        c_prev2 = float(closes_1m.iloc[-3]) if len(closes_1m) >= 3 else c1
+        fresh_break_long = c1 > (htf_curr + ch_b_buf) and (c_prev2 <= (htf_curr + ch_b_buf) or float(closes_1m.iloc[-2]) <= (htf_curr + ch_b_buf) or (c1 > htf_curr + ch_b_buf and m1_ge_flat))
+        fresh_break_short = c1 < (htf_curr - ch_b_buf) and (c_prev2 >= (htf_curr - ch_b_buf) or float(closes_1m.iloc[-2]) >= (htf_curr - ch_b_buf) or (c1 < htf_curr - ch_b_buf and m1_le_flat))
+        if side_u == "LONG" and fresh_break_long and m1_ge_flat and e5_up and not extreme_blowoff_long:
+            return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B突破棕色線接力開多", {"channel": "B", "ch_b_buf": ch_b_buf, "relay_exempt_1m_band": True}
+        if side_u == "SHORT" and fresh_break_short and m1_le_flat and e5_dn and not extreme_blowoff_short:
+            return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B跌破棕色線接力開空", {"channel": "B", "ch_b_buf": ch_b_buf, "relay_exempt_1m_band": True}
 
     # ── 通道 A（早期趨勢點火：±5% 盤整過濾 ＋ 大週期走平/順勢/連2根收斂）──
     if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:

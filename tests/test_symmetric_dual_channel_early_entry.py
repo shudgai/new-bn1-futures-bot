@@ -74,3 +74,33 @@ def test_invalid_htf_fallback_allows_1m_channel_a(side):
     df_5m_nan = _df([{"kc_middle": float("nan")}, {"kc_middle": 0.0}, {"kc_middle": float("nan")}])
     ok, code, _, det = evaluate_symmetric_dual_channel_early_entry(side, df_1m, df_5m_nan, 1.005 if side == "LONG" else 0.995)
     assert ok is True and code == f"PERMIT_EARLY_CHANNEL_A_{side}" and det["htf_fallback"] is True
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_channel_b_relay_flat_1m_mid_and_extreme_blowoff_filter(side):
+    """通道 B 突破棕色線接力：允許 1M 中軌剛轉平且豁免 1M 外軌微幅超出，但過濾極端天地針。"""
+    s = 1.0 if side == "LONG" else -1.0
+    df1 = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.05 * s],
+        "high": [100.2, 100.2, 100.0 + 0.45 * s if s > 0 else 100.05],
+        "low": [99.8, 99.8, 99.95 if s > 0 else 100.0 - 0.45 * s],
+        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.42 * s],
+        "kc_middle": [100.0, 100.0, 100.0],
+        "kc_upper": [100.3, 100.3, 100.3],
+        "kc_lower": [99.7, 99.7, 99.7],
+        "ema5": [100.0, 100.05 if s > 0 else 99.95, 100.0 + 0.25 * s],
+        "atr": [0.3, 0.3, 0.3],
+    })
+    df5 = pd.DataFrame({
+        "kc_middle": [100.0 + 0.3 * s, 100.0 + 0.2 * s, 100.0 + 0.1 * s],
+    })
+    ok, code, _, meta = evaluate_symmetric_dual_channel_early_entry(side, df1, df5, float(df1["close"].iloc[-1]))
+    assert ok is True
+    assert code == f"PERMIT_EARLY_CHANNEL_B_{side}"
+    assert meta.get("relay_exempt_1m_band") is True
+
+    df1_blowoff = df1.copy()
+    df1_blowoff.loc[2, "open"] = 100.0
+    df1_blowoff.loc[2, "close"] = 100.0 + 1.0 * s
+    ok2, code2, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_blowoff, df5, float(df1_blowoff["close"].iloc[-1]))
+    assert code2 != f"PERMIT_EARLY_CHANNEL_B_{side}"
