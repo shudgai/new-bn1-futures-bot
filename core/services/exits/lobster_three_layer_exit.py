@@ -355,32 +355,48 @@ def evaluate_lobster_tick_emergency_exit(
             extra["htf_hold_status"] = "HOLD_CONSOLIDATION_HTF_PROTECTED"
             return None
 
-        # 大週期結構線順勢護航：當 5M 棕色線仍順勢且收盤未破結構防線時，禁止單根 1M 中軌死叉／金叉洗盤割肉
-        if htf_valid and htf_line is not None and htf_buf is not None:
-            htf_trend_aligned = (side_u == "LONG" and htf_slope > 0.0 and c_1m >= (htf_line - htf_buf)) or (
-                side_u == "SHORT" and htf_slope < 0.0 and c_1m <= (htf_line + htf_buf)
+        # 第二層：大週期結構線順勢護航（5M 棕色線仍順勢且收盤未破結構防線時，過濾 1M 洗盤繼續抱單）
+        if htf_valid and htf_line is not None:
+            htf_slope_val = htf_line - htf_prev
+            htf_trend_aligned = (side_u == "LONG" and htf_slope_val > 0.0 and ma1 >= (htf_line - htf_buffer)) or (
+                side_u == "SHORT" and htf_slope_val < 0.0 and ma1 <= (htf_line + htf_buffer)
             )
             if htf_trend_aligned:
                 extra["htf_hold_status"] = "HOLD_HTF_TREND_PROTECTED"
                 return None
 
-        # 非盤整區且大週期結構線未順勢護航（或無效 Fallback）：沿用 1M KC 中軌 ±0.08% 緩衝 + MA1/MA3 交叉逃命
-        if side_u == "LONG" and ma1 < mid_1m * (1.0 - 0.0008) and ma1 < ma3:
-            return {
-                "reason": "EMERGENCY_1M_MID_CROSS_LONG",
-                "zh_label": "破中軌死叉平多",
-                "exit_category": "STRUCTURE_BREAK_EXIT",
-                "reduce_only": True,
-                "order_type": "MARKET",
-            }
-        if side_u == "SHORT" and ma1 > mid_1m * (1.0 + 0.0008) and ma1 > ma3:
-            return {
-                "reason": "EMERGENCY_1M_MID_CROSS_SHORT",
-                "zh_label": "破中軌金叉平空",
-                "exit_category": "STRUCTURE_BREAK_EXIT",
-                "reduce_only": True,
-                "order_type": "MARKET",
-            }
+        # 第三層（1M 結構鬆動 ＋ EMA5 走平/拐頭 ＋ K 線變色確認，多空嚴格對稱）
+        o_1m = float(last_row.get("open")) if (hasattr(last_row, "get") and last_row.get("open") is not None) else ma1
+        ema5_s = closed_1m["ema5"].astype(float) if "ema5" in closed_1m.columns else closes_1m.ewm(span=5, adjust=False).mean()
+        ema5_curr = float(ema5_s.iloc[-1])
+        ema5_prev = float(ema5_s.iloc[-2]) if len(ema5_s) >= 2 else ema5_curr
+
+        if side_u == "LONG" and ma1 < mid_1m and ema5_curr <= ema5_prev:
+            # 綠 K（陽線）或十字線代表買盤延續，禁止平多、繼續抱單
+            if ma1 >= o_1m:
+                extra["htf_hold_status"] = "HOLD_LONG_ON_GREEN_CANDLE"
+                return None
+            if ma1 < mid_1m * (1.0 - 0.0008) and ma1 < ma3:
+                return {
+                    "reason": "EMERGENCY_1M_MID_CROSS_LONG",
+                    "zh_label": "破中軌死叉平多",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                }
+        if side_u == "SHORT" and ma1 > mid_1m and ema5_curr >= ema5_prev:
+            # 紅 K（陰線）或十字線代表賣壓延續，禁止平空、繼續抱單
+            if ma1 <= o_1m:
+                extra["htf_hold_status"] = "HOLD_SHORT_ON_RED_CANDLE"
+                return None
+            if ma1 > mid_1m * (1.0 + 0.0008) and ma1 > ma3:
+                return {
+                    "reason": "EMERGENCY_1M_MID_CROSS_SHORT",
+                    "zh_label": "破中軌金叉平空",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                }
     return None
 
 

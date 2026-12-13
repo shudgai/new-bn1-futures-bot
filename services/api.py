@@ -1318,6 +1318,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "仍有持倉或未結算平倉單禁開新倉", "本地持倉尚未完全歸零或仍有未結算平倉單，禁止新開倉"
     if "PERMIT_EARLY_CHANNEL_B" in r:
         return "通道B強勢突破棕色線開倉", "單根收盤強勢突破棕色線（含防毛刺緩衝）且 1M 中軌與 EMA5 同向"
+    if "HOLD_SHORT_ON_RED_CANDLE" in r:
+        return "紅K延續暫緩平空", "已收線為紅 K 或十字線（賣壓延續中），暫緩平空繼續抱單"
+    if "HOLD_LONG_ON_GREEN_CANDLE" in r:
+        return "綠K延續暫緩平多", "已收線為綠 K 或十字線（買盤延續中），暫緩平多繼續抱單"
+    if "HOLD_HTF_TREND_PROTECTED" in r:
+        return "5M趨勢護航抱單", "5M 中軌仍與持倉順勢且未破結構防線，過濾 1M 洗盤繼續抱單"
     if "BLOCK_LONG_BELOW_1M_KC_MID" in r:
         return "未站穩1M中軌禁多", "已收線收盤價或 EMA5 未站穩於 1M KC 中軌上方，禁止開多"
     if "BLOCK_SHORT_ABOVE_1M_KC_MID" in r:

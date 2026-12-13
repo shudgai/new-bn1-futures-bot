@@ -166,3 +166,42 @@ def test_symmetric_flip_unclosed_same_bar_limit_and_reset_metadata(exited_side, 
     assert meta_go["reset_profit_lock_state"] is True and meta_go["reset_peak_roi"] == 0.0
     assert meta_go["recomputed_notional"] == round(120.0 * 0.92 * 5.0, 4)
     assert meta_go["chart_label"] == ("反手買多" if target_side == "LONG" else "反手賣空")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_tier3_exit_candle_color_hold_and_release(side):
+    """第三層平倉：多單遇綠K/十字線暫緩平多 (HOLD_LONG_ON_GREEN_CANDLE)，轉紅K立刻平多；空單嚴格對稱。"""
+    from types import SimpleNamespace
+    from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
+
+    s = 1.0 if side == "LONG" else -1.0
+    pos = SimpleNamespace(side=side, entry_price=1.000, amount=100.0, extra={})
+    # 5M 棕色線已走平/逆向，進入第三層 1M 中軌平倉判斷；且 EMA5 脫離 ±8% 中心區
+    df5 = pd.DataFrame({
+        "kc_middle": [1.000, 1.000, 1.000 - 0.002 * s],
+        "is_closed": [True, True, True],
+    })
+    # 1. 收盤已破 1M 中軌且 EMA5 已拐頭，但 K 線為延續色（LONG 綠K / SHORT 紅K）-> 暫緩平倉
+    c_exit = 1.000 - 0.004 * s
+    df1_hold = pd.DataFrame({
+        "timestamp": [1000, 2000, 3000, 4000],
+        "open": [1.000, 1.000, c_exit - 0.001 * s, c_exit],  # bar 2 為延續色 (LONG: c > o; SHORT: c < o)
+        "high": [1.005, 1.005, max(c_exit, c_exit - 0.001 * s) + 0.001, c_exit + 0.001],
+        "low": [0.995, 0.995, min(c_exit, c_exit - 0.001 * s) - 0.001, c_exit - 0.001],
+        "close": [1.000, 1.000 - 0.001 * s, c_exit, c_exit],
+        "kc_middle": [1.000, 1.000, 1.000, 1.000],
+        "kc_upper": [1.015, 1.015, 1.015, 1.015],
+        "kc_lower": [0.985, 0.985, 0.985, 0.985],
+        "ema5": [1.000, 1.000 - 0.002 * s, 1.000 - 0.004 * s, 1.000 - 0.004 * s],
+        "atr": [0.004, 0.004, 0.004, 0.004],
+        "is_closed": [True, True, True, False],
+    })
+    res_hold = evaluate_lobster_three_layer_exit(df1_hold, pos, c_exit, frame_5m=df5)
+    assert res_hold[0] is None
+    assert pos.extra.get("htf_hold_status") == ("HOLD_LONG_ON_GREEN_CANDLE" if side == "LONG" else "HOLD_SHORT_ON_RED_CANDLE")
+
+    # 2. 後續出現變色 K 棒（LONG 紅K / SHORT 綠K）-> 立即解除限制執行平倉
+    df1_exit = df1_hold.copy()
+    df1_exit.loc[2, "open"] = c_exit + 0.002 * s  # LONG: o > c (紅K); SHORT: o < c (綠K)
+    res_exit = evaluate_lobster_three_layer_exit(df1_exit, pos, c_exit, frame_5m=df5)
+    assert res_exit[0] == f"EMERGENCY_1M_MID_CROSS_{side}"
