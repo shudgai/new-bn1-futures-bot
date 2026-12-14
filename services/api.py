@@ -2103,13 +2103,50 @@ def _reset_account_state():
                     pass
             except Exception as e:
                 logger.warning(f"[RESET] clear {target_path} error: {e}")
-        # 3. 清空狀態機持久化檔案與內存狀態
+        # 3. 清空狀態機持久化檔案、SQLite 歷史交易表、稽核日誌、AI 復盤快取與風控狀態
         import glob
+        import sqlite3
         for sm_path in glob.glob("data/state_machine_*.json"):
             try:
                 os.remove(sm_path)
             except Exception:
                 pass
+        for extra_file in ("data/ai_trade_analysis.json", "data/lobster_risk_state.json"):
+            if os.path.exists(extra_file):
+                try:
+                    os.remove(extra_file)
+                except Exception:
+                    pass
+        if os.path.exists("logs/order_audit_trail.jsonl"):
+            try:
+                with open("logs/order_audit_trail.jsonl", "w", encoding="utf-8"):
+                    pass
+            except Exception:
+                pass
+        if os.path.exists("data/trading.db"):
+            try:
+                _con = sqlite3.connect("data/trading.db")
+                _cur = _con.cursor()
+                for _tbl in ("execution_transactions", "execution_state_cas"):
+                    try:
+                        _cur.execute(f"DELETE FROM {_tbl}")
+                    except Exception:
+                        pass
+                _con.commit()
+                _con.close()
+            except Exception as e:
+                logger.warning(f"[RESET] clear trading.db error: {e}")
+        try:
+            from core.services.entry_firewall import (
+                _NORMAL_OPEN_15M_TS,
+                _CONSEC_LOSS_STATE,
+                _ENTRY_RATE_TIMESTAMPS,
+            )
+            _NORMAL_OPEN_15M_TS.clear()
+            _CONSEC_LOSS_STATE.clear()
+            _ENTRY_RATE_TIMESTAMPS.clear()
+        except Exception:
+            pass
         runners = getattr(engine, "_runners", {})
         for sym, runner in runners.items():
             sm = getattr(runner, "state_machine", None)
