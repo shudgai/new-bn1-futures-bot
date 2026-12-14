@@ -3879,6 +3879,70 @@ def check_ribbon_bands_and_5m_ema5_flat(
     return True, "OK", "", {}
 
 
+def check_anti_knife_catching_guards(
+    side_u: str,
+    closed_1m,
+    ema3_3m: float | None,
+    *,
+    last_exit_side: str = "",
+    touched_outer_band_before_exit: bool = False,
+    swing_extreme_price: float = 0.0,
+) -> tuple[bool, str, str, dict]:
+    """三道防過早開倉／防接刀進場護欄（100% 多空對稱）：
+    1. 禁止逆色 K 棒收線當下直接開倉（多禁陰線、空禁陽線）
+    2. 禁止平倉後同向回檔接刀（須重新站穩/跌破中軌+3M EMA3、止跌收陽/止漲收陰且不再創回檔新低/反彈新高）
+    3. 波段極值回落冷卻（觸及外軌平倉後，須突破前高/跌破前低，或連 2 根收穩於中軌+3M EMA3 同側）
+    """
+    try:
+        close_s = closed_1m["close"].astype(float)
+        open_s = closed_1m["open"].astype(float) if "open" in closed_1m.columns else close_s
+        high_s = closed_1m["high"].astype(float) if "high" in closed_1m.columns else close_s
+        low_s = closed_1m["low"].astype(float) if "low" in closed_1m.columns else close_s
+        c1, c2 = float(close_s.iloc[-1]), float(close_s.iloc[-2])
+        o1 = float(open_s.iloc[-1])
+        h1, h2 = float(high_s.iloc[-1]), float(high_s.iloc[-2])
+        lo1, lo2 = float(low_s.iloc[-1]), float(low_s.iloc[-2])
+        mid_1m = float(closed_1m["kc_middle"].iloc[-1])
+        mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M已收線K棒資料不足", {}
+
+    # 護欄 2(3)：禁止在逆色 K 棒收線當下直接開倉（多禁陰線、空禁陽線）
+    if side_u == "LONG" and c1 <= o1:
+        return False, "BLOCKED_LONG_BEARISH_CANDLE", "禁止在陰線收線當下直接開多", {"close": c1, "open": o1}
+    if side_u == "SHORT" and c1 >= o1:
+        return False, "BLOCKED_SHORT_BULLISH_CANDLE", "禁止在陽線收線當下直接開空", {"close": c1, "open": o1}
+
+    same_side_post_exit = str(last_exit_side or "").upper() == side_u
+    if same_side_post_exit:
+        # 護欄 1：禁止平倉後同向回檔接刀（低點不得再創回檔新低 / 高點不得再創反彈新高）
+        if side_u == "LONG":
+            if lo1 < lo2:
+                return False, "BLOCKED_POST_EXIT_KNIFE_CATCH_LONG", "平多後回檔仍創低點禁止接刀開多", {
+                    "low_1": lo1, "low_2": lo2,
+                }
+        else:
+            if h1 > h2:
+                return False, "BLOCKED_POST_EXIT_KNIFE_CATCH_SHORT", "平空後反彈仍創高點禁止接刀開空", {
+                    "high_1": h1, "high_2": h2,
+                }
+
+        # 護欄 3：波段極值回落冷卻（觸及外軌平倉後，須突破前高/前低或連 2 根收穩同側）
+        if touched_outer_band_before_exit:
+            if side_u == "LONG":
+                broke_prev_high = (swing_extreme_price > 0 and c1 > swing_extreme_price)
+                held_2bars = (c1 > mid_1m and c2 > mid_1m_prev and (ema3_3m is None or (c1 > ema3_3m and c2 > ema3_3m)))
+                if not (broke_prev_high or held_2bars):
+                    return False, "BLOCKED_SWING_EXTREME_RETRACE_LONG", "觸及上軌平多回落未破前高且未連2根站穩禁多", {}
+            else:
+                broke_prev_low = (swing_extreme_price > 0 and c1 < swing_extreme_price)
+                held_2bars = (c1 < mid_1m and c2 < mid_1m_prev and (ema3_3m is None or (c1 < ema3_3m and c2 < ema3_3m)))
+                if not (broke_prev_low or held_2bars):
+                    return False, "BLOCKED_SWING_EXTREME_RETRACE_SHORT", "觸及下軌平空反彈未破前低且未連2根壓穩禁空", {}
+
+    return True, "OK", "", {}
+
+
 def final_entry_gate(
     side: str,
     closed_1m,
@@ -3952,16 +4016,24 @@ def final_entry_gate(
     side_zh = "多" if side_u == "LONG" else "空"
     round_trip_fee = 2.0 * float(fee_rate) * quote_val
 
-    # 1. 雙中軌趨勢確認：1M KC 中軌 ＋ 3M KC 中軌必須同步同向
+    # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 3M KC 中軌同步同向
     if side_u == "LONG":
-        if mid_1m <= mid_1m_prev or (mid_3m is not None and mid_3m_prev is not None and mid_3m <= mid_3m_prev):
-            return False, "BLOCKED_TREND_MISMATCH", "1M或3M KC中軌未同步向上禁多", {
-                "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev, "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
+        if mid_1m <= mid_1m_prev:
+            return False, "BLOCKED_LONG_MIDLINE_NOT_RISING", "1M KC中軌未嚴格向上禁止開多", {
+                "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev,
+            }
+        if mid_3m is not None and mid_3m_prev is not None and mid_3m <= mid_3m_prev:
+            return False, "BLOCKED_TREND_MISMATCH", "3M KC中軌未同步向上禁多", {
+                "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
             }
     else:
-        if mid_1m >= mid_1m_prev or (mid_3m is not None and mid_3m_prev is not None and mid_3m >= mid_3m_prev):
-            return False, "BLOCKED_TREND_MISMATCH", "1M或3M KC中軌未同步向下禁空", {
-                "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev, "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
+        if mid_1m >= mid_1m_prev:
+            return False, "BLOCKED_SHORT_MIDLINE_NOT_FALLING", "1M KC中軌未嚴格向下禁止開空", {
+                "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev,
+            }
+        if mid_3m is not None and mid_3m_prev is not None and mid_3m >= mid_3m_prev:
+            return False, "BLOCKED_TREND_MISMATCH", "3M KC中軌未同步向下禁空", {
+                "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
             }
 
     # 2. 均線結構支撐/壓制（允許逆色 K 棒順勢開倉：只要收盤守住 1M KC 中軌與 3M EMA3 同側即可）
@@ -3975,6 +4047,18 @@ def final_entry_gate(
             return False, "BLOCKED_PRICE_STRUCTURE", "收盤價未同時位於1M KC中軌與3M EMA3下方禁空", {
                 "close_1m": c1, "mid_1m": mid_1m, "ema3_3m": ema3_3m,
             }
+
+    # 2.5. 防過早開倉／防接刀三道護欄（禁逆色開倉 ＋ 平倉後防接刀 ＋ 波段極值回落冷卻）
+    kc_ok, kc_code, kc_zh, kc_meta = check_anti_knife_catching_guards(
+        side_u,
+        closed_1m,
+        ema3_3m,
+        last_exit_side=str(_kwargs.get("last_exit_side") or ""),
+        touched_outer_band_before_exit=bool(_kwargs.get("touched_outer_band_before_exit", False)),
+        swing_extreme_price=float(_kwargs.get("swing_extreme_price") or 0.0),
+    )
+    if not kc_ok:
+        return False, kc_code, kc_zh, kc_meta
 
     # 3. 防追高/防殺低反轉影線濾網（反向長影線 > 實體 1.5 倍禁開）
     body = abs(c1 - o1)

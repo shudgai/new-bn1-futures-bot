@@ -1384,6 +1384,18 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "BLOCKED_LONG_MIDLINE_NOT_RISING" in r:
+        return "1M中軌未向上禁多", "1M KC 中軌走平或下彎，防搶跑禁止開多"
+    if "BLOCKED_SHORT_MIDLINE_NOT_FALLING" in r:
+        return "1M中軌未向下禁空", "1M KC 中軌走平或上彎，防搶跑禁止開空"
+    if "BLOCKED_LONG_BEARISH_CANDLE" in r:
+        return "陰線收線禁多", "禁止在陰線收線當下直接開多"
+    if "BLOCKED_SHORT_BULLISH_CANDLE" in r:
+        return "陽線收線禁空", "禁止在陽線收線當下直接開空"
+    if "BLOCKED_POST_EXIT_KNIFE_CATCH" in r:
+        return "平倉後回檔防接刀", "同向平倉後價格仍創回檔新低/反彈新高，禁止中途接刀開倉"
+    if "BLOCKED_SWING_EXTREME_RETRACE" in r:
+        return "波段極值回落冷卻", "觸及外軌平倉後未破前高/前低且未連2根收穩同側，禁止二次開倉"
     if "BLOCK_MA_RIBBON_TANGLED" in r:
         return "1M均線糾結走平禁開", "1M 快慢均線粘合糾結或慢線走平，未拉開有效多空排列禁止開倉"
     if "BLOCK_KC_BANDS_FLAT" in r:

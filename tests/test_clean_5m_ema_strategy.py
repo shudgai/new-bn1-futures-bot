@@ -27,19 +27,53 @@ def test_symmetric_any_color_entry_wick_fee_and_reentry(side):
         {"kc_middle": 1.000 + 0.001 * s, "ema3": 1.000 + 0.001 * s, "close": 1.000 + 0.002 * s},
     ])
 
-    # 1) Opposite-color candle (red pullback in LONG / green bounce in SHORT) holding above/below 1M mid & 3M EMA3 -> PERMIT!
+    # 1) Opposite-color candle -> now blocked by anti-knife-catching guard (BLOCKED_LONG_BEARISH_CANDLE / BLOCKED_SHORT_BULLISH_CANDLE)
     df_opp_color = _df([
         {"open": 1.000, "high": 1.004, "low": 0.996, "close": 1.000 + 0.003 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
         {"open": 1.000 + 0.003 * s, "high": 1.000 + 0.0032 * s if s > 0 else 1.000 - 0.0018 * s,
          "low": 1.000 + 0.0018 * s if s > 0 else 1.000 - 0.0032 * s,
          "close": 1.000 + 0.002 * s, "kc_middle": 1.000 + 0.0005 * s, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
     ])
-    ok, code, _, _ = final_entry_gate(side, df_opp_color, 1.000 + 0.002 * s, closed_3m=df_3m_ok)
+    ok_opp, code_opp, _, _ = final_entry_gate(side, df_opp_color, 1.000 + 0.002 * s, closed_3m=df_3m_ok)
+    assert ok_opp is False and code_opp == ("BLOCKED_LONG_BEARISH_CANDLE" if side == "LONG" else "BLOCKED_SHORT_BULLISH_CANDLE")
+
+    # 1b) Scenario B & D: Same-color candle holding above/below 1M mid & 3M EMA3 with rising/falling 1M mid -> PERMIT!
+    df_aligned = _df([
+        {"open": 1.000, "high": 1.004, "low": 0.996, "close": 1.000 + 0.0015 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
+        {"open": 1.000 + 0.0015 * s, "high": 1.000 + 0.0028 * s if s > 0 else 1.000 - 0.0014 * s,
+         "low": 1.000 + 0.0014 * s if s > 0 else 1.000 - 0.0028 * s,
+         "close": 1.000 + 0.0025 * s, "kc_middle": 1.000 + 0.0005 * s, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
+    ])
+    ok, code, _, _ = final_entry_gate(side, df_aligned, 1.000 + 0.0025 * s, closed_3m=df_3m_ok, last_exit_side=side)
     assert ok is True and code == f"PERMIT_TREND_CONT_{side}"
 
-    # 2) Post-profit-lock reentry allowed immediately when 3M EMA3 still aligned
+    # 1c) Scenario A & C: Post-exit knife-catching (new pullback low in LONG / new bounce high in SHORT) -> BLOCKED!
+    df_knife = _df([
+        {"open": 1.000, "high": 1.004, "low": 0.996, "close": 1.000 + 0.0015 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
+        {"open": 1.000 + 0.0015 * s,
+         "high": 1.003 if s > 0 else 1.006,
+         "low": 0.994 if s > 0 else 0.997,
+         "close": 1.000 + 0.0025 * s, "kc_middle": 1.000 + 0.0005 * s, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
+    ])
+    ok_kn, code_kn, _, _ = final_entry_gate(side, df_knife, 1.000 + 0.0025 * s, closed_3m=df_3m_ok, last_exit_side=side)
+    assert ok_kn is False and code_kn == f"BLOCKED_POST_EXIT_KNIFE_CATCH_{side}"
+
+    # 1d) Swing extreme retrace guard: touched outer band, only 1 bar held and below prev extreme -> BLOCKED!
+    df_1bar = _df([
+        {"open": 1.000, "high": 1.004, "low": 0.996, "close": 1.000 - 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
+        {"open": 1.000 + 0.0015 * s, "high": 1.000 + 0.0028 * s if s > 0 else 1.000 - 0.0014 * s,
+         "low": 1.000 + 0.0014 * s if s > 0 else 1.000 - 0.0028 * s,
+         "close": 1.000 + 0.0025 * s, "kc_middle": 1.000 + 0.0005 * s, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
+    ])
+    ok_sw, code_sw, _, _ = final_entry_gate(
+        side, df_1bar, 1.000 + 0.0025 * s, closed_3m=df_3m_ok,
+        last_exit_side=side, touched_outer_band_before_exit=True, swing_extreme_price=1.000 + 0.008 * s,
+    )
+    assert ok_sw is False and code_sw == f"BLOCKED_SWING_EXTREME_RETRACE_{side}"
+
+    # 2) Post-profit-lock reentry allowed immediately when 3M EMA3 still aligned & same-color confirmed
     ok_re, code_re, _, _ = final_entry_gate(
-        side, df_opp_color, 1.000 + 0.002 * s, closed_3m=df_3m_ok, last_exit_reason="PROFIT_LOCK_EXIT",
+        side, df_aligned, 1.000 + 0.0025 * s, closed_3m=df_3m_ok, last_exit_reason="PROFIT_LOCK_EXIT",
     )
     assert ok_re is True and code_re == f"PERMIT_TREND_REENTRY_{side}"
 
