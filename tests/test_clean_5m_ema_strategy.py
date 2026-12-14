@@ -394,21 +394,24 @@ def test_4_guards_structure_invalidated_deadzone_engulf_breakeven_and_3m_cooldow
     opp = "SHORT" if side == "LONG" else "LONG"
     df_3m_flat = _df([{"ema3": 1.000, "atr": 0.002, "close": 1.000}, {"ema3": 1.000 - 0.0001 * s, "atr": 0.002, "close": 1.000}])
 
-    # 1a) Rule 1A (< 3 bars past 1M mid -> HOLD, no false washout!)
-    pos_r1 = {"side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": f"r1_{side}", "extra": {}}
-    df_1m_2bars = _df([
-        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 - 0.0005 * s, "kc_middle": 1.000, "atr": 0.001},
-        {"timestamp": 1_700_000_060_000, "open": 1.000, "close": 1.000 - 0.0010 * s, "kc_middle": 1.000 - 0.0002 * s, "atr": 0.001},
-    ])
-    assert evaluate_lobster_tick_emergency_exit(pos_r1, df_1m_2bars, df_3m_flat, 1.000 - 0.0010 * s) is None
-
-    # 1b) Rule 1A (3 consecutive bars past 1M mid + 1M mid slope reversed + past 3M EMA3 -> EXIT_STRUCTURE_INVALIDATED)
-    df_1m_r1 = _df([
+    # 1a) Rule 1: Even 3 bars past 1M mid does NOT exit if swing extreme ± 0.5*3M_ATR is intact -> HOLD!
+    pos_r1 = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": f"r1_{side}",
+        "extra": {"entry_ref_swing_low": 0.996, "entry_ref_swing_high": 1.004},
+    }
+    df_1m_mid_only = _df([
         {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 - 0.0004 * s, "kc_middle": 1.000, "atr": 0.001},
         {"timestamp": 1_700_000_060_000, "open": 1.000, "close": 1.000 - 0.0007 * s, "kc_middle": 1.000 - 0.0001 * s, "atr": 0.001},
         {"timestamp": 1_700_000_120_000, "open": 1.000, "close": 1.000 - 0.0010 * s, "kc_middle": 1.000 - 0.0003 * s, "atr": 0.001},
     ])
-    ev_r1 = evaluate_lobster_tick_emergency_exit(pos_r1, df_1m_r1, df_3m_flat, 1.000 - 0.0010 * s)
+    assert evaluate_lobster_tick_emergency_exit(pos_r1, df_1m_mid_only, df_3m_flat, 1.000 - 0.0010 * s) is None
+
+    # 1b) Rule 1: Close breaks swing extreme ± 0.5*3M_ATR (0.996 - 0.001 = 0.995 / 1.004 + 0.001 = 1.005) -> EXIT_STRUCTURE_INVALIDATED
+    df_1m_r1 = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 - 0.004 * s, "kc_middle": 1.000, "atr": 0.001},
+        {"timestamp": 1_700_000_060_000, "open": 1.000 - 0.004 * s, "close": 1.000 - 0.0055 * s, "kc_middle": 1.000, "atr": 0.001},
+    ])
+    ev_r1 = evaluate_lobster_tick_emergency_exit(pos_r1, df_1m_r1, df_3m_flat, 1.000 - 0.0055 * s)
     assert ev_r1 is not None and ev_r1["reason"] == "EXIT_STRUCTURE_INVALIDATED" and ev_r1["skip_sl_lock"] is True
 
     # 2) Rule 2(1): 3M EMA3 micro-wiggle < deadzone -> HOLD!

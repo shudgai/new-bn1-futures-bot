@@ -318,45 +318,34 @@ def evaluate_lobster_tick_emergency_exit(
         except (TypeError, ValueError):
             pass
 
-    # 規則 1：開倉初期結構失效保護（3 根 1M 結構確認版，EXIT_STRUCTURE_INVALIDATED，不觸發 LAST_EXIT_SL_LOCK）
-    if closed_1m is not None and len(closed_1m) >= 3 and mid_1m > 0 and c1 > 0:
-        _bars_held_r1 = len(closed_1m)
-        if _entry_ts_ms_guard > 0 and "timestamp" in closed_1m.columns:
-            try:
-                _ts_r1 = [float(v) * 1000.0 if float(v) < 1e11 else float(v) for v in closed_1m["timestamp"].tolist()]
-                _bars_held_r1 = sum(1 for tv in _ts_r1 if tv > _entry_ts_ms_guard)
-            except (TypeError, ValueError):
-                _bars_held_r1 = len(closed_1m)
-        if _bars_held_r1 >= 3:
-            c2 = float(closed_1m["close"].iloc[-2])
-            c3 = float(closed_1m["close"].iloc[-3])
-            m2 = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else mid_1m
-            m3 = float(closed_1m["kc_middle"].iloc[-3]) if "kc_middle" in closed_1m.columns else m2
-            # 條件 A：1M 中軌連續 3 根收破 + 斜率反轉 + 最新收盤同時失守 3M EMA3
-            cond_a = (
-                (c1 < mid_1m and c2 < m2 and c3 < m3 and mid_1m < m2 and (e3_c_pre <= 0 or c1 < e3_c_pre))
-                if side_u == "LONG"
-                else (c1 > mid_1m and c2 > m2 and c3 > m3 and mid_1m > m2 and (e3_c_pre <= 0 or c1 > e3_c_pre))
-            )
-            # 條件 B：進場參考結構點（開倉前 5 根 1M 波段低點/高點）失守超過 0.8 * 1M_ATR
-            cond_b = False
-            if atr_1m > 0:
-                ref_low = float(extra.get("entry_ref_swing_low") or 0.0)
-                ref_high = float(extra.get("entry_ref_swing_high") or 0.0)
-                if side_u == "LONG" and ref_low > 0 and c1 < (ref_low - 0.8 * atr_1m):
-                    cond_b = True
-                elif side_u == "SHORT" and ref_high > 0 and c1 > (ref_high + 0.8 * atr_1m):
-                    cond_b = True
-            if cond_a or cond_b:
-                return {
-                    "reason": "EXIT_STRUCTURE_INVALIDATED",
-                    "zh_label": f"初期3根結構失效{side_zh}",
-                    "exit_category": "STRUCTURE_BREAK_EXIT",
-                    "skip_sl_lock": True,
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                }
+    # 規則 1：開倉初期「波段結構點失效保護」（完全移除 1M 破中軌與連續根數判定，僅看起漲/起跌結構點 ± 0.5*3M_ATR）
+    if c1 > 0 and atr_3m_pre > 0:
+        c3m_close = (
+            float(closed_3m_pre["close"].iloc[-1])
+            if (closed_3m_pre is not None and len(closed_3m_pre) >= 1 and "close" in closed_3m_pre.columns)
+            else c1
+        )
+        ref_low = float(extra.get("entry_ref_swing_low") or 0.0)
+        ref_high = float(extra.get("entry_ref_swing_high") or 0.0)
+        struct_broken = False
+        if side_u == "LONG" and ref_low > 0:
+            threshold = ref_low - 0.5 * atr_3m_pre
+            if c1 < threshold or (math.isfinite(c3m_close) and c3m_close < threshold):
+                struct_broken = True
+        elif side_u == "SHORT" and ref_high > 0:
+            threshold = ref_high + 0.5 * atr_3m_pre
+            if c1 > threshold or (math.isfinite(c3m_close) and c3m_close > threshold):
+                struct_broken = True
+        if struct_broken:
+            return {
+                "reason": "EXIT_STRUCTURE_INVALIDATED",
+                "zh_label": f"波段結構點失效{side_zh}",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "skip_sl_lock": True,
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
 
     # 規則 2(1)：3M EMA3 正式轉向平倉（含最小斜率死區 deadzone = max(0.15*3M_ATR, entry_price*0.0005)）
     if e3_c_pre > 0 and e3_p_pre > 0 and c1 > 0:
