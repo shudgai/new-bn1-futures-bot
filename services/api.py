@@ -1384,6 +1384,28 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "ENTRY_CROSS_3M_EMA3_KC_MID" in r:
+        return "3M_EMA3×1M中軌交叉共振開倉", "已收線 3M EMA3 穿越 1M KC 中軌，經 P_cross 與異常K棒護欄校驗放行"
+    if "BLOCKED_CROSS_SIGNAL_EXPIRED" in r:
+        return "交叉訊號超時失效", "交叉發生超過 2 根已收線 K 棒時效窗口，放棄追價"
+    if "BLOCKED_CROSS_FOLLOWUP_PRICE_DRIFT" in r:
+        return "補票偏離過大禁開", "第 1~2 根補票價偏離交叉確認收盤價超過 1.5 倍 1M ATR，禁止追價"
+    if "BLOCKED_CROSS_ESTIMATE_OUT_OF_RANGE" in r:
+        return "預估交叉價越界禁開", "理論交叉價 P_cross 偏離超過 2.5 倍 ATR 或超出 1M KC 外軌，拒絕開倉"
+    if "BLOCKED_ABNORMAL_CANDLE_RANGE" in r:
+        return "異常長K棒振幅禁開", "觸發 K 棒全振幅超過 2.5 倍 1M ATR，防暴拉暴殺追價"
+    if "BLOCKED_LONG_OVEREXTENDED_NEAR_UPPER_KC" in r:
+        return "貼近/衝破上軌禁追多", "收盤已衝破 1M KC 上軌或超過半寬 80%，禁止追多"
+    if "BLOCKED_SHORT_OVEREXTENDED_NEAR_LOWER_KC" in r:
+        return "貼近/跌破下軌禁追空", "收盤已跌破 1M KC 下軌或超過半寬 80%，禁止追空"
+    if "EXIT_LONG_PRE_CROSS_EMA3_TURN" in r:
+        return "死叉前EMA3拐頭平多", "3M EMA3 走平/下彎且收線跌破，於兩線死叉前領先平多"
+    if "EXIT_SHORT_PRE_CROSS_EMA3_TURN" in r:
+        return "金叉前EMA3拐頭平空", "3M EMA3 走平/上彎且收線站上，於兩線金叉前領先平空"
+    if "EXIT_LONG_PRE_CROSS_CONVERGENCE" in r:
+        return "雙線急速收斂平多", "3M EMA3 與 1M KC 中軌間距收斂至 <=30% 最大開口，死叉前夕提前平多"
+    if "EXIT_SHORT_PRE_CROSS_CONVERGENCE" in r:
+        return "雙線急速收斂平空", "3M EMA3 與 1M KC 中軌間距收斂至 <=30% 最大開口，金叉前夕提前平空"
     if "BLOCKED_LONG_MIDLINE_NOT_RISING" in r:
         return "1M中軌未向上禁多", "1M KC 中軌走平或下彎，防搶跑禁止開多"
     if "BLOCKED_SHORT_MIDLINE_NOT_FALLING" in r:

@@ -5,6 +5,8 @@ import pytest
 
 from core.services.entry_firewall import (
     check_ribbon_bands_and_5m_ema5_flat,
+    estimate_cross_price,
+    evaluate_cross_3m_ema3_kc_mid_entry,
     final_entry_gate,
 )
 from core.services.exits.lobster_three_layer_exit import (
@@ -132,7 +134,7 @@ def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
         {"open": 1.000, "high": 1.005, "low": 0.995, "close": 1.000 - 0.002 * s, "kc_middle": 1.000 - 0.005 * s},
     ])
     ev_rv = evaluate_lobster_tick_emergency_exit(pos_rev, df_1m_break, df_3m_turn, 1.000 - 0.002 * s)
-    assert ev_rv is not None and ev_rv["reason"] == f"EXIT_3M_EMA3_REVERSAL_{side}"
+    assert ev_rv is not None and ev_rv["reason"] in (f"EXIT_{side}_PRE_CROSS_EMA3_TURN", f"EXIT_3M_EMA3_REVERSAL_{side}")
 
     # EXIT_PEAK_EMA5_REVERSAL: 1.2*1M_ATR wave + adverse candle breaking 1M EMA5 with EMA5 flat/turning
     pos_pk = {
@@ -252,3 +254,89 @@ def test_last_exit_sl_lock_structure_reset_unlock_symmetric(side):
     unlocked2, r2 = evaluate_sl_lock_unlock(sm, df_reset, target_side=side, frame_3m=df_3m, now_ms=1010_000)
     assert unlocked2 is True and r2 == "SL_LOCK_UNLOCKED_STRUCTURE_RESET"
     assert sm.last_exit_reason == ""
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_cross_3m_ema3_kc_mid_entry_and_precross_leading_exits(side):
+    """Tests 1~6: healthy cross entry, pre-cross EMA3 turn & convergence exits, abnormal candle/P_cross/expired/drift blocks, same-bar guard, reverse flip."""
+    s = 1.0 if side == "LONG" else -1.0
+    opp = "SHORT" if side == "LONG" else "LONG"
+
+    # Healthy cross bar
+    df_1m_cross = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "high": 1.002, "low": 0.998, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.008, "kc_lower": 0.992, "atr": 0.002},
+        {"timestamp": 1_700_000_060_000, "open": 1.000 + 0.0002 * s,
+         "high": 1.0028 if s > 0 else 1.000,
+         "low": 1.000 if s > 0 else 0.9972,
+         "close": 1.000 + 0.0022 * s, "kc_middle": 1.000 + 0.0004 * s, "kc_upper": 1.008, "kc_lower": 0.992, "atr": 0.002},
+    ])
+    df_3m_cross = _df([
+        {"ema3": 1.000 - 0.0002 * s, "close": 1.000 - 0.0002 * s},
+        {"ema3": 1.000 + 0.0010 * s, "close": 1.000 + 0.0020 * s},
+    ])
+
+    # Test 1 & 2: Healthy cross entry + reverse flip exempt
+    ok, code, _, meta = evaluate_cross_3m_ema3_kc_mid_entry(
+        side, df_1m_cross, df_3m_cross, 1.000 + 0.0022 * s, last_exit_side=opp,
+    )
+    assert ok is True and code == "ENTRY_CROSS_3M_EMA3_KC_MID"
+    assert meta["reverse_flip_exempt"] is True
+    assert abs(meta["p_cross"] - estimate_cross_price(1.000 - 0.0002 * s, 1.000)) < 1e-6
+
+    # Test 3a: Abnormal candle range (> 2.5 * ATR) -> BLOCKED_ABNORMAL_CANDLE_RANGE
+    df_1m_huge = df_1m_cross.copy()
+    df_1m_huge.loc[df_1m_huge.index[-1], "high"] = 1.010
+    df_1m_huge.loc[df_1m_huge.index[-1], "low"] = 0.990
+    ok_r, c_r, _, _ = evaluate_cross_3m_ema3_kc_mid_entry(side, df_1m_huge, df_3m_cross, 1.000 + 0.0022 * s)
+    assert ok_r is False and c_r == "BLOCKED_ABNORMAL_CANDLE_RANGE"
+
+    # Test 3b: Overextended near KC outer band (> 80% half-width, normal candle range) -> BLOCKED_*_OVEREXTENDED_NEAR_*_KC
+    df_1m_ext = df_1m_cross.copy()
+    df_1m_ext.loc[df_1m_ext.index[-1], "open"] = 1.000 + 0.0055 * s
+    df_1m_ext.loc[df_1m_ext.index[-1], "close"] = 1.000 + 0.0072 * s
+    df_1m_ext.loc[df_1m_ext.index[-1], "high"] = 1.0074 if s > 0 else 0.9945
+    df_1m_ext.loc[df_1m_ext.index[-1], "low"] = 1.0055 if s > 0 else 0.9926
+    ok_e, c_e, _, _ = evaluate_cross_3m_ema3_kc_mid_entry(side, df_1m_ext, df_3m_cross, 1.000 + 0.0072 * s)
+    assert ok_e is False and "OVEREXTENDED_NEAR_" in c_e
+
+    # Test 4: Expired cross (> 2 bars) & followup drift (> 1.5 * ATR)
+    ok_exp, c_exp, _, _ = evaluate_cross_3m_ema3_kc_mid_entry(side, df_1m_cross, df_3m_cross, 1.000 + 0.0022 * s, bars_since_cross=3)
+    assert ok_exp is False and c_exp == "BLOCKED_CROSS_SIGNAL_EXPIRED"
+    ok_dr, c_dr, _, _ = evaluate_cross_3m_ema3_kc_mid_entry(
+        side, df_1m_cross, df_3m_cross, 1.000 + 0.0022 * s, bars_since_cross=1, cross_bar_close=1.000 - 0.005 * s,
+    )
+    assert ok_dr is False and c_dr == "BLOCKED_CROSS_FOLLOWUP_PRICE_DRIFT"
+
+    # Test 6a: Same-bar guard blocks non-lock exit on entry bar
+    pos_same = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0,
+        "position_uid": f"sb_{side}", "entry_kline_open_time": 1_700_000_060_000, "extra": {},
+    }
+    df_3m_turn = _df([{"ema3": 1.000 + 0.002 * s, "close": 1.000}, {"ema3": 1.000 + 0.0018 * s, "close": 1.000}])
+    df_1m_below = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 + 0.002 * s, "kc_middle": 1.000},
+        {"timestamp": 1_700_000_060_000, "open": 1.000 + 0.002 * s, "close": 1.000 + 0.0012 * s, "kc_middle": 1.000},
+    ])
+    assert evaluate_lobster_tick_emergency_exit(pos_same, df_1m_below, df_3m_turn, 1.000 + 0.0012 * s) is None
+
+    # Test 1b & 2b: After entry bar -> Pre-cross 3M EMA3 turn exit (before lines cross!)
+    pos_after = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0,
+        "position_uid": f"af_{side}", "entry_kline_open_time": 1_700_000_000_000, "extra": {},
+    }
+    ev_turn = evaluate_lobster_tick_emergency_exit(pos_after, df_1m_below, df_3m_turn, 1.000 + 0.0012 * s)
+    assert ev_turn is not None and ev_turn["reason"] == f"EXIT_{side}_PRE_CROSS_EMA3_TURN"
+
+    # Test 1c & 2c: Pre-cross convergence exit (spread <= 30% of max_spread, before lines cross!)
+    pos_conv = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0,
+        "position_uid": f"cv_{side}", "entry_kline_open_time": 1_700_000_000_000,
+        "extra": {"max_ema3_kc_spread": 0.005},
+    }
+    df_3m_conv = _df([{"ema3": 1.000 + 0.0008 * s, "close": 1.000}, {"ema3": 1.000 + 0.0010 * s, "close": 1.000}])
+    df_1m_conv = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 + 0.001 * s, "kc_middle": 1.000},
+        {"timestamp": 1_700_000_060_000, "open": 1.000, "close": 1.000 + 0.0010 * s, "kc_middle": 1.000},
+    ])
+    ev_conv = evaluate_lobster_tick_emergency_exit(pos_conv, df_1m_conv, df_3m_conv, 1.000 + 0.0010 * s)
+    assert ev_conv is not None and ev_conv["reason"] == f"EXIT_{side}_PRE_CROSS_CONVERGENCE"

@@ -3879,6 +3879,149 @@ def check_ribbon_bands_and_5m_ema5_flat(
     return True, "OK", "", {}
 
 
+def estimate_cross_price(
+    ema3_3m_prev: float,
+    mid_1m_prev: float,
+    kc_period: int = 20,
+) -> float:
+    """數學反推 3M EMA3 (alpha=0.5) 與 1M KC 中軌 (EMA, beta=2/(N+1)) 預估交叉價 P_cross。
+    僅作風控健康區間校驗與診斷日誌記錄，嚴禁未收線提前掛單偷跑。
+    """
+    alpha = 0.5
+    beta = 2.0 / (max(int(kc_period or 20), 2) + 1.0)
+    denom = alpha - beta
+    if abs(denom) < 1e-12:
+        return float("nan")
+    return ((1.0 - beta) * float(mid_1m_prev) - alpha * float(ema3_3m_prev)) / denom
+
+
+def evaluate_cross_3m_ema3_kc_mid_entry(
+    side: str,
+    closed_1m,
+    closed_3m,
+    quote_val: float,
+    *,
+    kc_period: int = 20,
+    bars_since_cross: int = 0,
+    cross_bar_close: float = 0.0,
+    last_exit_side: str = "",
+    touched_outer_band_before_exit: bool = False,
+    swing_extreme_price: float = 0.0,
+    has_open_position: bool = False,
+    open_orders_count: int = 0,
+    **_kwargs,
+) -> tuple[bool, str, str, dict]:
+    """高優先順勢進場通道：3M EMA3 × 1M KC 中軌交叉共振（ENTRY_CROSS_3M_EMA3_KC_MID，100% 多空對稱）。"""
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return False, "BLOCKED_TREND_MISMATCH", "無效方向", {}
+    if has_open_position or int(open_orders_count or 0) > 0:
+        return False, "BLOCK_EXISTING_POSITION_OR_ORDER", "已有持倉或未成交掛單禁開", {}
+
+    # 1. 交叉有效時效窗口（0~2 根已收線 K 棒內）
+    if int(bars_since_cross or 0) > 2:
+        return False, "BLOCKED_CROSS_SIGNAL_EXPIRED", "交叉訊號超過2根時效窗口已失效", {
+            "bars_since_cross": int(bars_since_cross),
+        }
+
+    if closed_1m is None or len(closed_1m) < 2 or closed_3m is None or len(closed_3m) < 2:
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M或3M已收線資料不足", {}
+
+    try:
+        c1 = float(closed_1m["close"].iloc[-1])
+        c2 = float(closed_1m["close"].iloc[-2])
+        o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        h1 = float(closed_1m["high"].iloc[-1]) if "high" in closed_1m.columns else max(o1, c1)
+        lo1 = float(closed_1m["low"].iloc[-1]) if "low" in closed_1m.columns else min(o1, c1)
+        mid_1m = float(closed_1m["kc_middle"].iloc[-1])
+        mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2])
+        u1 = float(closed_1m["kc_upper"].iloc[-1])
+        l1 = float(closed_1m["kc_lower"].iloc[-1])
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+        e3_s = (
+            closed_3m["ema3"].astype(float)
+            if "ema3" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+        )
+        ema3_c, ema3_p = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M/3M指標讀取異常", {}
+
+    if not all(math.isfinite(v) and v > 0 for v in (c1, c2, o1, h1, lo1, mid_1m, mid_1m_prev, u1, l1, ema3_c, ema3_p)):
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M/3M指標含NaN", {}
+    if not math.isfinite(atr_1m) or atr_1m < 0:
+        atr_1m = 0.0
+
+    # 2. 補票價格偏離上限（第 1~2 根補票不可偏離交叉確認收盤價超過 1.5 * 1M_ATR）
+    if int(bars_since_cross or 0) >= 1 and cross_bar_close > 0 and atr_1m > 0:
+        if abs(c1 - float(cross_bar_close)) > 1.5 * atr_1m:
+            return False, "BLOCKED_CROSS_FOLLOWUP_PRICE_DRIFT", "補票價格偏離交叉點超過1.5倍ATR", {
+                "drift": abs(c1 - float(cross_bar_close)), "max_drift": 1.5 * atr_1m,
+            }
+
+    # 3. 預估交叉價 P_cross 健康區間校驗（偏離 <= 2.5 * ATR 且在 1M KC 上下軌內）
+    p_cross = estimate_cross_price(ema3_p, mid_1m_prev, kc_period=kc_period)
+    if not math.isfinite(p_cross) or p_cross <= 0:
+        return False, "BLOCKED_CROSS_ESTIMATE_OUT_OF_RANGE", "預估交叉價無效", {}
+    if (atr_1m > 0 and min(abs(p_cross - c1), abs(p_cross - c2)) > 2.5 * atr_1m) or p_cross > u1 or p_cross < l1:
+        return False, "BLOCKED_CROSS_ESTIMATE_OUT_OF_RANGE", "預估交叉價超出2.5倍ATR或KC外軌", {
+            "p_cross": p_cross, "kc_upper": u1, "kc_lower": l1,
+        }
+
+    # 4. 黃金交叉 / 死亡交叉 ＋ 陽陰線站穩雙線 ＋ 1M 中軌斜率嚴格同向
+    if side_u == "LONG":
+        if mid_1m <= mid_1m_prev:
+            return False, "BLOCKED_LONG_MIDLINE_NOT_RISING", "1M KC中軌未嚴格向上禁止開多", {"p_cross": p_cross}
+        if int(bars_since_cross or 0) == 0 and not (ema3_p <= mid_1m_prev and ema3_c > mid_1m):
+            return False, "BLOCKED_TREND_MISMATCH", "3M EMA3未完成上穿1M KC中軌黃金交叉", {"p_cross": p_cross}
+        if not (c1 > o1 and c1 > ema3_c and c1 > mid_1m):
+            return False, "BLOCKED_PRICE_STRUCTURE", "未收陽線同時站穩雙線上方禁多", {"p_cross": p_cross}
+    else:
+        if mid_1m >= mid_1m_prev:
+            return False, "BLOCKED_SHORT_MIDLINE_NOT_FALLING", "1M KC中軌未嚴格向下禁止開空", {"p_cross": p_cross}
+        if int(bars_since_cross or 0) == 0 and not (ema3_p >= mid_1m_prev and ema3_c < mid_1m):
+            return False, "BLOCKED_TREND_MISMATCH", "3M EMA3未完成下穿1M KC中軌死亡交叉", {"p_cross": p_cross}
+        if not (c1 < o1 and c1 < ema3_c and c1 < mid_1m):
+            return False, "BLOCKED_PRICE_STRUCTURE", "未收陰線同時跌破雙線下方禁空", {"p_cross": p_cross}
+
+    # 5. 異常 K 棒防追高殺低護欄（振幅 <= 2.5 ATR、KC 外軌乖離 <= 80% 半寬、反向影線 <= 實體）
+    if atr_1m > 0 and (h1 - lo1) > 2.5 * atr_1m:
+        return False, "BLOCKED_ABNORMAL_CANDLE_RANGE", "單根K棒振幅超過2.5倍ATR禁止追價", {
+            "range": h1 - lo1, "max_range": 2.5 * atr_1m, "p_cross": p_cross,
+        }
+    half_width = max((u1 - l1) * 0.5, 1e-12)
+    body = abs(c1 - o1)
+    if side_u == "LONG":
+        if c1 >= u1 or (c1 - mid_1m) > 0.80 * half_width:
+            return False, "BLOCKED_LONG_OVEREXTENDED_NEAR_UPPER_KC", "收盤已貼近或衝破1M KC上軌禁追多", {"p_cross": p_cross}
+        if (h1 - c1) > body:
+            return False, "BLOCKED_REVERSAL_WICK", "上影線大於實體長度防插針禁多", {"p_cross": p_cross}
+    else:
+        if c1 <= l1 or (mid_1m - c1) > 0.80 * half_width:
+            return False, "BLOCKED_SHORT_OVEREXTENDED_NEAR_LOWER_KC", "收盤已貼近或跌破1M KC下軌禁追空", {"p_cross": p_cross}
+        if (c1 - lo1) > body:
+            return False, "BLOCKED_REVERSAL_WICK", "下影線大於實體長度防插針禁空", {"p_cross": p_cross}
+
+    # 6. 同向防接刀（反向反手自動豁免）
+    kc_ok, kc_code, kc_zh, kc_meta = check_anti_knife_catching_guards(
+        side_u, closed_1m, ema3_c,
+        last_exit_side=last_exit_side,
+        touched_outer_band_before_exit=touched_outer_band_before_exit,
+        swing_extreme_price=swing_extreme_price,
+    )
+    if not kc_ok:
+        return False, kc_code, kc_zh, {**kc_meta, "p_cross": p_cross}
+
+    side_zh = "多" if side_u == "LONG" else "空"
+    return True, "ENTRY_CROSS_3M_EMA3_KC_MID", f"3M_EMA3×1M中軌交叉共振開{side_zh}", {
+        "p_cross": round(p_cross, 8),
+        "ema3_3m": ema3_c,
+        "mid_1m": mid_1m,
+        "bars_since_cross": int(bars_since_cross or 0),
+        "reverse_flip_exempt": bool(last_exit_side and str(last_exit_side).upper() != side_u),
+    }
+
+
 def check_anti_knife_catching_guards(
     side_u: str,
     closed_1m,
