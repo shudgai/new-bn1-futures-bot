@@ -93,7 +93,7 @@ def test_channel_b_relay_flat_1m_mid_and_extreme_blowoff_filter(side):
         "open": [100.0, 100.0, 100.0 + 0.05 * s],
         "high": [100.2, 100.2, 100.0 + 0.45 * s if s > 0 else 100.05],
         "low": [99.8, 99.8, 99.95 if s > 0 else 100.0 - 0.45 * s],
-        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.42 * s],
+        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.38 * s],
         "kc_middle": [100.0, 100.0, 100.0],
         "kc_upper": [100.3, 100.3, 100.3],
         "kc_lower": [99.7, 99.7, 99.7],
@@ -125,7 +125,7 @@ def test_ema5_position_guard_tick_tol_wick_and_nan_fallback(side):
         "open": [100.0, 100.0, 100.0 + 0.10 * s],
         "high": [100.2, 100.2, 100.55 if s > 0 else 100.30],  # SHORT 含上影線穿過 ema5
         "low": [99.8, 99.8, 99.70 if s > 0 else 99.45],      # LONG 含下影線穿過 ema5
-        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.42 * s],
+        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.38 * s],
         "kc_middle": [100.0, 100.0, 100.0],
         "kc_upper": [100.4, 100.4, 100.4],
         "kc_lower": [99.6, 99.6, 99.6],
@@ -170,7 +170,7 @@ def test_safety_hardenings_non_flat_cost_floor_and_counter_15m(side):
         "open": [100.0, 100.0, 100.0 + 0.05 * s],
         "high": [100.2, 100.2, 100.50 if s > 0 else 100.05],
         "low": [99.8, 99.8, 99.95 if s > 0 else 99.50],
-        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.42 * s],
+        "close": [100.0, 100.0 + 0.05 * s, 100.0 + 0.38 * s],
         "kc_middle": [100.0, 100.0, 100.0],
         "kc_upper": [100.4, 100.4, 100.4],
         "kc_lower": [99.6, 99.6, 99.6],
@@ -285,19 +285,21 @@ def test_ema5_momentum_exemption_and_channel_b_2bar_freshness(side):
 
 
 def test_consecutive_loss_and_whipsaw_cooldown_lifecycle():
-    """連虧 2 筆觸發 15 分鐘冷卻、獲利單歸零、entry_firewall 回傳 COOLDOWN_CONSECUTIVE_LOSS。"""
-    from core.services.entry_firewall import record_trade_exit_outcome, check_consecutive_loss_cooldown
+    """單筆虧損觸發 3 分鐘短冷卻 (COOLDOWN_AFTER_LOSS_3M)、連虧 2 筆升級 15 分鐘長冷卻、獲利單歸零。"""
+    from core.services.entry_firewall import record_trade_exit_outcome, check_consecutive_loss_cooldown, check_loss_cooldown_reason
     sym = "TEST_COOLDOWN/USDT"
     record_trade_exit_outcome(sym, "LONG", +1.0, now_ts=1000.0)
     assert check_consecutive_loss_cooldown(sym, now_ts=1001.0)[0] is False
 
+    # 第 1 筆虧損 -> 觸發 180s 短冷卻 COOLDOWN_AFTER_LOSS_3M
     record_trade_exit_outcome(sym, "LONG", -2.0, now_ts=1100.0)
-    assert check_consecutive_loss_cooldown(sym, now_ts=1101.0)[0] is False
+    a1, r1, reason1 = check_loss_cooldown_reason(sym, now_ts=1110.0)
+    assert a1 is True and r1 == 170.0 and reason1 == "COOLDOWN_AFTER_LOSS_3M"
 
-    # 第 2 筆連虧（反向 SHORT 雙巴）-> 觸發 900s 冷卻
+    # 第 2 筆連虧（反向 SHORT 雙巴）-> 升級 900s 長冷卻 COOLDOWN_CONSECUTIVE_LOSS
     st = record_trade_exit_outcome(sym, "SHORT", -1.5, now_ts=1200.0)
-    active, rem = check_consecutive_loss_cooldown(sym, now_ts=1250.0)
-    assert active is True and rem == 850.0
+    active, rem, reason2 = check_loss_cooldown_reason(sym, now_ts=1250.0)
+    assert active is True and rem == 850.0 and reason2 == "COOLDOWN_CONSECUTIVE_LOSS"
 
     # 帶入 evaluate_symmetric_dual_channel_early_entry -> COOLDOWN_CONSECUTIVE_LOSS
     df_1m = _bars_1m("LONG", close=1.005, ema5=1.003, ema5_prev=1.001, mid=1.000, mid_prev=0.999)
@@ -310,3 +312,36 @@ def test_consecutive_loss_and_whipsaw_cooldown_lifecycle():
     # 獲利單歸零
     record_trade_exit_outcome(sym, "LONG", +3.0, now_ts=2200.0)
     assert check_consecutive_loss_cooldown(sym, now_ts=2201.0)[0] is False
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_channel_b_extreme_band_block_and_channel_a_5m_flat_slope(side):
+    """通道 B 衝出 1M 外軌 > 0.35 ATR 禁追地板/天花板；通道 A 5M 棕色線走平禁偷跑。"""
+    s = 1.0 if side == "LONG" else -1.0
+    # 1. 通道 B 剛破棕色線但收盤已衝出 1M 外軌 > 0.35 ATR -> BLOCK_CHANNEL_B_AT_EXTREME_BAND
+    df1_ext = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.10 * s],
+        "close": [100.0, 100.0, 100.0 + 0.55 * s],  # 外軌在 100 ± 0.40，超出 0.15 > 0.35 * 0.30 (0.105)
+        "kc_middle": [100.0, 100.0, 100.0],
+        "kc_upper": [100.4, 100.4, 100.4],
+        "kc_lower": [99.6, 99.6, 99.6],
+        "ema5": [100.0, 100.0 + 0.05 * s, 100.0 + 0.20 * s],
+        "atr": [0.3, 0.3, 0.3],
+    })
+    df5_b = pd.DataFrame({"kc_middle": [100.0 + 0.1 * s, 100.0 + 0.1 * s, 100.0 + 0.1 * s]})
+    ok_ext, code_ext, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_ext, df5_b, float(df1_ext["close"].iloc[-1]))
+    assert ok_ext is False and code_ext == "BLOCK_CHANNEL_B_AT_EXTREME_BAND"
+
+    # 2. 通道 A：5M 棕色線走平（|s_curr| = 0 <= 0.01 * atr_5m）-> 攔截 BLOCKED_HTF_STRONG_OPPOSING_*
+    df1_a = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.10 * s],
+        "close": [100.0, 100.0 + 0.10 * s, 100.0 + 0.30 * s],
+        "kc_middle": [100.0, 100.0, 100.0 + 0.05 * s],
+        "kc_upper": [100.5, 100.5, 100.5],
+        "kc_lower": [99.5, 99.5, 99.5],
+        "ema5": [100.0, 100.0 + 0.15 * s, 100.0 + 0.22 * s],
+        "atr": [0.3, 0.3, 0.3],
+    })
+    df5_flat = pd.DataFrame({"kc_middle": [105.0, 105.0, 105.0] if s > 0 else [95.0, 95.0, 95.0], "atr": [0.5, 0.5, 0.5]})
+    ok_f, code_f, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_a, df5_flat, float(df1_a["close"].iloc[-1]))
+    assert ok_f is False and code_f == f"BLOCKED_HTF_STRONG_OPPOSING_{side}"

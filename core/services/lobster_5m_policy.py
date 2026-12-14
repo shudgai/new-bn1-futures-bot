@@ -539,10 +539,10 @@ def evaluate_lobster_3m1m_entry(
                 "effective_vol_move": effective_vol_move,
             }
 
-        from core.services.entry_firewall import check_consecutive_loss_cooldown
-        _cl_active, _cl_rem = check_consecutive_loss_cooldown(symbol or "龙虾/USDT")
+        from core.services.entry_firewall import check_loss_cooldown_reason
+        _cl_active, _cl_rem, _cl_reason = check_loss_cooldown_reason(symbol or "龙虾/USDT")
         if _cl_active:
-            return None, "COOLDOWN_CONSECUTIVE_LOSS", {
+            return None, _cl_reason, {
                 **evidence,
                 "cooldown_remaining_sec": _cl_rem,
             }
@@ -587,7 +587,7 @@ def evaluate_lobster_3m1m_entry(
             _dc_ok, _dc_code, _dc_msg, _dc_meta = evaluate_symmetric_dual_channel_early_entry(
                 _ps, closed_1m, closed_5m, quote_value, closed_15m=_closed_15m_arg,
             )
-            if not _dc_ok and _dc_code in {"BLOCK_LONG_EMA5_FLAT", "BLOCK_SHORT_EMA5_FLAT"} and _ps == side_hint:
+            if not _dc_ok and _dc_code in {"BLOCK_LONG_EMA5_FLAT", "BLOCK_SHORT_EMA5_FLAT", "BLOCK_CHANNEL_B_AT_EXTREME_BAND"} and _ps == side_hint:
                 return None, _dc_code, {**evidence, **_dc_meta}
             if _dc_ok and _dc_meta.get("channel") == "B":
                 _ch_b_relay_ok = True

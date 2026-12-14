@@ -262,19 +262,26 @@ def evaluate_lobster_tick_emergency_exit(
             }
         # 盤中極端反向插針貫穿大週期結構線（免等收線，多空嚴格對稱）
         if htf_valid:
-            if side_u == "LONG" and current_price < (htf_line - htf_spike_thresh):
+            _black_swan_thresh = max(htf_spike_thresh, 1.5 * atr_1m) if atr_1m > 0 else htf_spike_thresh
+            if side_u == "LONG" and (
+                current_price < (htf_line - _black_swan_thresh)
+                or (net_roi_pct <= -4.5 and current_price < (htf_line - htf_buffer))
+            ):
                 return {
                     "reason": "EMERGENCY_HTF_SPIKE_EXIT_LONG",
-                    "zh_label": "大週期插針即時平多",
+                    "zh_label": "大週期極端插針即時平多",
                     "exit_category": "STRUCTURE_BREAK_EXIT",
                     "reduce_only": True,
                     "order_type": "MARKET",
                     "cooldown_until_ts": compute_htf_cooldown_until_ts(),
                 }
-            if side_u == "SHORT" and current_price > (htf_line + htf_spike_thresh):
+            if side_u == "SHORT" and (
+                current_price > (htf_line + _black_swan_thresh)
+                or (net_roi_pct <= -4.5 and current_price > (htf_line + htf_buffer))
+            ):
                 return {
                     "reason": "EMERGENCY_HTF_SPIKE_EXIT_SHORT",
-                    "zh_label": "大週期插針即時平空",
+                    "zh_label": "大週期極端插針即時平空",
                     "exit_category": "STRUCTURE_BREAK_EXIT",
                     "reduce_only": True,
                     "order_type": "MARKET",
