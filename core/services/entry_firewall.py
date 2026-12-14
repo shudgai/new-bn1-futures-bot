@@ -4022,6 +4022,124 @@ def evaluate_cross_3m_ema3_kc_mid_entry(
     }
 
 
+def evaluate_fakeout_reversal_engulf_entry(
+    side: str,
+    closed_1m,
+    closed_3m,
+    quote_val: float,
+    *,
+    last_exit_side: str = "",
+    touched_outer_band_before_exit: bool = False,
+    swing_extreme_price: float = 0.0,
+    has_open_position: bool = False,
+    open_orders_count: int = 0,
+    **_kwargs,
+) -> tuple[bool, str, str, dict]:
+    """進場通道 B：假突破（誘多／誘空）反轉吞沒開倉（ENTRY_FAKEOUT_REVERSAL_ENGULF，100% 多空對稱）。"""
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return False, "BLOCKED_TREND_MISMATCH", "無效方向", {}
+    if has_open_position or int(open_orders_count or 0) > 0:
+        return False, "BLOCK_EXISTING_POSITION_OR_ORDER", "已有持倉或未成交掛單禁開", {}
+    if closed_1m is None or len(closed_1m) < 2 or closed_3m is None or len(closed_3m) < 1:
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M或3M已收線資料不足", {}
+
+    try:
+        c1, c2 = float(closed_1m["close"].iloc[-1]), float(closed_1m["close"].iloc[-2])
+        o1, o2 = float(closed_1m["open"].iloc[-1]), float(closed_1m["open"].iloc[-2])
+        h1, h2 = float(closed_1m["high"].iloc[-1]), float(closed_1m["high"].iloc[-2])
+        lo1, lo2 = float(closed_1m["low"].iloc[-1]), float(closed_1m["low"].iloc[-2])
+        mid_1m = float(closed_1m["kc_middle"].iloc[-1])
+        mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2])
+        u1 = float(closed_1m["kc_upper"].iloc[-1])
+        l1 = float(closed_1m["kc_lower"].iloc[-1])
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+        e3_s = (
+            closed_3m["ema3"].astype(float)
+            if "ema3" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+        )
+        ema3_c = float(e3_s.iloc[-1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M/3M指標讀取異常", {}
+
+    if not all(math.isfinite(v) and v > 0 for v in (c1, c2, o1, o2, h1, h2, lo1, lo2, mid_1m, mid_1m_prev, u1, l1, ema3_c)):
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M/3M指標含NaN", {}
+    if not math.isfinite(atr_1m) or atr_1m < 0:
+        atr_1m = 0.0
+
+    # 1. 假突破反轉吞沒結構（嚴禁猜頭摸底，必等反轉吞沒收線確認）
+    prev_mid_body = 0.5 * (o2 + c2)
+    if side_u == "SHORT":
+        if mid_1m >= mid_1m_prev:
+            return False, "BLOCKED_SHORT_MIDLINE_NOT_FALLING", "1M KC中軌未保持向下禁空", {}
+        prev_fakeout_up = (c2 > o2) and (h2 > mid_1m_prev)
+        engulf_down = (c1 < o1) and (c1 < mid_1m) and (c1 < ema3_c) and (c1 <= prev_mid_body or c1 <= o2)
+        if not (prev_fakeout_up and engulf_down):
+            return False, "BLOCKED_PRICE_STRUCTURE", "未構成誘多失敗反轉吞沒陰線禁空", {}
+    else:
+        if mid_1m <= mid_1m_prev:
+            return False, "BLOCKED_LONG_MIDLINE_NOT_RISING", "1M KC中軌未保持向上禁多", {}
+        prev_fakeout_down = (c2 < o2) and (lo2 < mid_1m_prev)
+        engulf_up = (c1 > o1) and (c1 > mid_1m) and (c1 > ema3_c) and (c1 >= prev_mid_body or c1 >= o2)
+        if not (prev_fakeout_down and engulf_up):
+            return False, "BLOCKED_PRICE_STRUCTURE", "未構成誘空失敗反轉吞沒陽線禁多", {}
+
+    # 2. 全鏈路異常 K 棒防追高殺低護欄（與通道 A 完全一致）
+    if atr_1m > 0 and (h1 - lo1) > 2.5 * atr_1m:
+        return False, "BLOCKED_ABNORMAL_CANDLE_RANGE", "單根K棒振幅超過2.5倍ATR禁止追價", {}
+    half_width = max((u1 - l1) * 0.5, 1e-12)
+    body = abs(c1 - o1)
+    if side_u == "LONG":
+        if c1 >= u1 or (c1 - mid_1m) > 0.80 * half_width:
+            return False, "BLOCKED_LONG_OVEREXTENDED_NEAR_UPPER_KC", "收盤已貼近或衝破1M KC上軌禁追多", {}
+        if (h1 - c1) > body:
+            return False, "BLOCKED_REVERSAL_WICK", "上影線大於實體長度防插針禁多", {}
+    else:
+        if c1 <= l1 or (mid_1m - c1) > 0.80 * half_width:
+            return False, "BLOCKED_SHORT_OVEREXTENDED_NEAR_LOWER_KC", "收盤已貼近或跌破1M KC下軌禁追空", {}
+        if (c1 - lo1) > body:
+            return False, "BLOCKED_REVERSAL_WICK", "下影線大於實體長度防插針禁空", {}
+
+    # 3. 同向防接刀（反向反手自動豁免）
+    kc_ok, kc_code, kc_zh, kc_meta = check_anti_knife_catching_guards(
+        side_u, closed_1m, ema3_c,
+        last_exit_side=last_exit_side,
+        touched_outer_band_before_exit=touched_outer_band_before_exit,
+        swing_extreme_price=swing_extreme_price,
+    )
+    if not kc_ok:
+        return False, kc_code, kc_zh, kc_meta
+
+    side_zh = "多" if side_u == "LONG" else "空"
+    return True, "ENTRY_FAKEOUT_REVERSAL_ENGULF", f"假突破反轉吞沒開{side_zh}", {
+        "ema3_3m": ema3_c,
+        "mid_1m": mid_1m,
+        "reverse_flip_exempt": bool(last_exit_side and str(last_exit_side).upper() != side_u),
+    }
+
+
+def evaluate_dual_channel_closed_loop_entry(
+    side: str,
+    closed_1m,
+    closed_3m,
+    quote_val: float,
+    **kwargs,
+) -> tuple[bool, str, str, dict]:
+    """雙通道互斥入口：優先評估通道 A（交叉共振），未命中再評估通道 B（假突破吞沒）。"""
+    ok_a, code_a, zh_a, meta_a = evaluate_cross_3m_ema3_kc_mid_entry(
+        side, closed_1m, closed_3m, quote_val, **kwargs,
+    )
+    if ok_a:
+        return True, code_a, zh_a, {**meta_a, "channel": "A"}
+    ok_b, code_b, zh_b, meta_b = evaluate_fakeout_reversal_engulf_entry(
+        side, closed_1m, closed_3m, quote_val, **kwargs,
+    )
+    if ok_b:
+        return True, code_b, zh_b, {**meta_b, "channel": "B"}
+    return False, code_a, zh_a, meta_a
+
+
 def check_anti_knife_catching_guards(
     side_u: str,
     closed_1m,

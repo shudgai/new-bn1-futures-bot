@@ -322,7 +322,33 @@ def evaluate_lobster_tick_emergency_exit(
                 "current_lock_floor_roi": current_lock_floor_roi,
             }
 
-    # ── 開倉同根 1M K 棒防秒平保護（除上述第一層階梯鎖利外，禁止因同根盤中雜訊秒平洗單）──
+    # ── 階段一緊急逃生門（max_roe < 1.5% 單根極端反向巨幅 K 棒 > 2.5*ATR 破 1M 中軌，即使同根亦生效）──
+    _peak_roe_now = float(extra.get("peak_net_roi_pct") or 0.0)
+    _atr1_stage = float(closed_1m["atr"].iloc[-1]) if (closed_1m is not None and "atr" in closed_1m.columns) else 0.0
+    if not math.isfinite(_atr1_stage) or _atr1_stage < 0:
+        _atr1_stage = 0.0
+    if _peak_roe_now < 1.5 and closed_1m is not None and len(closed_1m) >= 1 and mid_1m > 0 and c1 > 0 and _atr1_stage > 0:
+        _o1_emg = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        if side_u == "SHORT" and (c1 - _o1_emg) > 2.5 * _atr1_stage and c1 > mid_1m:
+            return {
+                "reason": "EXIT_SHORT_INITIAL_ABNORMAL_SPIKE",
+                "zh_label": "初期極端暴拉(>2.5ATR)緊急平空",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+        if side_u == "LONG" and (_o1_emg - c1) > 2.5 * _atr1_stage and c1 < mid_1m:
+            return {
+                "reason": "EXIT_LONG_INITIAL_ABNORMAL_DUMP",
+                "zh_label": "初期極端暴殺(>2.5ATR)緊急平多",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+
+    # ── 開倉同根 1M K 棒防秒平保護（除上述階梯鎖利或緊急逃生門外，禁止因同根盤中雜訊秒平洗單）──
     _entry_ts_ms_guard = _extract_entry_ts_ms(position)
     if _entry_ts_ms_guard > 0 and closed_1m is not None and len(closed_1m) >= 1 and "timestamp" in closed_1m.columns:
         try:
@@ -333,7 +359,37 @@ def evaluate_lobster_tick_emergency_exit(
         except (TypeError, ValueError):
             pass
 
-    # ── 兩線反向交叉前領先平倉（第二層：3M EMA3 拐頭穿破；第三層：雙線急速收斂 <= 30% max_spread）──
+    # ── 階段一（max_roe < 1.5%）：剛開倉防洗盤保護期（暫停單根 3M EMA3 敏感出場，改看 1M 中軌實質破壞）──
+    if _peak_roe_now < 1.5 and closed_1m is not None and len(closed_1m) >= 2 and mid_1m > 0 and c1 > 0:
+        c2_st1 = float(closed_1m["close"].iloc[-2])
+        mid_1m_prev_st1 = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else mid_1m
+        if side_u == "SHORT":
+            two_above = (c1 > mid_1m) and (c2_st1 > mid_1m_prev_st1)
+            one_above_turn = (c1 > mid_1m) and (mid_1m > mid_1m_prev_st1)
+            if two_above or one_above_turn:
+                return {
+                    "reason": "EXIT_SHORT_INITIAL_STRUCTURE_BROKEN",
+                    "zh_label": "初期1M中軌結構轉多平空",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                }
+        else:
+            two_below = (c1 < mid_1m) and (c2_st1 < mid_1m_prev_st1)
+            one_below_turn = (c1 < mid_1m) and (mid_1m < mid_1m_prev_st1)
+            if two_below or one_below_turn:
+                return {
+                    "reason": "EXIT_LONG_INITIAL_STRUCTURE_BROKEN",
+                    "zh_label": "初期1M中軌結構轉空平多",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                }
+        return None
+
+    # ── 階段二（max_roe >= 1.5%）：兩線反向交叉前領先平倉（3M EMA3 拐頭穿破 ＋ 雙線急速收斂 <= 30% max_spread）──
     closed_3m_pre = _closed_rows(frame_3m)
     if closed_3m_pre is not None and len(closed_3m_pre) >= 2 and c1 > 0 and mid_1m > 0:
         try:

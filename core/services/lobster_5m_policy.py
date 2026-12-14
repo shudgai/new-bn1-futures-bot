@@ -895,6 +895,8 @@ def lobster_close_authority_problem(
         or reason_upper.startswith("EXIT_7TIER_LOCK_T")
         or reason_upper.startswith("EXIT_LONG_PRE_CROSS_")
         or reason_upper.startswith("EXIT_SHORT_PRE_CROSS_")
+        or reason_upper.startswith("EXIT_LONG_INITIAL_")
+        or reason_upper.startswith("EXIT_SHORT_INITIAL_")
         or reason_upper.startswith("EXIT_PEAK_EMA5_REVERSAL")
         or reason_upper.startswith("EXIT_PEAK_INTRABAR_TRAIL")
         or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")

@@ -1384,6 +1384,16 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "ENTRY_FAKEOUT_REVERSAL_ENGULF" in r:
+        return "假突破反轉吞沒開倉", "誘多/誘空刺穿中軌失敗後，下一根反轉吞沒收線確認順勢開倉"
+    if "EXIT_SHORT_INITIAL_ABNORMAL_SPIKE" in r:
+        return "初期極端暴拉緊急平空", "初期階段單根陽線實體 >2.5 ATR 強勢站上 1M 中軌，緊急止損逃生"
+    if "EXIT_LONG_INITIAL_ABNORMAL_DUMP" in r:
+        return "初期極端暴殺緊急平多", "初期階段單根陰線實體 >2.5 ATR 強勢跌破 1M 中軌，緊急止損逃生"
+    if "EXIT_SHORT_INITIAL_STRUCTURE_BROKEN" in r:
+        return "初期1M中軌結構轉多平空", "初期防洗盤期連2根站上 1M 中軌或單根站上且中軌翻揚，確認轉多平空"
+    if "EXIT_LONG_INITIAL_STRUCTURE_BROKEN" in r:
+        return "初期1M中軌結構轉空平多", "初期防洗盤期連2根跌破 1M 中軌或單根跌破且中軌下彎，確認轉空平多"
     if "ENTRY_CROSS_3M_EMA3_KC_MID" in r:
         return "3M_EMA3×1M中軌交叉共振開倉", "已收線 3M EMA3 穿越 1M KC 中軌，經 P_cross 與異常K棒護欄校驗放行"
     if "BLOCKED_CROSS_SIGNAL_EXPIRED" in r:
