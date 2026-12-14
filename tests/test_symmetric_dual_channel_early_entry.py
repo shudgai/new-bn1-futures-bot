@@ -223,7 +223,7 @@ def test_ema5_flat_slope_asymmetric_channel_a_vs_channel_b(side):
         "kc_middle": [100.0, 100.0, 100.0 + 0.05 * s],
         "kc_upper": [100.5, 100.5, 100.5],
         "kc_lower": [99.5, 99.5, 99.5],
-        "ema5": [100.0, 100.0 + 0.195 * s, 100.0 + 0.200 * s],  # delta = 0.005 (< 0.008, > 0.004)
+        "ema5": [100.0, 100.0 + 0.193 * s, 100.0 + 0.200 * s],  # delta = 0.007 (< 0.010, > 0.005)
         "atr": [0.3, 0.3, 0.3],
     })
     ok_a1, code_a1, _, _ = evaluate_symmetric_dual_channel_early_entry(side, df1_a_flat, df5_a, float(df1_a_flat["close"].iloc[-1]))

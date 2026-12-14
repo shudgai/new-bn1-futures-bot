@@ -367,14 +367,14 @@ def evaluate_lobster_tick_emergency_exit(
             and ma1 < mid_1m * (1.0 - 0.0015)
             and ema5_curr <= ema5_prev
             and ma1 < o_1m
-            and net_roi_pct <= -1.2
+            and net_roi_pct <= -3.5
         )
         _early_escape_short = (
             side_u == "SHORT"
             and ma1 > mid_1m * (1.0 + 0.0015)
             and ema5_curr >= ema5_prev
             and ma1 > o_1m
-            and net_roi_pct <= -1.2
+            and net_roi_pct <= -3.5
         )
         if htf_valid and htf_line is not None and not (_early_escape_long or _early_escape_short):
             htf_slope_val = htf_line - htf_prev

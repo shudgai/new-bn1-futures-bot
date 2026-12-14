@@ -3199,14 +3199,14 @@ def evaluate_symmetric_dual_channel_early_entry(
     ema5_slope_valid = ema5_valid and math.isfinite(ema5_prev)
     ema5_delta = (ema5 - ema5_prev) if ema5_slope_valid else 0.0
     base_min_ema5_slope = (
-        max(0.015 * atr1, 0.00008 * ema5)
+        max(0.02 * atr1, 0.0001 * ema5)
         if (ema5_slope_valid and atr1 > 0.0)
         else 0.0
     )
     min_slope_a = base_min_ema5_slope
     min_slope_b = 0.5 * base_min_ema5_slope
-    strong_body_long = bool(atr1 > 0.0 and (c1 - o1) > 0.6 * atr1 and ema5_delta > 0.0)
-    strong_body_short = bool(atr1 > 0.0 and (o1 - c1) > 0.6 * atr1 and ema5_delta < 0.0)
+    strong_body_long = bool(atr1 > 0.0 and (c1 - o1) > 0.65 * atr1 and ema5_delta > 0.0)
+    strong_body_short = bool(atr1 > 0.0 and (o1 - c1) > 0.65 * atr1 and ema5_delta < 0.0)
     e5_up = (not ema5_slope_valid) or (ema5_delta > min_slope_a) or strong_body_long
     e5_dn = (not ema5_slope_valid) or (ema5_delta < -min_slope_a) or strong_body_short
     e5_up_b = (not ema5_slope_valid) or (ema5_delta > min_slope_b) or strong_body_long
