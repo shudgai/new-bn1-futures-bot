@@ -3058,7 +3058,7 @@ def record_trade_exit_outcome(
     *,
     now_ts: float | None = None,
 ) -> dict:
-    """記錄平倉結果：無論盈虧一律強制冷卻 180 秒 (COOLDOWN_POST_EXIT_3M)；連虧 2 筆冷卻 600 秒 (COOLDOWN_CONSECUTIVE_LOSS_10M)。"""
+    """僅在連續 2 筆停損虧損 (Consecutive Losses >= 2) 時觸發硬性冷卻；獲利單或單筆虧損不鎖單。"""
     sym = str(symbol or "DEFAULT").upper()
     side_u = str(side or "").upper()
     now_v = float(now_ts if now_ts is not None else time.time())
@@ -3073,26 +3073,17 @@ def record_trade_exit_outcome(
         st["consecutive_losses"] = 0
         st["last_loss_side"] = ""
         st["last_loss_ts"] = 0.0
-        st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + POST_EXIT_COOLDOWN_SEC)
-        st["cooldown_reason"] = "COOLDOWN_POST_EXIT_3M"
+        st["cooldown_until_ts"] = 0.0
+        st["cooldown_reason"] = ""
         return dict(st)
     if float(net_pnl) < 0.0:
-        prev_side = str(st.get("last_loss_side") or "")
-        prev_ts = float(st.get("last_loss_ts") or 0.0)
-        whipsaw_flip = bool(prev_side and side_u and prev_side != side_u and (now_v - prev_ts) <= CONSECUTIVE_LOSS_COOLDOWN_SEC)
         st["consecutive_losses"] = int(st.get("consecutive_losses") or 0) + 1
         st["last_loss_side"] = side_u
         st["last_loss_ts"] = now_v
-        if st["consecutive_losses"] >= CONSECUTIVE_LOSS_LIMIT or whipsaw_flip:
+        if st["consecutive_losses"] >= CONSECUTIVE_LOSS_LIMIT:
             st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + CONSECUTIVE_LOSS_COOLDOWN_SEC)
             st["cooldown_reason"] = "COOLDOWN_CONSECUTIVE_LOSS_10M"
-        else:
-            st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + POST_EXIT_COOLDOWN_SEC)
-            st["cooldown_reason"] = "COOLDOWN_POST_EXIT_3M"
         return dict(st)
-    # 平手亦套用 3 分鐘平倉後冷卻
-    st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + POST_EXIT_COOLDOWN_SEC)
-    st["cooldown_reason"] = "COOLDOWN_POST_EXIT_3M"
     return dict(st)
 
 
@@ -3762,39 +3753,46 @@ def evaluate_pure_5m_ema_mid_entry(
         return False, "BLOCK_5M_EMA_MID_NOT_READY", "無效方向", {}
 
     now_v = float(now_ts if now_ts is not None else time.time())
+    _rl_exceeded = False
+    _rl_det = {}
     if symbol:
         hydrate_risk_state_from_disk(symbol, now_ts=now_v, state_path=state_path)
         halted, loss_pct = check_daily_max_loss(symbol, starting_balance=daily_starting_balance, now_ts=now_v, state_path=state_path)
         if halted:
             return False, "BLOCK_DAILY_MAX_LOSS", "當日累計虧損達-8%啟動熔斷", {"daily_loss_pct": loss_pct}
-        rl_ok, rl_code, rl_det = check_entry_rate_limit(symbol, now_ts=now_v)
-        if not rl_ok:
-            return False, rl_code, "觸及開倉頻率上限，強制空手觀望", rl_det
         cd_active, cd_rem, cd_code = check_loss_cooldown_reason(symbol, now_ts=now_v)
         if cd_active:
-            return False, cd_code, "冷卻時間未滿禁止開倉", {"cooldown_remaining_sec": cd_rem}
+            return False, cd_code, "連續2筆虧損冷卻中禁止開倉", {"cooldown_remaining_sec": cd_rem}
+        rl_ok, _, _rl_det = check_entry_rate_limit(symbol, now_ts=now_v)
+        _rl_exceeded = not rl_ok
 
     if closed_1m is None or len(closed_1m) < 2 or closed_5m is None or len(closed_5m) < 2 or quote_val <= 0:
         return False, "BLOCK_5M_EMA_MID_NOT_READY", "5M EMA 中軌或 1M 資料未就緒", {}
 
-    # 1. 取得 5M EMA 中軌（與前端顯示的 5M 結構中軌 kc_middle / ema20 完全一致）
+    # 1. 取得 5M KC 中軌與 5M EMA5（同源指標）
     col_5m = "kc_middle" if "kc_middle" in closed_5m.columns else ("ema20" if "ema20" in closed_5m.columns else "")
     if not col_5m:
         return False, "BLOCK_5M_EMA_MID_NOT_READY", "缺少 5M EMA 中軌欄位", {}
     try:
         ema_mid_5m = float(closed_5m[col_5m].iloc[-1])
         ema_mid_5m_prev = float(closed_5m[col_5m].iloc[-2])
+        ema5_5m_s = (
+            closed_5m["ema5"].astype(float)
+            if "ema5" in closed_5m.columns
+            else (closed_5m["close"].astype(float).ewm(span=5, adjust=False).mean() if "close" in closed_5m.columns else closed_5m[col_5m].astype(float))
+        )
+        ema5_5m_curr = float(ema5_5m_s.iloc[-1])
+        ema5_5m_prev = float(ema5_5m_s.iloc[-2])
         atr_5m = float(closed_5m["atr"].iloc[-1]) if "atr" in closed_5m.columns else 0.0
         c1 = float(closed_1m["close"].iloc[-1])
         o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        h1 = float(closed_1m["high"].iloc[-1]) if "high" in closed_1m.columns else max(o1, c1)
+        lo1 = float(closed_1m["low"].iloc[-1]) if "low" in closed_1m.columns else min(o1, c1)
         atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
-        ema5_s = closed_1m["ema5"].astype(float) if "ema5" in closed_1m.columns else closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean()
-        ema5_curr = float(ema5_s.iloc[-1])
-        ema5_prev = float(ema5_s.iloc[-2])
     except (KeyError, TypeError, ValueError, IndexError):
         return False, "BLOCK_5M_EMA_MID_NOT_READY", "5M/1M 指標讀取異常", {}
 
-    if not all(math.isfinite(v) and v > 0 for v in (ema_mid_5m, ema_mid_5m_prev, c1, o1, ema5_curr, ema5_prev)):
+    if not all(math.isfinite(v) and v > 0 for v in (ema_mid_5m, ema_mid_5m_prev, ema5_5m_curr, ema5_5m_prev, c1, o1)):
         return False, "BLOCK_5M_EMA_MID_NOT_READY", "5M EMA 中軌或 1M 數值含 NaN", {}
     if not math.isfinite(atr_1m) or atr_1m < 0:
         atr_1m = 0.0
@@ -3815,11 +3813,24 @@ def evaluate_pure_5m_ema_mid_entry(
         except (TypeError, ValueError):
             pass
 
-    # 3. 5M EMA 中軌斜率與乖離門檻
+    # 3. 5M 強趨勢結構確認（5M KC 中軌 ＋ 5M EMA5 同步同向發散）與動態頻率豁免
     slope_5m = ema_mid_5m - ema_mid_5m_prev
+    ema5_5m_slope = ema5_5m_curr - ema5_5m_prev
     min_slope_5m = max(0.012 * atr_5m, 0.0001 * ema_mid_5m)
     entry_buf = 0.08 * atr_1m
     max_dist_5m = 1.8 * atr_5m if atr_5m > 0 else float("inf")
+
+    strong_trend_long = (slope_5m > min_slope_5m) and (ema5_5m_slope > 0.0)
+    strong_trend_short = (slope_5m < -min_slope_5m) and (ema5_5m_slope < 0.0)
+    strong_trend = strong_trend_long if side_u == "LONG" else strong_trend_short
+
+    # 頻率上限僅在非強趨勢盤整期生效；強趨勢動能直接豁免 (BYPASS_RATE_LIMIT_STRONG_TREND)
+    rate_limit_bypass = None
+    if _rl_exceeded:
+        if strong_trend:
+            rate_limit_bypass = "BYPASS_RATE_LIMIT_STRONG_TREND"
+        else:
+            return False, "BLOCK_RATE_LIMIT_MAX_TRADES", "盤整期觸及開倉頻率上限，暫緩開倉", _rl_det
 
     if abs(slope_5m) <= min_slope_5m:
         return False, "BLOCK_5M_EMA_MID_FLAT", "5M EMA 中軌走平禁開", {
@@ -3830,22 +3841,28 @@ def evaluate_pure_5m_ema_mid_entry(
             "dist_5m": abs(c1 - ema_mid_5m), "max_dist_5m": max_dist_5m,
         }
 
-    # 4. 1M EMA5 有效斜率 + K 棒陰陽線方向 + 5M 中軌同側確認（多空嚴格對稱）
-    ema5_delta = ema5_curr - ema5_prev
-    min_ema5_slope = max(0.025 * atr_1m, 0.00012 * ema5_curr) if atr_1m > 0 else 0.0
+    # 4. 動態結構確認（不死卡 1M K 棒顏色，僅過濾長上影阻力／長下影支撐 > 1.5 倍實體）
+    body_1m = abs(c1 - o1)
+    body_ref = max(body_1m, 0.1 * atr_1m, 1e-12)
+    upper_wick_1m = max(0.0, h1 - max(o1, c1))
+    lower_wick_1m = max(0.0, min(o1, c1) - lo1)
+    ret_meta = {"ema_mid_5m": ema_mid_5m, "slope_5m": slope_5m, "ema5_5m_slope": ema5_5m_slope}
+    if rate_limit_bypass:
+        ret_meta["rate_limit_bypass"] = rate_limit_bypass
+
     if side_u == "LONG":
-        if not (slope_5m > min_slope_5m and c1 > (ema_mid_5m + entry_buf)):
-            return False, "BLOCK_5M_EMA_MID_FLAT", "未站穩 5M EMA 中軌上方禁多", {}
-        if not (c1 > o1):
-            return False, "BLOCK_LONG_BEARISH_CANDLE", "已收線非陽線禁多", {}
-        if not (ema5_delta > min_ema5_slope or (atr_1m > 0 and (c1 - o1) > 0.7 * atr_1m and ema5_delta > 0)):
-            return False, "BLOCK_LONG_EMA5_FLAT", "1M EMA5 走平禁多", {}
-        return True, "PERMIT_PURE_5M_EMA_LONG", "5M EMA 中軌順勢開多", {"ema_mid_5m": ema_mid_5m, "slope_5m": slope_5m}
+        if not (strong_trend_long and c1 > (ema_mid_5m + entry_buf)):
+            return False, "BLOCK_5M_EMA_MID_FLAT", "5M中軌與EMA5未同步向上或未站穩中軌禁多", ret_meta
+        if upper_wick_1m > 1.5 * body_ref:
+            return False, "BLOCK_LONG_UPPER_WICK_RESISTANCE", "當根1M出現長上影線阻力禁多", {
+                **ret_meta, "upper_wick_1m": upper_wick_1m, "body_1m": body_1m,
+            }
+        return True, "PERMIT_PURE_5M_EMA_LONG", "5M強趨勢順勢開多", ret_meta
     else:
-        if not (slope_5m < -min_slope_5m and c1 < (ema_mid_5m - entry_buf)):
-            return False, "BLOCK_5M_EMA_MID_FLAT", "未跌破 5M EMA 中軌下方禁空", {}
-        if not (c1 < o1):
-            return False, "BLOCK_SHORT_BULLISH_CANDLE", "已收線非陰線禁空", {}
-        if not (ema5_delta < -min_ema5_slope or (atr_1m > 0 and (o1 - c1) > 0.7 * atr_1m and ema5_delta < 0)):
-            return False, "BLOCK_SHORT_EMA5_FLAT", "1M EMA5 走平禁空", {}
-        return True, "PERMIT_PURE_5M_EMA_SHORT", "5M EMA 中軌順勢開空", {"ema_mid_5m": ema_mid_5m, "slope_5m": slope_5m}
+        if not (strong_trend_short and c1 < (ema_mid_5m - entry_buf)):
+            return False, "BLOCK_5M_EMA_MID_FLAT", "5M中軌與EMA5未同步向下或未壓在中軌下禁空", ret_meta
+        if lower_wick_1m > 1.5 * body_ref:
+            return False, "BLOCK_SHORT_LOWER_WICK_SUPPORT", "當根1M出現長下影線支撐禁空", {
+                **ret_meta, "lower_wick_1m": lower_wick_1m, "body_1m": body_1m,
+            }
+        return True, "PERMIT_PURE_5M_EMA_SHORT", "5M強趨勢順勢開空", ret_meta
