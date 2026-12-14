@@ -206,6 +206,68 @@ def evaluate_lobster_tick_emergency_exit(
             ),
         }
 
+        # ── 階段二（高檔轉弱保護）：走勢已明顯脫離成本進入波段獲利區（結構距離 >= 1.2 * 1M_ATR 或峰值淨利 > 0 且已達波段展開）──
+        # 不死等滯後的 5M 中軌反轉：一旦高檔出現連續 2 根反向 K 棒動能竭盡／吞噬，且收盤實體跌破/漲破 1M KC 中軌與 1M EMA5，立即市價鎖利平倉
+        if closed_1m is not None and len(closed_1m) >= 3 and mid_1m > 0:
+            _c1_s2 = float(closed_1m["close"].iloc[-1])
+            _c2_s2 = float(closed_1m["close"].iloc[-2])
+            _o1_s2 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else _c1_s2
+            _o2_s2 = float(closed_1m["open"].iloc[-2]) if "open" in closed_1m.columns else _c2_s2
+            _ema5_1m_s2 = float(
+                closed_1m["ema5"].iloc[-1]
+                if "ema5" in closed_1m.columns
+                else closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean().iloc[-1]
+            )
+            _atr1_s2 = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+            if not math.isfinite(_atr1_s2) or _atr1_s2 < 0:
+                _atr1_s2 = 0.0
+            _entry_px = float(
+                (position.get("entry_price") if isinstance(position, dict) else getattr(position, "entry_price", 0.0)) or 0.0
+            )
+            _high_water = float(extra.get("high_water_price") or _entry_px)
+            if _entry_px > 0:
+                if side_u == "LONG":
+                    _high_water = max(_high_water, current_price, _c1_s2, _c2_s2)
+                    _favorable_move = _high_water - _entry_px
+                else:
+                    _high_water = min(_high_water if _high_water > 0 else _entry_px, current_price, _c1_s2, _c2_s2)
+                    _favorable_move = _entry_px - _high_water
+                extra["high_water_price"] = _high_water
+            else:
+                _favorable_move = 0.0
+
+            _in_profit_wave = bool(
+                (_atr1_s2 > 0 and _favorable_move >= 1.2 * _atr1_s2)
+                or peak_net_roi_pct >= 2.0
+            )
+            if _in_profit_wave:
+                if side_u == "LONG":
+                    _two_rev = (_c1_s2 < _o1_s2) and (_c2_s2 < _o2_s2)
+                    _engulf = (_c1_s2 < _o1_s2) and (_c1_s2 < min(_o2_s2, _c2_s2))
+                    if (_two_rev or _engulf) and _c1_s2 < mid_1m and _c1_s2 < _ema5_1m_s2:
+                        return {
+                            "reason": "EXIT_HIGH_ZONE_MOMENTUM_EXHAUSTION_LONG",
+                            "zh_label": "高檔動能竭盡破1M中軌鎖利平多",
+                            "exit_category": "PROFIT_LOCK_EXIT",
+                            "reduce_only": True,
+                            "order_type": "MARKET",
+                            "peak_net_roi_pct": peak_net_roi_pct,
+                            "net_roi_pct": net_roi_pct,
+                        }
+                else:
+                    _two_rev = (_c1_s2 > _o1_s2) and (_c2_s2 > _o2_s2)
+                    _engulf = (_c1_s2 > _o1_s2) and (_c1_s2 > max(_o2_s2, _c2_s2))
+                    if (_two_rev or _engulf) and _c1_s2 > mid_1m and _c1_s2 > _ema5_1m_s2:
+                        return {
+                            "reason": "EXIT_HIGH_ZONE_MOMENTUM_EXHAUSTION_SHORT",
+                            "zh_label": "低檔動能竭盡破1M中軌鎖利平空",
+                            "exit_category": "PROFIT_LOCK_EXIT",
+                            "reduce_only": True,
+                            "order_type": "MARKET",
+                            "peak_net_roi_pct": peak_net_roi_pct,
+                            "net_roi_pct": net_roi_pct,
+                        }
+
         # ── 【快出口】高檔極端急回吐即時鎖利（peak_net_roe >= +4.0% 且盤中回吐超 45% 秒平；移除 1M EMA5/1M 中軌洗盤）──
         if peak_net_roi_pct >= 4.0 and net_roi_pct <= (peak_net_roi_pct * 0.55):
             return {

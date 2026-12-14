@@ -158,3 +158,43 @@ def test_leading_5m_ema5_3m_kc_trigger_and_no_chase_filter(side, tmp_path):
         side, df1_chase, df5, c_chase, closed_3m=df3, symbol=sym, now_ts=10000.0, state_path=state_file,
     )
     assert ok_ch is False and code_ch == f"BLOCKED_OVEREXTENDED_NO_CHASE_{side}"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_two_stage_dynamic_exit_stage1_hold_vs_stage2_exhaustion(side):
+    """階段一(未脫離成本) 5M 護航不洗盤；階段二(已進入波段獲利區) 連續反向/吞噬破 1M 中軌與 EMA5 立即鎖利。"""
+    s = 1.0 if side == "LONG" else -1.0
+    df5_aligned = pd.DataFrame({
+        "kc_middle": [1.000 - 0.005 * s, 1.000 - 0.004 * s, 1.000 - 0.003 * s],
+        "ema5": [1.000 - 0.003 * s, 1.000 - 0.002 * s, 1.000 - 0.001 * s],
+        "is_closed": [True, True, True],
+    })
+    # 連續 2 根反向 K 棒且收破 1M KC 中軌 (1.000) 與 EMA5 (1.000)
+    c1 = 1.000 - 0.002 * s
+    df1_rev2 = pd.DataFrame({
+        "timestamp": [1000, 2000, 3000, 4000],
+        "open": [1.000, 1.000 + 0.001 * s, 1.000, c1],
+        "high": [1.005, 1.005, 1.002, 1.002],
+        "low": [0.995, 0.995, 0.997, 0.997],
+        "close": [1.000, 1.000 - 0.0005 * s, c1, c1],
+        "kc_middle": [1.000, 1.000, 1.000, 1.000],
+        "kc_upper": [1.020, 1.020, 1.020, 1.020],
+        "kc_lower": [0.980, 0.980, 0.980, 0.980],
+        "ema5": [1.000, 1.000, 1.000, 1.000],
+        "atr": [0.004, 0.004, 0.004, 0.004],
+        "is_closed": [True, True, True, False],
+    })
+
+    # 階段一：剛進場尚未脫離成本 (high_water == entry, peak=0.2%) -> 5M 護航繼續抱單
+    pos_s1 = SimpleNamespace(side=side, entry_price=1.000, amount=100.0, qty=100.0, leverage=5.0, extra={"peak_net_roi_pct": 0.2, "_peak_roi_pos_key": "0"})
+    r1, _, _ = evaluate_lobster_three_layer_exit(df1_rev2, pos_s1, c1, frame_5m=df5_aligned)
+    assert r1 is None
+    assert pos_s1.extra.get("htf_hold_status") == "HOLD_HTF_TREND_PROTECTED"
+
+    # 階段二：曾衝出明顯波段獲利 (high_water = 1.000 + 0.008 * s >= 1.2 * 0.004) -> 立即高檔鎖利平倉
+    pos_s2 = SimpleNamespace(
+        side=side, entry_price=1.000, amount=100.0, qty=100.0, leverage=5.0,
+        extra={"peak_net_roi_pct": 2.8, "_peak_roi_pos_key": "0", "high_water_price": 1.000 + 0.008 * s},
+    )
+    r2, _, _ = evaluate_lobster_three_layer_exit(df1_rev2, pos_s2, c1, frame_5m=df5_aligned)
+    assert r2 == f"EXIT_HIGH_ZONE_MOMENTUM_EXHAUSTION_{side}"
