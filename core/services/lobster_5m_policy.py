@@ -531,11 +531,11 @@ def evaluate_lobster_3m1m_entry(
             _recent_5_range = 0.0
         effective_vol_move = max(atr_1m, _recent_5_range * 0.35)
         expected_move_pct = (effective_vol_move / quote_value) if quote_value > 0 else 0.0
-        if round_trip_cost_pct > 0 and expected_move_pct < 2.5 * round_trip_cost_pct:
+        if round_trip_cost_pct > 0 and expected_move_pct < 1.0 * round_trip_cost_pct:
             return None, "BLOCKED_LOW_EXPECTED_VOLATILITY_COST_COVERAGE", {
                 **evidence,
                 "expected_move_pct": expected_move_pct,
-                "min_cost_covered_move_pct": 2.5 * round_trip_cost_pct,
+                "min_cost_covered_move_pct": 1.0 * round_trip_cost_pct,
                 "effective_vol_move": effective_vol_move,
             }
 
