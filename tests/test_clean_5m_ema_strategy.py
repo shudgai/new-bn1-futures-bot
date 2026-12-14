@@ -93,13 +93,17 @@ def test_symmetric_any_color_entry_wick_fee_and_reentry(side):
     ok_w, code_w, _, _ = final_entry_gate(side, df_wick, 1.000 + 0.002 * s, closed_3m=df_3m_ok)
     assert ok_w is False and code_w == "BLOCKED_REVERSAL_WICK"
 
-    # 4) Fee buffer too small -> BLOCKED_FEE_BUFFER
+    # 4) Fee buffer too small (total 1M KC width < 1.0 * round_trip_fee) -> BLOCKED_FEE_BUFFER
     df_tight = _df([
-        {"open": 1.000, "high": 1.003, "low": 0.997, "close": 1.000 + 0.002 * s, "kc_middle": 1.000, "kc_upper": 1.0025, "kc_lower": 0.9975, "atr": 0.001},
-        {"open": 1.000 + 0.0015 * s, "high": 1.0022 if s > 0 else 0.9985, "low": 1.0015 if s > 0 else 0.9978,
-         "close": 1.000 + 0.002 * s, "kc_middle": 1.000 + 0.0005 * s, "kc_upper": 1.0025, "kc_lower": 0.9975, "atr": 0.001},
+        {"open": 1.000, "high": 1.0004, "low": 0.9996, "close": 1.000 + 0.0002 * s, "kc_middle": 1.000, "kc_upper": 1.0004, "kc_lower": 0.9996, "atr": 0.0003},
+        {"open": 1.000 + 0.0002 * s, "high": 1.0004 if s > 0 else 0.9998, "low": 1.0002 if s > 0 else 0.9996,
+         "close": 1.000 + 0.00035 * s, "kc_middle": 1.000 + 0.00005 * s, "kc_upper": 1.0004, "kc_lower": 0.9996, "atr": 0.0003},
     ])
-    ok_f, code_f, _, _ = final_entry_gate(side, df_tight, 1.000 + 0.002 * s, closed_3m=df_3m_ok)
+    df_3m_tight = _df([
+        {"kc_middle": 1.000, "ema3": 1.000, "close": 1.000},
+        {"kc_middle": 1.000 + 0.0001 * s, "ema3": 1.000 + 0.0001 * s, "close": 1.000 + 0.0002 * s},
+    ])
+    ok_f, code_f, _, _ = final_entry_gate(side, df_tight, 1.000 + 0.00035 * s, closed_3m=df_3m_tight)
     assert ok_f is False and code_f == "BLOCKED_FEE_BUFFER"
 
 

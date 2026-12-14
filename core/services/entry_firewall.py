@@ -4367,11 +4367,11 @@ def final_entry_gate(
             "lower_wick": lower_wick, "body": body,
         }
 
-    # 4. 手續費空間保護（目標通道邊緣空間須達雙邊手續費安全倍數）
-    room = (u1 - c1) if side_u == "LONG" else (c1 - l1)
-    if room < 1.0 * round_trip_fee:
-        return False, "BLOCKED_FEE_BUFFER", f"距目標通道邊緣空間不足手續費覆蓋禁{side_zh}", {
-            "room": room, "min_room": 1.0 * round_trip_fee,
+    # 4. 手續費空間保護（改以整條 1M KC 通道總寬度檢核，避免順勢貼軌突破被誤殺，多空對稱）
+    kc_total_width = u1 - l1
+    if kc_total_width < 1.0 * round_trip_fee:
+        return False, "BLOCKED_FEE_BUFFER", f"1M通道總寬度不足手續費覆蓋禁{side_zh}", {
+            "kc_total_width": kc_total_width, "min_width": 1.0 * round_trip_fee,
         }
 
     # 4.5. 均線糾結走平、KC 上下軌平行/收口、5M EMA5 走平禁開（含大實體真突破豁免）
