@@ -1385,7 +1385,7 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "EXIT_STRUCTURE_INVALIDATED" in r:
-        return "初期結構失效平倉", "連2根1M收破中軌且斜率反轉，或進場前5根結構點失守超過0.5 ATR，立即結構平倉"
+        return "初期3根結構失效平倉", "開倉滿3根後連3根1M收破中軌且斜率反轉並失守3M EMA3，或進場前5根結構點失守超過0.8 ATR，立即結構平倉"
     if "EXIT_BREAKEVEN_GUARD_1_5PCT" in r:
         return "浮盈5%保本防線平倉", "曾達 +5.0% 以上浮盈後回落至 +1.5% 以下，立即市價保本平倉"
     if "EXIT_1M_EXTREME_ENGULF" in r:
