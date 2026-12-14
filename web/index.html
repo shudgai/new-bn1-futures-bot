@@ -1558,7 +1558,7 @@
                                 </span>
                                 <span class="chart-pos-info-sep" v-if="getPos(symbol)">｜</span>
                                 <span class="chart-pos-info-item" v-if="getPos(symbol)">
-                                    <span class="chart-pos-info-label">百分比鎖利:</span>
+                                    <span class="chart-pos-info-label">7階移動鎖利:</span>
                                     <span
                                         :class="['locked-profit-badge', lockedProfitBump[symbol] ? 'bump' : '', isLockedProfitArmed(getPos(symbol), symbol) ? '' : 'zero']"
                                         :title="getLockedProfitStatusTitle(getPos(symbol), symbol)">
@@ -2682,34 +2682,26 @@
                 },
                 getChartLockedProfitDisplay(pos, symbol) {
                     if (!pos) return '狀態未確認';
-                    if (this.isLobsterProfitLockDisabled(pos, symbol)) {
-                        return 'Net ROE 鎖利未啟用';
-                    }
                     const net = pos.net_roi_profit_lock_state || {};
-                    const floor = Number(pos.locked_roi_pct ?? net.locked_roi_floor ?? 0);
-                    const amount = Number(pos.locked_profit_usdt || 0);
-                    if (floor > 0 && amount > 0) {
-                        return `+${amount.toFixed(2)} USDT / +${floor.toFixed(2)}%`;
+                    const tier = Number(net.tier || pos.lock_tier || 0);
+                    const floor = Number(net.current_lock_floor_roi ?? net.locked_roi_floor ?? pos.current_lock_floor_roi ?? 0);
+                    const peak = Number(net.peak_net_roi ?? pos.peak_net_roi_pct ?? 0);
+                    const reCnt = Number(net.re_entry_count_in_wave || 0);
+                    if (tier > 0 && floor > 0) {
+                        return `無硬止損｜第${tier}階(峰值+${peak.toFixed(2)}% / 底線+${floor.toFixed(2)}% / 接回${reCnt}/2)`;
                     }
-                    return `未啟動（峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}% / 需達 +8.0%）`;
+                    return `無硬止損｜未啟動(峰值+${peak.toFixed(2)}% / 需達+3.0% / 接回${reCnt}/2)`;
                 },
                 getLockedProfitStatusTitle(pos, symbol) {
                     if (!pos) return '';
-                    if (this.isLobsterProfitLockDisabled(pos, symbol)) {
-                        return 'Net ROE 鎖利目前未啟用；策略出場依 1M KC/ATR 觀察規則，帳戶硬止損仍有效。';
-                    }
                     const net = pos.net_roi_profit_lock_state || {};
-                    if (net.rule) {
-                        const giveback = Number(net.trailing_giveback_roe_pct || 8);
-                        return `淨 ROE 峰值 +${Number(net.peak_net_roi || 0).toFixed(2)}%；鎖利底線 +${Number(net.locked_roi_floor || 0).toFixed(2)}%；目前淨 ROE ${Number(net.current_net_roi || 0).toFixed(2)}%；峰值達 +10% 啟動並鎖 +5%，之後每增加 5 個淨 ROE 百分點，鎖利底線上升 5 個百分點（固定容許回吐 5 點）。須 5m 收線與最新報價都觸線才出場，底線只升不降。`;
-                    }
-                    const gross = pos.gross_profit_lock_state || {};
-                    if (gross.armed !== true && Number(gross.locked_gross_pnl) > 0) return '鎖利狀態與計算數值不一致，無法確認實際出場條件';
-                    if (gross.armed) {
-                        return `最高毛利 ${Number(gross.peak_gross_roi_pct || 0).toFixed(2)}%；鎖利線 ${Number(gross.locked_roi_pct || 0).toFixed(2)}% / ${Number(gross.locked_gross_pnl || 0).toFixed(2)} USDT；步長 ${Number(gross.step_size_pct || 0).toFixed(2)}%；回踩 ${Number(gross.breath_space_pct || 0).toFixed(2)}%`;
-                    }
-                    const amt = this.getLockedProfitAmount(pos) || 0;
-                    const cpp = pos.channel_profit_protection || {};
+                    const tier = Number(net.tier || pos.lock_tier || 0);
+                    const floor = Number(net.current_lock_floor_roi ?? net.locked_roi_floor ?? pos.current_lock_floor_roi ?? 0);
+                    const peak = Number(net.peak_net_roi ?? pos.peak_net_roi_pct ?? 0);
+                    const curr = Number(net.current_net_roi ?? pos.current_net_roi_pct ?? 0);
+                    const reCnt = Number(net.re_entry_count_in_wave || 0);
+                    return `無硬止損模式｜第${tier}階鎖利；最高淨ROI +${peak.toFixed(2)}%；目前淨ROI ${curr.toFixed(2)}%；共用鎖利底線(current_lock_floor_roi) +${floor.toFixed(2)}%；單波段延續接回 ${reCnt}/2。達標即無條件直通市價全平。`;
+                },
                     if (amt > 0 || cpp.armed) {
                         const be = pos.breakeven_price || cpp.breakeven_price || pos.sl;
                         return `已啟動保本鎖利！保底鎖定: +${amt.toFixed(2)} USDT，防線價位: ${be ? this.formatPrice(be) : '-'}`;

@@ -1384,6 +1384,20 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "WAIT_POSITION_OP" in r:
+        return "持倉監控中", "目前已有持倉，由 7 階無條件直通鎖利與 1M 中軌/反側外軌出口即時監控中"
+    if "EXIT_7TIER_LOCK_T" in r:
+        return "7階無條件直通鎖利平倉", "淨 ROI 跌破前後端共用鎖利底線 current_lock_floor_roi，無視 5M 均線直接市價全平"
+    if "EXIT_1M_MID_CROSS" in r:
+        return "破1M中軌交叉平倉", "已收線 1M 有效跌破/站上 1M KC 中軌緩衝且 MA1/MA3 交叉或中軌轉向，立即市價全平"
+    if "BLOCK_DEAD_FISH_NARROW_CHANNEL" in r:
+        return "死魚窄通道禁開", "1M KC 通道總寬度未達雙邊手續費 3.5 倍，禁止在死魚盤開倉"
+    if "BLOCK_CONTRACTING_EXTREME_DEVIATION" in r:
+        return "縮口極端乖離防追價", "1M KC 通道縮口且價格衝出外軌超過 0.8 倍通道寬度，禁止接刀"
+    if "BLOCK_WHIPSAW_COOLDOWN_4BARS" in r:
+        return "震盪雙巴冷卻4根", "反手單 2 根內再觸發結構破位，強制雙向冷卻 4 根 1M K 棒"
+    if "BLOCK_OPEN_COUNT_15M_LIMIT" in r:
+        return "15m一般開倉達上限", "15 分鐘內一般開倉已達 2 次上限（鎖利接回與破軌反手不計入）"
     if "EXIT_1M_MID_CONFIRMED_2BAR" in r:
         return "連2根破1M中軌確認平倉", "防單根假反彈確認完成：連續 2 根已收線 1M K 棒站穩 1M KC 中軌反側，執行平倉"
     if "HOLD_1M_MID_SINGLE_BAR_WAIT" in r:
