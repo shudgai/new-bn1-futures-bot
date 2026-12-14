@@ -1356,6 +1356,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "結構反轉即時反手開多", "平空結構反轉且 5M 趨勢與防火牆全數通過，同根 K 線反手開多"
     if "PERMIT_SYMMETRIC_FLIP_SHORT" in r:
         return "結構反轉即時反手開空", "平多結構反轉且 5M 趨勢與防火牆全數通過，同根 K 線反手開空"
+    if "BLOCKED_OVEREXTENDED_NO_CHASE_LONG" in r:
+        return "乖離過大禁追多", "價格距 5M EMA5 超過 0.35% 或貼近 KC 上軌邊緣，等回踩再進場"
+    if "BLOCKED_OVEREXTENDED_NO_CHASE_SHORT" in r:
+        return "乖離過大禁追空", "價格距 5M EMA5 超過 0.35% 或貼近 KC 下軌邊緣，等反彈再進場"
     if "BYPASS_RATE_LIMIT_STRONG_TREND" in r:
         return "強趨勢豁免頻率上限", "5M KC 中軌與 5M EMA5 同步發散，強趨勢動能豁免 30m/60m 次數上限"
     if "BLOCK_LONG_UPPER_WICK_RESISTANCE" in r:

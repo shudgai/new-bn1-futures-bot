@@ -3739,6 +3739,7 @@ def evaluate_pure_5m_ema_mid_entry(
     closed_5m,
     quote_val: float,
     *,
+    closed_3m=None,
     symbol: str = "",
     now_ts: float | None = None,
     bid_price: float | None = None,
@@ -3813,18 +3814,26 @@ def evaluate_pure_5m_ema_mid_entry(
         except (TypeError, ValueError):
             pass
 
-    # 3. 5M 強趨勢結構確認（5M KC 中軌 ＋ 5M EMA5 同步同向發散）與動態頻率豁免
+    # 3. 領先趨勢啟動（5M EMA5 ＋ 3M KC 中軌領先觸發，不必死等 5M KC 中軌完全翻轉）＋ 動態頻率豁免
     slope_5m = ema_mid_5m - ema_mid_5m_prev
     ema5_5m_slope = ema5_5m_curr - ema5_5m_prev
     min_slope_5m = max(0.012 * atr_5m, 0.0001 * ema_mid_5m)
-    entry_buf = 0.08 * atr_1m
-    max_dist_5m = 1.8 * atr_5m if atr_5m > 0 else float("inf")
 
-    strong_trend_long = (slope_5m > min_slope_5m) and (ema5_5m_slope > 0.0)
-    strong_trend_short = (slope_5m < -min_slope_5m) and (ema5_5m_slope < 0.0)
-    strong_trend = strong_trend_long if side_u == "LONG" else strong_trend_short
+    # 3M KC 中軌斜率（若未傳入 closed_3m 則降級跟隨 5M EMA5 斜率）
+    m3_slope = ema5_5m_slope
+    if closed_3m is not None and len(closed_3m) >= 2 and "kc_middle" in closed_3m.columns:
+        try:
+            _m3c, _m3p = float(closed_3m["kc_middle"].iloc[-1]), float(closed_3m["kc_middle"].iloc[-2])
+            if math.isfinite(_m3c) and math.isfinite(_m3p) and _m3c > 0 and _m3p > 0:
+                m3_slope = _m3c - _m3p
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
 
-    # 頻率上限僅在非強趨勢盤整期生效；強趨勢動能直接豁免 (BYPASS_RATE_LIMIT_STRONG_TREND)
+    leading_long = (ema5_5m_slope > 0.0) and (m3_slope > 0.0) and (slope_5m >= -min_slope_5m)
+    leading_short = (ema5_5m_slope < 0.0) and (m3_slope < 0.0) and (slope_5m <= min_slope_5m)
+    strong_trend = leading_long if side_u == "LONG" else leading_short
+
+    # 頻率上限僅在非強趨勢盤整期生效；符合領先趨勢啟動直接豁免 (BYPASS_RATE_LIMIT_STRONG_TREND)
     rate_limit_bypass = None
     if _rl_exceeded:
         if strong_trend:
@@ -3832,37 +3841,43 @@ def evaluate_pure_5m_ema_mid_entry(
         else:
             return False, "BLOCK_RATE_LIMIT_MAX_TRADES", "盤整期觸及開倉頻率上限，暫緩開倉", _rl_det
 
-    if abs(slope_5m) <= min_slope_5m:
-        return False, "BLOCK_5M_EMA_MID_FLAT", "5M EMA 中軌走平禁開", {
-            "slope_5m": slope_5m, "min_slope_5m": min_slope_5m,
-        }
-    if abs(c1 - ema_mid_5m) > max_dist_5m:
-        return False, "BLOCK_5M_EMA_MID_OVEREXTENDED", "離 5M EMA 中軌過遠禁追價", {
-            "dist_5m": abs(c1 - ema_mid_5m), "max_dist_5m": max_dist_5m,
-        }
+    # 4. 防追高／防追空乖離濾網（距 5M EMA5 > 0.35% 或貼近 1M/5M KC 外軌邊緣禁追單）
+    dist_ema5_pct = abs(c1 - ema5_5m_curr) / ema5_5m_curr if ema5_5m_curr > 0 else 0.0
+    u1_band = float(closed_1m["kc_upper"].iloc[-1]) if "kc_upper" in closed_1m.columns else 0.0
+    l1_band = float(closed_1m["kc_lower"].iloc[-1]) if "kc_lower" in closed_1m.columns else 0.0
+    if side_u == "LONG":
+        if dist_ema5_pct > 0.0035 or (math.isfinite(u1_band) and u1_band > 0 and c1 >= u1_band * 0.9995):
+            return False, "BLOCKED_OVEREXTENDED_NO_CHASE_LONG", "距5M EMA5過遠或貼近上軌禁追多", {
+                "dist_ema5_pct": round(dist_ema5_pct * 100.0, 3), "kc_upper_1m": u1_band,
+            }
+    else:
+        if dist_ema5_pct > 0.0035 or (math.isfinite(l1_band) and l1_band > 0 and c1 <= l1_band * 1.0005):
+            return False, "BLOCKED_OVEREXTENDED_NO_CHASE_SHORT", "距5M EMA5過遠或貼近下軌禁追空", {
+                "dist_ema5_pct": round(dist_ema5_pct * 100.0, 3), "kc_lower_1m": l1_band,
+            }
 
-    # 4. 動態結構確認（不死卡 1M K 棒顏色，僅過濾長上影阻力／長下影支撐 > 1.5 倍實體）
+    # 5. 動態結構確認（站穩 5M EMA5 同側 ＋ 過濾長上影阻力／長下影支撐 > 1.5 倍實體）
     body_1m = abs(c1 - o1)
     body_ref = max(body_1m, 0.1 * atr_1m, 1e-12)
     upper_wick_1m = max(0.0, h1 - max(o1, c1))
     lower_wick_1m = max(0.0, min(o1, c1) - lo1)
-    ret_meta = {"ema_mid_5m": ema_mid_5m, "slope_5m": slope_5m, "ema5_5m_slope": ema5_5m_slope}
+    ret_meta = {"ema_mid_5m": ema_mid_5m, "slope_5m": slope_5m, "ema5_5m_slope": ema5_5m_slope, "m3_slope": m3_slope}
     if rate_limit_bypass:
         ret_meta["rate_limit_bypass"] = rate_limit_bypass
 
     if side_u == "LONG":
-        if not (strong_trend_long and c1 > (ema_mid_5m + entry_buf)):
-            return False, "BLOCK_5M_EMA_MID_FLAT", "5M中軌與EMA5未同步向上或未站穩中軌禁多", ret_meta
+        if not (leading_long and c1 > ema5_5m_curr):
+            return False, "BLOCK_5M_EMA_MID_FLAT", "5M EMA5與3M中軌未同步向上或未站穩5M EMA5禁多", ret_meta
         if upper_wick_1m > 1.5 * body_ref:
             return False, "BLOCK_LONG_UPPER_WICK_RESISTANCE", "當根1M出現長上影線阻力禁多", {
                 **ret_meta, "upper_wick_1m": upper_wick_1m, "body_1m": body_1m,
             }
-        return True, "PERMIT_PURE_5M_EMA_LONG", "5M強趨勢順勢開多", ret_meta
+        return True, "PERMIT_PURE_5M_EMA_LONG", "5M EMA5+3M中軌領先啟動開多", ret_meta
     else:
-        if not (strong_trend_short and c1 < (ema_mid_5m - entry_buf)):
-            return False, "BLOCK_5M_EMA_MID_FLAT", "5M中軌與EMA5未同步向下或未壓在中軌下禁空", ret_meta
+        if not (leading_short and c1 < ema5_5m_curr):
+            return False, "BLOCK_5M_EMA_MID_FLAT", "5M EMA5與3M中軌未同步向下或未壓在5M EMA5下禁空", ret_meta
         if lower_wick_1m > 1.5 * body_ref:
             return False, "BLOCK_SHORT_LOWER_WICK_SUPPORT", "當根1M出現長下影線支撐禁空", {
                 **ret_meta, "lower_wick_1m": lower_wick_1m, "body_1m": body_1m,
             }
-        return True, "PERMIT_PURE_5M_EMA_SHORT", "5M強趨勢順勢開空", ret_meta
+        return True, "PERMIT_PURE_5M_EMA_SHORT", "5M EMA5+3M中軌領先啟動開空", ret_meta

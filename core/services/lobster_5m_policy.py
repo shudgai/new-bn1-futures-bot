@@ -539,14 +539,20 @@ def evaluate_lobster_3m1m_entry(
                 "effective_vol_move": effective_vol_move,
             }
 
-        # 純淨 5M EMA 中軌開倉總閘門（取代舊 3M/1M 共振、雙通道 A/B 與 ±8% 盤整補丁，多空嚴格對稱）
+        # 領先趨勢啟動總閘門（5M EMA5 + 3M KC 中軌領先觸發 ＋ 0.35% 防追價 ＋ 動態頻率豁免，多空嚴格對稱）
         from core.services.entry_firewall import evaluate_pure_5m_ema_mid_entry
-        _pure_side = "LONG" if float(row_1m["close"]) > float(closed_5m["kc_middle"].iloc[-1]) else "SHORT"
+        _ema5_5m_ref = float(
+            closed_5m["ema5"].iloc[-1]
+            if "ema5" in closed_5m.columns
+            else closed_5m["close"].astype(float).ewm(span=5, adjust=False).mean().iloc[-1]
+        )
+        _pure_side = "LONG" if float(row_1m["close"]) > _ema5_5m_ref else "SHORT"
         _p_ok, _p_code, _p_msg, _p_det = evaluate_pure_5m_ema_mid_entry(
             _pure_side,
             closed_1m,
             closed_5m,
             quote_value,
+            closed_3m=closed_3m,
             symbol=symbol or "龙虾/USDT",
         )
         evidence.update(_p_det or {})

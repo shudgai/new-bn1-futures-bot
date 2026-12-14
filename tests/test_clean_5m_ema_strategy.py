@@ -117,3 +117,44 @@ def test_dynamic_5m_core_exit_holds_1m_pullback_and_exits_on_5m_turn(side):
     # 3. 價格實體收破 5M KC 中軌 -> EXIT_5M_EMA_MID_BREAK_*
     r_brk, _, _ = evaluate_lobster_three_layer_exit(_df1(1.000 - 0.006 * s), pos_h, 1.000 - 0.006 * s, frame_5m=df5_hold)
     assert r_brk == f"EXIT_5M_EMA_MID_BREAK_{side}"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_leading_5m_ema5_3m_kc_trigger_and_no_chase_filter(side, tmp_path):
+    """5M EMA5 + 3M KC 中軌領先觸發（5M KC 中軌走平也可提前啟動）；距 5M EMA5 > 0.35% 攔截防追高/追空。"""
+    s = 1.0 if side == "LONG" else -1.0
+    state_file = str(tmp_path / "risk_state_lead.json")
+    sym = f"TEST_LEAD_{side}/USDT"
+    clear_entry_rate_history(sym)
+    clear_loss_cooldown(sym)
+
+    # 5M KC 中軌尚在走平 (100.0 -> 100.0)，但 5M EMA5 + 3M KC 中軌已領先轉向
+    df5 = pd.DataFrame({
+        "kc_middle": [100.0, 100.0, 100.0],
+        "ema5": [100.0, 100.0 + 0.05 * s, 100.0 + 0.12 * s],
+        "atr": [0.5, 0.5, 0.5],
+    })
+    df3 = pd.DataFrame({"kc_middle": [100.0, 100.0 + 0.04 * s, 100.0 + 0.10 * s]})
+    c_ok = 100.0 + 0.25 * s  # 距 5M EMA5 (100.12) = 0.13% <= 0.35%
+    df1 = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0 + 0.15 * s],
+        "high": [100.2, 100.2, c_ok + 0.02 if s > 0 else 100.0 - 0.14],
+        "low": [99.8, 99.8, 100.0 + 0.14 if s > 0 else c_ok - 0.02],
+        "close": [100.0, 100.0 + 0.10 * s, c_ok],
+        "kc_upper": [101.0, 101.0, 101.0],
+        "kc_lower": [99.0, 99.0, 99.0],
+        "atr": [0.2, 0.2, 0.2],
+    })
+    ok, code, _, _ = evaluate_pure_5m_ema_mid_entry(
+        side, df1, df5, c_ok, closed_3m=df3, symbol=sym, now_ts=10000.0, state_path=state_file,
+    )
+    assert ok is True and code == f"PERMIT_PURE_5M_EMA_{side}"
+
+    # 乖離 > 0.35% -> BLOCKED_OVEREXTENDED_NO_CHASE_*
+    c_chase = 100.0 + 0.60 * s  # 距 5M EMA5 (100.12) = 0.48% > 0.35%
+    df1_chase = df1.copy()
+    df1_chase.loc[2, "close"] = c_chase
+    ok_ch, code_ch, _, _ = evaluate_pure_5m_ema_mid_entry(
+        side, df1_chase, df5, c_chase, closed_3m=df3, symbol=sym, now_ts=10000.0, state_path=state_file,
+    )
+    assert ok_ch is False and code_ch == f"BLOCKED_OVEREXTENDED_NO_CHASE_{side}"
