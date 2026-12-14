@@ -108,10 +108,10 @@ def test_dynamic_5m_core_exit_holds_1m_pullback_and_exits_on_5m_turn(side):
     assert r_hold is None
     assert pos_h.extra.get("htf_hold_status") == "HOLD_HTF_TREND_PROTECTED"
 
-    # 2. 5M EMA5 正式反向拐頭 -> EXIT_5M_EMA5_TURN_*
+    # 2. 5M EMA5 正式反向拐頭且 1M 收盤實體破 5M EMA5 -> EXIT_5M_EMA5_TURN_*
     df5_turn = df5_hold.copy()
     df5_turn["ema5"] = [1.000 - 0.002 * s, 1.000 - 0.001 * s, 1.000 - 0.0025 * s]
-    r_turn, _, _ = evaluate_lobster_three_layer_exit(_df1(1.000), pos_h, 1.000, frame_5m=df5_turn)
+    r_turn, _, _ = evaluate_lobster_three_layer_exit(_df1(1.000 - 0.003 * s), pos_h, 1.000 - 0.003 * s, frame_5m=df5_turn)
     assert r_turn == f"EXIT_5M_EMA5_TURN_{side}"
 
     # 3. 價格實體收破 5M KC 中軌 -> EXIT_5M_EMA_MID_BREAK_*

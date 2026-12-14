@@ -1504,14 +1504,14 @@
                                 :title="formatSymbol(symbol) === '龙虾/USDT' ? '龍蝦平倉只在新的 1M 收線評估；3M KC 中軌是觀察期間的結構底線。' : 'KC 中軌方向僅供圖表參考。'">
                                 <span class="chart-macro-trend"
                                     :class="'market-mode-' + getExitMonitorClass((chartModal.states[symbol] || {}).exitMonitor)">
-                                    {{ (chartModal.states[symbol] || {}).exitMonitor?.label || '1M KC中軌：趨勢保護中' }}
+                                    {{ (chartModal.states[symbol] || {}).exitMonitor?.label || '5M EMA5 趨勢護航 / 高檔轉弱鎖利' }}
                                     <small v-if="(chartModal.states[symbol] || {}).exitMonitor?.body_atr != null">
                                         body/ATR {{ Number((chartModal.states[symbol] || {}).exitMonitor.body_atr).toFixed(2) }}
                                     </small>
                                 </span>
                                 <span v-for="tf in ['1m', '3m']" :key="tf" class="chart-macro-trend"
                                     :class="['market-mode-' + getMacroTrendClass((chartModal.states[symbol] || {})['htf' + tf]), { stale: (chartModal.states[symbol] || {})['htf' + tf]?.stale }]">
-                                    {{ tf.toUpperCase() }} KC中軌{{ tf === '1m' && formatSymbol(symbol) === '龙虾/USDT' ? '（平倉觸發）' : tf === '3m' && formatSymbol(symbol) === '龙虾/USDT' ? '（結構底線）' : '（參考）' }} {{ getMacroTrendLabel((chartModal.states[symbol] ||
+                                    {{ tf.toUpperCase() }} KC中軌{{ tf === '1m' && formatSymbol(symbol) === '龙虾/USDT' ? '（動能參考）' : tf === '3m' && formatSymbol(symbol) === '龙虾/USDT' ? '（領先結構）' : '（參考）' }} {{ getMacroTrendLabel((chartModal.states[symbol] ||
                                     {})['htf' + tf]) }}
                                     <small v-if="(chartModal.states[symbol] || {})['htf' + tf]?.closedAt">{{
                                         (chartModal.states[symbol] || {})['htf' + tf].closedAt }} 收線</small>
