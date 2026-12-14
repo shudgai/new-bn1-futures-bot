@@ -5067,6 +5067,14 @@ async def _run_step4_dry_run_pipeline(
                     or "OPPOSITE_KC_BAND_BREACH" in reason_upper
                     or "CIRCUIT_BREAKER" in reason_upper
                     or reason_upper.startswith("EMERGENCY_")
+                    or reason_upper.startswith("EXIT_7TIER_LOCK_")
+                    or reason_upper.startswith("EXIT_PEAK_")
+                    or reason_upper.startswith("EXIT_LONG_PRE_CROSS_")
+                    or reason_upper.startswith("EXIT_SHORT_PRE_CROSS_")
+                    or reason_upper.startswith("EXIT_LONG_INITIAL_")
+                    or reason_upper.startswith("EXIT_SHORT_INITIAL_")
+                    or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
+                    or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
                     or reason_upper == "EARLY_BREAKOUT_FAKEOUT_EXIT"
                 )
 
