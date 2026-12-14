@@ -246,7 +246,47 @@ def evaluate_lobster_tick_emergency_exit(
                 "current_lock_floor_roi": current_lock_floor_roi,
             }
 
-    # ── 出口 B：趨勢反轉平倉（主看深粉紅線 3M EMA3；3M EMA3 未反轉且未觸發鎖利則續抱）──
+    # ── 出口 B1：1M 趨勢結構反轉平倉（EXIT_1M_TREND_REVERSAL，大週期 5M/3M 不得阻擋，多空嚴格對稱）──
+    if closed_1m is not None and len(closed_1m) >= 2 and mid_1m > 0 and c1 > 0:
+        c2 = float(closed_1m["close"].iloc[-2])
+        o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else mid_1m
+        ema5_1m_s = (
+            closed_1m["ema5"].astype(float)
+            if "ema5" in closed_1m.columns
+            else closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean()
+        )
+        ema5_1m = float(ema5_1m_s.iloc[-1])
+        cur_roe = float(net_roi_pct) if (net_roi_pct is not None and math.isfinite(net_roi_pct)) else 0.0
+
+        if side_u == "LONG":
+            cond_a = (c1 < mid_1m) and (c2 < mid_1m_prev) and (ema5_1m < mid_1m)
+            cond_b = (c1 < o1) and (c1 < mid_1m) and (c1 < ema5_1m) and (cur_roe <= 0.5)
+            if cond_a or cond_b:
+                return {
+                    "reason": "EXIT_1M_TREND_REVERSAL",
+                    "zh_label": "1M趨勢結構反轉平多",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "trigger_cond": "COND_A_2BAR_MID" if cond_a else "COND_B_BODY_MID_EMA5",
+                }
+        else:
+            cond_a = (c1 > mid_1m) and (c2 > mid_1m_prev) and (ema5_1m > mid_1m)
+            cond_b = (c1 > o1) and (c1 > mid_1m) and (c1 > ema5_1m) and (cur_roe <= 0.5)
+            if cond_a or cond_b:
+                return {
+                    "reason": "EXIT_1M_TREND_REVERSAL",
+                    "zh_label": "1M趨勢結構反轉平空",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "trigger_cond": "COND_A_2BAR_MID" if cond_a else "COND_B_BODY_MID_EMA5",
+                }
+
+    # ── 出口 B2：趨勢反轉平倉（主看深粉紅線 3M EMA3；價格仍守在 1M 中軌順勢側且未觸發鎖利則續抱）──
     closed_3m = _closed_rows(frame_3m)
     if closed_3m is not None and len(closed_3m) >= 2 and c1 > 0:
         try:

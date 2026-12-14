@@ -91,8 +91,24 @@ def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
     # 3M EMA3 turns and 1m close breaks 3M EMA3 -> EXIT_3M_EMA3_REVERSAL_*
     df_3m_turn = _df([{"ema3": 1.000, "close": 1.000}, {"ema3": 1.000 - 0.001 * s, "close": 1.000 - 0.001 * s}])
     df_1m_break = _df([
-        {"open": 1.000, "high": 1.005, "low": 0.995, "close": 1.000, "kc_middle": 1.000},
-        {"open": 1.000, "high": 1.005, "low": 0.995, "close": 1.000 - 0.002 * s, "kc_middle": 1.000},
+        {"open": 1.000, "high": 1.005, "low": 0.995, "close": 1.000, "kc_middle": 1.000 - 0.005 * s},
+        {"open": 1.000, "high": 1.005, "low": 0.995, "close": 1.000 - 0.002 * s, "kc_middle": 1.000 - 0.005 * s},
     ])
     ev_rv = evaluate_lobster_tick_emergency_exit(pos_rev, df_1m_break, df_3m_turn, 1.000 - 0.002 * s)
     assert ev_rv is not None and ev_rv["reason"] == f"EXIT_3M_EMA3_REVERSAL_{side}"
+
+    # EXIT_1M_TREND_REVERSAL Cond A: 2 consecutive bars closed past 1M KC mid + 1M EMA5 on adverse side (even with 3M aligned!)
+    df_1m_cond_a = _df([
+        {"open": 1.000, "high": 1.005, "low": 0.995, "close": 1.000 - 0.001 * s, "kc_middle": 1.000, "ema5": 1.000 - 0.0005 * s},
+        {"open": 1.000 - 0.001 * s, "high": 1.005, "low": 0.995, "close": 1.000 - 0.0015 * s, "kc_middle": 1.000, "ema5": 1.000 - 0.001 * s},
+    ])
+    ev_a = evaluate_lobster_tick_emergency_exit(pos_rev, df_1m_cond_a, df_3m_aligned, 1.000 + 0.002 * s)
+    assert ev_a is not None and ev_a["reason"] == "EXIT_1M_TREND_REVERSAL" and ev_a["trigger_cond"] == "COND_A_2BAR_MID"
+
+    # EXIT_1M_TREND_REVERSAL Cond B: single adverse body breaks 1M KC mid & 1M EMA5 with net_roe <= +0.5% (even with 3M aligned!)
+    df_1m_cond_b = _df([
+        {"open": 1.000, "high": 1.005, "low": 0.995, "close": 1.000 + 0.002 * s, "kc_middle": 1.000, "ema5": 1.000 + 0.001 * s},
+        {"open": 1.000 + 0.002 * s, "high": 1.005, "low": 0.995, "close": 1.000 - 0.001 * s, "kc_middle": 1.000, "ema5": 1.000 + 0.0005 * s},
+    ])
+    ev_b = evaluate_lobster_tick_emergency_exit(pos_rev, df_1m_cond_b, df_3m_aligned, 1.000 - 0.0005 * s)
+    assert ev_b is not None and ev_b["reason"] == "EXIT_1M_TREND_REVERSAL" and ev_b["trigger_cond"] == "COND_B_BODY_MID_EMA5"

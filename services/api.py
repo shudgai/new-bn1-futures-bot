@@ -1392,6 +1392,8 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "超長反轉影線禁開", "出現超過實體 1.5 倍的反向長影線，防追高殺低禁止開倉"
     if "BLOCKED_FEE_BUFFER" in r:
         return "通道空間不足手續費禁開", "距目標通道邊緣空間不足雙邊手續費覆蓋，暫緩開倉"
+    if "EXIT_1M_TREND_REVERSAL" in r:
+        return "1M趨勢結構反轉平倉", "連2根收破1M KC中軌(且EMA5在反側)或反色實體破1M中軌與EMA5且浮盈<=+0.5%，解除大週期保護立即平倉"
     if "EXIT_3M_EMA3_REVERSAL" in r:
         return "3M EMA3反轉破線平倉", "深粉紅線 3M EMA3 拐頭反轉且 K 棒收破，順勢平倉離場"
     if "BLOCK_3M_EMA3_BEARISH_PRESSURE" in r:
