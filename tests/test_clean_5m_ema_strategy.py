@@ -110,14 +110,14 @@ def test_symmetric_any_color_entry_wick_fee_and_reentry(side):
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
     s = 1.0 if side == "LONG" else -1.0
-    assert compute_step_lock_tier_and_floor(3.5)[2] == 1.0
-    assert compute_step_lock_tier_and_floor(5.5)[2] == 2.0
-    assert compute_step_lock_tier_and_floor(7.5)[2] == 4.0
-    assert compute_step_lock_tier_and_floor(9.0)[2] == 5.0
-    assert compute_step_lock_tier_and_floor(15.0)[2] == 10.5  # 10~20%: -30% -> retain 70%
-    assert compute_step_lock_tier_and_floor(25.0)[2] == 20.0  # 20~35%: -20% -> retain 80%
-    assert compute_step_lock_tier_and_floor(40.0)[2] == 36.0  # 35~50%: -10% -> retain 90%
-    assert compute_step_lock_tier_and_floor(60.0)[2] == 57.0  # >=50%: -5% -> retain 95%
+    assert compute_step_lock_tier_and_floor(9.9)[2] == 0.0    # <10%: no profit lock
+    assert compute_step_lock_tier_and_floor(10.0)[2] == 6.0   # 10% step: -40% -> 6.0%
+    assert compute_step_lock_tier_and_floor(15.0)[2] == 9.0   # 15% step: -40% -> 9.0%
+    assert compute_step_lock_tier_and_floor(20.0)[2] == 14.0  # 20% step: -30% -> 14.0%
+    assert compute_step_lock_tier_and_floor(35.0)[2] == 24.5  # 35% step: -30% -> 24.5%
+    assert compute_step_lock_tier_and_floor(40.0)[2] == 32.0  # 40% step: -20% -> 32.0%
+    assert compute_step_lock_tier_and_floor(50.0)[2] == 45.0  # 50% step: -10% -> 45.0%
+    assert compute_step_lock_tier_and_floor(60.0)[2] == 54.0  # 60% step: -10% -> 54.0%
 
     # >10% trailing lock (peak 15% -> floor 9%): current ~8.5% triggers immediate exit
     pos_lock = {
@@ -150,27 +150,13 @@ def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
     ev_rv = evaluate_lobster_tick_emergency_exit(pos_rev, df_1m_break, df_3m_turn, 1.000 - 0.002 * s)
     assert ev_rv is not None and ev_rv["reason"] in (f"EXIT_{side}_PRE_CROSS_EMA3_TURN", f"EXIT_3M_EMA3_REVERSAL_{side}")
 
-    # EXIT_PEAK_EMA5_REVERSAL: 1.2*1M_ATR wave + adverse candle breaking 1M EMA5 with EMA5 flat/turning
-    pos_pk = {
-        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 2.0,
-        "position_uid": f"pk_{side}",
-        "extra": {"_peak_roi_pos_key": f"pk_{side}", "high_water_price": 1.000 + 0.0014 * s},
+    # <10% profit: no profit lock triggered (e.g. peak 8%, current 2% stays governed by structure)
+    pos_under10 = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0,
+        "position_uid": f"u10_{side}",
+        "extra": {"_peak_roi_pos_key": f"u10_{side}", "peak_net_roi_pct": 8.0},
     }
-    df_1m_pk = _df([
-        {"open": 1.000, "high": 1.002, "low": 0.998, "close": 1.000 + 0.0014 * s, "kc_middle": 1.000, "ema5": 1.000 + 0.0013 * s, "atr": 0.001},
-        {"open": 1.000 + 0.0014 * s, "high": 1.002, "low": 0.998, "close": 1.000 + 0.0010 * s, "kc_middle": 1.000, "ema5": 1.000 + 0.0012 * s, "atr": 0.001},
-    ])
-    ev_pk = evaluate_lobster_tick_emergency_exit(pos_pk, df_1m_pk, df_3m_aligned, 1.000 + 0.0010 * s)
-    assert ev_pk is not None and ev_pk["reason"] == "EXIT_PEAK_EMA5_REVERSAL"
-
-    # EXIT_PEAK_INTRABAR_TRAIL: 1.5*1M_ATR wave + >40% intrabar drawdown
-    pos_tr = {
-        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 2.0,
-        "position_uid": f"tr_{side}",
-        "extra": {"_peak_roi_pos_key": f"tr_{side}", "high_water_price": 1.000 + 0.0020 * s},
-    }
-    ev_tr = evaluate_lobster_tick_emergency_exit(pos_tr, df_1m_pk, df_3m_aligned, 1.000 + 0.0010 * s)
-    assert ev_tr is not None and ev_tr["reason"] == "EXIT_PEAK_INTRABAR_TRAIL"
+    assert evaluate_lobster_tick_emergency_exit(pos_under10, df_1m_hold, df_3m_aligned, 1.000 + 0.005 * s) is None
 
     # EXIT_1M_TREND_REVERSAL Cond A: 2 consecutive bars closed past 1M KC mid + 1M EMA5 on adverse side (even with 3M aligned!)
     df_1m_cond_a = _df([

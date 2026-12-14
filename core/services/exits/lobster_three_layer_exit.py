@@ -50,27 +50,27 @@ def compute_htf_cooldown_until_ts(exit_ts: Optional[float] = None, cooldown_sec:
 
 
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
-    """Return (tier, milestone_pct, current_lock_floor_roi) for 5x leverage progressive tightening lock:
-    3%->1%, 5%->2%, 7%->4%, 8%->5%, 10~20%->retain 70% (-30%), 20~35%->retain 80% (-20%),
-    35~50%->retain 90% (-10%), >=50%->retain 95% (-5%).
+    """Return (tier, milestone_pct, current_lock_floor_roi) for 5x leverage step trailing profit lock:
+    - < 10%: no profit lock (tier=0, floor=0.0)
+    - >= 10%: every +5% milestone step:
+      * 10% ~ < 20%: -40% drawdown (retain 60%: 10%->6%, 15%->9%)
+      * 20% ~ < 40%: -30% drawdown (retain 70%: 20%->14%, 25%->17.5%, 30%->21%, 35%->24.5%)
+      * 40% ~ < 50%: -20% drawdown (retain 80%: 40%->32%, 45%->36%)
+      * >= 50%:      -10% drawdown (retain 90%: 50%->45%, 55%->49.5%, 60%->54%...)
     """
-    if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 3.0:
+    if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 10.0:
         return 0, 0.0, 0.0
-    if peak_net_roi_pct < 5.0:
-        return 1, 3.0, 1.0
-    if peak_net_roi_pct < 7.0:
-        return 2, 5.0, 2.0
-    if peak_net_roi_pct < 8.0:
-        return 3, 7.0, 4.0
-    if peak_net_roi_pct < 10.0:
-        return 4, 8.0, 5.0
-    if peak_net_roi_pct < 20.0:
-        return 5, 10.0, round(peak_net_roi_pct * 0.70, 2)
-    if peak_net_roi_pct < 35.0:
-        return 6, 20.0, round(peak_net_roi_pct * 0.80, 2)
-    if peak_net_roi_pct < 50.0:
-        return 7, 35.0, round(peak_net_roi_pct * 0.90, 2)
-    return 8, 50.0, round(peak_net_roi_pct * 0.95, 2)
+    step_idx = int((peak_net_roi_pct - 10.0) // 5.0)
+    milestone = 10.0 + step_idx * 5.0
+    if milestone < 20.0:
+        retain = 0.60
+    elif milestone < 40.0:
+        retain = 0.70
+    elif milestone < 50.0:
+        retain = 0.80
+    else:
+        retain = 0.90
+    return 1 + step_idx, milestone, round(milestone * retain, 2)
 
 
 def _compute_lock_floor_price(
@@ -230,95 +230,15 @@ def evaluate_lobster_tick_emergency_exit(
             "rule": (
                 f"無硬止損模式｜第{tier}階鎖利（最高淨ROI +{peak_net_roi_pct:.2f}% / 鎖利底線 +{current_lock_floor_roi:.2f}% / 延續接回 {re_cnt}/2）"
                 if tier > 0
-                else f"無硬止損模式｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +3.0% / 延續接回 {re_cnt}/2）"
+                else f"無硬止損模式｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +10.0% / 延續接回 {re_cnt}/2）"
             ),
         }
 
-        # ── 雙軌波段鎖利（ATR 波幅 ＋ Net ROE 雙軌觸發，優先於大週期保護，不受低槓桿限制）──
-        atr_1m = float(closed_1m["atr"].iloc[-1]) if (closed_1m is not None and "atr" in closed_1m.columns) else 0.0
-        if not math.isfinite(atr_1m) or atr_1m < 0:
-            atr_1m = 0.0
-        hw_px = float(extra.get("high_water_price") or entry_price)
-        if side_u == "LONG":
-            hw_px = max(hw_px, current_price, c1 if c1 > 0 else entry_price)
-            max_price_gain = max(0.0, hw_px - entry_price)
-            cur_price_gain = current_price - entry_price
-        else:
-            hw_px = min(hw_px if hw_px > 0 else entry_price, current_price, c1 if c1 > 0 else entry_price)
-            max_price_gain = max(0.0, entry_price - hw_px)
-            cur_price_gain = entry_price - current_price
-        extra["high_water_price"] = hw_px
-
-        # 1) 峰頂／谷底盤中急回吐 40% 即時鎖利（max_price_gain >= 1.5*1M_ATR 或 peak_net_roe >= +2.5%）
-        in_trail_zone = (atr_1m > 0 and max_price_gain >= 1.5 * atr_1m) or (peak_net_roi_pct >= 2.5)
-        if in_trail_zone:
-            price_retrace_hit = max_price_gain > 0 and cur_price_gain <= (max_price_gain * 0.60)
-            roe_retrace_hit = peak_net_roi_pct > 0 and net_roi_pct <= (peak_net_roi_pct * 0.60)
-            if price_retrace_hit or roe_retrace_hit:
-                return {
-                    "reason": "EXIT_PEAK_INTRABAR_TRAIL",
-                    "zh_label": f"峰谷盤中回吐40%鎖利{side_zh}",
-                    "exit_category": "PROFIT_LOCK_EXIT",
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                    "peak_net_roi_pct": peak_net_roi_pct,
-                    "net_roi_pct": net_roi_pct,
-                    "max_price_gain": max_price_gain,
-                }
-
-        # 2) 峰頂／谷底收線破 1M EMA5 立即平倉（max_price_gain >= 1.2*1M_ATR 或 peak_net_roe >= +2.0%，滿 2 根）
-        in_peak_zone = (atr_1m > 0 and max_price_gain >= 1.2 * atr_1m) or (peak_net_roi_pct >= 2.0)
-        if in_peak_zone and closed_1m is not None and len(closed_1m) >= 2 and c1 > 0:
-            _o1_p = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
-            _e5_s_p = (
-                closed_1m["ema5"].astype(float)
-                if "ema5" in closed_1m.columns
-                else closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean()
-            )
-            _e5_c_p, _e5_p_p = float(_e5_s_p.iloc[-1]), float(_e5_s_p.iloc[-2])
-            _entry_ts_ms = _extract_entry_ts_ms(position)
-            _bars_held = len(closed_1m)
-            if _entry_ts_ms > 0 and "timestamp" in closed_1m.columns:
-                try:
-                    _tvs = [float(v) * 1000.0 if float(v) < 1e11 else float(v) for v in closed_1m["timestamp"].tolist()]
-                    _bars_held = sum(1 for tv in _tvs if tv >= _entry_ts_ms)
-                except (TypeError, ValueError):
-                    _bars_held = len(closed_1m)
-            if _bars_held >= 2:
-                if side_u == "LONG" and c1 < _o1_p and c1 < _e5_c_p and _e5_c_p <= _e5_p_p:
-                    return {
-                        "reason": "EXIT_PEAK_EMA5_REVERSAL",
-                        "zh_label": "峰頂收破1M_EMA5鎖利平多",
-                        "exit_category": "PROFIT_LOCK_EXIT",
-                        "direct_market_exit": True,
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                        "peak_net_roi_pct": peak_net_roi_pct,
-                        "net_roi_pct": net_roi_pct,
-                    }
-                if side_u == "SHORT" and c1 > _o1_p and c1 > _e5_c_p and _e5_c_p >= _e5_p_p:
-                    return {
-                        "reason": "EXIT_PEAK_EMA5_REVERSAL",
-                        "zh_label": "谷底收破1M_EMA5鎖利平空",
-                        "exit_category": "PROFIT_LOCK_EXIT",
-                        "direct_market_exit": True,
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                        "peak_net_roi_pct": peak_net_roi_pct,
-                        "net_roi_pct": net_roi_pct,
-                    }
-
-        # 階梯式移動鎖利（3%->1%, 5%->2%, 7%->4%, 8%->5%, >10% 回撤40%保留60%）：跌破鎖利線立即市價平倉
+        # 10% 起步階梯式移動鎖利（10% 以前完全不鎖利；10% 起每 +5% 一階，跌破鎖利底線立即市價平倉）
         if tier >= 1 and net_roi_pct <= current_lock_floor_roi:
-            zh_lock = (
-                f"{tier}階鎖利({int(milestone)}%保{int(current_lock_floor_roi)}%){side_zh}"
-                if tier <= 4
-                else f"大波段回撤40%鎖利(保{current_lock_floor_roi:.2f}%){side_zh}"
-            )
             return {
                 "reason": f"EXIT_7TIER_LOCK_T{tier}_{side_u}",
-                "zh_label": zh_lock,
+                "zh_label": f"第{tier}階鎖利({int(milestone)}%保{current_lock_floor_roi:.1f}%){side_zh}",
                 "exit_category": "PROFIT_LOCK_EXIT",
                 "direct_market_exit": True,
                 "reduce_only": True,
