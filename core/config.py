@@ -22,7 +22,7 @@ def is_live_trading_allowed() -> bool:
 MAX_ORDER_USDT = float(os.getenv("MAX_ORDER_USDT", "10000.0"))
 PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "150.0"))
 PAPER_ORDER_FRACTION = float(os.getenv("PAPER_ORDER_FRACTION", "0.98"))
-PAPER_8006_MARGIN_FRACTION = 0.85
+PAPER_8006_MARGIN_FRACTION = 0.95
 INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "10000.0"))
 LEVERAGE = int(os.getenv("LEVERAGE", "5"))  # 預設槓桿：SYMBOL_LEVERAGE 未列出的幣種使用此值
 
