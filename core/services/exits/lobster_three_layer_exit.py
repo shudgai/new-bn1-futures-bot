@@ -206,6 +206,85 @@ def evaluate_lobster_tick_emergency_exit(
             ),
         }
 
+        # ── 新增：3 道波段峰頂／谷底轉折鎖利防線（以扣費後 Net ROE 計算，優先於舊階梯停利與 5M 護航）──
+        # 1. 峰頂／谷底盤中急回吐即時鎖利（peak_net_roe >= +4.0% 且回吐超 50% 免等收線秒平）
+        if peak_net_roi_pct >= 4.0 and net_roi_pct <= (peak_net_roi_pct * 0.50):
+            return {
+                "reason": f"EXIT_PEAK_INTRABAR_TRAIL_{side_u}",
+                "zh_label": f"峰頂急回吐50%即時鎖利{side_zh}" if side_u == "LONG" else f"谷底急回吐50%即時鎖利{side_zh}",
+                "exit_category": "PROFIT_LOCK_EXIT",
+                "reduce_only": True,
+                "order_type": "MARKET",
+                "peak_net_roi_pct": peak_net_roi_pct,
+                "net_roi_pct": net_roi_pct,
+            }
+
+        if closed_1m is not None and len(closed_1m) >= 2:
+            _c1_pk = float(closed_1m["close"].iloc[-1])
+            _last_r_pk = closed_1m.iloc[-1]
+            _o1_pk = float(_last_r_pk.get("open")) if (hasattr(_last_r_pk, "get") and _last_r_pk.get("open") is not None) else _c1_pk
+            _ema5_pk = (
+                float(closed_1m["ema5"].iloc[-1])
+                if "ema5" in closed_1m.columns
+                else float(closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean().iloc[-1])
+            )
+            _bar_ts_pk = int(float(_last_r_pk.get("open_time") or _last_r_pk.get("timestamp") or 0)) if hasattr(_last_r_pk, "get") else 0
+            if _bar_ts_pk > 0 and extra.get("last_peak_lock_bar_ts") != _bar_ts_pk:
+                extra["last_peak_lock_bar_ts"] = _bar_ts_pk
+                extra["bars_held_1m"] = int(extra.get("bars_held_1m") or 0) + 1
+            _open_ts_ms = int(float(
+                (position.get("open_timestamp_ms") if isinstance(position, dict) else getattr(position, "open_timestamp_ms", 0)) or 0
+            ))
+            _held_bars_1m = int(extra.get("bars_held_1m") or 0)
+            if _open_ts_ms > 0 and _bar_ts_pk > _open_ts_ms:
+                _held_bars_1m = max(_held_bars_1m, int((_bar_ts_pk - _open_ts_ms) // 60_000))
+
+            # 2. 峰頂／谷底收線破 EMA5 轉折鎖利（滿 2 根 1M、peak >= +3.0%、當前淨利 >= +0.5%）
+            if _held_bars_1m >= 2 and peak_net_roi_pct >= 3.0 and net_roi_pct >= 0.5:
+                if side_u == "LONG" and _c1_pk < _o1_pk and _c1_pk < _ema5_pk:
+                    return {
+                        "reason": "EXIT_PEAK_EMA5_REVERSAL_LONG",
+                        "zh_label": "峰頂收陰破EMA5鎖利平多",
+                        "exit_category": "PROFIT_LOCK_EXIT",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "peak_net_roi_pct": peak_net_roi_pct,
+                        "net_roi_pct": net_roi_pct,
+                    }
+                if side_u == "SHORT" and _c1_pk > _o1_pk and _c1_pk > _ema5_pk:
+                    return {
+                        "reason": "EXIT_PEAK_EMA5_REVERSAL_SHORT",
+                        "zh_label": "谷底收陽站上EMA5鎖利平空",
+                        "exit_category": "PROFIT_LOCK_EXIT",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "peak_net_roi_pct": peak_net_roi_pct,
+                        "net_roi_pct": net_roi_pct,
+                    }
+
+            # 3. 高檔利潤大幅回吐保本防線（peak >= +2.5% 回吐至 <= +0.5% 且已收線破 1M KC 中軌與 EMA5）
+            if peak_net_roi_pct >= 2.5 and net_roi_pct <= 0.5 and mid_1m > 0:
+                if side_u == "LONG" and _c1_pk < mid_1m and _c1_pk < _ema5_pk:
+                    return {
+                        "reason": "EXIT_PROFIT_GIVEBACK_1M_MID_LONG",
+                        "zh_label": "高檔回吐破1M中軌保本平多",
+                        "exit_category": "PROFIT_LOCK_EXIT",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "peak_net_roi_pct": peak_net_roi_pct,
+                        "net_roi_pct": net_roi_pct,
+                    }
+                if side_u == "SHORT" and _c1_pk > mid_1m and _c1_pk > _ema5_pk:
+                    return {
+                        "reason": "EXIT_PROFIT_GIVEBACK_1M_MID_SHORT",
+                        "zh_label": "高檔回吐站上1M中軌保本平空",
+                        "exit_category": "PROFIT_LOCK_EXIT",
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                        "peak_net_roi_pct": peak_net_roi_pct,
+                        "net_roi_pct": net_roi_pct,
+                    }
+
         # 全階梯統一：盤中即時跌破當前鎖利底線立即市價全平（10%+ 每+3%升一階、回吐5%）
         if _tier > 0 and net_roi_pct < _floor:
             return {
