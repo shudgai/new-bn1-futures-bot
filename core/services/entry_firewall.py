@@ -3634,3 +3634,214 @@ def evaluate_conditional_symmetric_flip(
             **(fw_meta or {}),
         },
     )
+
+
+# ===========================================================================
+# 純淨 5M EMA 中軌開倉總閘門 ＋ 持久化冷卻/頻率/單日熔斷（多空嚴格對稱）
+# ===========================================================================
+_RISK_STATE_PATH = "data/lobster_risk_state.json"
+DAILY_MAX_LOSS_PCT = 0.08  # 當日（UTC+8）累計淨虧損達 -8.0% 啟動熔斷
+
+
+def _utc8_date_str(now_v: float) -> str:
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(now_v, _dt.timezone(_dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+
+
+def _load_persisted_risk_state(path: str = _RISK_STATE_PATH) -> dict:
+    try:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as _f:
+                d = json.load(_f)
+                if isinstance(d, dict):
+                    return d
+    except Exception:
+        pass
+    return {"entries": {}, "cooldowns": {}, "daily_pnl": {}}
+
+
+def _save_persisted_risk_state(state: dict, path: str = _RISK_STATE_PATH) -> None:
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as _f:
+            json.dump(state, _f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def persist_entry_timestamp(symbol: str, *, now_ts: float | None = None, state_path: str = _RISK_STATE_PATH) -> list[float]:
+    now_v = float(now_ts if now_ts is not None else time.time())
+    sym = str(symbol or "DEFAULT").upper()
+    ts_list = record_trade_entry_timestamp(sym, now_ts=now_v)
+    st = _load_persisted_risk_state(state_path)
+    st.setdefault("entries", {})[sym] = ts_list
+    _save_persisted_risk_state(st, state_path)
+    return ts_list
+
+
+def persist_exit_outcome(
+    symbol: str,
+    side: str,
+    net_pnl: float,
+    *,
+    now_ts: float | None = None,
+    state_path: str = _RISK_STATE_PATH,
+) -> dict:
+    now_v = float(now_ts if now_ts is not None else time.time())
+    sym = str(symbol or "DEFAULT").upper()
+    cd = record_trade_exit_outcome(sym, side, net_pnl, now_ts=now_v)
+    st = _load_persisted_risk_state(state_path)
+    st.setdefault("cooldowns", {})[sym] = cd
+    day_key = _utc8_date_str(now_v)
+    dp = st.setdefault("daily_pnl", {}).setdefault(sym, {})
+    if dp.get("date") != day_key:
+        dp["date"] = day_key
+        dp["realized_pnl"] = 0.0
+    dp["realized_pnl"] = round(float(dp.get("realized_pnl") or 0.0) + float(net_pnl), 6)
+    _save_persisted_risk_state(st, state_path)
+    return cd
+
+
+def hydrate_risk_state_from_disk(symbol: str, *, now_ts: float | None = None, state_path: str = _RISK_STATE_PATH) -> dict:
+    """重啟時從持久化檔案恢復冷卻、30/60m 開倉次數與當日（UTC+8）損益。"""
+    now_v = float(now_ts if now_ts is not None else time.time())
+    sym = str(symbol or "DEFAULT").upper()
+    st = _load_persisted_risk_state(state_path)
+    entries = [float(t) for t in (st.get("entries", {}).get(sym) or []) if (now_v - float(t)) <= 3600.0]
+    if entries and sym not in _ENTRY_RATE_TIMESTAMPS:
+        _ENTRY_RATE_TIMESTAMPS[sym] = entries
+    cd = st.get("cooldowns", {}).get(sym)
+    if isinstance(cd, dict) and sym not in _CONSEC_LOSS_STATE:
+        _CONSEC_LOSS_STATE[sym] = dict(cd)
+    return st
+
+
+def check_daily_max_loss(
+    symbol: str,
+    *,
+    starting_balance: float = 150.0,
+    now_ts: float | None = None,
+    state_path: str = _RISK_STATE_PATH,
+) -> tuple[bool, float]:
+    """回傳 (is_halted, daily_loss_pct)。當日 UTC+8 累計淨虧損達 -8.0% 啟動熔斷。"""
+    now_v = float(now_ts if now_ts is not None else time.time())
+    sym = str(symbol or "DEFAULT").upper()
+    st = _load_persisted_risk_state(state_path)
+    dp = (st.get("daily_pnl") or {}).get(sym) or {}
+    if dp.get("date") != _utc8_date_str(now_v):
+        return False, 0.0
+    realized = float(dp.get("realized_pnl") or 0.0)
+    base = max(float(starting_balance or 150.0), 1.0)
+    loss_pct = realized / base
+    return (loss_pct <= -DAILY_MAX_LOSS_PCT), round(loss_pct * 100.0, 2)
+
+
+def evaluate_pure_5m_ema_mid_entry(
+    side: str,
+    closed_1m,
+    closed_5m,
+    quote_val: float,
+    *,
+    symbol: str = "",
+    now_ts: float | None = None,
+    bid_price: float | None = None,
+    ask_price: float | None = None,
+    daily_starting_balance: float = 150.0,
+    state_path: str = _RISK_STATE_PATH,
+    **_kwargs,
+) -> tuple[bool, str, str, dict]:
+    """純淨 5M EMA 中軌開倉總閘門（多空嚴格對稱，含盤口價差、單日 -8% 熔斷、30/60m 頻率上限與 180s/600s 冷卻）。"""
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"}:
+        return False, "BLOCK_5M_EMA_MID_NOT_READY", "無效方向", {}
+
+    now_v = float(now_ts if now_ts is not None else time.time())
+    if symbol:
+        hydrate_risk_state_from_disk(symbol, now_ts=now_v, state_path=state_path)
+        halted, loss_pct = check_daily_max_loss(symbol, starting_balance=daily_starting_balance, now_ts=now_v, state_path=state_path)
+        if halted:
+            return False, "BLOCK_DAILY_MAX_LOSS", "當日累計虧損達-8%啟動熔斷", {"daily_loss_pct": loss_pct}
+        rl_ok, rl_code, rl_det = check_entry_rate_limit(symbol, now_ts=now_v)
+        if not rl_ok:
+            return False, rl_code, "觸及開倉頻率上限，強制空手觀望", rl_det
+        cd_active, cd_rem, cd_code = check_loss_cooldown_reason(symbol, now_ts=now_v)
+        if cd_active:
+            return False, cd_code, "冷卻時間未滿禁止開倉", {"cooldown_remaining_sec": cd_rem}
+
+    if closed_1m is None or len(closed_1m) < 2 or closed_5m is None or len(closed_5m) < 2 or quote_val <= 0:
+        return False, "BLOCK_5M_EMA_MID_NOT_READY", "5M EMA 中軌或 1M 資料未就緒", {}
+
+    # 1. 取得 5M EMA 中軌（與前端顯示的 5M 結構中軌 kc_middle / ema20 完全一致）
+    col_5m = "kc_middle" if "kc_middle" in closed_5m.columns else ("ema20" if "ema20" in closed_5m.columns else "")
+    if not col_5m:
+        return False, "BLOCK_5M_EMA_MID_NOT_READY", "缺少 5M EMA 中軌欄位", {}
+    try:
+        ema_mid_5m = float(closed_5m[col_5m].iloc[-1])
+        ema_mid_5m_prev = float(closed_5m[col_5m].iloc[-2])
+        atr_5m = float(closed_5m["atr"].iloc[-1]) if "atr" in closed_5m.columns else 0.0
+        c1 = float(closed_1m["close"].iloc[-1])
+        o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+        ema5_s = closed_1m["ema5"].astype(float) if "ema5" in closed_1m.columns else closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean()
+        ema5_curr = float(ema5_s.iloc[-1])
+        ema5_prev = float(ema5_s.iloc[-2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, "BLOCK_5M_EMA_MID_NOT_READY", "5M/1M 指標讀取異常", {}
+
+    if not all(math.isfinite(v) and v > 0 for v in (ema_mid_5m, ema_mid_5m_prev, c1, o1, ema5_curr, ema5_prev)):
+        return False, "BLOCK_5M_EMA_MID_NOT_READY", "5M EMA 中軌或 1M 數值含 NaN", {}
+    if not math.isfinite(atr_1m) or atr_1m < 0:
+        atr_1m = 0.0
+    if not math.isfinite(atr_5m) or atr_5m < 0:
+        atr_5m = 0.0
+
+    # 2. 盤口價差保護（若有取得盤口報價）
+    if bid_price is not None and ask_price is not None:
+        try:
+            _bid, _ask = float(bid_price), float(ask_price)
+            if math.isfinite(_bid) and math.isfinite(_ask) and _bid > 0 and _ask >= _bid:
+                spread = _ask - _bid
+                max_spread = max(0.0015 * quote_val, 0.5 * atr_1m)
+                if spread > max_spread:
+                    return False, "BLOCK_SPREAD_TOO_WIDE", "盤口價差過寬暫緩開倉", {
+                        "spread": spread, "max_spread": max_spread,
+                    }
+        except (TypeError, ValueError):
+            pass
+
+    # 3. 5M EMA 中軌斜率與乖離門檻
+    slope_5m = ema_mid_5m - ema_mid_5m_prev
+    min_slope_5m = max(0.012 * atr_5m, 0.0001 * ema_mid_5m)
+    entry_buf = 0.08 * atr_1m
+    max_dist_5m = 1.8 * atr_5m if atr_5m > 0 else float("inf")
+
+    if abs(slope_5m) <= min_slope_5m:
+        return False, "BLOCK_5M_EMA_MID_FLAT", "5M EMA 中軌走平禁開", {
+            "slope_5m": slope_5m, "min_slope_5m": min_slope_5m,
+        }
+    if abs(c1 - ema_mid_5m) > max_dist_5m:
+        return False, "BLOCK_5M_EMA_MID_OVEREXTENDED", "離 5M EMA 中軌過遠禁追價", {
+            "dist_5m": abs(c1 - ema_mid_5m), "max_dist_5m": max_dist_5m,
+        }
+
+    # 4. 1M EMA5 有效斜率 + K 棒陰陽線方向 + 5M 中軌同側確認（多空嚴格對稱）
+    ema5_delta = ema5_curr - ema5_prev
+    min_ema5_slope = max(0.025 * atr_1m, 0.00012 * ema5_curr) if atr_1m > 0 else 0.0
+    if side_u == "LONG":
+        if not (slope_5m > min_slope_5m and c1 > (ema_mid_5m + entry_buf)):
+            return False, "BLOCK_5M_EMA_MID_FLAT", "未站穩 5M EMA 中軌上方禁多", {}
+        if not (c1 > o1):
+            return False, "BLOCK_LONG_BEARISH_CANDLE", "已收線非陽線禁多", {}
+        if not (ema5_delta > min_ema5_slope or (atr_1m > 0 and (c1 - o1) > 0.7 * atr_1m and ema5_delta > 0)):
+            return False, "BLOCK_LONG_EMA5_FLAT", "1M EMA5 走平禁多", {}
+        return True, "PERMIT_PURE_5M_EMA_LONG", "5M EMA 中軌順勢開多", {"ema_mid_5m": ema_mid_5m, "slope_5m": slope_5m}
+    else:
+        if not (slope_5m < -min_slope_5m and c1 < (ema_mid_5m - entry_buf)):
+            return False, "BLOCK_5M_EMA_MID_FLAT", "未跌破 5M EMA 中軌下方禁空", {}
+        if not (c1 < o1):
+            return False, "BLOCK_SHORT_BULLISH_CANDLE", "已收線非陰線禁空", {}
+        if not (ema5_delta < -min_ema5_slope or (atr_1m > 0 and (o1 - c1) > 0.7 * atr_1m and ema5_delta < 0)):
+            return False, "BLOCK_SHORT_EMA5_FLAT", "1M EMA5 走平禁空", {}
+        return True, "PERMIT_PURE_5M_EMA_SHORT", "5M EMA 中軌順勢開空", {"ema_mid_5m": ema_mid_5m, "slope_5m": slope_5m}

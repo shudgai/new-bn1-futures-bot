@@ -4990,8 +4990,8 @@ async def _run_step4_dry_run_pipeline(
                         intent.reason, sm.status.value, sl_order_id or "NONE",
                     )
                     try:
-                        from core.services.entry_firewall import record_trade_entry_timestamp
-                        record_trade_entry_timestamp(symbol)
+                        from core.services.entry_firewall import persist_entry_timestamp
+                        persist_entry_timestamp(symbol)
                     except Exception:
                         pass
 
@@ -5407,13 +5407,13 @@ async def _run_step4_dry_run_pipeline(
                         paper_tracker.max_drawdown_pct * 100, intent.reason, sm.status.value, sm.cooldown_remaining_bars,
                     )
                     try:
-                        from core.services.entry_firewall import record_trade_exit_outcome
+                        from core.services.entry_firewall import persist_exit_outcome
                         _closed_side_str = (
                             "LONG" if "LONG" in str(intent.reason or "").upper()
                             else "SHORT" if "SHORT" in str(intent.reason or "").upper()
                             else str(getattr(intent, "side", "") or "")
                         )
-                        record_trade_exit_outcome(symbol, _closed_side_str, float(realized_pnl))
+                        persist_exit_outcome(symbol, _closed_side_str, float(realized_pnl))
                     except Exception:
                         pass
                     # ── [TREND_REVERSAL_COOLDOWN_EXEMPT] 大週期反轉豁免冷卻 ──

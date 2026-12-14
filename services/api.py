@@ -1356,6 +1356,20 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "結構反轉即時反手開多", "平空結構反轉且 5M 趨勢與防火牆全數通過，同根 K 線反手開多"
     if "PERMIT_SYMMETRIC_FLIP_SHORT" in r:
         return "結構反轉即時反手開空", "平多結構反轉且 5M 趨勢與防火牆全數通過，同根 K 線反手開空"
+    if "BLOCK_5M_EMA_MID_NOT_READY" in r:
+        return "5M中軌資料未就緒", "5M EMA 中軌資料不足或含 NaN，保守暫緩開倉"
+    if "BLOCK_5M_EMA_MID_FLAT" in r:
+        return "5M EMA中軌走平禁開", "5M EMA 中軌斜率未達最小有效方向門檻，禁止橫盤偷跑"
+    if "BLOCK_5M_EMA_MID_OVEREXTENDED" in r:
+        return "離5M中軌過遠禁追價", "價格與 5M EMA 中軌乖離超過 1.8 倍 5M ATR，禁止追高殺低"
+    if "BLOCK_SPREAD_TOO_WIDE" in r:
+        return "盤口價差過寬禁開", "買賣盤口價差過大，避免滑點吞噬利潤暫緩開倉"
+    if "BLOCK_DAILY_MAX_LOSS" in r:
+        return "單日虧損-8%熔斷", "當日（UTC+8）累計已實現淨虧損達 -8.0%，當日停止開新倉"
+    if "EXIT_5M_EMA_MID_BREAK" in r:
+        return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
+    if "EXIT_CONSOLIDATION_TIMEOUT" in r:
+        return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "EXIT_PEAK_INTRABAR_TRAIL" in r:
         return "峰谷急回吐50%鎖利", "最高淨浮盈達 +4.0% 以上且盤中回吐超過 50%，免等收線立即市價鎖利"
     if "EXIT_PEAK_EMA5_REVERSAL" in r:

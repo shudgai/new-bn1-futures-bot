@@ -539,158 +539,20 @@ def evaluate_lobster_3m1m_entry(
                 "effective_vol_move": effective_vol_move,
             }
 
-        from core.services.entry_firewall import check_entry_rate_limit, check_loss_cooldown_reason
-        _rl_ok, _rl_code, _rl_det = check_entry_rate_limit(symbol or "龙虾/USDT")
-        if not _rl_ok:
-            return None, _rl_code, {**evidence, **_rl_det}
-        _cl_active, _cl_rem, _cl_reason = check_loss_cooldown_reason(symbol or "龙虾/USDT")
-        if _cl_active:
-            return None, _cl_reason, {
-                **evidence,
-                "cooldown_remaining_sec": _cl_rem,
-            }
-
-        # 5M EMA 中軌唯一方向紅綠燈：1M 收盤在 5M EMA 同側且斜率順向或走平（非明顯逆向）
-        adaptive_min_slope = 0.0
-        long_macro = float(row_1m["close"]) > ema_curr and slope_pct >= 0.0
-        short_macro = float(row_1m["close"]) < ema_curr and slope_pct <= 0.0
-        early_long_macro = (
-            close_5m > ema_curr
-            and slope_pct >= -LOBSTER_EARLY_START_MAX_SLOPE_TOL
-            and dir_3m == "UP" and dir_1m == "UP"
-            and float(row_1m["close"]) > float(row_1m["open"])
+        # 純淨 5M EMA 中軌開倉總閘門（取代舊 3M/1M 共振、雙通道 A/B 與 ±8% 盤整補丁，多空嚴格對稱）
+        from core.services.entry_firewall import evaluate_pure_5m_ema_mid_entry
+        _pure_side = "LONG" if float(row_1m["close"]) > float(closed_5m["kc_middle"].iloc[-1]) else "SHORT"
+        _p_ok, _p_code, _p_msg, _p_det = evaluate_pure_5m_ema_mid_entry(
+            _pure_side,
+            closed_1m,
+            closed_5m,
+            quote_value,
+            symbol=symbol or "龙虾/USDT",
         )
-        early_short_macro = (
-            close_5m < ema_curr
-            and slope_pct <= LOBSTER_EARLY_START_MAX_SLOPE_TOL
-            and dir_3m == "DOWN" and dir_1m == "DOWN"
-            and float(row_1m["close"]) < float(row_1m["open"])
-        )
-        evidence["adaptive_min_ema7_slope_pct"] = adaptive_min_slope
-        evidence["early_start_authorized"] = bool(
-            (early_long_macro and not long_macro) or (early_short_macro and not short_macro)
-        )
-        evidence["reversal_confirmed"] = bool(
-            long_macro or short_macro or early_long_macro or early_short_macro
-        )
-        side_hint = (
-            "LONG" if (long_macro or early_long_macro)
-            else "SHORT" if (short_macro or early_short_macro)
-            else None
-        )
-
-        # 雙通道早進場（通道 B：突破大週期棕色線 1~2 根內接力開倉，豁免 1M 外軌超買/天花板夾殺，多空對稱）
-        from core.services.entry_firewall import evaluate_symmetric_dual_channel_early_entry
-        _ch_b_relay_ok = False
-        _ch_b_relay_meta = {}
-        _f15_raw = (getattr(frame_1m, "attrs", {}) or {}).get("frame_15m") if frame_1m is not None else None
-        _closed_15m_arg = _f15_raw.iloc[:-1] if (_f15_raw is not None and len(_f15_raw) >= 3) else None
-        _probe_sides = [side_hint] if side_hint in {"LONG", "SHORT"} else ["LONG", "SHORT"]
-        for _ps in _probe_sides:
-            _dc_ok, _dc_code, _dc_msg, _dc_meta = evaluate_symmetric_dual_channel_early_entry(
-                _ps, closed_1m, closed_5m, quote_value, closed_15m=_closed_15m_arg, symbol=symbol or "龙虾/USDT",
-            )
-            if not _dc_ok and _dc_code in {"BLOCK_LONG_EMA5_FLAT", "BLOCK_SHORT_EMA5_FLAT", "BLOCK_CHANNEL_B_AT_EXTREME_BAND"} and _ps == side_hint:
-                return None, _dc_code, {**evidence, **_dc_meta}
-            if _dc_ok and _dc_meta.get("channel") == "B":
-                _ch_b_relay_ok = True
-                _ch_b_relay_meta = _dc_meta
-                side_hint = _ps
-                evidence["dual_channel_code"] = _dc_code
-                evidence["dual_channel_relay"] = True
-                evidence["counter_15m_trend"] = bool(_dc_meta.get("counter_15m_trend", False))
-                evidence["stagnant_bar_limit"] = int(_dc_meta.get("stagnant_bar_limit", 8))
-                if _dc_meta.get("cooldown_early_unlocked"):
-                    _cl_active = False
-                    evidence["cooldown_early_unlocked"] = True
-                break
-
-        if _cl_active:
-            return None, _cl_reason, {
-                **evidence,
-                "cooldown_remaining_sec": _cl_rem,
-            }
-
-        # 多空嚴格對稱 EMA5 位置硬性確認（收盤價 ＋ 即時報價微緩衝 tick_tol，通道 A / B 皆須滿足）
-        if side_hint in {"LONG", "SHORT"}:
-            _ema5_val = None
-            try:
-                if "ema5" in closed_1m.columns:
-                    _raw_e5 = closed_1m["ema5"].iloc[-1]
-                    if _raw_e5 is not None:
-                        _ema5_val = float(_raw_e5)
-                else:
-                    _ema5_val = float(closed_1m["close"].astype(float).ewm(span=5, adjust=False).mean().iloc[-1])
-            except (TypeError, ValueError, KeyError, IndexError):
-                _ema5_val = None
-            if _ema5_val is not None and math.isfinite(_ema5_val) and _ema5_val > 0.0:
-                _tick_tol = max(0.10 * atr_1m, 0.0005 * _ema5_val)
-                _c1_val = float(row_1m["close"])
-                _ib_long = bool(_ch_b_relay_meta.get("intrabar_break")) and side_hint == "LONG"
-                _ib_short = bool(_ch_b_relay_meta.get("intrabar_break")) and side_hint == "SHORT"
-                if side_hint == "LONG":
-                    if not ((_c1_val > _ema5_val or _ib_long) and quote_value >= (_ema5_val - _tick_tol)):
-                        return None, "BLOCK_LONG_PRICE_BELOW_EMA5", {
-                            **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
-                        }
-                    if not (_c1_val > float(row_1m["kc_middle"]) and _ema5_val > float(row_1m["kc_middle"])):
-                        return None, "BLOCK_LONG_BELOW_1M_KC_MID", evidence
-                    if not (_c1_val > float(row_1m["open"])):
-                        return None, "BLOCK_LONG_BEARISH_CANDLE", evidence
-                if side_hint == "SHORT":
-                    if not ((_c1_val < _ema5_val or _ib_short) and quote_value <= (_ema5_val + _tick_tol)):
-                        return None, "BLOCK_SHORT_PRICE_ABOVE_EMA5", {
-                            **evidence, "close_1m": _c1_val, "ema5_1m": _ema5_val, "tick_tol": _tick_tol,
-                        }
-                    if not (_c1_val < float(row_1m["kc_middle"]) and _ema5_val < float(row_1m["kc_middle"])):
-                        return None, "BLOCK_SHORT_ABOVE_1M_KC_MID", evidence
-                    if not (_c1_val < float(row_1m["open"])):
-                        return None, "BLOCK_SHORT_BULLISH_CANDLE", evidence
-
-        if not _ch_b_relay_ok:
-            if side_hint == "LONG" and quote_value > (
-                float(row_1m["kc_upper"])
-                + max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
-            ):
-                return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
-            if side_hint == "SHORT" and quote_value < (
-                float(row_1m["kc_lower"])
-                - max(1.5, LOBSTER_MAX_1M_KC_EXTENSION_ATR) * atr_1m
-            ):
-                return None, "BLOCKED_OVEREXTENDED_FROM_1M_MID", evidence
-        if side_hint is None:
-            if long_macro or short_macro:
-                return None, "WAIT_5M_EMA7_REVERSAL_CONFIRMATION", evidence
-            return None, "WAIT_5M_EMA7_TREND_OR_SLOPE", evidence
-
-        # 短線動能領先觸發（多空對稱）：1M KC 明確同向且 3M KC 不逆向（通道 B 接力允許 1M 剛轉平）
-        if side_hint == "LONG":
-            if (not _ch_b_relay_ok) and (dir_1m != "UP" or dir_3m == "DOWN"):
-                return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
-            side = "LONG"
-        else:
-            if (not _ch_b_relay_ok) and (dir_1m != "DOWN" or dir_3m == "UP"):
-                return None, "WAIT_3M_1M_KC_MIDLINE_ALIGNMENT", evidence
-            side = "SHORT"
-
-        # 第一道前置數值防火牆（排在 Qwen-VL 與資金計算之前）：EMA5 位於 KC 正中央 ±5% 禁開（暫緩不冷卻）
-        if not _ch_b_relay_ok:
-            from core.services.entry_firewall import evaluate_ema5_kc_center_firewall
-            _ec_ok, _ec_code, _ec_det = evaluate_ema5_kc_center_firewall(side, closed_1m, closed_3m)
-            evidence.update(_ec_det)
-            if not _ec_ok:
-                return None, _ec_code, evidence
-
-        # 妖幣通道開口噴發或通道 B 突破棕色線接力時，豁免地板追空 / 天花板追多誤殺
-        _prev_row_1m = closed_1m.iloc[-2]
-        _kc_w_curr = float(row_1m["kc_upper"]) - float(row_1m["kc_lower"])
-        _kc_w_prev = float(_prev_row_1m["kc_upper"]) - float(_prev_row_1m["kc_lower"])
-        _meme_expanding = _kc_w_curr > _kc_w_prev
-        structure_problem = None if (_meme_expanding or _ch_b_relay_ok) else _lobster_structure_problem(
-            side, row_1m, quote_value, atr_1m,
-        )
-        if structure_problem:
-            return None, structure_problem, evidence
+        evidence.update(_p_det or {})
+        if not _p_ok:
+            return None, _p_code, evidence
+        side = _pure_side
 
         bar_id_5m = int(evidence["bar_id_5m"])
         evidence.update({
