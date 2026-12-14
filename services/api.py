@@ -1384,12 +1384,16 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "EXIT_1M_MID_CONFIRMED_2BAR" in r:
+        return "連2根破1M中軌確認平倉", "防單根假反彈確認完成：連續 2 根已收線 1M K 棒站穩 1M KC 中軌反側，執行平倉"
+    if "HOLD_1M_MID_SINGLE_BAR_WAIT" in r:
+        return "單根穿1M中軌防洗盤續抱", "5M EMA 中軌仍順勢，單根反向 K 棒剛穿 1M 中軌不急平，等下一根收線確認"
     if "EXIT_PEAK_INTRABAR_TRAIL" in r:
-        return "峰谷急回吐50%鎖利", "最高淨浮盈達 +4.0% 以上且盤中回吐超過 50%，免等收線立即市價鎖利"
+        return "峰谷急回吐45%鎖利", "最高淨浮盈達 +4.0% 以上且盤中回吐超過 45%，免等收線立即市價鎖利"
     if "EXIT_PEAK_EMA5_REVERSAL" in r:
-        return "峰谷破EMA5轉折鎖利", "持倉滿 2 根且曾達 +3.0% 淨浮盈，收線破 EMA5 變色立即鎖利平倉"
+        return "峰谷破EMA5轉折鎖利", "持倉滿 2 根且曾達 +3.5% 淨浮盈，收線破 EMA5 變色立即鎖利平倉"
     if "EXIT_PROFIT_GIVEBACK_1M_MID" in r:
-        return "高檔回吐破1M中軌保本", "曾達 +2.5% 淨浮盈後回吐至 +0.5% 以下且破 1M KC 中軌，立即保本平倉"
+        return "高檔回吐破1M中軌保本", "曾達 +2.0% 淨浮盈後回吐至 +0.3% 以下且破 1M KC 中軌，立即保本平倉"
     if "BLOCK_CHANNEL_B_AT_EXTREME_BAND" in r:
         return "通道B外軌極端禁追價", "已收線收盤價衝出同側 1M KC 外軌超過 0.35 ATR，禁止在天花板追多／地板追空"
     if "BLOCK_RATE_LIMIT_MAX_TRADES" in r:
