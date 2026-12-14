@@ -224,3 +224,31 @@ def test_ribbon_tangled_kc_bands_flat_5m_ema5_flat_and_breakout_exempt(side):
     ])
     ok4, c4, _, _ = check_ribbon_bands_and_5m_ema5_flat(side, df_1m_breakout, df_5m_ok)
     assert ok4 is True and c4 == "EXEMPT_TRUE_BREAKOUT"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_last_exit_sl_lock_structure_reset_unlock_symmetric(side):
+    from types import SimpleNamespace
+    from core.services.exits.htf_only_exit import evaluate_sl_lock_unlock
+
+    s = 1.0 if side == "LONG" else -1.0
+    sm = SimpleNamespace(last_exit_reason="STOP_LOSS", last_close_ts=1000.0)
+    df_3m = _df([{"ema3": 1.000, "close": 1.000}, {"ema3": 1.000 + 0.0005 * s, "close": 1.000 + 0.0005 * s}])
+
+    # 1) Before structure reset (opposite color candle / midline flat) -> stays LOCKED
+    df_not_reset = _df([
+        {"open": 1.000, "close": 1.000 + 0.001 * s, "kc_middle": 1.000},
+        {"open": 1.000 + 0.002 * s, "close": 1.000 + 0.001 * s, "kc_middle": 1.000},
+    ])
+    unlocked1, r1 = evaluate_sl_lock_unlock(sm, df_not_reset, target_side=side, frame_3m=df_3m, now_ms=1010_000)
+    assert unlocked1 is False and r1 == "LAST_EXIT_SL_LOCK_WAIT_STRUCTURE_RESET"
+    assert sm.last_exit_reason == "STOP_LOSS"
+
+    # 2) Structure reset complete (closed past 1M mid & 3M EMA3, 1M mid strictly sloped, same-color candle) -> UNLOCKED immediately (even 10s after SL!)
+    df_reset = _df([
+        {"open": 1.000, "close": 1.000 + 0.001 * s, "kc_middle": 1.000},
+        {"open": 1.000 + 0.001 * s, "close": 1.000 + 0.002 * s, "kc_middle": 1.000 + 0.0003 * s},
+    ])
+    unlocked2, r2 = evaluate_sl_lock_unlock(sm, df_reset, target_side=side, frame_3m=df_3m, now_ms=1010_000)
+    assert unlocked2 is True and r2 == "SL_LOCK_UNLOCKED_STRUCTURE_RESET"
+    assert sm.last_exit_reason == ""

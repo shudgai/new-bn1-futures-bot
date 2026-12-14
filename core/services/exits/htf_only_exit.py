@@ -199,58 +199,85 @@ def evaluate_sl_lock_unlock(
     cooldown_sec: float = 300.0,
     required_5m_bars: int = 1,
     persist: bool = False,
+    target_side: str = "",
+    frame_3m: Any = None,
 ) -> Tuple[bool, str]:
-    """Finite unlock for LAST_EXIT_SL_LOCK: requires cooldown + completed 5M bar + valid HTF."""
+    """Structure-reset priority unlock for LAST_EXIT_SL_LOCK (100% symmetric LONG/SHORT):
+    - LONG unlock: closed 1M close > 1M KC mid & > 3M EMA3, 1M KC mid strictly rising, bullish candle (close > open).
+    - SHORT unlock: closed 1M close < 1M KC mid & < 3M EMA3, 1M KC mid strictly falling, bearish candle (close < open).
+    """
     if getattr(state_machine, "last_exit_reason", "") != "STOP_LOSS":
         return True, "NO_SL_LOCK"
 
-    curr_ms = int(now_ms or time.time() * 1000)
-    curr_sec = float(curr_ms) / 1000.0
-    last_close_sec = float(getattr(state_machine, "last_close_ts", 0.0) or 0.0)
+    side_u = str(target_side or "").upper()
+    closed_1m = frame
+    if frame is not None and hasattr(frame, "columns") and "is_closed" in frame.columns:
+        closed_1m = frame[frame["is_closed"] != False]  # noqa: E712
 
-    # Older persisted state may contain STOP_LOSS and the close timestamp in
-    # milliseconds while `last_close_ts` is absent/zero. Recover that finite
-    # timestamp so the lock expires instead of rejecting entries forever.
-    if not math.isfinite(last_close_sec) or last_close_sec <= 0.0:
+    if closed_1m is None or len(closed_1m) < 2 or "kc_middle" not in getattr(closed_1m, "columns", ()):
+        return False, "LAST_EXIT_SL_LOCK_WAIT_STRUCTURE_RESET"
+
+    try:
+        c1 = float(closed_1m["close"].iloc[-1])
+        o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        mid_1m = float(closed_1m["kc_middle"].iloc[-1])
+        mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, "LAST_EXIT_SL_LOCK_WAIT_STRUCTURE_RESET"
+
+    if not all(math.isfinite(v) and v > 0 for v in (c1, o1, mid_1m, mid_1m_prev)):
+        return False, "LAST_EXIT_SL_LOCK_WAIT_STRUCTURE_RESET"
+
+    # 取得 3M EMA3（優先使用傳入 frame_3m，其次 frame.attrs["df_3m"]）
+    ema3_3m = None
+    f3 = frame_3m
+    if f3 is None and frame is not None:
+        attrs = getattr(frame, "attrs", {}) or {}
+        if isinstance(attrs, dict):
+            f3 = attrs.get("df_3m")
+    if f3 is not None and len(f3) >= 2:
         try:
-            last_close_ms = float(
-                getattr(state_machine, "last_closed_timestamp_ms", 0.0) or 0.0
-            )
-            if not math.isfinite(last_close_ms) or last_close_ms <= 0.0:
-                last_close_ms = float(
-                    getattr(state_machine, "last_exit_candle_ts", 0.0) or 0.0
+            c3 = f3[f3["is_closed"] != False] if "is_closed" in f3.columns else f3  # noqa: E712
+            if len(c3) >= 1:
+                e3_s = (
+                    c3["ema3"].astype(float)
+                    if "ema3" in c3.columns
+                    else c3["close"].astype(float).ewm(span=3, adjust=False).mean()
                 )
-            if last_close_ms > 0.0:
-                last_close_sec = (
-                    last_close_ms / 1000.0
-                    if last_close_ms >= 100_000_000_000
-                    else last_close_ms
-                )
-                state_machine.last_close_ts = last_close_sec
-        except (TypeError, ValueError, OverflowError):
-            last_close_sec = 0.0
+                v3 = float(e3_s.iloc[-1])
+                if math.isfinite(v3) and v3 > 0:
+                    ema3_3m = v3
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
 
-    if last_close_sec <= 0.0 or (curr_sec - last_close_sec) < cooldown_sec:
-        return False, "LAST_EXIT_SL_LOCK_COOLDOWN_ACTIVE"
+    long_reset = (
+        c1 > mid_1m
+        and (ema3_3m is None or c1 > ema3_3m)
+        and mid_1m > mid_1m_prev
+        and c1 > o1
+    )
+    short_reset = (
+        c1 < mid_1m
+        and (ema3_3m is None or c1 < ema3_3m)
+        and mid_1m < mid_1m_prev
+        and c1 < o1
+    )
 
-    # Must have completed at least `required_5m_bars` 5M candles since close
-    if (curr_sec - last_close_sec) < (required_5m_bars * 300.0):
-        return False, "LAST_EXIT_SL_LOCK_WAIT_5M_BAR"
+    if side_u == "LONG":
+        unlocked = long_reset
+    elif side_u == "SHORT":
+        unlocked = short_reset
+    else:
+        unlocked = long_reset or short_reset
 
-    from core.gates.htf_trend_lock import has_htf_trend_data, htf_direction
+    if not unlocked:
+        return False, "LAST_EXIT_SL_LOCK_WAIT_STRUCTURE_RESET"
 
-    if not has_htf_trend_data(frame):
-        return False, "LAST_EXIT_SL_LOCK_HTF_DATA_MISSING"
-
-    htf_dir = htf_direction(frame)
-    if htf_dir not in ("UPTREND", "DOWNTREND"):
-        return False, "LAST_EXIT_SL_LOCK_HTF_NO_TREND"
-
-    # Unlock & persist
+    # 結構重置完成：立即清除 LAST_EXIT_SL_LOCK 並持久化
     state_machine.last_exit_reason = ""
     if persist and hasattr(state_machine, "save"):
         try:
             state_machine.save()
         except Exception:
             pass
-    return True, "SL_LOCK_UNLOCKED_HTF_CONFIRMED"
+    return True, "SL_LOCK_UNLOCKED_STRUCTURE_RESET"

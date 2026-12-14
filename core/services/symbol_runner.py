@@ -4462,6 +4462,7 @@ async def _run_step4_dry_run_pipeline(
                 from core.services.exits.htf_only_exit import evaluate_sl_lock_unlock
                 sl_unlocked, sl_unlock_reason = evaluate_sl_lock_unlock(
                     sm, frame, now_ms=now_ms, persist=persist_enabled,
+                    target_side=intent.side.value if intent.side else "",
                 )
                 if not sl_unlocked:
                     logger.info(
