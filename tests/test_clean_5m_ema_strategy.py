@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from core.services.entry_firewall import (
+    check_midline_peak_trough_turn,
     check_ribbon_bands_and_5m_ema5_flat,
     estimate_cross_price,
     evaluate_cross_3m_ema3_kc_mid_entry,
@@ -400,3 +401,15 @@ def test_channel_b_fakeout_engulf_and_stage1_adaptive_exit(side):
     ])
     ev_2b = evaluate_lobster_tick_emergency_exit(pos_st1, df_1m_2b, df_3m_fk, 1.000 - 0.001 * s)
     assert ev_2b is not None and ev_2b["reason"] == f"EXIT_{side}_INITIAL_STRUCTURE_BROKEN"
+
+    # Peak-turned-down (SHORT) / Trough-turned-up (LONG) confirmation guard
+    df_new_extreme = _df([
+        {"high": 1.002, "low": 0.998, "close": 1.000, "kc_middle": 1.000},
+        {"high": 1.003, "low": 0.997, "close": 1.000, "kc_middle": 1.000},
+        {"high": 1.004, "low": 0.996, "close": 1.000, "kc_middle": 1.000},
+        {"high": 1.005 if side == "SHORT" else 1.002, "low": 0.998 if side == "SHORT" else 0.995, "close": 1.000, "kc_middle": 1.000 + 0.0002 * s},
+    ])
+    ok_pt, c_pt, _, _ = check_midline_peak_trough_turn(side, df_new_extreme)
+    assert ok_pt is False and c_pt == (
+        "BLOCKED_LONG_NOT_TROUGH_TURNED_UP" if side == "LONG" else "BLOCKED_SHORT_NOT_PEAK_TURNED_DOWN"
+    )

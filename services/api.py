@@ -1384,6 +1384,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "BLOCKED_SHORT_NOT_PEAK_TURNED_DOWN" in r:
+        return "未完成峰頂轉下禁空", "1M KC 中軌尚未完成峰頂轉下或當根仍創近期新高，禁止逆勢開空"
+    if "BLOCKED_LONG_NOT_TROUGH_TURNED_UP" in r:
+        return "未完成谷底轉上禁多", "1M KC 中軌尚未完成谷底轉上或當根仍創近期新低，禁止逆勢開多"
     if "ENTRY_FAKEOUT_REVERSAL_ENGULF" in r:
         return "假突破反轉吞沒開倉", "誘多/誘空刺穿中軌失敗後，下一根反轉吞沒收線確認順勢開倉"
     if "EXIT_SHORT_INITIAL_ABNORMAL_SPIKE" in r:

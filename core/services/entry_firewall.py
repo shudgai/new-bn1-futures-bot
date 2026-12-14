@@ -3879,6 +3879,40 @@ def check_ribbon_bands_and_5m_ema5_flat(
     return True, "OK", "", {}
 
 
+def check_midline_peak_trough_turn(side_u: str, closed_1m) -> tuple[bool, str, str, dict]:
+    """中軌「峰頂轉下開空 / 谷底轉上開多」拐點確認（100% 多空對稱）。"""
+    try:
+        mid_s = closed_1m["kc_middle"].astype(float)
+        high_s = closed_1m["high"].astype(float) if "high" in closed_1m.columns else closed_1m["close"].astype(float)
+        low_s = closed_1m["low"].astype(float) if "low" in closed_1m.columns else closed_1m["close"].astype(float)
+        m_c, m_p = float(mid_s.iloc[-1]), float(mid_s.iloc[-2])
+        h_c, l_c = float(high_s.iloc[-1]), float(low_s.iloc[-1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, (
+            "BLOCKED_LONG_NOT_TROUGH_TURNED_UP" if side_u == "LONG" else "BLOCKED_SHORT_NOT_PEAK_TURNED_DOWN"
+        ), "1M中軌資料不足無法確認拐點", {}
+
+    if side_u == "SHORT":
+        if m_c >= m_p:
+            return False, "BLOCKED_SHORT_NOT_PEAK_TURNED_DOWN", "1M中軌未完成峰頂轉下禁空", {"mid_1m": m_c, "mid_1m_prev": m_p}
+        if len(closed_1m) >= 4:
+            recent_max_h = float(high_s.iloc[-4:-1].max())
+            if h_c >= recent_max_h:
+                return False, "BLOCKED_SHORT_NOT_PEAK_TURNED_DOWN", "當根仍創近期新高未確認峰頂壓力禁空", {
+                    "high": h_c, "recent_max_high": recent_max_h,
+                }
+    else:
+        if m_c <= m_p:
+            return False, "BLOCKED_LONG_NOT_TROUGH_TURNED_UP", "1M中軌未完成谷底轉上禁多", {"mid_1m": m_c, "mid_1m_prev": m_p}
+        if len(closed_1m) >= 4:
+            recent_min_l = float(low_s.iloc[-4:-1].min())
+            if l_c <= recent_min_l:
+                return False, "BLOCKED_LONG_NOT_TROUGH_TURNED_UP", "當根仍創近期新低未確認谷底支撐禁多", {
+                    "low": l_c, "recent_min_low": recent_min_l,
+                }
+    return True, "OK", "", {}
+
+
 def estimate_cross_price(
     ema3_3m_prev: float,
     mid_1m_prev: float,
@@ -3968,17 +4002,16 @@ def evaluate_cross_3m_ema3_kc_mid_entry(
             "p_cross": p_cross, "kc_upper": u1, "kc_lower": l1,
         }
 
-    # 4. 黃金交叉 / 死亡交叉 ＋ 陽陰線站穩雙線 ＋ 1M 中軌斜率嚴格同向
+    # 4. 黃金交叉 / 死亡交叉 ＋ 陽陰線站穩雙線 ＋ 1M 中軌峰頂轉下／谷底轉上拐點確認
+    pt_ok, pt_code, pt_zh, pt_meta = check_midline_peak_trough_turn(side_u, closed_1m)
+    if not pt_ok:
+        return False, pt_code, pt_zh, {**pt_meta, "p_cross": p_cross}
     if side_u == "LONG":
-        if mid_1m <= mid_1m_prev:
-            return False, "BLOCKED_LONG_MIDLINE_NOT_RISING", "1M KC中軌未嚴格向上禁止開多", {"p_cross": p_cross}
         if int(bars_since_cross or 0) == 0 and not (ema3_p <= mid_1m_prev and ema3_c > mid_1m):
             return False, "BLOCKED_TREND_MISMATCH", "3M EMA3未完成上穿1M KC中軌黃金交叉", {"p_cross": p_cross}
         if not (c1 > o1 and c1 > ema3_c and c1 > mid_1m):
             return False, "BLOCKED_PRICE_STRUCTURE", "未收陽線同時站穩雙線上方禁多", {"p_cross": p_cross}
     else:
-        if mid_1m >= mid_1m_prev:
-            return False, "BLOCKED_SHORT_MIDLINE_NOT_FALLING", "1M KC中軌未嚴格向下禁止開空", {"p_cross": p_cross}
         if int(bars_since_cross or 0) == 0 and not (ema3_p >= mid_1m_prev and ema3_c < mid_1m):
             return False, "BLOCKED_TREND_MISMATCH", "3M EMA3未完成下穿1M KC中軌死亡交叉", {"p_cross": p_cross}
         if not (c1 < o1 and c1 < ema3_c and c1 < mid_1m):
@@ -4068,18 +4101,17 @@ def evaluate_fakeout_reversal_engulf_entry(
     if not math.isfinite(atr_1m) or atr_1m < 0:
         atr_1m = 0.0
 
-    # 1. 假突破反轉吞沒結構（嚴禁猜頭摸底，必等反轉吞沒收線確認）
+    # 1. 假突破反轉吞沒結構 ＋ 1M 中軌峰頂轉下／谷底轉上拐點確認
+    pt_ok, pt_code, pt_zh, pt_meta = check_midline_peak_trough_turn(side_u, closed_1m)
+    if not pt_ok:
+        return False, pt_code, pt_zh, pt_meta
     prev_mid_body = 0.5 * (o2 + c2)
     if side_u == "SHORT":
-        if mid_1m >= mid_1m_prev:
-            return False, "BLOCKED_SHORT_MIDLINE_NOT_FALLING", "1M KC中軌未保持向下禁空", {}
         prev_fakeout_up = (c2 > o2) and (h2 > mid_1m_prev)
         engulf_down = (c1 < o1) and (c1 < mid_1m) and (c1 < ema3_c) and (c1 <= prev_mid_body or c1 <= o2)
         if not (prev_fakeout_up and engulf_down):
             return False, "BLOCKED_PRICE_STRUCTURE", "未構成誘多失敗反轉吞沒陰線禁空", {}
     else:
-        if mid_1m <= mid_1m_prev:
-            return False, "BLOCKED_LONG_MIDLINE_NOT_RISING", "1M KC中軌未保持向上禁多", {}
         prev_fakeout_down = (c2 < o2) and (lo2 < mid_1m_prev)
         engulf_up = (c1 > o1) and (c1 > mid_1m) and (c1 > ema3_c) and (c1 >= prev_mid_body or c1 >= o2)
         if not (prev_fakeout_down and engulf_up):
