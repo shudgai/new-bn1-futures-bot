@@ -234,7 +234,7 @@ def evaluate_lobster_tick_emergency_exit(
             ),
         }
 
-        # 10% 起步階梯式移動鎖利（10% 以前完全不鎖利；10% 起每 +5% 一階，跌破鎖利底線立即市價平倉）
+        # 10% 起步階梯式移動鎖利（peak_roe >= 10% 由本條完全接管）
         if tier >= 1 and net_roi_pct <= current_lock_floor_roi:
             return {
                 "reason": f"EXIT_7TIER_LOCK_T{tier}_{side_u}",
@@ -249,7 +249,65 @@ def evaluate_lobster_tick_emergency_exit(
                 "current_lock_floor_roi": current_lock_floor_roi,
             }
 
-    # ── 開倉同根 1M K 棒防秒平保護（除上述 10% 起步階梯鎖利外，禁止同根秒平）──
+        # 規則 3：浮盈 5.0% ~ 9.9% 保本防線（回落至 <= 1.5% 立即市價平倉，確保覆蓋手續費與滑價）
+        if 5.0 <= peak_net_roi_pct < 10.0 and net_roi_pct <= 1.5:
+            return {
+                "reason": "EXIT_BREAKEVEN_GUARD_1_5PCT",
+                "zh_label": f"浮盈5%保本防線(+1.5%){side_zh}",
+                "exit_category": "PROFIT_LOCK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+                "peak_net_roi_pct": peak_net_roi_pct,
+                "net_roi_pct": net_roi_pct,
+            }
+
+    # 取得 3M EMA3 與 3M ATR（供規則 2 使用）
+    closed_3m_pre = _closed_rows(frame_3m)
+    e3_c_pre = e3_p_pre = atr_3m_pre = 0.0
+    if closed_3m_pre is not None and len(closed_3m_pre) >= 2:
+        try:
+            _e3_pre_s = (
+                closed_3m_pre["ema3"].astype(float)
+                if "ema3" in closed_3m_pre.columns
+                else closed_3m_pre["close"].astype(float).ewm(span=3, adjust=False).mean()
+            )
+            _ec, _ep = float(_e3_pre_s.iloc[-1]), float(_e3_pre_s.iloc[-2])
+            if math.isfinite(_ec) and math.isfinite(_ep) and _ec > 0 and _ep > 0:
+                e3_c_pre, e3_p_pre = _ec, _ep
+            if "atr" in closed_3m_pre.columns:
+                _a3 = float(closed_3m_pre["atr"].iloc[-1])
+                if math.isfinite(_a3) and _a3 > 0:
+                    atr_3m_pre = _a3
+        except (KeyError, TypeError, ValueError, IndexError):
+            e3_c_pre = e3_p_pre = atr_3m_pre = 0.0
+
+    # 規則 2(2)：1M 極端反向吞噬緊急反應（單根 1M 反向實體 > 1.8 * 1M_ATR 且收盤穿過 3M EMA3，無需等 3M 收線）
+    atr_1m = float(closed_1m["atr"].iloc[-1]) if (closed_1m is not None and "atr" in closed_1m.columns) else 0.0
+    if not math.isfinite(atr_1m) or atr_1m < 0:
+        atr_1m = 0.0
+    if closed_1m is not None and len(closed_1m) >= 1 and c1 > 0 and atr_1m > 0 and e3_c_pre > 0:
+        o1_ex = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        if side_u == "LONG" and (o1_ex - c1) > 1.8 * atr_1m and c1 < e3_c_pre:
+            return {
+                "reason": "EXIT_1M_EXTREME_ENGULF",
+                "zh_label": "1M極端長黑吞噬穿EMA3緊急平多",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+        if side_u == "SHORT" and (c1 - o1_ex) > 1.8 * atr_1m and c1 > e3_c_pre:
+            return {
+                "reason": "EXIT_1M_EXTREME_ENGULF",
+                "zh_label": "1M極端長紅吞噬穿EMA3緊急平空",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+
+    # ── 開倉同根 1M K 棒防秒平保護（除鎖利、保本防線、極端吞噬外，禁止同根秒平）──
     _entry_ts_ms_guard = _extract_entry_ts_ms(position)
     if _entry_ts_ms_guard > 0 and closed_1m is not None and len(closed_1m) >= 1 and "timestamp" in closed_1m.columns:
         try:
@@ -260,37 +318,57 @@ def evaluate_lobster_tick_emergency_exit(
         except (TypeError, ValueError):
             pass
 
-    # ── 唯一結構平倉出口：3M EMA3 正式轉向且收盤破線（3M EMA3 轉向前除鎖利外一律不平倉）──
-    closed_3m_pre = _closed_rows(frame_3m)
-    if closed_3m_pre is not None and len(closed_3m_pre) >= 2 and c1 > 0:
-        try:
-            _e3_pre_s = (
-                closed_3m_pre["ema3"].astype(float)
-                if "ema3" in closed_3m_pre.columns
-                else closed_3m_pre["close"].astype(float).ewm(span=3, adjust=False).mean()
-            )
-            e3_c_pre, e3_p_pre = float(_e3_pre_s.iloc[-1]), float(_e3_pre_s.iloc[-2])
-            if math.isfinite(e3_c_pre) and math.isfinite(e3_p_pre) and e3_c_pre > 0 and e3_p_pre > 0:
-                if side_u == "LONG" and e3_c_pre < e3_p_pre and c1 < e3_c_pre:
-                    return {
-                        "reason": "EXIT_3M_EMA3_REVERSAL_LONG",
-                        "zh_label": "3M EMA3轉向下破線平多",
-                        "exit_category": "STRUCTURE_BREAK_EXIT",
-                        "direct_market_exit": True,
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                    }
-                if side_u == "SHORT" and e3_c_pre > e3_p_pre and c1 > e3_c_pre:
-                    return {
-                        "reason": "EXIT_3M_EMA3_REVERSAL_SHORT",
-                        "zh_label": "3M EMA3轉向上破線平空",
-                        "exit_category": "STRUCTURE_BREAK_EXIT",
-                        "direct_market_exit": True,
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                    }
-        except (KeyError, TypeError, ValueError, IndexError):
-            pass
+    # 規則 1：開倉初期結構失效保護（EXIT_STRUCTURE_INVALIDATED，不觸發 LAST_EXIT_SL_LOCK）
+    if closed_1m is not None and len(closed_1m) >= 2 and mid_1m > 0 and c1 > 0:
+        c2 = float(closed_1m["close"].iloc[-2])
+        mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else mid_1m
+        # 條件 A：1M 中軌雙收穿破 + 斜率反轉
+        cond_a = (
+            (c1 < mid_1m and c2 < mid_1m_prev and mid_1m < mid_1m_prev)
+            if side_u == "LONG"
+            else (c1 > mid_1m and c2 > mid_1m_prev and mid_1m > mid_1m_prev)
+        )
+        # 條件 B：進場參考結構點（開倉前 5 根 1M 波段低點/高點）失守超過 0.5 * 1M_ATR
+        cond_b = False
+        if atr_1m > 0:
+            ref_low = float(extra.get("entry_ref_swing_low") or 0.0)
+            ref_high = float(extra.get("entry_ref_swing_high") or 0.0)
+            if side_u == "LONG" and ref_low > 0 and c1 < (ref_low - 0.5 * atr_1m):
+                cond_b = True
+            elif side_u == "SHORT" and ref_high > 0 and c1 > (ref_high + 0.5 * atr_1m):
+                cond_b = True
+        if cond_a or cond_b:
+            return {
+                "reason": "EXIT_STRUCTURE_INVALIDATED",
+                "zh_label": f"初期結構失效{side_zh}",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "skip_sl_lock": True,
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+
+    # 規則 2(1)：3M EMA3 正式轉向平倉（含最小斜率死區 deadzone = max(0.15*3M_ATR, entry_price*0.0005)）
+    if e3_c_pre > 0 and e3_p_pre > 0 and c1 > 0:
+        deadzone = max(0.15 * atr_3m_pre, entry_price * 0.0005)
+        if side_u == "LONG" and (e3_p_pre - e3_c_pre) >= deadzone and c1 < e3_c_pre:
+            return {
+                "reason": "EXIT_3M_EMA3_REVERSAL_LONG",
+                "zh_label": "3M EMA3轉向下(過死區)破線平多",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+        if side_u == "SHORT" and (e3_c_pre - e3_p_pre) >= deadzone and c1 > e3_c_pre:
+            return {
+                "reason": "EXIT_3M_EMA3_REVERSAL_SHORT",
+                "zh_label": "3M EMA3轉向上(過死區)破線平空",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
 
     return None
 

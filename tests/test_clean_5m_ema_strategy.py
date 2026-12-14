@@ -6,6 +6,7 @@ import pytest
 from core.services.entry_firewall import (
     check_midline_peak_trough_turn,
     check_ribbon_bands_and_5m_ema5_flat,
+    check_same_side_reentry_cooldown_3m,
     estimate_cross_price,
     evaluate_cross_3m_ema3_kc_mid_entry,
     evaluate_dual_channel_closed_loop_entry,
@@ -310,13 +311,18 @@ def test_cross_3m_ema3_kc_mid_entry_and_precross_leading_exits(side):
     ])
     assert evaluate_lobster_tick_emergency_exit(pos_same, df_1m_below, df_3m_turn, 1.000 + 0.0012 * s) is None
 
-    # After entry bar -> 3M EMA3 turns and 1M closes past 3M EMA3 -> EXIT_3M_EMA3_REVERSAL_*
+    # Test 1b & 2b: After entry bar -> 3M EMA3 turns past deadzone and 1M closes past 3M EMA3 -> EXIT_3M_EMA3_REVERSAL_*
+    df_3m_turn_dz = _df([{"ema3": 1.000 + 0.002 * s, "close": 1.000}, {"ema3": 1.000 + 0.0012 * s, "close": 1.000}])
+    df_1m_below_dz = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 + 0.002 * s, "kc_middle": 1.000},
+        {"timestamp": 1_700_000_060_000, "open": 1.000 + 0.002 * s, "close": 1.000 + 0.0008 * s, "kc_middle": 1.000},
+    ])
     pos_after = {
         "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0,
         "position_uid": f"af_{side}", "entry_kline_open_time": 1_700_000_000_000,
         "extra": {"_peak_roi_pos_key": f"af_{side}", "peak_net_roi_pct": 1.8},
     }
-    ev_turn = evaluate_lobster_tick_emergency_exit(pos_after, df_1m_below, df_3m_turn, 1.000 + 0.0012 * s)
+    ev_turn = evaluate_lobster_tick_emergency_exit(pos_after, df_1m_below_dz, df_3m_turn_dz, 1.000 + 0.0008 * s)
     assert ev_turn is not None and ev_turn["reason"] == f"EXIT_3M_EMA3_REVERSAL_{side}"
 
 
@@ -361,10 +367,10 @@ def test_channel_b_fakeout_engulf_and_stage1_adaptive_exit(side):
     ])
     assert evaluate_lobster_tick_emergency_exit(pos_st1, df_1m_2b, df_3m_fk, 1.000 - 0.001 * s) is None
 
-    # Once 3M EMA3 turns and 1M closes past 3M EMA3 -> EXIT_3M_EMA3_REVERSAL_*
+    # Once 3M EMA3 turns past deadzone (>= 0.05%) and 1M closes past 3M EMA3 -> EXIT_3M_EMA3_REVERSAL_*
     df_3m_rev_st1 = _df([
-        {"ema3": 1.000 - 0.0002 * s, "close": 1.000},
-        {"ema3": 1.000 - 0.0006 * s, "close": 1.000},
+        {"ema3": 1.000, "close": 1.000},
+        {"ema3": 1.000 - 0.0008 * s, "close": 1.000},
     ])
     ev_2b = evaluate_lobster_tick_emergency_exit(pos_st1, df_1m_2b, df_3m_rev_st1, 1.000 - 0.001 * s)
     assert ev_2b is not None and ev_2b["reason"] == f"EXIT_3M_EMA3_REVERSAL_{side}"
@@ -380,3 +386,57 @@ def test_channel_b_fakeout_engulf_and_stage1_adaptive_exit(side):
     assert ok_pt is False and c_pt == (
         "BLOCKED_LONG_NOT_TROUGH_TURNED_UP" if side == "LONG" else "BLOCKED_SHORT_NOT_PEAK_TURNED_DOWN"
     )
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_4_guards_structure_invalidated_deadzone_engulf_breakeven_and_3m_cooldown(side):
+    s = 1.0 if side == "LONG" else -1.0
+    opp = "SHORT" if side == "LONG" else "LONG"
+    df_3m_flat = _df([{"ema3": 1.000, "atr": 0.002, "close": 1.000}, {"ema3": 1.000 - 0.0001 * s, "atr": 0.002, "close": 1.000}])
+
+    # 1) Rule 1A: 2 bars closed past 1M mid + 1M mid slope reversed -> EXIT_STRUCTURE_INVALIDATED
+    pos_r1 = {"side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": f"r1_{side}", "extra": {}}
+    df_1m_r1 = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 - 0.0005 * s, "kc_middle": 1.000, "atr": 0.001},
+        {"timestamp": 1_700_000_060_000, "open": 1.000, "close": 1.000 - 0.0010 * s, "kc_middle": 1.000 - 0.0002 * s, "atr": 0.001},
+    ])
+    ev_r1 = evaluate_lobster_tick_emergency_exit(pos_r1, df_1m_r1, df_3m_flat, 1.000 - 0.0010 * s)
+    assert ev_r1 is not None and ev_r1["reason"] == "EXIT_STRUCTURE_INVALIDATED" and ev_r1["skip_sl_lock"] is True
+
+    # 2) Rule 2(1): 3M EMA3 micro-wiggle < deadzone -> HOLD!
+    df_1m_wiggle = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 + 0.001 * s, "kc_middle": 1.000, "atr": 0.001},
+        {"timestamp": 1_700_000_060_000, "open": 1.000, "close": 1.000 - 0.0002 * s, "kc_middle": 1.000, "atr": 0.001},
+    ])
+    assert evaluate_lobster_tick_emergency_exit(pos_r1, df_1m_wiggle, df_3m_flat, 1.000 - 0.0002 * s) is None
+
+    # 3) Rule 2(2): 1M extreme engulf (> 1.8 * ATR) crossing 3M EMA3 -> EXIT_1M_EXTREME_ENGULF
+    df_1m_eng = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 + 0.001 * s, "kc_middle": 1.000, "atr": 0.001},
+        {"timestamp": 1_700_000_060_000, "open": 1.000 + 0.001 * s, "close": 1.000 - 0.0012 * s, "kc_middle": 1.000, "atr": 0.001},
+    ])
+    ev_eng = evaluate_lobster_tick_emergency_exit(pos_r1, df_1m_eng, df_3m_flat, 1.000 - 0.0012 * s)
+    assert ev_eng is not None and ev_eng["reason"] == "EXIT_1M_EXTREME_ENGULF"
+
+    # 4) Rule 3: Peak 6.0% (5~9.9%) drops to <= 1.5% -> EXIT_BREAKEVEN_GUARD_1_5PCT
+    pos_be = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0,
+        "position_uid": f"be_{side}",
+        "extra": {"_peak_roi_pos_key": f"be_{side}", "peak_net_roi_pct": 6.0},
+    }
+    ev_be = evaluate_lobster_tick_emergency_exit(pos_be, df_1m_wiggle, df_3m_flat, 1.000 + 0.003 * s)
+    assert ev_be is not None and ev_be["reason"] == "EXIT_BREAKEVEN_GUARD_1_5PCT"
+
+    # 5) Rule 4: Same-side reentry blocked on same 3M bar (0 completed 3M bars), reverse side allowed
+    df_3m_up = _df([{"ema3": 1.000, "atr": 0.001, "close": 1.000}, {"ema3": 1.000 + 0.001 * s, "atr": 0.001, "close": 1.000}])
+    ok_cd, c_cd, _, _ = check_same_side_reentry_cooldown_3m(
+        side, df_1m_wiggle, df_3m_up,
+        last_exit_side=side, last_exit_reason="EXIT_STRUCTURE_INVALIDATED", completed_3m_bars_since_exit=0,
+    )
+    assert ok_cd is False and c_cd == "BLOCKED_SAME_SIDE_3M_COOLDOWN"
+
+    ok_rev, _, _, _ = check_same_side_reentry_cooldown_3m(
+        opp, df_1m_wiggle, df_3m_up,
+        last_exit_side=side, last_exit_reason="EXIT_STRUCTURE_INVALIDATED", completed_3m_bars_since_exit=0,
+    )
+    assert ok_rev is True

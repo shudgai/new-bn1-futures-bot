@@ -3879,6 +3879,56 @@ def check_ribbon_bands_and_5m_ema5_flat(
     return True, "OK", "", {}
 
 
+def check_same_side_reentry_cooldown_3m(
+    side_u: str,
+    closed_1m,
+    closed_3m,
+    *,
+    last_exit_side: str = "",
+    last_exit_reason: str = "",
+    completed_3m_bars_since_exit: int = 999,
+) -> tuple[bool, str, str, dict]:
+    """規則 4：平倉後同向二次追單冷卻（反向不受限；同向須走完至少 1 根完整已收線 3M K 棒 + 站穩 1M 中軌 + 3M EMA3 斜率過死區）。"""
+    guarded_exits = (
+        "EXIT_3M_EMA3_REVERSAL",
+        "EXIT_STRUCTURE_INVALIDATED",
+        "EXIT_BREAKEVEN_GUARD_1_5PCT",
+        "EXIT_1M_EXTREME_ENGULF",
+    )
+    reason_u = str(last_exit_reason or "").upper()
+    if str(last_exit_side or "").upper() != side_u or not any(reason_u.startswith(g) for g in guarded_exits):
+        return True, "OK", "", {}
+
+    if int(completed_3m_bars_since_exit or 0) < 1:
+        return False, "BLOCKED_SAME_SIDE_3M_COOLDOWN", "同向平倉後須完整走完至少1根3M K棒才可再追單", {
+            "completed_3m_bars_since_exit": int(completed_3m_bars_since_exit or 0),
+        }
+
+    try:
+        c1 = float(closed_1m["close"].iloc[-1])
+        mid_1m = float(closed_1m["kc_middle"].iloc[-1])
+        e3_s = (
+            closed_3m["ema3"].astype(float)
+            if "ema3" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+        )
+        e3_c, e3_p = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
+        atr_3m = float(closed_3m["atr"].iloc[-1]) if "atr" in closed_3m.columns else 0.0
+        if not math.isfinite(atr_3m) or atr_3m < 0:
+            atr_3m = 0.0
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+        return False, "BLOCKED_SAME_SIDE_3M_COOLDOWN", "同向冷卻檢查資料不足", {}
+
+    deadzone = max(0.15 * atr_3m, c1 * 0.0005)
+    if side_u == "LONG":
+        if not (c1 > mid_1m and (e3_c - e3_p) >= deadzone):
+            return False, "BLOCKED_SAME_SIDE_3M_COOLDOWN", "同向追多未站穩1M中軌或3M EMA3斜率未過死區", {}
+    else:
+        if not (c1 < mid_1m and (e3_p - e3_c) >= deadzone):
+            return False, "BLOCKED_SAME_SIDE_3M_COOLDOWN", "同向追空未壓在1M中軌下或3M EMA3斜率未過死區", {}
+    return True, "OK", "", {}
+
+
 def check_midline_peak_trough_turn(side_u: str, closed_1m) -> tuple[bool, str, str, dict]:
     """中軌「峰頂轉下開空 / 谷底轉上開多」拐點確認（100% 多空對稱）。"""
     try:

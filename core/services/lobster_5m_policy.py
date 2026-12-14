@@ -901,6 +901,9 @@ def lobster_close_authority_problem(
         or reason_upper.startswith("EXIT_PEAK_INTRABAR_TRAIL")
         or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
         or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
+        or reason_upper == "EXIT_STRUCTURE_INVALIDATED"
+        or reason_upper == "EXIT_BREAKEVEN_GUARD_1_5PCT"
+        or reason_upper == "EXIT_1M_EXTREME_ENGULF"
         or reason_upper.startswith("EXIT_1M_MID_CROSS_")
         or reason_upper.startswith("EARLY_ENTRY_SL_")
         or reason_upper == "EARLY_BREAKOUT_FAKEOUT_EXIT"

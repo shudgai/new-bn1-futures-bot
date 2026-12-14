@@ -5075,6 +5075,9 @@ async def _run_step4_dry_run_pipeline(
                     or reason_upper.startswith("EXIT_SHORT_INITIAL_")
                     or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
                     or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
+                    or reason_upper == "EXIT_STRUCTURE_INVALIDATED"
+                    or reason_upper == "EXIT_BREAKEVEN_GUARD_1_5PCT"
+                    or reason_upper == "EXIT_1M_EXTREME_ENGULF"
                     or reason_upper == "EARLY_BREAKOUT_FAKEOUT_EXIT"
                 )
 
