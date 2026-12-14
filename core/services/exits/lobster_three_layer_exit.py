@@ -50,8 +50,9 @@ def compute_htf_cooldown_until_ts(exit_ts: Optional[float] = None, cooldown_sec:
 
 
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
-    """Return (tier, milestone_pct, current_lock_floor_roi) for 5x leverage trailing profit lock:
-    3%->1%, 5%->2%, 7%->4%, 8%->5%, >10% -> 40% drawdown (retain 60% of peak).
+    """Return (tier, milestone_pct, current_lock_floor_roi) for 5x leverage progressive tightening lock:
+    3%->1%, 5%->2%, 7%->4%, 8%->5%, 10~20%->retain 70% (-30%), 20~35%->retain 80% (-20%),
+    35~50%->retain 90% (-10%), >=50%->retain 95% (-5%).
     """
     if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 3.0:
         return 0, 0.0, 0.0
@@ -61,9 +62,15 @@ def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, floa
         return 2, 5.0, 2.0
     if peak_net_roi_pct < 8.0:
         return 3, 7.0, 4.0
-    if peak_net_roi_pct <= 10.0:
+    if peak_net_roi_pct < 10.0:
         return 4, 8.0, 5.0
-    return 5, 10.0, round(peak_net_roi_pct * 0.60, 2)
+    if peak_net_roi_pct < 20.0:
+        return 5, 10.0, round(peak_net_roi_pct * 0.70, 2)
+    if peak_net_roi_pct < 35.0:
+        return 6, 20.0, round(peak_net_roi_pct * 0.80, 2)
+    if peak_net_roi_pct < 50.0:
+        return 7, 35.0, round(peak_net_roi_pct * 0.90, 2)
+    return 8, 50.0, round(peak_net_roi_pct * 0.95, 2)
 
 
 def _compute_lock_floor_price(

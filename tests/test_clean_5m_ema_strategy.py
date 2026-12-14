@@ -114,7 +114,10 @@ def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
     assert compute_step_lock_tier_and_floor(5.5)[2] == 2.0
     assert compute_step_lock_tier_and_floor(7.5)[2] == 4.0
     assert compute_step_lock_tier_and_floor(9.0)[2] == 5.0
-    assert compute_step_lock_tier_and_floor(15.0)[2] == 9.0  # 40% drawdown -> 60% retained
+    assert compute_step_lock_tier_and_floor(15.0)[2] == 10.5  # 10~20%: -30% -> retain 70%
+    assert compute_step_lock_tier_and_floor(25.0)[2] == 20.0  # 20~35%: -20% -> retain 80%
+    assert compute_step_lock_tier_and_floor(40.0)[2] == 36.0  # 35~50%: -10% -> retain 90%
+    assert compute_step_lock_tier_and_floor(60.0)[2] == 57.0  # >=50%: -5% -> retain 95%
 
     # >10% trailing lock (peak 15% -> floor 9%): current ~8.5% triggers immediate exit
     pos_lock = {
