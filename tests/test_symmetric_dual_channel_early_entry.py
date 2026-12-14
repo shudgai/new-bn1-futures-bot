@@ -285,46 +285,52 @@ def test_ema5_momentum_exemption_and_channel_b_2bar_freshness(side):
 
 
 def test_consecutive_loss_and_whipsaw_cooldown_lifecycle():
-    """單筆虧損觸發 90 秒短冷卻 (COOLDOWN_AFTER_LOSS)、連虧 2 筆升級 240 秒長冷卻、獲利單歸零。"""
-    from core.services.entry_firewall import record_trade_exit_outcome, check_consecutive_loss_cooldown, check_loss_cooldown_reason
-    sym = "TEST_COOLDOWN/USDT"
-    record_trade_exit_outcome(sym, "LONG", +1.0, now_ts=1000.0)
-    assert check_consecutive_loss_cooldown(sym, now_ts=1001.0)[0] is False
-
-    # 第 1 筆虧損 -> 觸發 90s 短冷卻 COOLDOWN_AFTER_LOSS
-    record_trade_exit_outcome(sym, "LONG", -2.0, now_ts=1100.0)
-    a1, r1, reason1 = check_loss_cooldown_reason(sym, now_ts=1110.0)
-    assert a1 is True and r1 == 80.0 and reason1 == "COOLDOWN_AFTER_LOSS"
-
-    # 第 2 筆連虧（反向 SHORT 雙巴）-> 升級 240s 長冷卻 COOLDOWN_CONSECUTIVE_LOSS
-    st = record_trade_exit_outcome(sym, "SHORT", -1.5, now_ts=1200.0)
-    active, rem, reason2 = check_loss_cooldown_reason(sym, now_ts=1250.0)
-    assert active is True and rem == 190.0 and reason2 == "COOLDOWN_CONSECUTIVE_LOSS"
-
-    # 帶入 evaluate_symmetric_dual_channel_early_entry -> COOLDOWN_CONSECUTIVE_LOSS
-    df_1m = _bars_1m("LONG", close=1.005, ema5=1.003, ema5_prev=1.001, mid=1.000, mid_prev=0.999)
-    df_5m = _df([{"kc_middle": 1.000}, {"kc_middle": 1.000}, {"kc_middle": 1.000}])
-    ok, code, _, _ = evaluate_symmetric_dual_channel_early_entry(
-        "LONG", df_1m, df_5m, 1.005, now_ts=1250.0, consecutive_loss_cooldown_until_ts=st["cooldown_until_ts"],
+    """無論盈虧平倉皆強制冷卻 180 秒 (COOLDOWN_POST_EXIT_3M)、連虧 2 筆冷卻 600 秒 (COOLDOWN_CONSECUTIVE_LOSS_10M)、無提前解鎖後門。"""
+    from core.services.entry_firewall import (
+        record_trade_exit_outcome,
+        check_loss_cooldown_reason,
+        record_trade_entry_timestamp,
+        clear_entry_rate_history,
+        check_entry_rate_limit,
     )
-    assert ok is False and code == "COOLDOWN_CONSECUTIVE_LOSS"
+    sym = "TEST_COOLDOWN/USDT"
+    clear_entry_rate_history(sym)
 
-    # 獲利單歸零
-    record_trade_exit_outcome(sym, "LONG", +3.0, now_ts=2200.0)
-    assert check_consecutive_loss_cooldown(sym, now_ts=2201.0)[0] is False
+    # 1. 獲利平倉一樣強制冷卻 180s (COOLDOWN_POST_EXIT_3M)
+    record_trade_exit_outcome(sym, "LONG", +1.0, now_ts=1000.0)
+    a0, r0, reason0 = check_loss_cooldown_reason(sym, now_ts=1010.0)
+    assert a0 is True and r0 == 170.0 and reason0 == "COOLDOWN_POST_EXIT_3M"
+    assert check_loss_cooldown_reason(sym, now_ts=1181.0)[0] is False
+
+    # 2. 第 1 筆虧損 -> 180s COOLDOWN_POST_EXIT_3M
+    record_trade_exit_outcome(sym, "LONG", -2.0, now_ts=2000.0)
+    a1, r1, reason1 = check_loss_cooldown_reason(sym, now_ts=2010.0)
+    assert a1 is True and r1 == 170.0 and reason1 == "COOLDOWN_POST_EXIT_3M"
+
+    # 3. 第 2 筆連虧 -> 600s COOLDOWN_CONSECUTIVE_LOSS_10M
+    st = record_trade_exit_outcome(sym, "SHORT", -1.5, now_ts=2200.0)
+    active, rem, reason2 = check_loss_cooldown_reason(sym, now_ts=2250.0)
+    assert active is True and rem == 550.0 and reason2 == "COOLDOWN_CONSECUTIVE_LOSS_10M"
+
+    # 4. 滑動時間窗開倉頻率上限（30m 最多 2 筆、60m 最多 3 筆）
+    sym_rl = "TEST_RATE_LIMIT/USDT"
+    clear_entry_rate_history(sym_rl)
+    record_trade_entry_timestamp(sym_rl, now_ts=5000.0)
+    record_trade_entry_timestamp(sym_rl, now_ts=5600.0)
+    ok_rl, code_rl, _ = check_entry_rate_limit(sym_rl, now_ts=6000.0)
+    assert ok_rl is False and code_rl == "BLOCK_RATE_LIMIT_MAX_TRADES"
 
 
 @pytest.mark.parametrize("loss_side,rev_side", [("SHORT", "LONG"), ("LONG", "SHORT")])
-def test_cooldown_early_unlock_on_opposite_channel_b_breakout(loss_side, rev_side):
-    """冷卻期內：同方向仍攔截，但反向通道 B 強勢突破棕色線時立即提前解除冷卻並放行開倉。"""
-    from core.services.entry_firewall import record_trade_exit_outcome, check_loss_cooldown_reason
+def test_cooldown_no_early_unlock_even_on_opposite_channel_b_breakout(loss_side, rev_side):
+    """取消提前解鎖後門：冷卻期未滿時，即使出現反向通道 B 突破棕色線也一律攔截。"""
+    from core.services.entry_firewall import record_trade_exit_outcome, clear_entry_rate_history
     s = 1.0 if rev_side == "LONG" else -1.0
-    sym = f"TEST_EARLY_UNLOCK_{rev_side}/USDT"
+    sym = f"TEST_NO_EARLY_UNLOCK_{rev_side}/USDT"
+    clear_entry_rate_history(sym)
     record_trade_exit_outcome(sym, loss_side, -2.0, now_ts=3000.0)
     record_trade_exit_outcome(sym, loss_side, -2.0, now_ts=3010.0)
-    assert check_loss_cooldown_reason(sym, now_ts=3020.0)[0] is True
 
-    # 反向通道 B 突破棕色線 -> 立即提前解除冷卻並放行
     df1_rev = pd.DataFrame({
         "open": [100.0, 100.0, 100.0 + 0.05 * s],
         "close": [100.0, 100.0, 100.0 + 0.35 * s],
@@ -335,13 +341,10 @@ def test_cooldown_early_unlock_on_opposite_channel_b_breakout(loss_side, rev_sid
         "atr": [0.3, 0.3, 0.3],
     })
     df5_rev = pd.DataFrame({"kc_middle": [100.0 + 0.1 * s, 100.0 + 0.1 * s, 100.0 + 0.1 * s]})
-    ok, code, _, meta = evaluate_symmetric_dual_channel_early_entry(
+    ok, code, _, _ = evaluate_symmetric_dual_channel_early_entry(
         rev_side, df1_rev, df5_rev, float(df1_rev["close"].iloc[-1]), symbol=sym, now_ts=3020.0,
     )
-    assert ok is True and code == f"PERMIT_EARLY_CHANNEL_B_{rev_side}"
-    assert meta.get("cooldown_early_unlocked") is True
-    # 冷卻狀態已歸零
-    assert check_loss_cooldown_reason(sym, now_ts=3021.0)[0] is False
+    assert ok is False and code == "COOLDOWN_CONSECUTIVE_LOSS_10M"
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])

@@ -4989,6 +4989,11 @@ async def _run_step4_dry_run_pipeline(
                         float(sl_price_for_pos or 0.0), intent.suggested_tp_price, dynamic_notional, paper_tracker.current_balance,
                         intent.reason, sm.status.value, sl_order_id or "NONE",
                     )
+                    try:
+                        from core.services.entry_firewall import record_trade_entry_timestamp
+                        record_trade_entry_timestamp(symbol)
+                    except Exception:
+                        pass
 
         elif intent.is_close:
             if _step4_close_pivot_veto(

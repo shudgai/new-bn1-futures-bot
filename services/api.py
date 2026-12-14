@@ -1364,6 +1364,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "高檔回吐破1M中軌保本", "曾達 +2.5% 淨浮盈後回吐至 +0.5% 以下且破 1M KC 中軌，立即保本平倉"
     if "BLOCK_CHANNEL_B_AT_EXTREME_BAND" in r:
         return "通道B外軌極端禁追價", "已收線收盤價衝出同側 1M KC 外軌超過 0.35 ATR，禁止在天花板追多／地板追空"
+    if "BLOCK_RATE_LIMIT_MAX_TRADES" in r:
+        return "開倉頻率達上限禁開", "滑動時間窗開倉次數已達上限（30m最多2筆／60m最多3筆），強制空手觀望"
+    if "COOLDOWN_POST_EXIT_3M" in r:
+        return "平倉後3m強制冷卻", "無論盈虧平倉後強制冷卻 3 分鐘（180 秒），禁止提前解鎖"
+    if "COOLDOWN_CONSECUTIVE_LOSS_10M" in r:
+        return "連虧10m強制冷卻", "連續 2 筆虧損強制進入 10 分鐘（600 秒）冷卻，禁止提前解鎖"
     if "COOLDOWN_AFTER_LOSS" in r:
         return "單筆虧損90s短冷卻", "剛發生虧損平倉，強制進入 90 秒短冷卻（反向突破棕色線可提前解鎖）"
     if "COOLDOWN_CONSECUTIVE_LOSS" in r:

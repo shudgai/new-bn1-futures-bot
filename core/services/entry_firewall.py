@@ -3007,11 +3007,48 @@ def evaluate_structure_break_flip(
 DUAL_CH_EMA5_CENTER_MIN = 0.08
 DUAL_CH_B_BREAK_ATR_MULT = 0.15
 DUAL_CH_B_BREAK_PCT = 0.0008
-CONSECUTIVE_LOSS_COOLDOWN_SEC = 240.0
-SINGLE_LOSS_COOLDOWN_SEC = 90.0
+CONSECUTIVE_LOSS_COOLDOWN_SEC = 600.0
+POST_EXIT_COOLDOWN_SEC = 180.0
+SINGLE_LOSS_COOLDOWN_SEC = 180.0
 CONSECUTIVE_LOSS_LIMIT = 2
+MAX_ENTRIES_30M = 2
+MAX_ENTRIES_60M = 3
 
 _CONSEC_LOSS_STATE: dict[str, dict] = {}
+_ENTRY_RATE_TIMESTAMPS: dict[str, list[float]] = {}
+
+
+def record_trade_entry_timestamp(symbol: str, *, now_ts: float | None = None) -> list[float]:
+    """記錄開倉時間戳，供 30m(最多2筆) / 60m(最多3筆) 滑動時間窗頻率上限檢查。"""
+    sym = str(symbol or "DEFAULT").upper()
+    now_v = float(now_ts if now_ts is not None else time.time())
+    ts_list = [t for t in _ENTRY_RATE_TIMESTAMPS.get(sym, []) if (now_v - t) <= 3600.0]
+    ts_list.append(now_v)
+    _ENTRY_RATE_TIMESTAMPS[sym] = ts_list
+    return list(ts_list)
+
+
+def clear_entry_rate_history(symbol: str) -> None:
+    sym = str(symbol or "DEFAULT").upper()
+    _ENTRY_RATE_TIMESTAMPS.pop(sym, None)
+
+
+def check_entry_rate_limit(symbol: str, *, now_ts: float | None = None) -> tuple[bool, str, dict]:
+    """滑動時間窗開倉頻率總閘門：30 分鐘內最多 2 筆、60 分鐘內最多 3 筆。"""
+    sym = str(symbol or "DEFAULT").upper()
+    now_v = float(now_ts if now_ts is not None else time.time())
+    ts_list = [t for t in _ENTRY_RATE_TIMESTAMPS.get(sym, []) if (now_v - t) <= 3600.0]
+    _ENTRY_RATE_TIMESTAMPS[sym] = ts_list
+    cnt_30m = sum(1 for t in ts_list if (now_v - t) <= 1800.0)
+    cnt_60m = len(ts_list)
+    if cnt_30m >= MAX_ENTRIES_30M or cnt_60m >= MAX_ENTRIES_60M:
+        return False, "BLOCK_RATE_LIMIT_MAX_TRADES", {
+            "entries_30m": cnt_30m,
+            "max_30m": MAX_ENTRIES_30M,
+            "entries_60m": cnt_60m,
+            "max_60m": MAX_ENTRIES_60M,
+        }
+    return True, "OK", {"entries_30m": cnt_30m, "entries_60m": cnt_60m}
 
 
 def record_trade_exit_outcome(
@@ -3021,7 +3058,7 @@ def record_trade_exit_outcome(
     *,
     now_ts: float | None = None,
 ) -> dict:
-    """記錄平倉淨損益：單筆虧損啟動 3 分鐘短冷卻；連續 2 筆虧損或 15 分鐘內多空雙巴虧損觸發 15 分鐘長冷卻（獲利單歸零）。"""
+    """記錄平倉結果：無論盈虧一律強制冷卻 180 秒 (COOLDOWN_POST_EXIT_3M)；連虧 2 筆冷卻 600 秒 (COOLDOWN_CONSECUTIVE_LOSS_10M)。"""
     sym = str(symbol or "DEFAULT").upper()
     side_u = str(side or "").upper()
     now_v = float(now_ts if now_ts is not None else time.time())
@@ -3036,8 +3073,8 @@ def record_trade_exit_outcome(
         st["consecutive_losses"] = 0
         st["last_loss_side"] = ""
         st["last_loss_ts"] = 0.0
-        st["cooldown_until_ts"] = 0.0
-        st["cooldown_reason"] = ""
+        st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + POST_EXIT_COOLDOWN_SEC)
+        st["cooldown_reason"] = "COOLDOWN_POST_EXIT_3M"
         return dict(st)
     if float(net_pnl) < 0.0:
         prev_side = str(st.get("last_loss_side") or "")
@@ -3048,10 +3085,14 @@ def record_trade_exit_outcome(
         st["last_loss_ts"] = now_v
         if st["consecutive_losses"] >= CONSECUTIVE_LOSS_LIMIT or whipsaw_flip:
             st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + CONSECUTIVE_LOSS_COOLDOWN_SEC)
-            st["cooldown_reason"] = "COOLDOWN_CONSECUTIVE_LOSS"
+            st["cooldown_reason"] = "COOLDOWN_CONSECUTIVE_LOSS_10M"
         else:
-            st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + SINGLE_LOSS_COOLDOWN_SEC)
-            st["cooldown_reason"] = "COOLDOWN_AFTER_LOSS"
+            st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + POST_EXIT_COOLDOWN_SEC)
+            st["cooldown_reason"] = "COOLDOWN_POST_EXIT_3M"
+        return dict(st)
+    # 平手亦套用 3 分鐘平倉後冷卻
+    st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + POST_EXIT_COOLDOWN_SEC)
+    st["cooldown_reason"] = "COOLDOWN_POST_EXIT_3M"
     return dict(st)
 
 
@@ -3131,24 +3172,21 @@ def evaluate_symmetric_dual_channel_early_entry(
     if current_bar_ts > 0 and last_exit_bar_ts == current_bar_ts:
         return False, "BLOCKED_SAME_BAR_REENTRY", "同根K棒平倉後禁重開", {}
     now_val = float(now_ts if now_ts is not None else time.time())
-    _loss_cd_active = False
-    _loss_cd_rem = 0.0
-    _loss_cd_code = "COOLDOWN_CONSECUTIVE_LOSS"
+    # 硬性開倉頻率總閘門：滑動時間窗（30m<=2、60m<=3）＋ 無條件冷卻（取消提前解鎖後門）
+    if symbol:
+        _rl_ok, _rl_code, _rl_det = check_entry_rate_limit(symbol, now_ts=now_val)
+        if not _rl_ok:
+            return False, _rl_code, "觸及開倉頻率上限，強制空手觀望", _rl_det
     if float(consecutive_loss_cooldown_until_ts or 0.0) > now_val:
-        _loss_cd_active = True
-        _loss_cd_rem = round(float(consecutive_loss_cooldown_until_ts) - now_val, 1)
-    elif symbol:
+        return False, "COOLDOWN_CONSECUTIVE_LOSS_10M", "冷卻時間未滿禁止開倉", {
+            "cooldown_remaining_sec": round(float(consecutive_loss_cooldown_until_ts) - now_val, 1),
+        }
+    if symbol:
         _sym_cd, _sym_rem, _sym_code = check_loss_cooldown_reason(symbol, now_ts=now_val)
         if _sym_cd:
-            _loss_cd_active = True
-            _loss_cd_rem = _sym_rem
-            _loss_cd_code = _sym_code
-    _eff_last_loss_side = str(last_loss_side or (get_last_loss_side(symbol) if symbol else "")).upper()
-    _opposite_reversal_candidate = bool(_loss_cd_active and _eff_last_loss_side in {"LONG", "SHORT"} and side_u != _eff_last_loss_side)
-    if _loss_cd_active and not _opposite_reversal_candidate:
-        return False, _loss_cd_code, "虧損冷卻保護中暫緩同向開倉", {
-            "cooldown_remaining_sec": _loss_cd_rem,
-        }
+            return False, _sym_code, "冷卻時間未滿禁止開倉", {
+                "cooldown_remaining_sec": _sym_rem,
+            }
     if float(cooldown_until_ts or 0.0) > now_val:
         return False, "BLOCKED_COOLDOWN_UNTIL_TS", "冷卻時間未到暫緩反手", {"cooldown_remaining_sec": round(float(cooldown_until_ts) - now_val, 1)}
 
@@ -3186,12 +3224,12 @@ def evaluate_symmetric_dual_channel_early_entry(
     if not all(math.isfinite(v) for v in (c1, mid1, mid1_prev, u1, l1)) or kc_w <= 0:
         return False, "BLOCK_DATA_NOT_READY", "暖機資料未就緒", {}
 
-    # 2. 極端低波動成本底線恢復至 2.0 × 雙邊手續費（通道 A 與通道 B 皆須滿足，擋掉死魚震盪）
+    # 2. 極端低波動成本底線調高至 2.5 × 雙邊手續費（通道 A 與通道 B 皆須滿足，窄幅震盪直接空手）
     round_trip_fee = quote_val * (2.0 * max(float(fee_rate), 0.0002))
-    if kc_w < 2.0 * round_trip_fee:
-        return False, "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR", "1M通道寬度不足覆蓋2倍雙邊手續費", {
+    if kc_w < 2.5 * round_trip_fee:
+        return False, "BLOCKED_EXTREME_LOW_VOL_COST_FLOOR", "1M通道寬度不足覆蓋2.5倍雙邊手續費", {
             "kc_width": kc_w,
-            "min_cost_width": 2.0 * round_trip_fee,
+            "min_cost_width": 2.5 * round_trip_fee,
         }
 
     # 取得大週期結構線（棕色線 frame_5m["kc_middle"]），無效時自動降級 Fallback
@@ -3313,41 +3351,40 @@ def evaluate_symmetric_dual_channel_early_entry(
             "stagnant_bar_limit": 4 if counter_15m_trend else 8,
             "intrabar_break": intrabar_htf_break_long if side_u == "LONG" else intrabar_htf_break_short,
         }
-        # 通道 B：爆發第一根使用減半門檻 min_slope_b = 0.5 * base_min_ema5_slope，但禁止已衝出 1M 外軌 > 0.35 ATR 追地板/天花板
-        if side_u == "LONG" and fresh_break_long and not extreme_blowoff_long:
+        # 通道 B：同步要求 5M 棕色線有方向（當 5M ATR 有效時），禁止在 5M 水平橫盤時來回穿線開單
+        _ch_b_atr_5m = 0.0
+        if closed_5m is not None and "atr" in closed_5m.columns:
+            try:
+                _a5_b = float(closed_5m["atr"].iloc[-1])
+                if math.isfinite(_a5_b) and _a5_b > 0.0:
+                    _ch_b_atr_5m = _a5_b
+            except (KeyError, TypeError, ValueError, IndexError):
+                _ch_b_atr_5m = 0.0
+        _ch_b_htf_dir_ok = True
+        if _ch_b_atr_5m > 0.0:
+            _ch_b_htf_slope = htf_curr - htf_prev
+            _ch_b_htf_dir_ok = (_ch_b_htf_slope > 0.01 * _ch_b_atr_5m) if side_u == "LONG" else (_ch_b_htf_slope < -0.01 * _ch_b_atr_5m)
+
+        if side_u == "LONG" and fresh_break_long and _ch_b_htf_dir_ok and not extreme_blowoff_long:
             if atr1 > 0.0 and c1 > (u1 + 0.35 * atr1):
                 return False, "BLOCK_CHANNEL_B_AT_EXTREME_BAND", "通道B已衝出1M上軌0.35ATR禁追多", {
                     "close_1m": c1, "kc_upper": u1, "atr_1m": atr1,
                 }
             if e5_up_b or intrabar_htf_break_long:
-                if _opposite_reversal_candidate:
-                    if symbol:
-                        clear_loss_cooldown(symbol)
-                    _ch_b_meta["cooldown_early_unlocked"] = True
                 return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B極速突破棕色線開多", _ch_b_meta
             return False, "BLOCK_LONG_EMA5_FLAT", "1M EMA5走平禁開多", {
                 "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_b, "channel": "B",
             }
-        if side_u == "SHORT" and fresh_break_short and not extreme_blowoff_short:
+        if side_u == "SHORT" and fresh_break_short and _ch_b_htf_dir_ok and not extreme_blowoff_short:
             if atr1 > 0.0 and c1 < (l1 - 0.35 * atr1):
                 return False, "BLOCK_CHANNEL_B_AT_EXTREME_BAND", "通道B已跌破1M下軌0.35ATR禁追空", {
                     "close_1m": c1, "kc_lower": l1, "atr_1m": atr1,
                 }
             if e5_dn_b or intrabar_htf_break_short:
-                if _opposite_reversal_candidate:
-                    if symbol:
-                        clear_loss_cooldown(symbol)
-                    _ch_b_meta["cooldown_early_unlocked"] = True
                 return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B極速跌破棕色線開空", _ch_b_meta
             return False, "BLOCK_SHORT_EMA5_FLAT", "1M EMA5走平禁開空", {
                 "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_b, "channel": "B",
             }
-
-    # 若處於虧損冷卻期且未觸發反向通道 B 突破棕色線，維持冷卻攔截
-    if _loss_cd_active:
-        return False, _loss_cd_code, "虧損冷卻保護中暫緩開倉", {
-            "cooldown_remaining_sec": _loss_cd_rem,
-        }
 
     # ── 通道 A（早期趨勢點火：±8% 盤整過濾 ＋ 大週期未劇烈反向加速即放行）──
     if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:

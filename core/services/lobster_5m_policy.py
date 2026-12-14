@@ -531,16 +531,24 @@ def evaluate_lobster_3m1m_entry(
             _recent_5_range = 0.0
         effective_vol_move = max(atr_1m, _recent_5_range * 0.35)
         expected_move_pct = (effective_vol_move / quote_value) if quote_value > 0 else 0.0
-        if round_trip_cost_pct > 0 and expected_move_pct < 1.2 * round_trip_cost_pct:
+        if round_trip_cost_pct > 0 and expected_move_pct < 2.5 * round_trip_cost_pct:
             return None, "BLOCKED_LOW_EXPECTED_VOLATILITY_COST_COVERAGE", {
                 **evidence,
                 "expected_move_pct": expected_move_pct,
-                "min_cost_covered_move_pct": 1.2 * round_trip_cost_pct,
+                "min_cost_covered_move_pct": 2.5 * round_trip_cost_pct,
                 "effective_vol_move": effective_vol_move,
             }
 
-        from core.services.entry_firewall import check_loss_cooldown_reason
+        from core.services.entry_firewall import check_entry_rate_limit, check_loss_cooldown_reason
+        _rl_ok, _rl_code, _rl_det = check_entry_rate_limit(symbol or "龙虾/USDT")
+        if not _rl_ok:
+            return None, _rl_code, {**evidence, **_rl_det}
         _cl_active, _cl_rem, _cl_reason = check_loss_cooldown_reason(symbol or "龙虾/USDT")
+        if _cl_active:
+            return None, _cl_reason, {
+                **evidence,
+                "cooldown_remaining_sec": _cl_rem,
+            }
 
         # 5M EMA 中軌唯一方向紅綠燈：1M 收盤在 5M EMA 同側且斜率順向或走平（非明顯逆向）
         adaptive_min_slope = 0.0

@@ -207,8 +207,8 @@ def evaluate_lobster_tick_emergency_exit(
         }
 
         # ── 新增：3 道波段峰頂／谷底轉折鎖利防線（以扣費後 Net ROE 計算，優先於舊階梯停利與 5M 護航）──
-        # 1. 峰頂／谷底盤中急回吐即時鎖利（peak_net_roe >= +4.0% 且回吐超 50% 免等收線秒平）
-        if peak_net_roi_pct >= 4.0 and net_roi_pct <= (peak_net_roi_pct * 0.50):
+        # 1. 峰頂／谷底盤中急回吐即時鎖利（peak_net_roe >= +6.0% 且回吐超 50% 免等收線秒平）
+        if peak_net_roi_pct >= 6.0 and net_roi_pct <= (peak_net_roi_pct * 0.50):
             return {
                 "reason": f"EXIT_PEAK_INTRABAR_TRAIL_{side_u}",
                 "zh_label": f"峰頂急回吐50%即時鎖利{side_zh}" if side_u == "LONG" else f"谷底急回吐50%即時鎖利{side_zh}",
@@ -239,8 +239,8 @@ def evaluate_lobster_tick_emergency_exit(
             if _open_ts_ms > 0 and _bar_ts_pk > _open_ts_ms:
                 _held_bars_1m = max(_held_bars_1m, int((_bar_ts_pk - _open_ts_ms) // 60_000))
 
-            # 2. 峰頂／谷底收線破 EMA5 轉折鎖利（滿 2 根 1M、peak >= +3.0%、當前淨利 >= +0.5%）
-            if _held_bars_1m >= 2 and peak_net_roi_pct >= 3.0 and net_roi_pct >= 0.5:
+            # 2. 峰頂／谷底收線破 EMA5 轉折鎖利（滿 3 根 1M、peak >= +5.0%、當前淨利 >= +0.5%）
+            if _held_bars_1m >= 3 and peak_net_roi_pct >= 5.0 and net_roi_pct >= 0.5:
                 if side_u == "LONG" and _c1_pk < _o1_pk and _c1_pk < _ema5_pk:
                     return {
                         "reason": "EXIT_PEAK_EMA5_REVERSAL_LONG",
@@ -262,8 +262,8 @@ def evaluate_lobster_tick_emergency_exit(
                         "net_roi_pct": net_roi_pct,
                     }
 
-            # 3. 高檔利潤大幅回吐保本防線（peak >= +2.5% 回吐至 <= +0.5% 且已收線破 1M KC 中軌與 EMA5）
-            if peak_net_roi_pct >= 2.5 and net_roi_pct <= 0.5 and mid_1m > 0:
+            # 3. 高檔利潤大幅回吐保本防線（peak >= +5.0% 回吐至 <= +0.5% 且已收線破 1M KC 中軌與 EMA5）
+            if peak_net_roi_pct >= 5.0 and net_roi_pct <= 0.5 and mid_1m > 0:
                 if side_u == "LONG" and _c1_pk < mid_1m and _c1_pk < _ema5_pk:
                     return {
                         "reason": "EXIT_PROFIT_GIVEBACK_1M_MID_LONG",
