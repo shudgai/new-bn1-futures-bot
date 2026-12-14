@@ -3768,6 +3768,7 @@ def final_entry_gate(
     closed_1m,
     quote_val: float,
     *,
+    closed_3m=None,
     closed_5m=None,
     symbol: str = "",
     now_ts: float | None = None,
@@ -3876,7 +3877,22 @@ def final_entry_gate(
             if side_u == "SHORT" and quote_val < (last_exit_price - 0.5 * round_trip_fee):
                 return False, "BLOCK_REENTRY_PRICE_DRIFT_SHORT", "延續接回價偏離過遠等待", {}
 
-    # 4. 1M 中軌方向 ＋ MA1/MA3 提早進場突破 ＋ 實體K棒/十字星容錯（100% 鏡像對稱）
+    # 4. 1M 中軌方向 ＋ 已收線 3M EMA3 方向配合 ＋ MA1/MA3 提早進場突破 ＋ 實體K棒/十字星容錯（100% 鏡像對稱）
+    ema3_3m_curr = None
+    ema3_3m_prev = None
+    if closed_3m is not None and len(closed_3m) >= 2:
+        try:
+            _e3_s = (
+                closed_3m["ema3"].astype(float)
+                if "ema3" in closed_3m.columns
+                else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+            )
+            _e3c, _e3p = float(_e3_s.iloc[-1]), float(_e3_s.iloc[-2])
+            if math.isfinite(_e3c) and math.isfinite(_e3p) and _e3c > 0 and _e3p > 0:
+                ema3_3m_curr, ema3_3m_prev = _e3c, _e3p
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
     body = abs(c1 - o1)
     doji_tol = max(1e-8, 0.00015 * c1)
     is_doji = body <= doji_tol
@@ -3887,6 +3903,10 @@ def final_entry_gate(
     if side_u == "LONG":
         if mid_1m <= mid_1m_prev:
             return False, "BLOCK_1M_MID_NOT_UP", "1M KC中軌未明確向上禁多", {}
+        if ema3_3m_curr is not None and ema3_3m_prev is not None and ema3_3m_curr < ema3_3m_prev:
+            return False, "BLOCK_3M_EMA3_BEARISH_PRESSURE", "3M_EMA3仍向下壓制禁多", {
+                "ema3_3m_curr": ema3_3m_curr, "ema3_3m_prev": ema3_3m_prev,
+            }
         if not (ma1 > ma3 and ma1 > ma1_prev and ma1 > mid_1m and c1 > mid_1m):
             return False, "BLOCK_MA1_MA3_NOT_BULLISH", "MA1/MA3未金叉站上1M中軌禁多", {}
         candle_ok = (c1 > o1 and upper_wick <= wick_mult * body) or (is_doji and c2 > o2 and c1 > mid_1m)
@@ -3895,6 +3915,10 @@ def final_entry_gate(
     else:
         if mid_1m >= mid_1m_prev:
             return False, "BLOCK_1M_MID_NOT_DOWN", "1M KC中軌未明確向下禁空", {}
+        if ema3_3m_curr is not None and ema3_3m_prev is not None and ema3_3m_curr > ema3_3m_prev:
+            return False, "BLOCK_3M_EMA3_BULLISH_SUPPORT", "3M_EMA3仍向上支撐禁空", {
+                "ema3_3m_curr": ema3_3m_curr, "ema3_3m_prev": ema3_3m_prev,
+            }
         if not (ma1 < ma3 and ma1 < ma1_prev and ma1 < mid_1m and c1 < mid_1m):
             return False, "BLOCK_MA1_MA3_NOT_BEARISH", "MA1/MA3未死叉跌破1M中軌禁空", {}
         candle_ok = (c1 < o1 and lower_wick <= wick_mult * body) or (is_doji and c2 < o2 and c1 < mid_1m)
@@ -3947,6 +3971,7 @@ def evaluate_pure_5m_ema_mid_entry(
         side,
         closed_1m,
         quote_val,
+        closed_3m=closed_3m,
         closed_5m=closed_5m,
         symbol=symbol,
         now_ts=now_ts,

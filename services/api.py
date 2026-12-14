@@ -1384,6 +1384,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "BLOCK_3M_EMA3_BEARISH_PRESSURE" in r:
+        return "3M_EMA3仍向下壓制禁多", "已收線 3M EMA3 仍向下壓制，禁止逆勢開多"
+    if "BLOCK_3M_EMA3_BULLISH_SUPPORT" in r:
+        return "3M_EMA3仍向上支撐禁空", "已收線 3M EMA3 仍向上支撐，禁止逆勢開空"
     if "WAIT_POSITION_OP" in r:
         return "持倉監控中", "目前已有持倉，由 7 階無條件直通鎖利與 1M 中軌/反側外軌出口即時監控中"
     if "EXIT_7TIER_LOCK_T" in r:

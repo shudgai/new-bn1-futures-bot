@@ -78,6 +78,28 @@ def test_final_entry_gate_early_doji_meme_expanding_reentry_and_flip(side):
     )
     assert ok_w is False and code_w == "BLOCK_WHIPSAW_COOLDOWN_4BARS"
 
+    # 6) 3M EMA3 direction filter (adverse blocks, flat or aligned permits)
+    df_3m_adverse = _df1m([
+        {"close": 1.000, "ema3": 1.000},
+        {"close": 1.000 - 0.002 * s, "ema3": 1.000 - 0.001 * s},
+    ])
+    ok_3a, code_3a, _, _ = final_entry_gate(
+        side, df_expand, 1.000 + 0.006 * s, closed_3m=df_3m_adverse,
+        symbol=sym, now_ts=1000.0, entry_mode="STRUCTURE_BREAK_FLIP",
+    )
+    assert ok_3a is False
+    assert code_3a == ("BLOCK_3M_EMA3_BEARISH_PRESSURE" if side == "LONG" else "BLOCK_3M_EMA3_BULLISH_SUPPORT")
+
+    df_3m_flat = _df1m([
+        {"close": 1.000, "ema3": 1.000},
+        {"close": 1.000, "ema3": 1.000},
+    ])
+    ok_3f, _, _, _ = final_entry_gate(
+        side, df_expand, 1.000 + 0.006 * s, closed_3m=df_3m_flat,
+        symbol=sym, now_ts=1000.0, entry_mode="STRUCTURE_BREAK_FLIP",
+    )
+    assert ok_3f is True
+
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_7tier_direct_exit_and_1m_mid_cross_no_5m_veto(side):
