@@ -3,7 +3,10 @@
 import pandas as pd
 import pytest
 
-from core.services.entry_firewall import final_entry_gate
+from core.services.entry_firewall import (
+    check_ribbon_bands_and_5m_ema5_flat,
+    final_entry_gate,
+)
 from core.services.exits.lobster_three_layer_exit import (
     compute_step_lock_tier_and_floor,
     evaluate_lobster_tick_emergency_exit,
@@ -134,3 +137,56 @@ def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
     ])
     ev_b = evaluate_lobster_tick_emergency_exit(pos_rev, df_1m_cond_b, df_3m_aligned, 1.000 - 0.0005 * s)
     assert ev_b is not None and ev_b["reason"] == "EXIT_1M_TREND_REVERSAL" and ev_b["trigger_cond"] == "COND_B_BODY_MID_EMA5"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_ribbon_tangled_kc_bands_flat_5m_ema5_flat_and_breakout_exempt(side):
+    s = 1.0 if side == "LONG" else -1.0
+
+    # 1) 5M EMA5 flat -> BLOCK_5M_EMA5_FLAT (never exempted)
+    df_5m_flat = _df([
+        {"kc_middle": 1.000, "ema5": 1.000, "atr": 0.002, "close": 1.000},
+        {"kc_middle": 1.000 + 0.0005 * s, "ema5": 1.000 + 0.00001 * s, "atr": 0.002, "close": 1.000},
+    ])
+    df_1m_ok = _df([
+        {"open": 1.000, "close": 1.000 + 0.001 * s, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+        {"open": 1.000, "close": 1.000 + 0.002 * s, "kc_middle": 1.000 + 0.0005 * s, "kc_upper": 1.006, "kc_lower": 0.994, "atr": 0.001},
+        {"open": 1.000, "close": 1.000 + 0.003 * s, "kc_middle": 1.000 + 0.001 * s, "kc_upper": 1.007, "kc_lower": 0.993, "atr": 0.001},
+        {"open": 1.000, "close": 1.000 + 0.004 * s, "kc_middle": 1.000 + 0.0015 * s, "kc_upper": 1.008, "kc_lower": 0.992, "atr": 0.001},
+    ])
+    ok1, c1, _, _ = check_ribbon_bands_and_5m_ema5_flat(side, df_1m_ok, df_5m_flat)
+    assert ok1 is False and c1 == "BLOCK_5M_EMA5_FLAT"
+
+    # 2) MA ribbon tangled (fallback EMA10 computed when ema10/ema20 absent) -> BLOCK_MA_RIBBON_TANGLED
+    df_5m_ok = _df([
+        {"kc_middle": 1.000, "ema5": 1.000, "atr": 0.002, "close": 1.000},
+        {"kc_middle": 1.000 + 0.001 * s, "ema5": 1.000 + 0.001 * s, "atr": 0.002, "close": 1.000 + 0.001 * s},
+    ])
+    df_1m_tangled = _df([
+        {"open": 1.000, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+        {"open": 1.000, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+        {"open": 1.000, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+        {"open": 1.000, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+    ])
+    ok2, c2, _, _ = check_ribbon_bands_and_5m_ema5_flat(side, df_1m_tangled, df_5m_ok)
+    assert ok2 is False and c2 == "BLOCK_MA_RIBBON_TANGLED"
+
+    # 3) KC bands narrowing -> BLOCK_KC_BANDS_FLAT
+    df_1m_narrow = _df([
+        {"open": 1.000, "close": 1.000 + 0.001 * s, "ema5": 1.000 + 0.001 * s, "ema10": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001},
+        {"open": 1.000, "close": 1.000 + 0.002 * s, "ema5": 1.000 + 0.002 * s, "ema10": 1.000 + 0.0010 * s, "kc_middle": 1.000, "kc_upper": 1.009, "kc_lower": 0.991, "atr": 0.001},
+        {"open": 1.000, "close": 1.000 + 0.003 * s, "ema5": 1.000 + 0.003 * s, "ema10": 1.000 + 0.0015 * s, "kc_middle": 1.000, "kc_upper": 1.008, "kc_lower": 0.992, "atr": 0.001},
+        {"open": 1.000, "close": 1.000 + 0.004 * s, "ema5": 1.000 + 0.004 * s, "ema10": 1.000 + 0.0020 * s, "kc_middle": 1.000, "kc_upper": 1.007, "kc_lower": 0.993, "atr": 0.001},
+    ])
+    ok3, c3, _, _ = check_ribbon_bands_and_5m_ema5_flat(side, df_1m_narrow, df_5m_ok)
+    assert ok3 is False and c3 == "BLOCK_KC_BANDS_FLAT"
+
+    # 4) True breakout exemption: 5M mid + 5M EMA5 aligned & strong body >= 0.85*ATR closes outside KC outer band
+    df_1m_breakout = _df([
+        {"open": 1.000, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+        {"open": 1.000, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+        {"open": 1.000, "close": 1.000, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+        {"open": 1.000 + 0.004 * s, "close": 1.000 + 0.006 * s, "kc_middle": 1.000, "kc_upper": 1.005, "kc_lower": 0.995, "atr": 0.001},
+    ])
+    ok4, c4, _, _ = check_ribbon_bands_and_5m_ema5_flat(side, df_1m_breakout, df_5m_ok)
+    assert ok4 is True and c4 == "EXEMPT_TRUE_BREAKOUT"

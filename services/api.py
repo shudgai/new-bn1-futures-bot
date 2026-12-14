@@ -1384,6 +1384,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "BLOCK_MA_RIBBON_TANGLED" in r:
+        return "1M均線糾結走平禁開", "1M 快慢均線粘合糾結或慢線走平，未拉開有效多空排列禁止開倉"
+    if "BLOCK_KC_BANDS_FLAT" in r:
+        return "KC上下軌平行收口禁開", "1M KC 上下軌水平走平或通道持續收窄，判定為死魚箱體禁止開倉"
+    if "BLOCK_5M_EMA5_FLAT" in r:
+        return "5M EMA5走平鈍化禁開", "大週期 5M EMA5 斜率走平或反向，禁止逆勢或橫盤偷跑開倉"
     if "BLOCKED_TREND_MISMATCH" in r:
         return "雙中軌趨勢未同步禁開", "1M KC 中軌與 3M KC 中軌未同步同向，禁止開倉"
     if "BLOCKED_PRICE_STRUCTURE" in r:

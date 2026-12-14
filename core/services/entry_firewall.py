@@ -3763,6 +3763,122 @@ def check_normal_open_15m_limit(symbol: str, *, now_ts: float | None = None) -> 
     return (len(ts_list) < NORMAL_OPEN_15M_MAX), len(ts_list)
 
 
+def check_ribbon_bands_and_5m_ema5_flat(
+    side_u: str,
+    closed_1m,
+    closed_5m,
+) -> tuple[bool, str, str, dict]:
+    """檢查 5M EMA5 走平、1M 均線糾結走平、KC 上下軌平行/收口（含大實體真突破豁免，多空 100% 鏡像對稱）。"""
+    try:
+        close_1m = closed_1m["close"].astype(float)
+        open_1m = closed_1m["open"].astype(float) if "open" in closed_1m.columns else close_1m
+        c1, o1 = float(close_1m.iloc[-1]), float(open_1m.iloc[-1])
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+        if not math.isfinite(atr_1m) or atr_1m < 0:
+            atr_1m = 0.0
+        u_s = closed_1m["kc_upper"].astype(float) if "kc_upper" in closed_1m.columns else None
+        l_s = closed_1m["kc_lower"].astype(float) if "kc_lower" in closed_1m.columns else None
+        m_s = closed_1m["kc_middle"].astype(float) if "kc_middle" in closed_1m.columns else None
+    except (KeyError, TypeError, ValueError, IndexError):
+        return True, "OK", "", {}
+
+    # 3. 大週期 5M EMA5 走平鈍化禁開（絕不豁免）
+    htf_both_aligned = False
+    if closed_5m is not None and len(closed_5m) >= 2:
+        try:
+            e5_5m_s = (
+                closed_5m["ema5"].astype(float)
+                if "ema5" in closed_5m.columns
+                else closed_5m["close"].astype(float).ewm(span=5, adjust=False).mean()
+            )
+            e5_5m_c, e5_5m_p = float(e5_5m_s.iloc[-1]), float(e5_5m_s.iloc[-2])
+            atr_5m = float(closed_5m["atr"].iloc[-1]) if "atr" in closed_5m.columns else 0.0
+            if not math.isfinite(atr_5m) or atr_5m < 0:
+                atr_5m = 0.0
+            if math.isfinite(e5_5m_c) and math.isfinite(e5_5m_p) and e5_5m_c > 0:
+                slope_5m_ema5 = e5_5m_c - e5_5m_p
+                min_5m_ema5_slope = max(0.015 * atr_5m, 0.00012 * e5_5m_c)
+                if side_u == "LONG" and slope_5m_ema5 <= min_5m_ema5_slope:
+                    return False, "BLOCK_5M_EMA5_FLAT", "5M EMA5走平或向下禁止開多", {
+                        "slope_5m_ema5": slope_5m_ema5, "min_5m_ema5_slope": min_5m_ema5_slope,
+                    }
+                if side_u == "SHORT" and slope_5m_ema5 >= -min_5m_ema5_slope:
+                    return False, "BLOCK_5M_EMA5_FLAT", "5M EMA5走平或向上禁止開空", {
+                        "slope_5m_ema5": slope_5m_ema5, "min_5m_ema5_slope": min_5m_ema5_slope,
+                    }
+                # 檢查 5M KC 中軌是否同步同向傾斜（供真突破豁免判斷）
+                col_5m = "kc_middle" if "kc_middle" in closed_5m.columns else ("ema20" if "ema20" in closed_5m.columns else "")
+                if col_5m:
+                    m5_c, m5_p = float(closed_5m[col_5m].iloc[-1]), float(closed_5m[col_5m].iloc[-2])
+                    if math.isfinite(m5_c) and math.isfinite(m5_p):
+                        htf_both_aligned = (m5_c > m5_p) if side_u == "LONG" else (m5_c < m5_p)
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    # 4. 真突破起漲／起跌防過度過濾豁免（5M 中軌與 5M EMA5 皆明確同向 + 1M 大實體 >= 0.85*ATR 破外軌）
+    body_1m = abs(c1 - o1)
+    true_breakout_exempt = False
+    if htf_both_aligned and atr_1m > 0 and u_s is not None and l_s is not None:
+        u1, l1 = float(u_s.iloc[-1]), float(l_s.iloc[-1])
+        if side_u == "LONG" and c1 > o1 and body_1m >= 0.85 * atr_1m and c1 > u1:
+            true_breakout_exempt = True
+        elif side_u == "SHORT" and c1 < o1 and body_1m >= 0.85 * atr_1m and c1 < l1:
+            true_breakout_exempt = True
+
+    if true_breakout_exempt:
+        return True, "EXEMPT_TRUE_BREAKOUT", "真突破大實體豁免糾結與通道走平", {"true_breakout_exempt": True}
+
+    # 1. 短中期均線走平與糾結過濾（BLOCK_MA_RIBBON_TANGLED）
+    if len(closed_1m) >= 3 and m_s is not None:
+        try:
+            ema5_s = (
+                closed_1m["ema5"].astype(float)
+                if "ema5" in closed_1m.columns
+                else close_1m.ewm(span=5, adjust=False).mean()
+            )
+            if "ema10" in closed_1m.columns:
+                slow_s = closed_1m["ema10"].astype(float)
+            elif "ema20" in closed_1m.columns:
+                slow_s = closed_1m["ema20"].astype(float)
+            else:
+                slow_s = close_1m.ewm(span=10, adjust=False).mean()
+            e5_c = float(ema5_s.iloc[-1])
+            sl_c, sl_3 = float(slow_s.iloc[-1]), float(slow_s.iloc[-3])
+            mid_c = float(m_s.iloc[-1])
+            if all(math.isfinite(v) and v > 0 for v in (e5_c, sl_c, sl_3, mid_c)):
+                min_slow_move = max(0.015 * atr_1m, 0.0001 * sl_c)
+                if abs(sl_c - sl_3) <= min_slow_move:
+                    return False, "BLOCK_MA_RIBBON_TANGLED", "1M慢線走平禁止開倉", {"slow_move": abs(sl_c - sl_3)}
+                if side_u == "LONG":
+                    if not (e5_c > sl_c >= mid_c and (e5_c - mid_c) > 0.15 * atr_1m):
+                        return False, "BLOCK_MA_RIBBON_TANGLED", "1M均線糾結粘合未多頭發散禁多", {}
+                else:
+                    if not (e5_c < sl_c <= mid_c and (mid_c - e5_c) > 0.15 * atr_1m):
+                        return False, "BLOCK_MA_RIBBON_TANGLED", "1M均線糾結粘合未空頭發散禁空", {}
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    # 2. KC 上下軌平行走廊與收口禁開（BLOCK_KC_BANDS_FLAT）
+    if len(closed_1m) >= 4 and u_s is not None and l_s is not None:
+        try:
+            u_c, u_4 = float(u_s.iloc[-1]), float(u_s.iloc[-4])
+            l_c, l_4 = float(l_s.iloc[-1]), float(l_s.iloc[-4])
+            w1 = float(u_s.iloc[-1] - l_s.iloc[-1])
+            w2 = float(u_s.iloc[-2] - l_s.iloc[-2])
+            w3 = float(u_s.iloc[-3] - l_s.iloc[-3])
+            if all(math.isfinite(v) for v in (u_c, u_4, l_c, l_4, w1, w2, w3)):
+                bands_parallel = (atr_1m > 0 and abs(u_c - u_4) < 0.04 * atr_1m and abs(l_c - l_4) < 0.04 * atr_1m)
+                bands_narrowing = (w1 < w2 < w3)
+                if bands_parallel or bands_narrowing:
+                    return False, "BLOCK_KC_BANDS_FLAT", "1M KC上下軌平行走平或持續收口禁開", {
+                        "bands_parallel": bands_parallel, "bands_narrowing": bands_narrowing,
+                    }
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    return True, "OK", "", {}
+
+
 def final_entry_gate(
     side: str,
     closed_1m,
@@ -3880,6 +3996,11 @@ def final_entry_gate(
         return False, "BLOCKED_FEE_BUFFER", f"距目標通道邊緣空間不足手續費覆蓋禁{side_zh}", {
             "room": room, "min_room": 1.0 * round_trip_fee,
         }
+
+    # 4.5. 均線糾結走平、KC 上下軌平行/收口、5M EMA5 走平禁開（含大實體真突破豁免）
+    rb_ok, rb_code, rb_zh, rb_meta = check_ribbon_bands_and_5m_ema5_flat(side_u, closed_1m, closed_5m)
+    if not rb_ok:
+        return False, rb_code, rb_zh, rb_meta
 
     # 鎖利平倉後若 3M EMA3 趨勢未反轉，不受冷卻鎖死直接允許順勢再進場
     is_reentry = str(last_exit_reason or "").upper() == "PROFIT_LOCK_EXIT"
