@@ -1384,6 +1384,16 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "BLOCKED_TREND_MISMATCH" in r:
+        return "雙中軌趨勢未同步禁開", "1M KC 中軌與 3M KC 中軌未同步同向，禁止開倉"
+    if "BLOCKED_PRICE_STRUCTURE" in r:
+        return "收盤未守住結構線禁開", "收盤價未同時位於 1M KC 中軌與 3M EMA3 同側，禁止開倉"
+    if "BLOCKED_REVERSAL_WICK" in r:
+        return "超長反轉影線禁開", "出現超過實體 1.5 倍的反向長影線，防追高殺低禁止開倉"
+    if "BLOCKED_FEE_BUFFER" in r:
+        return "通道空間不足手續費禁開", "距目標通道邊緣空間不足雙邊手續費覆蓋，暫緩開倉"
+    if "EXIT_3M_EMA3_REVERSAL" in r:
+        return "3M EMA3反轉破線平倉", "深粉紅線 3M EMA3 拐頭反轉且 K 棒收破，順勢平倉離場"
     if "BLOCK_3M_EMA3_BEARISH_PRESSURE" in r:
         return "3M_EMA3仍向下壓制禁多", "已收線 3M EMA3 仍向下壓制，禁止逆勢開多"
     if "BLOCK_3M_EMA3_BULLISH_SUPPORT" in r:

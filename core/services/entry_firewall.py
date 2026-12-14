@@ -3773,115 +3773,55 @@ def final_entry_gate(
     symbol: str = "",
     now_ts: float | None = None,
     fee_rate: float = 0.0005,
-    entry_mode: str = "NORMAL",  # NORMAL | PROFIT_LOCK_REENTRY | STRUCTURE_BREAK_FLIP
+    entry_mode: str = "NORMAL",
     last_exit_reason: str = "",
-    last_exit_price: float = 0.0,
-    bars_since_last_exit: int = 999,
-    re_entry_count_in_wave: int = 0,
-    whipsaw_cooldown_bars_remaining: int = 0,
-    consecutive_struct_losses: int = 0,
     has_open_position: bool = False,
     open_orders_count: int = 0,
     **_kwargs,
 ) -> tuple[bool, str, str, dict]:
-    """單一不可繞過總閘門（多空 100% 鏡像對稱、100% 已收線 1M K 棒確認）。"""
+    """完整多空對稱趨勢延續進場總閘門（允許逆色 K 棒順勢開倉、雙 KC 中軌 + 3M EMA3 結構 + 1.5x 影線保護 + 手續費空間保護）。"""
     side_u = str(side or "").upper()
-    mode_u = str(entry_mode or "NORMAL").upper()
     if side_u not in {"LONG", "SHORT"}:
-        return False, "BLOCK_INVALID_SIDE", "無效開倉方向", {}
-
+        return False, "BLOCKED_TREND_MISMATCH", "無效開倉方向", {}
     if has_open_position or int(open_orders_count or 0) > 0:
         return False, "BLOCK_EXISTING_POSITION_OR_ORDER", "已有持倉或未成交掛單禁開", {}
 
-    if int(whipsaw_cooldown_bars_remaining or 0) > 0:
-        return False, "BLOCK_WHIPSAW_COOLDOWN_4BARS", "震盪雙巴冷卻4根", {
-            "remaining_bars": int(whipsaw_cooldown_bars_remaining),
-        }
-
-    if int(consecutive_struct_losses or 0) >= 2 and int(bars_since_last_exit or 0) < 8:
-        return False, "BLOCK_CONSECUTIVE_STRUCT_LOSS_8BARS", "連2次結構破位止損冷卻8根", {
-            "bars_since_last_exit": int(bars_since_last_exit),
-        }
-
-    # 頻率計數器嚴格隔離：僅 NORMAL 計入 open_count_15m（最多 2 次）
-    if mode_u == "NORMAL" and symbol:
-        ok_15m, cnt_15m = check_normal_open_15m_limit(symbol, now_ts=now_ts)
-        if not ok_15m:
-            return False, "BLOCK_OPEN_COUNT_15M_LIMIT", "15分鐘一般開倉已達2次上限", {
-                "open_count_15m": cnt_15m,
-            }
-
     if closed_1m is None or len(closed_1m) < 2 or not (math.isfinite(quote_val) and quote_val > 0):
-        return False, "BLOCK_1M_DATA_NOT_READY", "1M已收線資料未就緒", {}
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M已收線資料未就緒", {}
 
     try:
         close_s = closed_1m["close"].astype(float)
         open_s = closed_1m["open"].astype(float) if "open" in closed_1m.columns else close_s
         high_s = closed_1m["high"].astype(float) if "high" in closed_1m.columns else close_s
         low_s = closed_1m["low"].astype(float) if "low" in closed_1m.columns else close_s
-        c1, c2 = float(close_s.iloc[-1]), float(close_s.iloc[-2])
-        o1, o2 = float(open_s.iloc[-1]), float(open_s.iloc[-2])
-        h1, lo1 = float(high_s.iloc[-1]), float(low_s.iloc[-1])
+        c1 = float(close_s.iloc[-1])
+        o1 = float(open_s.iloc[-1])
+        h1 = float(high_s.iloc[-1])
+        lo1 = float(low_s.iloc[-1])
         mid_1m = float(closed_1m["kc_middle"].iloc[-1]) if "kc_middle" in closed_1m.columns else 0.0
         mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else 0.0
         u1 = float(closed_1m["kc_upper"].iloc[-1]) if "kc_upper" in closed_1m.columns else 0.0
         l1 = float(closed_1m["kc_lower"].iloc[-1]) if "kc_lower" in closed_1m.columns else 0.0
-        u1_prev = float(closed_1m["kc_upper"].iloc[-2]) if "kc_upper" in closed_1m.columns else u1
-        l1_prev = float(closed_1m["kc_lower"].iloc[-2]) if "kc_lower" in closed_1m.columns else l1
-        ma1 = c1
-        ma1_prev = c2
-        if "ma3" in closed_1m.columns:
-            ma3 = float(closed_1m["ma3"].iloc[-1])
-            ma3_prev = float(closed_1m["ma3"].iloc[-2])
-        else:
-            ma3_s = close_s.rolling(3, min_periods=1).mean()
-            ma3 = float(ma3_s.iloc[-1])
-            ma3_prev = float(ma3_s.iloc[-2])
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
     except (KeyError, TypeError, ValueError, IndexError):
-        return False, "BLOCK_1M_DATA_NOT_READY", "1M指標讀取異常", {}
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M指標讀取異常", {}
 
-    if not all(math.isfinite(v) and v > 0 for v in (c1, c2, o1, o2, mid_1m, mid_1m_prev, u1, l1, ma3)):
-        return False, "BLOCK_1M_DATA_NOT_READY", "1M指標數值含NaN", {}
+    if not all(math.isfinite(v) and v > 0 for v in (c1, o1, mid_1m, mid_1m_prev, u1, l1)):
+        return False, "BLOCKED_PRICE_STRUCTURE", "1M指標數值含NaN", {}
+    if not math.isfinite(atr_1m) or atr_1m < 0:
+        atr_1m = 0.0
 
-    kc_width = u1 - l1
-    prev_kc_width = u1_prev - l1_prev
-    round_trip_fee = 2.0 * float(fee_rate) * quote_val
-    side_zh = "多" if side_u == "LONG" else "空"
-
-    # 1. 死魚窄通道熔斷（1M KC 通道總寬度 <= 3.5 倍雙邊手續費）
-    if kc_width <= 3.5 * round_trip_fee:
-        return False, "BLOCK_DEAD_FISH_NARROW_CHANNEL", "死魚窄通道禁開", {
-            "kc_width": kc_width, "min_width": 3.5 * round_trip_fee,
-        }
-
-    # 2. 縮口極端乖離防接刀底線
-    is_contracting = kc_width < prev_kc_width
-    if is_contracting:
-        if side_u == "LONG" and (c1 - u1) > 0.8 * kc_width:
-            return False, "BLOCK_CONTRACTING_EXTREME_DEVIATION_LONG", "縮口極端乖離防追多", {}
-        if side_u == "SHORT" and (l1 - c1) > 0.8 * kc_width:
-            return False, "BLOCK_CONTRACTING_EXTREME_DEVIATION_SHORT", "縮口極端乖離防追空", {}
-
-    # 3. 鎖利後趨勢延續接回 TTL / 波段上限 / 價格紀律檢查
-    is_reentry = (mode_u == "PROFIT_LOCK_REENTRY")
-    if is_reentry:
-        if str(last_exit_reason or "").upper() != "PROFIT_LOCK_EXIT":
-            return False, "BLOCK_REENTRY_NOT_PROFIT_LOCK", "非鎖利平倉嚴禁延續接回", {}
-        if int(bars_since_last_exit or 0) > 3:
-            return False, "BLOCK_REENTRY_TTL_EXPIRED", "鎖利延續接回超過3根TTL失效", {}
-        if int(re_entry_count_in_wave or 0) >= 2:
-            return False, "BLOCK_REENTRY_WAVE_LIMIT_2", "單波段延續接回已達2次上限", {}
-        if last_exit_price > 0:
-            if side_u == "LONG" and quote_val > (last_exit_price + 0.5 * round_trip_fee):
-                return False, "BLOCK_REENTRY_PRICE_DRIFT_LONG", "延續接回價偏離過遠等待", {}
-            if side_u == "SHORT" and quote_val < (last_exit_price - 0.5 * round_trip_fee):
-                return False, "BLOCK_REENTRY_PRICE_DRIFT_SHORT", "延續接回價偏離過遠等待", {}
-
-    # 4. 1M 中軌方向 ＋ 已收線 3M EMA3 方向配合 ＋ MA1/MA3 提早進場突破 ＋ 實體K棒/十字星容錯（100% 鏡像對稱）
-    ema3_3m_curr = None
+    # 取得 3M KC 中軌與 3M EMA3（深粉紅線）
+    mid_3m = None
+    mid_3m_prev = None
+    ema3_3m = None
     ema3_3m_prev = None
     if closed_3m is not None and len(closed_3m) >= 2:
         try:
+            if "kc_middle" in closed_3m.columns:
+                _m3c, _m3p = float(closed_3m["kc_middle"].iloc[-1]), float(closed_3m["kc_middle"].iloc[-2])
+                if math.isfinite(_m3c) and math.isfinite(_m3p) and _m3c > 0 and _m3p > 0:
+                    mid_3m, mid_3m_prev = _m3c, _m3p
             _e3_s = (
                 closed_3m["ema3"].astype(float)
                 if "ema3" in closed_3m.columns
@@ -3889,66 +3829,65 @@ def final_entry_gate(
             )
             _e3c, _e3p = float(_e3_s.iloc[-1]), float(_e3_s.iloc[-2])
             if math.isfinite(_e3c) and math.isfinite(_e3p) and _e3c > 0 and _e3p > 0:
-                ema3_3m_curr, ema3_3m_prev = _e3c, _e3p
+                ema3_3m, ema3_3m_prev = _e3c, _e3p
         except (KeyError, TypeError, ValueError, IndexError):
             pass
 
+    side_zh = "多" if side_u == "LONG" else "空"
+    round_trip_fee = 2.0 * float(fee_rate) * quote_val
+
+    # 1. 雙中軌趨勢確認：1M KC 中軌 ＋ 3M KC 中軌必須同步同向
+    if side_u == "LONG":
+        if mid_1m <= mid_1m_prev or (mid_3m is not None and mid_3m_prev is not None and mid_3m <= mid_3m_prev):
+            return False, "BLOCKED_TREND_MISMATCH", "1M或3M KC中軌未同步向上禁多", {
+                "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev, "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
+            }
+    else:
+        if mid_1m >= mid_1m_prev or (mid_3m is not None and mid_3m_prev is not None and mid_3m >= mid_3m_prev):
+            return False, "BLOCKED_TREND_MISMATCH", "1M或3M KC中軌未同步向下禁空", {
+                "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev, "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
+            }
+
+    # 2. 均線結構支撐/壓制（允許逆色 K 棒順勢開倉：只要收盤守住 1M KC 中軌與 3M EMA3 同側即可）
+    if side_u == "LONG":
+        if not (c1 > mid_1m and (ema3_3m is None or c1 > ema3_3m)):
+            return False, "BLOCKED_PRICE_STRUCTURE", "收盤價未同時站穩1M KC中軌與3M EMA3上方禁多", {
+                "close_1m": c1, "mid_1m": mid_1m, "ema3_3m": ema3_3m,
+            }
+    else:
+        if not (c1 < mid_1m and (ema3_3m is None or c1 < ema3_3m)):
+            return False, "BLOCKED_PRICE_STRUCTURE", "收盤價未同時位於1M KC中軌與3M EMA3下方禁空", {
+                "close_1m": c1, "mid_1m": mid_1m, "ema3_3m": ema3_3m,
+            }
+
+    # 3. 防追高/防殺低反轉影線濾網（反向長影線 > 實體 1.5 倍禁開）
     body = abs(c1 - o1)
-    doji_tol = max(1e-8, 0.00015 * c1)
-    is_doji = body <= doji_tol
-    wick_mult = 2.0 if is_reentry else 2.5
+    body_ref = max(body, 0.1 * atr_1m, 1e-12)
     upper_wick = max(0.0, h1 - max(o1, c1))
     lower_wick = max(0.0, min(o1, c1) - lo1)
+    if side_u == "LONG" and upper_wick > 1.5 * body_ref:
+        return False, "BLOCKED_REVERSAL_WICK", "出現超長上影線(>實體1.5倍)防追高禁多", {
+            "upper_wick": upper_wick, "body": body,
+        }
+    if side_u == "SHORT" and lower_wick > 1.5 * body_ref:
+        return False, "BLOCKED_REVERSAL_WICK", "出現超長下影線(>實體1.5倍)防殺低禁空", {
+            "lower_wick": lower_wick, "body": body,
+        }
 
-    if side_u == "LONG":
-        if mid_1m <= mid_1m_prev:
-            return False, "BLOCK_1M_MID_NOT_UP", "1M KC中軌未明確向上禁多", {}
-        if ema3_3m_curr is not None and ema3_3m_prev is not None and ema3_3m_curr < ema3_3m_prev:
-            return False, "BLOCK_3M_EMA3_BEARISH_PRESSURE", "3M_EMA3仍向下壓制禁多", {
-                "ema3_3m_curr": ema3_3m_curr, "ema3_3m_prev": ema3_3m_prev,
-            }
-        if not (ma1 > ma3 and ma1 > ma1_prev and ma1 > mid_1m and c1 > mid_1m):
-            return False, "BLOCK_MA1_MA3_NOT_BULLISH", "MA1/MA3未金叉站上1M中軌禁多", {}
-        candle_ok = (c1 > o1 and upper_wick <= wick_mult * body) or (is_doji and c2 > o2 and c1 > mid_1m)
-        if not candle_ok:
-            return False, "BLOCK_LONG_CANDLE_OR_WICK", "非實體陽線或上影線過長禁多", {}
-    else:
-        if mid_1m >= mid_1m_prev:
-            return False, "BLOCK_1M_MID_NOT_DOWN", "1M KC中軌未明確向下禁空", {}
-        if ema3_3m_curr is not None and ema3_3m_prev is not None and ema3_3m_curr > ema3_3m_prev:
-            return False, "BLOCK_3M_EMA3_BULLISH_SUPPORT", "3M_EMA3仍向上支撐禁空", {
-                "ema3_3m_curr": ema3_3m_curr, "ema3_3m_prev": ema3_3m_prev,
-            }
-        if not (ma1 < ma3 and ma1 < ma1_prev and ma1 < mid_1m and c1 < mid_1m):
-            return False, "BLOCK_MA1_MA3_NOT_BEARISH", "MA1/MA3未死叉跌破1M中軌禁空", {}
-        candle_ok = (c1 < o1 and lower_wick <= wick_mult * body) or (is_doji and c2 < o2 and c1 < mid_1m)
-        if not candle_ok:
-            return False, "BLOCK_SHORT_CANDLE_OR_WICK", "非實體陰線或下影線過長禁空", {}
+    # 4. 手續費空間保護（目標通道邊緣空間須達雙邊手續費安全倍數）
+    room = (u1 - c1) if side_u == "LONG" else (c1 - l1)
+    if room < 1.0 * round_trip_fee:
+        return False, "BLOCKED_FEE_BUFFER", f"距目標通道邊緣空間不足手續費覆蓋禁{side_zh}", {
+            "room": room, "min_room": 1.0 * round_trip_fee,
+        }
 
-    # 5. 妖幣通道開口噴發完全豁免 vs 常態 0.6 倍手續費空間門檻（鎖利延續接回豁免外軌空間）
-    is_expanding = kc_width > prev_kc_width
-    accel_aligned = (
-        (ma1 > ma3 and ma1 > ma1_prev and ma3 > ma3_prev)
-        if side_u == "LONG"
-        else (ma1 < ma3 and ma1 < ma1_prev and ma3 < ma3_prev)
-    )
-    if is_expanding and accel_aligned:
-        zh = f"妖幣開口破軌追{side_zh}" if not is_reentry else f"鎖利延續接回開{side_zh}"
-        code = f"PERMIT_MEME_EXPANDING_{side_u}" if not is_reentry else f"PERMIT_PROFIT_LOCK_REENTRY_{side_u}"
-        return True, code, zh, {"expanding_exempt": True, "entry_mode": mode_u}
-
-    if not is_reentry:
-        room = (u1 - c1) if side_u == "LONG" else (c1 - l1)
-        if room <= 0.6 * round_trip_fee:
-            return False, f"BLOCK_INSUFFICIENT_BAND_ROOM_{side_u}", f"距1M外軌空間不足0.6倍手續費禁{side_zh}", {
-                "room": room, "min_room": 0.6 * round_trip_fee,
-            }
-
-    if mode_u == "STRUCTURE_BREAK_FLIP":
-        return True, f"PERMIT_BREAK_FLIP_{side_u}", f"破軌反手開{side_zh}", {"entry_mode": mode_u}
-    if is_reentry:
-        return True, f"PERMIT_PROFIT_LOCK_REENTRY_{side_u}", f"鎖利延續接回開{side_zh}", {"entry_mode": mode_u}
-    return True, f"PERMIT_EARLY_1M_{side_u}", f"1M提早進場開{side_zh}", {"entry_mode": mode_u}
+    # 鎖利平倉後若 3M EMA3 趨勢未反轉，不受冷卻鎖死直接允許順勢再進場
+    is_reentry = str(last_exit_reason or "").upper() == "PROFIT_LOCK_EXIT"
+    code = f"PERMIT_TREND_REENTRY_{side_u}" if is_reentry else f"PERMIT_TREND_CONT_{side_u}"
+    zh = f"鎖利後順勢接回開{side_zh}" if is_reentry else f"雙中軌+3M_EMA3順勢開{side_zh}"
+    return True, code, zh, {
+        "mid_1m": mid_1m, "mid_3m": mid_3m, "ema3_3m": ema3_3m, "is_reentry": is_reentry,
+    }
 
 
 def evaluate_pure_5m_ema_mid_entry(

@@ -893,6 +893,7 @@ def lobster_close_authority_problem(
         "CIRCUIT_BREAKER" in reason_upper
         or reason_upper.startswith("EMERGENCY_")
         or reason_upper.startswith("EXIT_7TIER_LOCK_T")
+        or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
         or reason_upper.startswith("EXIT_1M_MID_CROSS_")
         or reason_upper.startswith("EARLY_ENTRY_SL_")
         or reason_upper == "EARLY_BREAKOUT_FAKEOUT_EXIT"

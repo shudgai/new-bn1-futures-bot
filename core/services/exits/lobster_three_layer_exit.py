@@ -49,17 +49,20 @@ def compute_htf_cooldown_until_ts(exit_ts: Optional[float] = None, cooldown_sec:
 
 
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
-    """Return (tier, milestone_pct, current_lock_floor_roi) for 7-tier margin Net ROI %."""
+    """Return (tier, milestone_pct, current_lock_floor_roi) for 5x leverage trailing profit lock:
+    3%->1%, 5%->2%, 7%->4%, 8%->5%, >10% -> 40% drawdown (retain 60% of peak).
+    """
     if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 3.0:
         return 0, 0.0, 0.0
-    for t_idx, lo, hi, fl in SEVEN_TIER_FIXED_BANDS:
-        if lo <= peak_net_roi_pct < hi:
-            return t_idx, lo, fl
-    if peak_net_roi_pct < 20.0:
-        return 5, 10.0, round(peak_net_roi_pct * 0.60, 2)
-    if peak_net_roi_pct < 40.0:
-        return 6, 20.0, round(peak_net_roi_pct * 0.72, 2)
-    return 7, 40.0, round(peak_net_roi_pct * 0.82, 2)
+    if peak_net_roi_pct < 5.0:
+        return 1, 3.0, 1.0
+    if peak_net_roi_pct < 7.0:
+        return 2, 5.0, 2.0
+    if peak_net_roi_pct < 8.0:
+        return 3, 7.0, 4.0
+    if peak_net_roi_pct <= 10.0:
+        return 4, 8.0, 5.0
+    return 5, 10.0, round(peak_net_roi_pct * 0.60, 2)
 
 
 def _compute_lock_floor_price(
@@ -223,11 +226,16 @@ def evaluate_lobster_tick_emergency_exit(
             ),
         }
 
-        # 第 1~4 階（3%->1%, 5%->2%, 7%->4%, 8%->5%）：盤中即時跌破 current_lock_floor_roi 立即無條件直通市價全平
-        if 1 <= tier <= 4 and net_roi_pct < current_lock_floor_roi:
+        # 階梯式移動鎖利（3%->1%, 5%->2%, 7%->4%, 8%->5%, >10% 回撤40%保留60%）：跌破鎖利線立即市價平倉
+        if tier >= 1 and net_roi_pct <= current_lock_floor_roi:
+            zh_lock = (
+                f"{tier}階鎖利({int(milestone)}%保{int(current_lock_floor_roi)}%){side_zh}"
+                if tier <= 4
+                else f"大波段回撤40%鎖利(保{current_lock_floor_roi:.2f}%){side_zh}"
+            )
             return {
                 "reason": f"EXIT_7TIER_LOCK_T{tier}_{side_u}",
-                "zh_label": f"{tier}階鎖利({int(milestone)}%保{int(current_lock_floor_roi)}%){side_zh}",
+                "zh_label": zh_lock,
                 "exit_category": "PROFIT_LOCK_EXIT",
                 "direct_market_exit": True,
                 "reduce_only": True,
@@ -238,103 +246,37 @@ def evaluate_lobster_tick_emergency_exit(
                 "current_lock_floor_roi": current_lock_floor_roi,
             }
 
-        # 第 5~7 階：結構回吐止盈（破 1M KC 中軌）＋ 防閃崩硬底線（Tick 級）
-        if tier >= 5:
-            closed_broke_1m_mid = (
-                (c1 > 0 and mid_1m > 0)
-                and ((c1 < mid_1m) if side_u == "LONG" else (c1 > mid_1m))
+    # ── 出口 B：趨勢反轉平倉（主看深粉紅線 3M EMA3；3M EMA3 未反轉且未觸發鎖利則續抱）──
+    closed_3m = _closed_rows(frame_3m)
+    if closed_3m is not None and len(closed_3m) >= 2 and c1 > 0:
+        try:
+            _e3_s = (
+                closed_3m["ema3"].astype(float)
+                if "ema3" in closed_3m.columns
+                else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
             )
-            if tier == 5:
-                flash_floor = round(peak_net_roi_pct * 0.45, 2)
-                drawdown_label = "40%"
-            elif tier == 6:
-                flash_floor = round(peak_net_roi_pct * 0.58, 2)
-                drawdown_label = "28%"
-            else:
-                flash_floor = round(peak_net_roi_pct * 0.70, 2)
-                drawdown_label = "18%"
-
-            # (b) 防閃崩硬底線（Tick 級）
-            if net_roi_pct < flash_floor:
-                return {
-                    "reason": f"EXIT_7TIER_LOCK_T{tier}_FLASH_{side_u}",
-                    "zh_label": f"{tier}階閃崩硬底線{side_zh}",
-                    "exit_category": "PROFIT_LOCK_EXIT",
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                    "tier": tier,
-                    "peak_net_roi_pct": peak_net_roi_pct,
-                    "net_roi_pct": net_roi_pct,
-                    "current_lock_floor_roi": current_lock_floor_roi,
-                }
-            # (a) 結構回吐止盈（回吐達 current_lock_floor_roi 且已收線 1M 破 1M KC 中軌）
-            if net_roi_pct <= current_lock_floor_roi and closed_broke_1m_mid:
-                return {
-                    "reason": f"EXIT_7TIER_LOCK_T{tier}_STRUCT_{side_u}",
-                    "zh_label": f"{tier}階破軌回吐{drawdown_label}{side_zh}",
-                    "exit_category": "PROFIT_LOCK_EXIT",
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                    "tier": tier,
-                    "peak_net_roi_pct": peak_net_roi_pct,
-                    "net_roi_pct": net_roi_pct,
-                    "current_lock_floor_roi": current_lock_floor_roi,
-                }
-
-    # ── 出口 B（未達 +3.0% 啟動線前）：多空雙向提早有效破 1M 中軌交叉平倉 ＋ 穿反向 1M 外軌潰敗熔斷 ──
-    # 完全無視 3M/5M 均線走平或未轉向，絕不硬扛虧損
-    if closed_1m is not None and len(closed_1m) >= 1:
-        upper_1m = float(closed_1m["kc_upper"].iloc[-1]) if "kc_upper" in closed_1m.columns else 0.0
-        lower_1m = float(closed_1m["kc_lower"].iloc[-1]) if "kc_lower" in closed_1m.columns else 0.0
-        # (b) Tick 級極端穿「反向」1M 外軌潰敗熔斷
-        if side_u == "LONG" and lower_1m > 0 and current_price < lower_1m:
-            return {
-                "reason": "EMERGENCY_1M_OUTER_COLLAPSE_LONG",
-                "zh_label": "穿軌潰敗平多",
-                "exit_category": "STRUCTURE_BREAK_EXIT",
-                "direct_market_exit": True,
-                "reduce_only": True,
-                "order_type": "MARKET",
-            }
-        if side_u == "SHORT" and upper_1m > 0 and current_price > upper_1m:
-            return {
-                "reason": "EMERGENCY_1M_OUTER_COLLAPSE_SHORT",
-                "zh_label": "穿軌潰敗平空",
-                "exit_category": "STRUCTURE_BREAK_EXIT",
-                "direct_market_exit": True,
-                "reduce_only": True,
-                "order_type": "MARKET",
-            }
-
-    # (a) 已收線有效破 1M KC 中軌交叉逃命（過濾 0.08% 摩擦毛刺，多空嚴格對稱）
-    if closed_1m is not None and len(closed_1m) >= 2 and mid_1m > 0 and c1 > 0:
-        mid_1m_prev = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else mid_1m
-        close_s = closed_1m["close"].astype(float)
-        ma1 = float(close_s.iloc[-1])
-        ma3 = float(closed_1m["ma3"].iloc[-1]) if "ma3" in closed_1m.columns else float(close_s.tail(3).mean())
-
-        if side_u == "LONG":
-            if c1 < mid_1m * (1.0 - MIDLINE_BREAK_BUFFER_PCT) and (ma1 < ma3 or mid_1m < mid_1m_prev):
-                return {
-                    "reason": "EXIT_1M_MID_CROSS_LONG",
-                    "zh_label": "破中軌死叉平多",
-                    "exit_category": "STRUCTURE_BREAK_EXIT",
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                }
-        else:
-            if c1 > mid_1m * (1.0 + MIDLINE_BREAK_BUFFER_PCT) and (ma1 > ma3 or mid_1m > mid_1m_prev):
-                return {
-                    "reason": "EXIT_1M_MID_CROSS_SHORT",
-                    "zh_label": "破中軌金叉平空",
-                    "exit_category": "STRUCTURE_BREAK_EXIT",
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                }
+            e3_c, e3_p = float(_e3_s.iloc[-1]), float(_e3_s.iloc[-2])
+            if math.isfinite(e3_c) and math.isfinite(e3_p) and e3_c > 0 and e3_p > 0:
+                if side_u == "LONG" and e3_c < e3_p and c1 < e3_c:
+                    return {
+                        "reason": "EXIT_3M_EMA3_REVERSAL_LONG",
+                        "zh_label": "3M EMA3拐頭破線平多",
+                        "exit_category": "STRUCTURE_BREAK_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                    }
+                if side_u == "SHORT" and e3_c > e3_p and c1 > e3_c:
+                    return {
+                        "reason": "EXIT_3M_EMA3_REVERSAL_SHORT",
+                        "zh_label": "3M EMA3拐頭站上平空",
+                        "exit_category": "STRUCTURE_BREAK_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                    }
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
 
     return None
 
