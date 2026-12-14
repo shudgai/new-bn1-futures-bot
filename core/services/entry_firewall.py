@@ -3649,10 +3649,12 @@ def _utc8_date_str(now_v: float) -> str:
 
 
 def _load_persisted_risk_state(path: str = _RISK_STATE_PATH) -> dict:
+    import json as _json
+    import os as _os
     try:
-        if os.path.exists(path):
+        if _os.path.exists(path):
             with open(path, encoding="utf-8") as _f:
-                d = json.load(_f)
+                d = _json.load(_f)
                 if isinstance(d, dict):
                     return d
     except Exception:
@@ -3661,12 +3663,14 @@ def _load_persisted_risk_state(path: str = _RISK_STATE_PATH) -> dict:
 
 
 def _save_persisted_risk_state(state: dict, path: str = _RISK_STATE_PATH) -> None:
+    import json as _json
+    import os as _os
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        _os.makedirs(_os.path.dirname(path) or ".", exist_ok=True)
         tmp = f"{path}.tmp"
         with open(tmp, "w", encoding="utf-8") as _f:
-            json.dump(state, _f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+            _json.dump(state, _f, ensure_ascii=False, indent=2)
+        _os.replace(tmp, path)
     except Exception:
         pass
 
