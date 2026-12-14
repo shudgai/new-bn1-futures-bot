@@ -1394,6 +1394,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "初期極端暴拉緊急平空", "初期階段單根陽線實體 >2.5 ATR 強勢站上 1M 中軌，緊急止損逃生"
     if "EXIT_LONG_INITIAL_ABNORMAL_DUMP" in r:
         return "初期極端暴殺緊急平多", "初期階段單根陰線實體 >2.5 ATR 強勢跌破 1M 中軌，緊急止損逃生"
+    if "EXIT_SHORT_INITIAL_STRUCTURE_AND_EMA3_REVERSED" in r:
+        return "初期雙線破位且EMA3轉多平空", "初期防洗盤期連2根站上 1M 中軌與 3M EMA3 且 3M EMA3 嚴格上彎，確認轉多平空"
+    if "EXIT_LONG_INITIAL_STRUCTURE_AND_EMA3_REVERSED" in r:
+        return "初期雙線破位且EMA3轉空平多", "初期防洗盤期連2根跌破 1M 中軌與 3M EMA3 且 3M EMA3 嚴格下彎，確認轉空平多"
     if "EXIT_SHORT_INITIAL_STRUCTURE_BROKEN" in r:
         return "初期1M中軌結構轉多平空", "初期防洗盤期連2根站上 1M 中軌或單根站上且中軌翻揚，確認轉多平空"
     if "EXIT_LONG_INITIAL_STRUCTURE_BROKEN" in r:

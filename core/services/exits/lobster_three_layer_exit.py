@@ -359,96 +359,99 @@ def evaluate_lobster_tick_emergency_exit(
         except (TypeError, ValueError):
             pass
 
-    # ── 階段一（max_roe < 1.5%）：剛開倉防洗盤保護期（暫停單根 3M EMA3 敏感出場，改看 1M 中軌實質破壞）──
-    if _peak_roe_now < 1.5 and closed_1m is not None and len(closed_1m) >= 2 and mid_1m > 0 and c1 > 0:
-        c2_st1 = float(closed_1m["close"].iloc[-2])
-        mid_1m_prev_st1 = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else mid_1m
-        if side_u == "SHORT":
-            two_above = (c1 > mid_1m) and (c2_st1 > mid_1m_prev_st1)
-            one_above_turn = (c1 > mid_1m) and (mid_1m > mid_1m_prev_st1)
-            if two_above or one_above_turn:
-                return {
-                    "reason": "EXIT_SHORT_INITIAL_STRUCTURE_BROKEN",
-                    "zh_label": "初期1M中軌結構轉多平空",
-                    "exit_category": "STRUCTURE_BREAK_EXIT",
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                }
-        else:
-            two_below = (c1 < mid_1m) and (c2_st1 < mid_1m_prev_st1)
-            one_below_turn = (c1 < mid_1m) and (mid_1m < mid_1m_prev_st1)
-            if two_below or one_below_turn:
-                return {
-                    "reason": "EXIT_LONG_INITIAL_STRUCTURE_BROKEN",
-                    "zh_label": "初期1M中軌結構轉空平多",
-                    "exit_category": "STRUCTURE_BREAK_EXIT",
-                    "direct_market_exit": True,
-                    "reduce_only": True,
-                    "order_type": "MARKET",
-                }
-        return None
-
-    # ── 階段二（max_roe >= 1.5%）：兩線反向交叉前領先平倉（3M EMA3 拐頭穿破 ＋ 雙線急速收斂 <= 30% max_spread）──
+    # ── 階段一（max_roe < 1.5%）：剛開倉防洗盤保護期（必須 3M EMA3 實質反轉 + 連 2 根收破雙線才平倉）──
     closed_3m_pre = _closed_rows(frame_3m)
-    if closed_3m_pre is not None and len(closed_3m_pre) >= 2 and c1 > 0 and mid_1m > 0:
+    e3_c_pre = e3_p_pre = 0.0
+    if closed_3m_pre is not None and len(closed_3m_pre) >= 2:
         try:
             _e3_pre_s = (
                 closed_3m_pre["ema3"].astype(float)
                 if "ema3" in closed_3m_pre.columns
                 else closed_3m_pre["close"].astype(float).ewm(span=3, adjust=False).mean()
             )
-            e3_c_pre, e3_p_pre = float(_e3_pre_s.iloc[-1]), float(_e3_pre_s.iloc[-2])
-            if math.isfinite(e3_c_pre) and math.isfinite(e3_p_pre) and e3_c_pre > 0 and e3_p_pre > 0:
-                # 第二層（領先動能出場）：3M EMA3 走平/拐頭且已收線 K 棒穿破 3M EMA3（不等兩線正式交叉）
-                if side_u == "LONG" and c1 < e3_c_pre and e3_c_pre <= e3_p_pre:
-                    return {
-                        "reason": "EXIT_LONG_PRE_CROSS_EMA3_TURN",
-                        "zh_label": "死叉前3M_EMA3拐頭領先平多",
-                        "exit_category": "STRUCTURE_BREAK_EXIT",
-                        "direct_market_exit": True,
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                    }
-                if side_u == "SHORT" and c1 > e3_c_pre and e3_c_pre >= e3_p_pre:
-                    return {
-                        "reason": "EXIT_SHORT_PRE_CROSS_EMA3_TURN",
-                        "zh_label": "金叉前3M_EMA3拐頭領先平空",
-                        "exit_category": "STRUCTURE_BREAK_EXIT",
-                        "direct_market_exit": True,
-                        "reduce_only": True,
-                        "order_type": "MARKET",
-                    }
-
-                # 第三層（雙線急速收斂預警出場）：追蹤持倉最大開口 max_spread，收斂至 <= 30% 且收盤落入兩線之間
-                cur_spread = abs(e3_c_pre - mid_1m)
-                max_spread = max(float(extra.get("max_ema3_kc_spread") or 0.0), cur_spread)
-                extra["max_ema3_kc_spread"] = max_spread
-                if max_spread > 0 and cur_spread <= (0.30 * max_spread):
-                    if side_u == "LONG" and e3_c_pre > mid_1m and c1 <= e3_c_pre:
-                        return {
-                            "reason": "EXIT_LONG_PRE_CROSS_CONVERGENCE",
-                            "zh_label": "雙線急速收斂死叉前夕平多",
-                            "exit_category": "STRUCTURE_BREAK_EXIT",
-                            "direct_market_exit": True,
-                            "reduce_only": True,
-                            "order_type": "MARKET",
-                            "cur_spread": cur_spread,
-                            "max_spread": max_spread,
-                        }
-                    if side_u == "SHORT" and e3_c_pre < mid_1m and c1 >= e3_c_pre:
-                        return {
-                            "reason": "EXIT_SHORT_PRE_CROSS_CONVERGENCE",
-                            "zh_label": "雙線急速收斂金叉前夕平空",
-                            "exit_category": "STRUCTURE_BREAK_EXIT",
-                            "direct_market_exit": True,
-                            "reduce_only": True,
-                            "order_type": "MARKET",
-                            "cur_spread": cur_spread,
-                            "max_spread": max_spread,
-                        }
+            _ec, _ep = float(_e3_pre_s.iloc[-1]), float(_e3_pre_s.iloc[-2])
+            if math.isfinite(_ec) and math.isfinite(_ep) and _ec > 0 and _ep > 0:
+                e3_c_pre, e3_p_pre = _ec, _ep
         except (KeyError, TypeError, ValueError, IndexError):
-            pass
+            e3_c_pre = e3_p_pre = 0.0
+
+    if _peak_roe_now < 1.5 and closed_1m is not None and len(closed_1m) >= 2 and mid_1m > 0 and c1 > 0:
+        c2_st1 = float(closed_1m["close"].iloc[-2])
+        mid_1m_prev_st1 = float(closed_1m["kc_middle"].iloc[-2]) if "kc_middle" in closed_1m.columns else mid_1m
+        if e3_c_pre > 0 and e3_p_pre > 0:
+            if side_u == "SHORT":
+                # 平空：連 2 根收站上 1M 中軌與 3M EMA3，且 3M EMA3 嚴格拐頭向上 (e3_c > e3_p)
+                if c1 > mid_1m and c2_st1 > mid_1m_prev_st1 and c1 > e3_c_pre and c2_st1 > e3_p_pre and e3_c_pre > e3_p_pre:
+                    return {
+                        "reason": "EXIT_SHORT_INITIAL_STRUCTURE_AND_EMA3_REVERSED",
+                        "zh_label": "初期雙線破位且3M_EMA3實質轉多平空",
+                        "exit_category": "STRUCTURE_BREAK_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                    }
+            else:
+                # 平多（對稱）：連 2 根收跌破 1M 中軌與 3M EMA3，且 3M EMA3 嚴格拐頭向下 (e3_c < e3_p)
+                if c1 < mid_1m and c2_st1 < mid_1m_prev_st1 and c1 < e3_c_pre and c2_st1 < e3_p_pre and e3_c_pre < e3_p_pre:
+                    return {
+                        "reason": "EXIT_LONG_INITIAL_STRUCTURE_AND_EMA3_REVERSED",
+                        "zh_label": "初期雙線破位且3M_EMA3實質轉空平多",
+                        "exit_category": "STRUCTURE_BREAK_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "order_type": "MARKET",
+                    }
+        return None
+
+    # ── 階段二（max_roe >= 1.5%）：兩線反向交叉前領先平倉（嚴格要求 3M EMA3 斜率實質反轉，剔除走平即平）──
+    if e3_c_pre > 0 and e3_p_pre > 0 and c1 > 0 and mid_1m > 0:
+        # 第二層（領先動能出場）：3M EMA3 嚴格反轉且已收線 K 棒穿破 3M EMA3（不等兩線正式交叉）
+        if side_u == "LONG" and c1 < e3_c_pre and e3_c_pre < e3_p_pre:
+            return {
+                "reason": "EXIT_LONG_PRE_CROSS_EMA3_TURN",
+                "zh_label": "死叉前3M_EMA3實質下彎領先平多",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+        if side_u == "SHORT" and c1 > e3_c_pre and e3_c_pre > e3_p_pre:
+            return {
+                "reason": "EXIT_SHORT_PRE_CROSS_EMA3_TURN",
+                "zh_label": "金叉前3M_EMA3實質上彎領先平空",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "order_type": "MARKET",
+            }
+
+        # 第三層（雙線急速收斂預警出場）：收斂至 <= 30% max_spread + 收盤落入兩線夾層 + 3M EMA3 同步向中軌反轉
+        cur_spread = abs(e3_c_pre - mid_1m)
+        max_spread = max(float(extra.get("max_ema3_kc_spread") or 0.0), cur_spread)
+        extra["max_ema3_kc_spread"] = max_spread
+        if max_spread > 0 and cur_spread <= (0.30 * max_spread):
+            if side_u == "LONG" and e3_c_pre > mid_1m and c1 <= e3_c_pre and e3_c_pre < e3_p_pre:
+                return {
+                    "reason": "EXIT_LONG_PRE_CROSS_CONVERGENCE",
+                    "zh_label": "雙線急速收斂且EMA3下彎平多",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "cur_spread": cur_spread,
+                    "max_spread": max_spread,
+                }
+            if side_u == "SHORT" and e3_c_pre < mid_1m and c1 >= e3_c_pre and e3_c_pre > e3_p_pre:
+                return {
+                    "reason": "EXIT_SHORT_PRE_CROSS_CONVERGENCE",
+                    "zh_label": "雙線急速收斂且EMA3上彎平空",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "order_type": "MARKET",
+                    "cur_spread": cur_spread,
+                    "max_spread": max_spread,
+                }
 
     # ── 出口 B1：1M 趨勢結構反轉平倉（EXIT_1M_TREND_REVERSAL，大週期 5M/3M 不得阻擋，多空嚴格對稱）──
     if closed_1m is not None and len(closed_1m) >= 2 and mid_1m > 0 and c1 > 0:

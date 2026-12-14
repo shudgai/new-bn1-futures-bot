@@ -335,13 +335,13 @@ def test_cross_3m_ema3_kc_mid_entry_and_precross_leading_exits(side):
     ev_turn = evaluate_lobster_tick_emergency_exit(pos_after, df_1m_below, df_3m_turn, 1.000 + 0.0012 * s)
     assert ev_turn is not None and ev_turn["reason"] == f"EXIT_{side}_PRE_CROSS_EMA3_TURN"
 
-    # Test 1c & 2c: Stage 2 (max_roe >= 1.5%) Pre-cross convergence exit (spread <= 30% of max_spread, before lines cross!)
+    # Test 1c & 2c: Stage 2 (max_roe >= 1.5%) Pre-cross convergence exit (spread <= 30% of max_spread + 3M EMA3 turning toward mid!)
     pos_conv = {
         "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0,
         "position_uid": f"cv_{side}", "entry_kline_open_time": 1_700_000_000_000,
         "extra": {"_peak_roi_pos_key": f"cv_{side}", "peak_net_roi_pct": 1.8, "max_ema3_kc_spread": 0.005},
     }
-    df_3m_conv = _df([{"ema3": 1.000 + 0.0008 * s, "close": 1.000}, {"ema3": 1.000 + 0.0010 * s, "close": 1.000}])
+    df_3m_conv = _df([{"ema3": 1.000 + 0.0012 * s, "close": 1.000}, {"ema3": 1.000 + 0.0010 * s, "close": 1.000}])
     df_1m_conv = _df([
         {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 + 0.001 * s, "kc_middle": 1.000},
         {"timestamp": 1_700_000_060_000, "open": 1.000, "close": 1.000 + 0.0010 * s, "kc_middle": 1.000},
@@ -394,13 +394,20 @@ def test_channel_b_fakeout_engulf_and_stage1_adaptive_exit(side):
         "EXIT_LONG_INITIAL_ABNORMAL_DUMP" if side == "LONG" else "EXIT_SHORT_INITIAL_ABNORMAL_SPIKE"
     )
 
-    # Stage 1 structure broken (2 consecutive bars past 1M mid)
+    # Test A (0.00982 anti-washout): 2 consecutive bars past 1M mid BUT 3M EMA3 still aligned/flat -> HOLD!
     df_1m_2b = _df([
         {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000 - 0.0005 * s, "kc_middle": 1.000, "atr": 0.002},
         {"timestamp": 1_700_000_060_000, "open": 1.000 - 0.0005 * s, "close": 1.000 - 0.001 * s, "kc_middle": 1.000, "atr": 0.002},
     ])
-    ev_2b = evaluate_lobster_tick_emergency_exit(pos_st1, df_1m_2b, df_3m_fk, 1.000 - 0.001 * s)
-    assert ev_2b is not None and ev_2b["reason"] == f"EXIT_{side}_INITIAL_STRUCTURE_BROKEN"
+    assert evaluate_lobster_tick_emergency_exit(pos_st1, df_1m_2b, df_3m_fk, 1.000 - 0.001 * s) is None
+
+    # Test B: 2 consecutive bars past 1M mid & 3M EMA3 AND 3M EMA3 strictly reversed -> EXIT_*_INITIAL_STRUCTURE_AND_EMA3_REVERSED
+    df_3m_rev_st1 = _df([
+        {"ema3": 1.000 - 0.0002 * s, "close": 1.000},
+        {"ema3": 1.000 - 0.0006 * s, "close": 1.000},
+    ])
+    ev_2b = evaluate_lobster_tick_emergency_exit(pos_st1, df_1m_2b, df_3m_rev_st1, 1.000 - 0.001 * s)
+    assert ev_2b is not None and ev_2b["reason"] == f"EXIT_{side}_INITIAL_STRUCTURE_AND_EMA3_REVERSED"
 
     # Peak-turned-down (SHORT) / Trough-turned-up (LONG) confirmation guard
     df_new_extreme = _df([
