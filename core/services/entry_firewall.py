@@ -3287,14 +3287,14 @@ def evaluate_symmetric_dual_channel_early_entry(
     ema5_slope_valid = ema5_valid and math.isfinite(ema5_prev)
     ema5_delta = (ema5 - ema5_prev) if ema5_slope_valid else 0.0
     base_min_ema5_slope = (
-        max(0.02 * atr1, 0.0001 * ema5)
+        max(0.025 * atr1, 0.00012 * ema5)
         if (ema5_slope_valid and atr1 > 0.0)
         else 0.0
     )
     min_slope_a = base_min_ema5_slope
-    min_slope_b = 0.5 * base_min_ema5_slope
-    strong_body_long = bool(atr1 > 0.0 and (c1 - o1) > 0.65 * atr1 and ema5_delta > 0.0)
-    strong_body_short = bool(atr1 > 0.0 and (o1 - c1) > 0.65 * atr1 and ema5_delta < 0.0)
+    min_slope_b = 0.6 * base_min_ema5_slope
+    strong_body_long = bool(atr1 > 0.0 and (c1 - o1) > 0.7 * atr1 and ema5_delta > 0.0)
+    strong_body_short = bool(atr1 > 0.0 and (o1 - c1) > 0.7 * atr1 and ema5_delta < 0.0)
     e5_up = (not ema5_slope_valid) or (ema5_delta > min_slope_a) or strong_body_long
     e5_dn = (not ema5_slope_valid) or (ema5_delta < -min_slope_a) or strong_body_short
     e5_up_b = (not ema5_slope_valid) or (ema5_delta > min_slope_b) or strong_body_long
@@ -3363,7 +3363,7 @@ def evaluate_symmetric_dual_channel_early_entry(
         _ch_b_htf_dir_ok = True
         if _ch_b_atr_5m > 0.0:
             _ch_b_htf_slope = htf_curr - htf_prev
-            _ch_b_htf_dir_ok = (_ch_b_htf_slope > 0.01 * _ch_b_atr_5m) if side_u == "LONG" else (_ch_b_htf_slope < -0.01 * _ch_b_atr_5m)
+            _ch_b_htf_dir_ok = (_ch_b_htf_slope > 0.012 * _ch_b_atr_5m) if side_u == "LONG" else (_ch_b_htf_slope < -0.012 * _ch_b_atr_5m)
 
         if side_u == "LONG" and fresh_break_long and _ch_b_htf_dir_ok and not extreme_blowoff_long:
             if atr1 > 0.0 and c1 > (u1 + 0.35 * atr1):
@@ -3405,9 +3405,9 @@ def evaluate_symmetric_dual_channel_early_entry(
         if atr_5m_val > 0.0:
             # 通道 A 嚴格要求大週期棕色線本身達最小有效斜率（擋掉橫盤走平偷跑開單）
             if side_u == "LONG":
-                htf_ok = s_curr > 0.01 * atr_5m_val
+                htf_ok = s_curr > 0.012 * atr_5m_val
             else:
-                htf_ok = s_curr < -0.01 * atr_5m_val
+                htf_ok = s_curr < -0.012 * atr_5m_val
         else:
             if side_u == "LONG":
                 htf_ok = not (s_curr < 0.0 and s_prev < 0.0 and abs(s_curr) > 1.5 * abs(s_prev))
