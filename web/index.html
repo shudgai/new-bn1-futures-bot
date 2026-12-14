@@ -2702,12 +2702,6 @@
                     const reCnt = Number(net.re_entry_count_in_wave || 0);
                     return `無硬止損模式｜第${tier}階鎖利；最高淨ROI +${peak.toFixed(2)}%；目前淨ROI ${curr.toFixed(2)}%；共用鎖利底線(current_lock_floor_roi) +${floor.toFixed(2)}%；單波段延續接回 ${reCnt}/2。達標即無條件直通市價全平。`;
                 },
-                    if (amt > 0 || cpp.armed) {
-                        const be = pos.breakeven_price || cpp.breakeven_price || pos.sl;
-                        return `已啟動保本鎖利！保底鎖定: +${amt.toFixed(2)} USDT，防線價位: ${be ? this.formatPrice(be) : '-'}`;
-                    }
-                    return '';
-                },
                 getProfitLockCondition(pos) {
                     const net = pos && pos.net_roi_profit_lock_state;
                     if (net && net.rule) return '鎖利條件：淨 ROE 峰值達 +10% 啟動並鎖住 +5%；其後每增加 5 個淨 ROE 百分點，鎖利底線升高 5 個百分點，固定容許回吐 5 點。必須最近已收線 5m 收盤及最新報價都觸及底線才出場；底線只升不降。';
