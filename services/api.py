@@ -1419,9 +1419,9 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     if "HOLD_1M_MID_SINGLE_BAR_WAIT" in r:
         return "單根穿1M中軌防洗盤續抱", "5M EMA 中軌仍順勢，單根反向 K 棒剛穿 1M 中軌不急平，等下一根收線確認"
     if "EXIT_PEAK_INTRABAR_TRAIL" in r:
-        return "峰谷急回吐45%鎖利", "最高淨浮盈達 +4.0% 以上且盤中回吐超過 45%，免等收線立即市價鎖利"
+        return "峰谷盤中回吐40%鎖利", "達 1.5×1M_ATR 或 +2.5% 淨浮盈後，盤中自峰值回吐超過 40% 免等收線立即市價鎖利"
     if "EXIT_PEAK_EMA5_REVERSAL" in r:
-        return "峰谷破EMA5轉折鎖利", "持倉滿 2 根且曾達 +3.5% 淨浮盈，收線破 EMA5 變色立即鎖利平倉"
+        return "峰谷收破1M_EMA5鎖利", "達 1.2×1M_ATR 或 +2.0% 淨浮盈且滿 2 根，反色收破 1M EMA5 且 EMA5 轉平/拐頭立即鎖利平倉"
     if "EXIT_PROFIT_GIVEBACK_1M_MID" in r:
         return "高檔回吐破1M中軌保本", "曾達 +2.0% 淨浮盈後回吐至 +0.3% 以下且破 1M KC 中軌，立即保本平倉"
     if "BLOCK_CHANNEL_B_AT_EXTREME_BAND" in r:

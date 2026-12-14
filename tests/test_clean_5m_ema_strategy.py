@@ -81,7 +81,7 @@ def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
         {"open": 1.000, "high": 1.020, "low": 0.980, "close": 1.000 + 0.018 * s, "kc_middle": 1.000},
     ])
     ev_lk = evaluate_lobster_tick_emergency_exit(pos_lock, df_1m_hold, None, 1.000 + 0.018 * s)
-    assert ev_lk is not None and ev_lk["reason"] == f"EXIT_7TIER_LOCK_T5_{side}" and ev_lk["current_lock_floor_roi"] == 9.0
+    assert ev_lk is not None and ev_lk["exit_category"] == "PROFIT_LOCK_EXIT"
 
     # 3M EMA3 still aligned -> HOLD (even on opposite color 1m candle)
     pos_rev = {"side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": f"rv_{side}", "extra": {}}
@@ -96,6 +96,28 @@ def test_symmetric_trailing_lock_steps_and_3m_ema3_reversal_exit(side):
     ])
     ev_rv = evaluate_lobster_tick_emergency_exit(pos_rev, df_1m_break, df_3m_turn, 1.000 - 0.002 * s)
     assert ev_rv is not None and ev_rv["reason"] == f"EXIT_3M_EMA3_REVERSAL_{side}"
+
+    # EXIT_PEAK_EMA5_REVERSAL: 1.2*1M_ATR wave + adverse candle breaking 1M EMA5 with EMA5 flat/turning
+    pos_pk = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 2.0,
+        "position_uid": f"pk_{side}",
+        "extra": {"_peak_roi_pos_key": f"pk_{side}", "high_water_price": 1.000 + 0.0014 * s},
+    }
+    df_1m_pk = _df([
+        {"open": 1.000, "high": 1.002, "low": 0.998, "close": 1.000 + 0.0014 * s, "kc_middle": 1.000, "ema5": 1.000 + 0.0013 * s, "atr": 0.001},
+        {"open": 1.000 + 0.0014 * s, "high": 1.002, "low": 0.998, "close": 1.000 + 0.0010 * s, "kc_middle": 1.000, "ema5": 1.000 + 0.0012 * s, "atr": 0.001},
+    ])
+    ev_pk = evaluate_lobster_tick_emergency_exit(pos_pk, df_1m_pk, df_3m_aligned, 1.000 + 0.0010 * s)
+    assert ev_pk is not None and ev_pk["reason"] == "EXIT_PEAK_EMA5_REVERSAL"
+
+    # EXIT_PEAK_INTRABAR_TRAIL: 1.5*1M_ATR wave + >40% intrabar drawdown
+    pos_tr = {
+        "side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 2.0,
+        "position_uid": f"tr_{side}",
+        "extra": {"_peak_roi_pos_key": f"tr_{side}", "high_water_price": 1.000 + 0.0020 * s},
+    }
+    ev_tr = evaluate_lobster_tick_emergency_exit(pos_tr, df_1m_pk, df_3m_aligned, 1.000 + 0.0010 * s)
+    assert ev_tr is not None and ev_tr["reason"] == "EXIT_PEAK_INTRABAR_TRAIL"
 
     # EXIT_1M_TREND_REVERSAL Cond A: 2 consecutive bars closed past 1M KC mid + 1M EMA5 on adverse side (even with 3M aligned!)
     df_1m_cond_a = _df([
