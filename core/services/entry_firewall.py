@@ -3007,8 +3007,8 @@ def evaluate_structure_break_flip(
 DUAL_CH_EMA5_CENTER_MIN = 0.08
 DUAL_CH_B_BREAK_ATR_MULT = 0.15
 DUAL_CH_B_BREAK_PCT = 0.0008
-CONSECUTIVE_LOSS_COOLDOWN_SEC = 900.0
-SINGLE_LOSS_COOLDOWN_SEC = 180.0
+CONSECUTIVE_LOSS_COOLDOWN_SEC = 240.0
+SINGLE_LOSS_COOLDOWN_SEC = 90.0
 CONSECUTIVE_LOSS_LIMIT = 2
 
 _CONSEC_LOSS_STATE: dict[str, dict] = {}
@@ -3051,8 +3051,25 @@ def record_trade_exit_outcome(
             st["cooldown_reason"] = "COOLDOWN_CONSECUTIVE_LOSS"
         else:
             st["cooldown_until_ts"] = max(float(st.get("cooldown_until_ts") or 0.0), now_v + SINGLE_LOSS_COOLDOWN_SEC)
-            st["cooldown_reason"] = "COOLDOWN_AFTER_LOSS_3M"
+            st["cooldown_reason"] = "COOLDOWN_AFTER_LOSS"
     return dict(st)
+
+
+def get_last_loss_side(symbol: str) -> str:
+    sym = str(symbol or "DEFAULT").upper()
+    st = _CONSEC_LOSS_STATE.get(sym) or {}
+    return str(st.get("last_loss_side") or "").upper()
+
+
+def clear_loss_cooldown(symbol: str) -> None:
+    sym = str(symbol or "DEFAULT").upper()
+    st = _CONSEC_LOSS_STATE.get(sym)
+    if isinstance(st, dict):
+        st["consecutive_losses"] = 0
+        st["last_loss_side"] = ""
+        st["last_loss_ts"] = 0.0
+        st["cooldown_until_ts"] = 0.0
+        st["cooldown_reason"] = ""
 
 
 def check_loss_cooldown_reason(
@@ -3095,6 +3112,8 @@ def evaluate_symmetric_dual_channel_early_entry(
     has_pending_exit: bool = False,
     closed_15m=None,
     consecutive_loss_cooldown_until_ts: float = 0.0,
+    symbol: str = "",
+    last_loss_side: str = "",
 ) -> tuple[bool, str, str, dict]:
     """Symmetric LONG/SHORT dual-channel early entry (Channel A early ignition OR Channel B HTF breakout)."""
     side_u = str(side or "").upper()
@@ -3112,9 +3131,23 @@ def evaluate_symmetric_dual_channel_early_entry(
     if current_bar_ts > 0 and last_exit_bar_ts == current_bar_ts:
         return False, "BLOCKED_SAME_BAR_REENTRY", "同根K棒平倉後禁重開", {}
     now_val = float(now_ts if now_ts is not None else time.time())
+    _loss_cd_active = False
+    _loss_cd_rem = 0.0
+    _loss_cd_code = "COOLDOWN_CONSECUTIVE_LOSS"
     if float(consecutive_loss_cooldown_until_ts or 0.0) > now_val:
-        return False, "COOLDOWN_CONSECUTIVE_LOSS", "連續虧損觸發15分鐘冷卻保護", {
-            "cooldown_remaining_sec": round(float(consecutive_loss_cooldown_until_ts) - now_val, 1),
+        _loss_cd_active = True
+        _loss_cd_rem = round(float(consecutive_loss_cooldown_until_ts) - now_val, 1)
+    elif symbol:
+        _sym_cd, _sym_rem, _sym_code = check_loss_cooldown_reason(symbol, now_ts=now_val)
+        if _sym_cd:
+            _loss_cd_active = True
+            _loss_cd_rem = _sym_rem
+            _loss_cd_code = _sym_code
+    _eff_last_loss_side = str(last_loss_side or (get_last_loss_side(symbol) if symbol else "")).upper()
+    _opposite_reversal_candidate = bool(_loss_cd_active and _eff_last_loss_side in {"LONG", "SHORT"} and side_u != _eff_last_loss_side)
+    if _loss_cd_active and not _opposite_reversal_candidate:
+        return False, _loss_cd_code, "虧損冷卻保護中暫緩同向開倉", {
+            "cooldown_remaining_sec": _loss_cd_rem,
         }
     if float(cooldown_until_ts or 0.0) > now_val:
         return False, "BLOCKED_COOLDOWN_UNTIL_TS", "冷卻時間未到暫緩反手", {"cooldown_remaining_sec": round(float(cooldown_until_ts) - now_val, 1)}
@@ -3287,6 +3320,10 @@ def evaluate_symmetric_dual_channel_early_entry(
                     "close_1m": c1, "kc_upper": u1, "atr_1m": atr1,
                 }
             if e5_up_b or intrabar_htf_break_long:
+                if _opposite_reversal_candidate:
+                    if symbol:
+                        clear_loss_cooldown(symbol)
+                    _ch_b_meta["cooldown_early_unlocked"] = True
                 return True, "PERMIT_EARLY_CHANNEL_B_LONG", "通道B極速突破棕色線開多", _ch_b_meta
             return False, "BLOCK_LONG_EMA5_FLAT", "1M EMA5走平禁開多", {
                 "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_b, "channel": "B",
@@ -3297,10 +3334,20 @@ def evaluate_symmetric_dual_channel_early_entry(
                     "close_1m": c1, "kc_lower": l1, "atr_1m": atr1,
                 }
             if e5_dn_b or intrabar_htf_break_short:
+                if _opposite_reversal_candidate:
+                    if symbol:
+                        clear_loss_cooldown(symbol)
+                    _ch_b_meta["cooldown_early_unlocked"] = True
                 return True, "PERMIT_EARLY_CHANNEL_B_SHORT", "通道B極速跌破棕色線開空", _ch_b_meta
             return False, "BLOCK_SHORT_EMA5_FLAT", "1M EMA5走平禁開空", {
                 "ema5_delta": ema5_delta, "min_ema5_slope": min_slope_b, "channel": "B",
             }
+
+    # 若處於虧損冷卻期且未觸發反向通道 B 突破棕色線，維持冷卻攔截
+    if _loss_cd_active:
+        return False, _loss_cd_code, "虧損冷卻保護中暫緩開倉", {
+            "cooldown_remaining_sec": _loss_cd_rem,
+        }
 
     # ── 通道 A（早期趨勢點火：±8% 盤整過濾 ＋ 大週期未劇烈反向加速即放行）──
     if ema5_center_ratio < DUAL_CH_EMA5_CENTER_MIN:

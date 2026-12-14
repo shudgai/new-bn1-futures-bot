@@ -541,11 +541,6 @@ def evaluate_lobster_3m1m_entry(
 
         from core.services.entry_firewall import check_loss_cooldown_reason
         _cl_active, _cl_rem, _cl_reason = check_loss_cooldown_reason(symbol or "龙虾/USDT")
-        if _cl_active:
-            return None, _cl_reason, {
-                **evidence,
-                "cooldown_remaining_sec": _cl_rem,
-            }
 
         # 5M EMA 中軌唯一方向紅綠燈：1M 收盤在 5M EMA 同側且斜率順向或走平（非明顯逆向）
         adaptive_min_slope = 0.0
@@ -585,7 +580,7 @@ def evaluate_lobster_3m1m_entry(
         _probe_sides = [side_hint] if side_hint in {"LONG", "SHORT"} else ["LONG", "SHORT"]
         for _ps in _probe_sides:
             _dc_ok, _dc_code, _dc_msg, _dc_meta = evaluate_symmetric_dual_channel_early_entry(
-                _ps, closed_1m, closed_5m, quote_value, closed_15m=_closed_15m_arg,
+                _ps, closed_1m, closed_5m, quote_value, closed_15m=_closed_15m_arg, symbol=symbol or "龙虾/USDT",
             )
             if not _dc_ok and _dc_code in {"BLOCK_LONG_EMA5_FLAT", "BLOCK_SHORT_EMA5_FLAT", "BLOCK_CHANNEL_B_AT_EXTREME_BAND"} and _ps == side_hint:
                 return None, _dc_code, {**evidence, **_dc_meta}
@@ -597,7 +592,16 @@ def evaluate_lobster_3m1m_entry(
                 evidence["dual_channel_relay"] = True
                 evidence["counter_15m_trend"] = bool(_dc_meta.get("counter_15m_trend", False))
                 evidence["stagnant_bar_limit"] = int(_dc_meta.get("stagnant_bar_limit", 8))
+                if _dc_meta.get("cooldown_early_unlocked"):
+                    _cl_active = False
+                    evidence["cooldown_early_unlocked"] = True
                 break
+
+        if _cl_active:
+            return None, _cl_reason, {
+                **evidence,
+                "cooldown_remaining_sec": _cl_rem,
+            }
 
         # 多空嚴格對稱 EMA5 位置硬性確認（收盤價 ＋ 即時報價微緩衝 tick_tol，通道 A / B 皆須滿足）
         if side_hint in {"LONG", "SHORT"}:

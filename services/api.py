@@ -1358,10 +1358,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "結構反轉即時反手開空", "平多結構反轉且 5M 趨勢與防火牆全數通過，同根 K 線反手開空"
     if "BLOCK_CHANNEL_B_AT_EXTREME_BAND" in r:
         return "通道B外軌極端禁追價", "已收線收盤價衝出同側 1M KC 外軌超過 0.35 ATR，禁止在天花板追多／地板追空"
-    if "COOLDOWN_AFTER_LOSS_3M" in r:
-        return "單筆虧損3m短冷卻", "剛發生虧損平倉，強制進入 3 分鐘短冷卻，防止立刻追價重進"
+    if "COOLDOWN_AFTER_LOSS" in r:
+        return "單筆虧損90s短冷卻", "剛發生虧損平倉，強制進入 90 秒短冷卻（反向突破棕色線可提前解鎖）"
     if "COOLDOWN_CONSECUTIVE_LOSS" in r:
-        return "連虧冷卻保護(15m)", "連續 2 筆虧損或 15 分鐘內多空雙巴，強制進入 15 分鐘冷卻保護"
+        return "連虧冷卻保護(4m)", "連續 2 筆虧損或 4 分鐘內多空雙巴，進入 4 分鐘冷卻（反向突破棕色線可提前解鎖）"
     if "BLOCK_EMA5_IN_KC_CENTER_8PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_3PCT" in r or "BLOCK_EMA5_IN_KC_CENTER_5PCT" in r:
         return "EMA5貼中軌±8%盤整禁開", "1M EMA5 位於 1M KC 中軌 ±8% 窄幅盤整區，暫緩開倉"
     if "BLOCKED_HTF_STRONG_OPPOSING" in r:
