@@ -5050,6 +5050,8 @@ async def _run_step4_dry_run_pipeline(
                     or reason_upper.startswith("SHORT_WATERFALL_PROFIT_LOCK")
                     or reason_upper.startswith("SHORT_TRAIL_LOCK_EXIT")
                     or reason_upper.startswith("LONG_WATERFALL_BREAKDOWN_EXIT")
+                    or reason_upper.startswith("EXIT_TRUE_PEAK_PIVOT_")
+                    or reason_upper.startswith("EXIT_TRUE_VALLEY_PIVOT_")
                     or reason_upper.startswith("EXIT_PROFIT_3M_EMA3_TURN_")
                     or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
                     or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
