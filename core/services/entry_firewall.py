@@ -3930,6 +3930,94 @@ ENABLE_3M_EMA3_SWEET_SPOT_FILTER = True   # 分項 2：3M EMA3 甜蜜區間與�
 ENABLE_3M_KC_DIRECTION_FILTER = True      # 分項 3：3M KC 中軌方向防逆勢
 ENABLE_PULLBACK_CONFIRM_FILTER = True     # 分項 4：急跌/急漲回踩反抽確認
 ENABLE_5M_EMA10_ABOVE_MID_NO_LONG = True  # 作法 B：5M EMA10 位於通道中軌上方時預設不開多單
+ENABLE_EMA_FORBID_ENTRY_RULES = True      # EMA 禁開倉規則總開關（過熱乖離 / 均線壓制 / 剛交叉 / 糾纏盤整）
+MAX_EMA_EXTENDED_ATR = 1.5                # 價格距 3M EMA7 / 5M EMA7 / 5M EMA10 最大允許乖離（1.5 ATR）
+MIN_EMA_BUNDLE_SPREAD_PCT = 0.0005        # 3M EMA7 / 5M EMA7 / 5M EMA10 糾纏貼近門檻（0.05%）
+
+
+def check_ema_forbid_entry_rules(
+    side_u: str,
+    quote_val: float,
+    closed_3m,
+    closed_5m,
+    atr_1m: float = 0.0,
+) -> tuple[bool, str, str, dict]:
+    """EMA 禁開倉規則（多空 100% 鏡像對稱，符合任一禁止條件一律不開倉）：
+    1. 均線與中軌過度貼近／糾纏盤整 -> BLOCKED_EMA_NEAR_KC_MID
+    2. 均線跑高／壓低乖離過大 -> LONG_BLOCKED_EMA_EXTENDED_UP / SHORT_BLOCKED_EMA_EXTENDED_DOWN
+    3. 均線空頭壓制／多頭支撐 -> LONG_BLOCKED_EMA_BEARISH_PRESSURE / SHORT_BLOCKED_EMA_BULLISH_SUPPORT
+    4. 短線均線剛交叉轉弱／轉強 -> LONG_BLOCKED_EMA_CROSS_DOWN / SHORT_BLOCKED_EMA_CROSS_UP
+    """
+    if not ENABLE_EMA_FORBID_ENTRY_RULES or side_u not in {"LONG", "SHORT"}:
+        return True, "OK", "", {}
+    if closed_3m is None or len(closed_3m) < 2 or closed_5m is None or len(closed_5m) < 2:
+        return True, "OK", "", {}
+    if not (math.isfinite(quote_val) and quote_val > 0):
+        return True, "OK", "", {}
+    try:
+        e7_3m_s = (
+            closed_3m["ema7"].astype(float)
+            if "ema7" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=7, adjust=False).mean()
+        )
+        e7_5m_s = (
+            closed_5m["ema7"].astype(float)
+            if "ema7" in closed_5m.columns
+            else closed_5m["close"].astype(float).ewm(span=7, adjust=False).mean()
+        )
+        e10_5m_s = (
+            closed_5m["ema10"].astype(float)
+            if "ema10" in closed_5m.columns
+            else closed_5m["close"].astype(float).ewm(span=10, adjust=False).mean()
+        )
+        e7_3_c, e7_3_p = float(e7_3m_s.iloc[-1]), float(e7_3m_s.iloc[-2])
+        e7_5_c, e7_5_p = float(e7_5m_s.iloc[-1]), float(e7_5m_s.iloc[-2])
+        e10_5_c, e10_5_p = float(e10_5m_s.iloc[-1]), float(e10_5m_s.iloc[-2])
+        mid_3m = float(closed_3m["kc_middle"].iloc[-1]) if "kc_middle" in closed_3m.columns else 0.0
+    except (KeyError, TypeError, ValueError, IndexError):
+        return True, "OK", "", {}
+
+    if not all(math.isfinite(v) and v > 0 for v in (e7_3_c, e7_3_p, e7_5_c, e7_5_p, e10_5_c, e10_5_p)):
+        return True, "OK", "", {}
+
+    meta = {
+        "ema7_3m": round(e7_3_c, 8),
+        "ema7_5m": round(e7_5_c, 8),
+        "ema10_5m": round(e10_5_c, 8),
+        "mid_3m": round(mid_3m, 8),
+        "quote": round(quote_val, 8),
+    }
+
+    # 規則 3：均線與中軌過度貼近／糾纏盤整（多空皆禁）
+    bundle_spread_pct = (max(e7_3_c, e7_5_c, e10_5_c) - min(e7_3_c, e7_5_c, e10_5_c)) / e10_5_c
+    if mid_3m > 0 and bundle_spread_pct < MIN_EMA_BUNDLE_SPREAD_PCT and (abs(e7_3_c - mid_3m) / mid_3m) < 0.0008:
+        return False, "BLOCKED_EMA_NEAR_KC_MID", (
+            f"{side_u} / 3M/5M EMA糾纏貼近3M中軌(spread={bundle_spread_pct*100:.3f}%)，震盪模糊區禁開"
+        ), meta
+
+    # 規則 1：均線位置已跑高／壓低或價格乖離過大
+    atr_ok = math.isfinite(atr_1m) and atr_1m > 0
+    max_ext = MAX_EMA_EXTENDED_ATR * atr_1m if atr_ok else quote_val * 0.005
+    if side_u == "LONG":
+        if (quote_val - min(e7_3_c, e7_5_c, e10_5_c)) > max_ext:
+            return False, "LONG_BLOCKED_EMA_EXTENDED_UP", "LONG / 價格與EMA向上乖離過大，禁止追高開多", meta
+        # 規則 2：均線呈空頭或走弱壓制
+        if (e7_3_c < e10_5_c and e7_3_c <= e7_3_p and e10_5_c <= e10_5_p) or (quote_val < e7_3_c and quote_val < e10_5_c):
+            return False, "LONG_BLOCKED_EMA_BEARISH_PRESSURE", "LONG / 3M EMA7與5M EMA10空頭壓制，禁止開多", meta
+        # 規則 3b：短線均線剛向下交叉轉弱
+        if (e7_3_p >= e7_5_p and e7_3_c < e7_5_c) or (e7_3_p >= e10_5_p and e7_3_c < e10_5_c):
+            return False, "LONG_BLOCKED_EMA_CROSS_DOWN", "LONG / 3M EMA7剛下穿5M均線動能轉弱，禁止開多", meta
+    else:
+        if (max(e7_3_c, e7_5_c, e10_5_c) - quote_val) > max_ext:
+            return False, "SHORT_BLOCKED_EMA_EXTENDED_DOWN", "SHORT / 價格與EMA向下乖離過大，禁止追空", meta
+        # 規則 2：均線呈多頭或走強支撐
+        if (e7_3_c > e10_5_c and e7_3_c >= e7_3_p and e10_5_c >= e10_5_p) or (quote_val > e7_3_c and quote_val > e10_5_c):
+            return False, "SHORT_BLOCKED_EMA_BULLISH_SUPPORT", "SHORT / 3M EMA7與5M EMA10多頭支撐，禁止開空", meta
+        # 規則 3b：短線均線剛向上交叉轉強
+        if (e7_3_p <= e7_5_p and e7_3_c > e7_5_c) or (e7_3_p <= e10_5_p and e7_3_c > e10_5_c):
+            return False, "SHORT_BLOCKED_EMA_CROSS_UP", "SHORT / 3M EMA7剛上穿5M均線動能轉強，禁止開空", meta
+
+    return True, "OK", "", meta
 
 # ── 可調整之進場通道防呆參數（寬鬆起手，多空 100% 對稱）──
 MAX_KC_HALF_WIDTH_RATIO = 1.05            # 妖幣防追末端：偏離 1M KC 中軌不得超過通道半寬 105%（允許強勢貼軌，僅擋極端衝出外軌）
@@ -4753,6 +4841,9 @@ def final_entry_gate(
     de_ok, de_code, de_zh, de_meta = check_dual_ema_resonance(side_u, quote_val, closed_3m, closed_5m, atr_1m)
     if not de_ok:
         return False, de_code, de_zh, de_meta
+    ef_ok, ef_code, ef_zh, ef_meta = check_ema_forbid_entry_rules(side_u, quote_val, closed_3m, closed_5m, atr_1m)
+    if not ef_ok:
+        return False, ef_code, ef_zh, ef_meta
     ex_ok, ex_code, ex_zh, ex_meta = check_3m_ema3_mid_expansion(
         side_u,
         closed_3m,

@@ -5046,6 +5046,7 @@ async def _run_step4_dry_run_pipeline(
                     or reason_upper.startswith("EXIT_PLAN_B_BREAKEVEN_GUARD")
                     or reason_upper.startswith("EXIT_5M_EMA10_DIRECTION_REVERSED_")
                     or reason_upper.startswith("EXIT_3M_EMA3_KC_MID_REVERSAL_")
+                    or reason_upper.startswith("EXIT_3M_STRUCTURE_BREAK_")
                     or reason_upper.startswith("EXIT_PROFIT_3M_EMA3_TURN_")
                     or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
                     or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")

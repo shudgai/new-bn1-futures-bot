@@ -28,6 +28,11 @@ EXIT_EMA_BREAK_BUFFER_PCT = 0.0008          # 收盤站穩/跌破 5M EMA10 或 3
 TRAIL_BY_3M_EMA3_ON_EXPANSION = True        # 順勢乖離擴大時不主動全平，改將移動停利線單向追蹤 3M EMA3 緩衝區
 TRAIL_3M_EMA3_BUFFER_PCT = 0.0010           # 順勢擴張時追蹤 3M EMA3 外側之緩衝比例（預設 0.10%）
 
+# ── 持倉結構破壞平倉與防秒平開關（移除 1M 短線出口與固定百分比硬止損）──
+ENABLE_1M_WATERFALL_EXIT = False             # 移除 1M 級別即時大瀑布／短線平倉出口
+ENABLE_FIXED_HARD_SL_8PCT = False            # 取消固定 -8.0% 百分比硬止損，改為純 3M/5M 結構破壞認錯
+MIN_HOLD_3M_BARS_BEFORE_STRUCT_EXIT = 2      # 剛開倉緩衝保護：至少等待 2 根 3M 收盤確認（除非結構已明顯反轉）
+
 # ── 作法 B（改方向平倉 + 保護性防線）開關與參數 ──
 ENABLE_PLAN_B_EMA10_DIRECTION_EXIT = False  # 關閉簡化保本，全面啟用平滑遞進鎖利表（Monotonic Ratchet）＋ A 方案 3M 結構 OR 並行
 PLAN_B_BREAKEVEN_TRIGGER_ROE = 6.0          # 浮盈拉開達 +6.0% ROE 後啟動移動保本防線
@@ -423,7 +428,7 @@ def evaluate_lobster_tick_emergency_exit(
             except (TypeError, ValueError):
                 pass
 
-        if single_waterfall or two_bar_waterfall:
+        if ENABLE_1M_WATERFALL_EXIT and (single_waterfall or two_bar_waterfall):
             extra["exit_in_flight"] = True
             return {
                 "reason": f"EXIT_INTRABAR_WATERFALL_{side_u}",
@@ -436,8 +441,8 @@ def evaluate_lobster_tick_emergency_exit(
                 "trigger_emergency_cooldown": bool(net_roi_pct is not None and net_roi_pct < 0),
             }
 
-    # (2) 無條件硬止損天花板（ROE <= -8.0%）
-    if net_roi_pct is not None and math.isfinite(net_roi_pct) and net_roi_pct <= -8.0:
+    # (2) 固定百分比硬止損（已依規則關閉 ENABLE_FIXED_HARD_SL_8PCT = False，保留原碼可一鍵回退）
+    if ENABLE_FIXED_HARD_SL_8PCT and net_roi_pct is not None and math.isfinite(net_roi_pct) and net_roi_pct <= -8.0:
         extra["exit_in_flight"] = True
         return {
             "reason": "EXIT_HARD_SL_ROE_8PCT",
@@ -497,9 +502,9 @@ def evaluate_lobster_tick_emergency_exit(
             "lock_floor_price": lock_price,
             "re_entry_count_in_wave": re_cnt,
             "rule": (
-                f"硬止損 -8.0%｜第{tier}階鎖利（最高淨ROI +{peak_net_roi_pct:.2f}% / 鎖利底線 +{current_lock_floor_roi:.2f}%）"
+                f"3M/5M 結構破壞監控中 ＋ 移動鎖利｜第{tier}階（最高淨ROI +{peak_net_roi_pct:.2f}% / 鎖利底線 +{current_lock_floor_roi:.2f}%）"
                 if tier > 0
-                else f"硬止損 -8.0%｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +5.0%）"
+                else f"3M/5M 結構破壞監控中 ＋ 移動鎖利（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +5.0%）"
             ),
         }
 
@@ -578,6 +583,63 @@ def evaluate_lobster_tick_emergency_exit(
             _c5, _p5 = float(_e5_pre_s.iloc[-1]), float(_e5_pre_s.iloc[-2])
             if math.isfinite(_c5) and math.isfinite(_p5) and _c5 > 0 and _p5 > 0:
                 e5_c, e5_p, e5_valid = _c5, _p5, True
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    # ── 【純粹 3M 領先結構破壞平倉（唯一虧損認錯條件，含剛開倉 3M 緩衝保護，多空 100% 對稱）】──
+    if closed_3m_pre is not None and len(closed_3m_pre) >= 2 and "kc_middle" in closed_3m_pre.columns:
+        try:
+            m3_c = float(closed_3m_pre["kc_middle"].iloc[-1])
+            m3_p = float(closed_3m_pre["kc_middle"].iloc[-2])
+            c3_c = float(closed_3m_pre["close"].iloc[-1])
+            c3_p = float(closed_3m_pre["close"].iloc[-2])
+            e7_3_s = (
+                closed_3m_pre["ema7"].astype(float)
+                if "ema7" in closed_3m_pre.columns
+                else closed_3m_pre["close"].astype(float).ewm(span=7, adjust=False).mean()
+            )
+            e7_3_c = float(e7_3_s.iloc[-1])
+            # 剛開倉緩衝保護：若仍在進場後前 1~2 根 3M 內且領先結構未明確反轉，不輕易平倉
+            _bars_held_3m = 99
+            if _entry_ts_ms_guard > 0 and "timestamp" in closed_3m_pre.columns:
+                _t3_raw = float(closed_3m_pre["timestamp"].iloc[-1])
+                _t3_ms = int(_t3_raw * 1000.0) if (0 < _t3_raw < 1e11) else int(_t3_raw)
+                if _t3_ms > 0:
+                    _bars_held_3m = max(0, (_t3_ms - _entry_ts_ms_guard) // 180_000)
+
+            if all(math.isfinite(v) and v > 0 for v in (m3_c, m3_p, c3_c, c3_p, e7_3_c)):
+                if side_u == "LONG":
+                    struct_turned = m3_c < m3_p
+                    two_bars_below = (c3_c < m3_c) and (c3_p < m3_p)
+                    ema7_below_ema10 = bool(e5_valid and e7_3_c < e5_c)
+                    if struct_turned and (c3_c < m3_c) and (ema7_below_ema10 or two_bars_below):
+                        if _bars_held_3m >= MIN_HOLD_3M_BARS_BEFORE_STRUCT_EXIT or struct_turned:
+                            extra["exit_in_flight"] = True
+                            return {
+                                "reason": "EXIT_3M_STRUCTURE_BREAK_LONG",
+                                "zh_label": "結構破壞平多(3M領先結構反轉)",
+                                "exit_category": "STRUCTURE_BREAK_EXIT",
+                                "direct_market_exit": True,
+                                "reduce_only": True,
+                                "reduceOnly": True,
+                                "order_type": "MARKET",
+                            }
+                else:
+                    struct_turned = m3_c > m3_p
+                    two_bars_above = (c3_c > m3_c) and (c3_p > m3_p)
+                    ema7_above_ema10 = bool(e5_valid and e7_3_c > e5_c)
+                    if struct_turned and (c3_c > m3_c) and (ema7_above_ema10 or two_bars_above):
+                        if _bars_held_3m >= MIN_HOLD_3M_BARS_BEFORE_STRUCT_EXIT or struct_turned:
+                            extra["exit_in_flight"] = True
+                            return {
+                                "reason": "EXIT_3M_STRUCTURE_BREAK_SHORT",
+                                "zh_label": "結構破壞平空(3M領先結構反轉)",
+                                "exit_category": "STRUCTURE_BREAK_EXIT",
+                                "direct_market_exit": True,
+                                "reduce_only": True,
+                                "reduceOnly": True,
+                                "order_type": "MARKET",
+                            }
         except (KeyError, TypeError, ValueError, IndexError):
             pass
 

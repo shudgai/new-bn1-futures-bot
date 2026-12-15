@@ -1386,6 +1386,22 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "LONG_BLOCKED_EMA_EXTENDED_UP" in r:
+        return "EMA向上乖離過大禁多", "價格與 3M EMA7 / 5M EMA7 / 5M EMA10 向上乖離過大，禁止追高開多"
+    if "SHORT_BLOCKED_EMA_EXTENDED_DOWN" in r:
+        return "EMA向下乖離過大禁空", "價格與 3M EMA7 / 5M EMA7 / 5M EMA10 向下乖離過大，禁止追空"
+    if "LONG_BLOCKED_EMA_BEARISH_PRESSURE" in r:
+        return "EMA空頭壓制禁多", "3M EMA7 在 5M EMA10 下方走弱或價格受壓於均線群下方，禁止開多"
+    if "SHORT_BLOCKED_EMA_BULLISH_SUPPORT" in r:
+        return "EMA多頭支撐禁空", "3M EMA7 在 5M EMA10 上方走強或價格位於均線群上方支撐，禁止開空"
+    if "LONG_BLOCKED_EMA_CROSS_DOWN" in r:
+        return "3M EMA7剛下穿轉弱禁多", "3M EMA7 由上往下穿破 5M EMA7/10 動能轉弱，禁止立即開多"
+    if "SHORT_BLOCKED_EMA_CROSS_UP" in r:
+        return "3M EMA7剛上穿轉強禁空", "3M EMA7 由下往上穿破 5M EMA7/10 動能轉強，禁止立即開空"
+    if "BLOCKED_EMA_NEAR_KC_MID" in r:
+        return "EMA糾纏貼近中軌禁開", "3M EMA7 / 5M EMA7 / 5M EMA10 價差極小且緊貼 3M KC 中軌，震盪模糊區禁開"
+    if "EXIT_3M_STRUCTURE_BREAK" in r:
+        return "結構破壞平倉", "3M KC 中軌反轉且 3M 收盤明確破線確認，執行結構破壞平倉"
     if "WAIT_COOLDOWN" in r:
         return "A方案等待平倉冷卻", "平倉歸零後須滿指定 1M 收線根數才評估反向開倉"
     if "WAIT_BIAS_CONVERGE" in r:
@@ -1557,7 +1573,7 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     if "BLOCK_3M_EMA3_BULLISH_SUPPORT" in r:
         return "3M_EMA3仍向上支撐禁空", "已收線 3M EMA3 仍向上支撐，禁止逆勢開空"
     if "WAIT_POSITION_OP" in r:
-        return "持倉監控中", "目前已有持倉，由 7 階無條件直通鎖利與 1M 中軌/反側外軌出口即時監控中"
+        return "持倉監控中", "目前已有持倉，由 3M/5M 結構破壞監控中 ＋ 移動鎖利即時保護"
     if "EXIT_7TIER_LOCK_T" in r:
         return "7階無條件直通鎖利平倉", "淨 ROI 跌破前後端共用鎖利底線 current_lock_floor_roi，無視 5M 均線直接市價全平"
     if "EXIT_1M_MID_CROSS" in r:
