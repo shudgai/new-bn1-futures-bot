@@ -187,18 +187,18 @@ def test_dual_ema_entry_resonance_long_and_short():
     from core.services.entry_firewall import check_dual_ema_resonance
 
     df3_bull = pd.DataFrame({"close": [0.00980, 0.00990], "ema3": [0.00985, 0.00992]})
-    df5_bull = pd.DataFrame({"close": [0.00975, 0.00985], "ema5": [0.00980, 0.00985]})
+    df5_bull = pd.DataFrame({"close": [0.00975, 0.00985], "ema10": [0.00980, 0.00985]})
     ok_l, code_l, _, _ = check_dual_ema_resonance("LONG", 0.00996, df3_bull, df5_bull, 0.00010)
     assert ok_l is True and code_l == ""
 
-    # 逆勢開多（5M EMA5 明顯向下）必擋
-    df5_bear = pd.DataFrame({"close": [0.01010, 0.00995], "ema5": [0.01005, 0.00998]})
+    # 逆勢開多（5M EMA10 明顯向下）必擋
+    df5_bear = pd.DataFrame({"close": [0.01010, 0.00995], "ema10": [0.01005, 0.00998]})
     ok_l_blk, code_l_blk, _, _ = check_dual_ema_resonance("LONG", 0.00996, df3_bull, df5_bear, 0.00010)
     assert ok_l_blk is False and code_l_blk == "BLOCKED_DUAL_EMA_TREND_MISMATCH"
 
     # 空單完全對稱
     df3_bear = pd.DataFrame({"close": [0.01020, 0.01010], "ema3": [0.01015, 0.01008]})
-    df5_bear2 = pd.DataFrame({"close": [0.01025, 0.01015], "ema5": [0.01020, 0.01015]})
+    df5_bear2 = pd.DataFrame({"close": [0.01025, 0.01015], "ema10": [0.01020, 0.01015]})
     ok_s, code_s, _, _ = check_dual_ema_resonance("SHORT", 0.01004, df3_bear, df5_bear2, 0.00010)
     assert ok_s is True and code_s == ""
 
@@ -218,7 +218,7 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
         "is_closed": [True, True, True],
     })
     df3_turn_up = pd.DataFrame({"close": [0.00990, 0.00992], "ema3": [0.00988, 0.00991], "is_closed": [True, True]})
-    df5_down = pd.DataFrame({"close": [0.01010, 0.01005], "ema5": [0.01008, 0.01005], "is_closed": [True, True]})
+    df5_down = pd.DataFrame({"close": [0.01010, 0.01005], "ema10": [0.01008, 0.01005], "is_closed": [True, True]})
 
     # 階段 A（空單，peak_roe < 5%）：5M EMA5 向下且收盤 < 5M EMA5 - 0.25*ATR -> 續抱防洗
     pos_s_a = {"side": "SHORT", "entry_price": 0.01000, "leverage": 5.0, "extra": {"peak_net_roi_pct": 2.0}}
@@ -241,7 +241,7 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
         "is_closed": [True, True, True],
     })
     df3_turn_dn = pd.DataFrame({"close": [0.01010, 0.01008], "ema3": [0.01012, 0.01009], "is_closed": [True, True]})
-    df5_up = pd.DataFrame({"close": [0.00990, 0.00995], "ema5": [0.00992, 0.00995], "is_closed": [True, True]})
+    df5_up = pd.DataFrame({"close": [0.00990, 0.00995], "ema10": [0.00992, 0.00995], "is_closed": [True, True]})
     pos_l_b = {"side": "LONG", "entry_price": 0.00990, "leverage": 5.0, "extra": {"peak_net_roi_pct": 6.0}}
     reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.01005, frame_3m=df3_turn_dn, frame_5m=df5_up)
     assert reason_lb == "EXIT_PROFIT_3M_EMA3_TURN_LONG"

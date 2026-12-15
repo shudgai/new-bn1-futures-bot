@@ -1391,13 +1391,13 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     if "BLOCKED_TOO_CLOSE_TO_LOWER_KC" in r:
         return "貼近1M下軌禁追空", "現價位於 1M KC 下半通道 >=80% 位置，防地板反抽禁止追空"
     if "BLOCKED_DUAL_EMA_TREND_MISMATCH" in r:
-        return "雙線(5M+3M)趨勢未共鳴禁開", "5M EMA5 與 3M EMA3 未同步多空排列或價格未同側共鳴，禁止開倉"
+        return "雙線(5M10+3M3)趨勢未共鳴禁開", "5M EMA10 與 3M EMA3 未同步多空排列或價格未同側共鳴，禁止開倉"
     if "EXIT_5M_EMA5_STRUCTURE_BREAK" in r:
-        return "5M EMA5深層護城河破位平倉", "低浮盈階段價格實質突破 5M EMA5 深層護城河且斜率反轉，執行結構平倉"
+        return "5M EMA10深層護城河破位平倉", "低浮盈階段價格實質突破 5M EMA10 深層護城河且斜率反轉，執行結構平倉"
     if "EXIT_PROFIT_3M_EMA3_TURN" in r:
-        return "高浮盈3M EMA3轉折鎖利平倉", "曾達 +5% 以上浮盈後，3M EMA3 拐頭穿破（或破 5M EMA5），第一時間鎖利逃頂/抄底"
+        return "高浮盈3M EMA3轉折鎖利平倉", "曾達 +5% 以上浮盈後，3M EMA3 拐頭穿破（或破 5M EMA10），第一時間鎖利逃頂/抄底"
     if "HOLD_5M_EMA5_DEEP_MOAT_INTACT" in r:
-        return "5M EMA5深層護城河保護續抱", "低浮盈階段 5M EMA5 趨勢護城河仍完好，忽略 1M 短線洗盤繼續抱單"
+        return "5M EMA10深層護城河保護續抱", "低浮盈階段 5M EMA10 趨勢護城河仍完好，忽略 1M 短線洗盤繼續抱單"
     if "EXIT_INTRABAR_WATERFALL" in r:
         return "盤中反向大瀑布即時平倉", "盤中單根>=1.5 ATR(或0.9%)或雙根>=2.0 ATR反向瀑布，最高優先級市價平倉"
     if "EXIT_HARD_SL_ROE_8PCT" in r:
@@ -2748,7 +2748,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
 
                 _b5 = (_ts_ms // 300_000).astype("int64") * 300_000
                 _g5 = _df_c.assign(_b5=_b5).groupby("_b5", sort=True)["close"].last()
-                _ema5_5m_s = _g5.astype(float).ewm(span=5, adjust=False).mean()
+                _ema5_5m_s = _g5.astype(float).ewm(span=10, adjust=False).mean()
                 _b5_keys = list(_ema5_5m_s.index)
                 _b5_vals = list(_ema5_5m_s.values)
 

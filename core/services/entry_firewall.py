@@ -4423,9 +4423,9 @@ def check_dual_ema_resonance(
             else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
         )
         e5_s = (
-            closed_5m["ema5"].astype(float)
-            if "ema5" in closed_5m.columns
-            else closed_5m["close"].astype(float).ewm(span=5, adjust=False).mean()
+            closed_5m["ema10"].astype(float)
+            if "ema10" in closed_5m.columns
+            else closed_5m["close"].astype(float).ewm(span=10, adjust=False).mean()
         )
         ema3_curr, ema3_prev = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
         ema5_curr, ema5_prev = float(e5_s.iloc[-1]), float(e5_s.iloc[-2])

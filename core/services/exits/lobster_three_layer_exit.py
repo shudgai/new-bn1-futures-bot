@@ -352,9 +352,9 @@ def evaluate_lobster_tick_emergency_exit(
     if closed_5m_pre is not None and len(closed_5m_pre) >= 2:
         try:
             _e5_pre_s = (
-                closed_5m_pre["ema5"].astype(float)
-                if "ema5" in closed_5m_pre.columns
-                else closed_5m_pre["close"].astype(float).ewm(span=5, adjust=False).mean()
+                closed_5m_pre["ema10"].astype(float)
+                if "ema10" in closed_5m_pre.columns
+                else closed_5m_pre["close"].astype(float).ewm(span=10, adjust=False).mean()
             )
             _c5, _p5 = float(_e5_pre_s.iloc[-1]), float(_e5_pre_s.iloc[-2])
             if math.isfinite(_c5) and math.isfinite(_p5) and _c5 > 0 and _p5 > 0:
@@ -375,7 +375,7 @@ def evaluate_lobster_tick_emergency_exit(
                     extra["exit_in_flight"] = True
                     return {
                         "reason": "EXIT_5M_EMA5_STRUCTURE_BREAK_SHORT",
-                        "zh_label": "5M EMA5深層護城河破位平空",
+                        "zh_label": "5M EMA10深層護城河破位平空",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,
                         "reduce_only": True,
@@ -390,7 +390,7 @@ def evaluate_lobster_tick_emergency_exit(
                     extra["exit_in_flight"] = True
                     return {
                         "reason": "EXIT_5M_EMA5_STRUCTURE_BREAK_LONG",
-                        "zh_label": "5M EMA5深層護城河破位平多",
+                        "zh_label": "5M EMA10深層護城河破位平多",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,
                         "reduce_only": True,
