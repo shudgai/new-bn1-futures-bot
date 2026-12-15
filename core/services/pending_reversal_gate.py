@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional, Tuple
 ENABLE_TWO_STAGE_REVERSAL_PLAN_A = True    # 總開關：啟用 A 方案兩段式轉向平倉與反向開倉閘門
 ENABLE_PLAN_A_LONG_REVERSAL = True         # 多單方向獨立開關（空轉多）
 ENABLE_PLAN_A_SHORT_REVERSAL = True        # 空單方向獨立開關（多轉空）
+ENABLE_WATERFALL_PENDING_REVERSAL = True   # 急衝大瀑布反轉平倉後是否登記 PendingReversal（仍須過冷卻與乖離收斂）
 PENDING_REV_3M_FAST_EMA_SPAN = 7           # 3M 快線週期（預設 7 即 3M EMA7，可切 3 比較 EMA3）
 PENDING_REV_5M_MA_SPAN = 7                 # 5M 順逆風參考均線週期（預設 7 即 5M EMA7，對齊 ema7_5m）
 PENDING_REV_MAX_WAIT_BARS = 4              # 最大等待已收盤 1M K 棒數（3~5 根可調），逾時自動作廢
@@ -68,6 +69,35 @@ def get_pending_reversal(symbol: str) -> Optional[PendingReversal]:
 
 def clear_pending_reversal(symbol: str) -> None:
     _PENDING_REVERSALS.pop(_norm_sym(symbol), None)
+
+
+def should_register_pending_reversal(exit_reason: str, closed_side: str) -> Optional[str]:
+    """判斷該平倉原因是否應登記待觀察反向意圖（回傳目標方向 'LONG'/'SHORT' 或 None）。
+    - 3M 快線穿中軌轉向平倉：一律登記反向。
+    - 反向大瀑布急衝平倉：由 ENABLE_WATERFALL_PENDING_REVERSAL 控制是否登記。
+    - 純鎖利、保本、硬止損：不登記，避免洗盤誤觸發。
+    """
+    if not ENABLE_TWO_STAGE_REVERSAL_PLAN_A:
+        return None
+    r = str(exit_reason or "").upper()
+    s = str(closed_side or "").upper()
+    if s not in {"LONG", "SHORT"}:
+        if "LONG" in r:
+            s = "LONG"
+        elif "SHORT" in r:
+            s = "SHORT"
+        else:
+            return None
+    target = "SHORT" if s == "LONG" else "LONG"
+    if (target == "LONG" and not ENABLE_PLAN_A_LONG_REVERSAL) or (
+        target == "SHORT" and not ENABLE_PLAN_A_SHORT_REVERSAL
+    ):
+        return None
+    if "EXIT_3M_EMA3_KC_MID_REVERSAL" in r:
+        return target
+    if ENABLE_WATERFALL_PENDING_REVERSAL and "EXIT_INTRABAR_WATERFALL" in r:
+        return target
+    return None
 
 
 def clear_all_pending_reversals() -> None:

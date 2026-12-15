@@ -127,3 +127,14 @@ def test_ema7_vs_ema3_switch_5m_tie_exit_in_flight_and_defense_priority():
     reason_sl, _, meta_sl = evaluate_lobster_three_layer_exit(_mk_1m(t0 + 60_000, 0.998), pos_sl, 0.998, frame_3m=df3_dual)
     assert reason_sl == "EXIT_HARD_SL_ROE_8PCT"
     assert "register_pending_reversal_side" not in meta_sl
+
+
+def test_should_register_pending_reversal_policy():
+    """驗證僅轉向平倉與大瀑布急衝平倉登記 PendingReversal；硬止損、保本、鎖利不誤登記。"""
+    from core.services.pending_reversal_gate import should_register_pending_reversal
+
+    assert should_register_pending_reversal("EXIT_3M_EMA3_KC_MID_REVERSAL_LONG", "LONG") == "SHORT"
+    assert should_register_pending_reversal("EXIT_INTRABAR_WATERFALL_SHORT", "SHORT") == "LONG"
+    assert should_register_pending_reversal("EXIT_HARD_SL_ROE_8PCT", "LONG") is None
+    assert should_register_pending_reversal("EXIT_PLAN_B_BREAKEVEN_GUARD", "SHORT") is None
+    assert should_register_pending_reversal("EXIT_TRAILING_PROFIT_LOCK", "LONG") is None
