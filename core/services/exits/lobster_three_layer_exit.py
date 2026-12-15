@@ -581,6 +581,31 @@ def evaluate_lobster_tick_emergency_exit(
         except (KeyError, TypeError, ValueError, IndexError):
             pass
 
+    # ── 【A 方案第一階段：3M EMA3 穿越黑色 3M KC 中軌轉向平倉（先平倉、登記 PendingReversal，不直接反手）】──
+    try:
+        from core.services.pending_reversal_gate import (
+            ENABLE_TWO_STAGE_REVERSAL_PLAN_A,
+            detect_3m_ema3_kc_mid_cross,
+        )
+    except Exception:
+        ENABLE_TWO_STAGE_REVERSAL_PLAN_A = False
+        detect_3m_ema3_kc_mid_cross = None
+
+    if ENABLE_TWO_STAGE_REVERSAL_PLAN_A and detect_3m_ema3_kc_mid_cross is not None and closed_3m_pre is not None:
+        cross_dir = detect_3m_ema3_kc_mid_cross(closed_3m_pre)
+        if (side_u == "LONG" and cross_dir == "SHORT") or (side_u == "SHORT" and cross_dir == "LONG"):
+            extra["exit_in_flight"] = True
+            return {
+                "reason": f"EXIT_3M_EMA3_KC_MID_REVERSAL_{side_u}",
+                "zh_label": f"A方案3M EMA3穿中軌轉向{side_zh}",
+                "exit_category": "TWO_STAGE_REVERSAL_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "reduceOnly": True,
+                "order_type": "MARKET",
+                "register_pending_reversal_side": cross_dir,
+            }
+
     if c1 > 0 and e5_valid:
         peak_roe_latched = float(extra.get("peak_net_roi_pct") or 0.0)
         stage_b_locked = bool(extra.get("stage_b_locked", False)) or (peak_roe_latched >= 5.0)

@@ -1386,6 +1386,20 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "PENDING_REV_WAIT_COOLDOWN" in r:
+        return "A方案等待平倉冷卻", "轉向平倉後至少間隔 1 根完整收線才評估反向開倉，防同根劇烈波動反覆進出"
+    if "PENDING_REV_WAIT_DEVIATION_CONVERGE" in r:
+        return "A方案等待乖離收斂", "待觀察反向意圖仍處於 1M 中軌乖離過大或擴張中，暫緩等待收斂後放行"
+    if "PENDING_REV_EXPIRED" in r:
+        return "A方案反向意圖逾時作廢", "超過最大等待 K 棒數仍未滿足進場條件，自動清除待觀察反向意圖"
+    if "PENDING_REV_STRUCTURE_INVALIDATED" in r:
+        return "A方案結構失效作廢", "3M EMA3 重新穿回原方向使轉向結構失效，自動清除待觀察反向意圖"
+    if "PENDING_REV_PASS_WITH_5M" in r:
+        return "A方案順5M標準倉放行", "通過冷卻與乖離收斂確認且順 5M 方向，以標準倉位(1.0x)放行反向開倉"
+    if "PENDING_REV_PASS_COUNTER_5M_REDUCED" in r:
+        return "A方案逆5M減碼放行", "通過冷卻與乖離收斂確認但逆 5M 方向，以保守減碼倉位(0.5x)放行反向開倉"
+    if "EXIT_3M_EMA3_KC_MID_REVERSAL" in r:
+        return "A方案3M EMA3穿中軌轉向平倉", "3M EMA3 反向穿越 3M KC 中軌，先平倉並登記待觀察反向意圖（不直接反手）"
     if "BLOCK_5M_EMA10_FLAT_DEADZONE" in r:
         return "5M EMA10橫盤死區禁開", "5M EMA10 斜率處於死區（橫盤走平），無持倉不新開倉"
     if "BLOCK_LONG_5M_EMA10_ABOVE_MID" in r:

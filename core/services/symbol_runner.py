@@ -3932,8 +3932,12 @@ async def _run_step4_dry_run_pipeline(
                 )
                 return
 
-        is_pivot_flip_intent = intent.reason.startswith("TRUE_PIVOT_FLIP_")
-        lobster_htf_reversal_bypass = _lobster_confirmed_opposite_htf_reversal(
+        try:
+            from core.services.pending_reversal_gate import ENABLE_TWO_STAGE_REVERSAL_PLAN_A as _plan_a_enabled
+        except Exception:
+            _plan_a_enabled = False
+        is_pivot_flip_intent = (not _plan_a_enabled) and intent.reason.startswith("TRUE_PIVOT_FLIP_")
+        lobster_htf_reversal_bypass = (not _plan_a_enabled) and _lobster_confirmed_opposite_htf_reversal(
             symbol, sm, frame, intent.side, current_bar_open_ms,
         )
         from core.services.ma5_entry_slope import quote_adjusted_entry_mas
@@ -5041,6 +5045,7 @@ async def _run_step4_dry_run_pipeline(
                     or reason_upper.startswith("EXIT_3M_EMA3_CONVERGENCE_DEFENSE_")
                     or reason_upper.startswith("EXIT_PLAN_B_BREAKEVEN_GUARD")
                     or reason_upper.startswith("EXIT_5M_EMA10_DIRECTION_REVERSED_")
+                    or reason_upper.startswith("EXIT_3M_EMA3_KC_MID_REVERSAL_")
                     or reason_upper.startswith("EXIT_PROFIT_3M_EMA3_TURN_")
                     or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
                     or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
