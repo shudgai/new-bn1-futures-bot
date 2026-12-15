@@ -356,3 +356,39 @@ def test_kc_end_60pct_3m_kc_direction_and_narrow_width_guards():
     df3_up = pd.DataFrame({"close": [0.995, 0.999], "kc_middle": [0.996, 0.998], "ema3": [1.000, 0.999]})
     ok_s3, c_s3, _, _ = final_entry_gate("SHORT", df1_s, 0.998, closed_3m=df3_up)
     assert ok_s3 is False and c_s3 == "BLOCK_SHORT_3M_KC_UP"
+
+
+def test_3m_ema3_mid_distance_and_expansion_guard():
+    """驗證 3M EMA3 距 3M KC 中軌最小乖離(>=25%半寬)與持續往外擴張確認（多空 100% 對稱）。"""
+    from core.services.entry_firewall import check_3m_ema3_mid_expansion
+
+    for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
+        # A. 離中軌過近 (< 25% 半寬) -> BLOCK_3M_EMA3_TOO_CLOSE_TO_MID
+        df3_close = pd.DataFrame({
+            "close": [1.000, 1.000 + 0.001 * s],
+            "kc_middle": [1.000, 1.000],
+            "kc_upper": [1.010, 1.010],
+            "ema3": [1.000 + 0.001 * s, 1.000 + 0.002 * s],  # dist = 0.002 = 20% < 25%
+        })
+        ok_c, code_c, _, _ = check_3m_ema3_mid_expansion(side, df3_close)
+        assert ok_c is False and code_c == "BLOCK_3M_EMA3_TOO_CLOSE_TO_MID"
+
+        # B. 距離足夠 (>= 25% 半寬) 但未往外擴張 (dist_now <= dist_prev) -> BLOCK_3M_EMA3_NOT_EXPANDING
+        df3_shrink = pd.DataFrame({
+            "close": [1.000 + 0.005 * s, 1.000 + 0.004 * s],
+            "kc_middle": [1.000, 1.000],
+            "kc_upper": [1.010, 1.010],
+            "ema3": [1.000 + 0.005 * s, 1.000 + 0.004 * s],  # dist 0.005 -> 0.004 (收斂)
+        })
+        ok_s, code_s, _, _ = check_3m_ema3_mid_expansion(side, df3_shrink)
+        assert ok_s is False and code_s == "BLOCK_3M_EMA3_NOT_EXPANDING"
+
+        # C. 甜蜜區間：順勢側且距離 >= 25% 半寬並持續往外擴張 -> PASS
+        df3_expand = pd.DataFrame({
+            "close": [1.000 + 0.003 * s, 1.000 + 0.0045 * s],
+            "kc_middle": [1.000, 1.000],
+            "kc_upper": [1.010, 1.010],
+            "ema3": [1.000 + 0.003 * s, 1.000 + 0.0045 * s],  # dist 0.003 -> 0.0045 (擴張)
+        })
+        ok_p, code_p, _, _ = check_3m_ema3_mid_expansion(side, df3_expand)
+        assert ok_p is True and code_p == "OK"

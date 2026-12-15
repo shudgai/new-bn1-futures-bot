@@ -3924,8 +3924,74 @@ def check_emergency_sl_cooldown(
 
 
 # 可調整之進場通道防呆參數（多空 100% 對稱）
-MAX_KC_HALF_WIDTH_RATIO = 0.60  # 禁止追在 KC 通道末端（偏離 1M KC 中軌不得超過通道半寬 60%）
-MIN_KC_WIDTH_PCT = 0.006        # 窄幅箱體震盪過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（預設 0.6%）
+MAX_KC_HALF_WIDTH_RATIO = 0.60         # 禁止追在 KC 通道末端（偏離 1M KC 中軌不得超過通道半寬 60%）
+MIN_KC_WIDTH_PCT = 0.006               # 窄幅箱體震盪過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（預設 0.6%）
+MIN_3M_EMA3_MID_DIST_RATIO = 0.25      # 3M EMA3 距 3M KC 中軌最小乖離門檻（預設 3M 通道半寬之 25%）
+MIN_3M_EMA3_EXPAND_DELTA_RATIO = 0.01  # 3M EMA3 往外擴張最小增量（預設 3M 通道半寬之 1%，過濾 1 tick 抖動）
+
+
+def check_3m_ema3_mid_expansion(
+    side_u: str,
+    closed_3m,
+    *,
+    min_dist_ratio: float = MIN_3M_EMA3_MID_DIST_RATIO,
+    min_expand_ratio: float = MIN_3M_EMA3_EXPAND_DELTA_RATIO,
+) -> tuple[bool, str, str, dict]:
+    """3M EMA3 離 3M KC 中軌最小乖離與往外擴張動能確認（多空 100% 對稱）。"""
+    if side_u not in {"LONG", "SHORT"} or closed_3m is None or len(closed_3m) < 2:
+        return True, "OK", "", {}
+    if "kc_middle" not in closed_3m.columns:
+        return True, "OK", "", {}
+    try:
+        mid_c = float(closed_3m["kc_middle"].iloc[-1])
+        mid_p = float(closed_3m["kc_middle"].iloc[-2])
+        e3_s = (
+            closed_3m["ema3"].astype(float)
+            if "ema3" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+        )
+        e3_c, e3_p = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
+        if "kc_upper" in closed_3m.columns:
+            half_w = float(closed_3m["kc_upper"].iloc[-1]) - mid_c
+        elif "atr" in closed_3m.columns:
+            half_w = float(closed_3m["atr"].iloc[-1])
+        else:
+            half_w = 0.0
+    except (KeyError, TypeError, ValueError, IndexError):
+        return True, "OK", "", {}
+
+    if not all(math.isfinite(v) and v > 0 for v in (mid_c, mid_p, e3_c, e3_p)):
+        return True, "OK", "", {}
+    if not (math.isfinite(half_w) and half_w > 0):
+        return True, "OK", "", {}
+
+    dist_now = abs(e3_c - mid_c)
+    dist_prev = abs(e3_p - mid_p)
+    min_dist = float(min_dist_ratio) * half_w
+    min_expand = float(min_expand_ratio) * half_w
+    meta = {
+        "dist_now": round(dist_now, 8),
+        "dist_prev": round(dist_prev, 8),
+        "half_width_3m": round(half_w, 8),
+        "dist_ratio": round(dist_now / half_w, 3),
+        "min_dist_ratio": float(min_dist_ratio),
+    }
+
+    # A. 最小乖離距離門檻（不能離中軌太近）
+    if dist_now < min_dist:
+        return False, "BLOCK_3M_EMA3_TOO_CLOSE_TO_MID", (
+            f"3M EMA3 距 3M KC 中軌過近({dist_now / half_w * 100:.1f}% < {min_dist_ratio * 100:.0f}% 半寬)，黏著洗盤禁開"
+        ), meta
+
+    # B. 方向一致性與持續往外擴張確認
+    same_side = (e3_c > mid_c) if side_u == "LONG" else (e3_c < mid_c)
+    expanding = dist_now > (dist_prev + min_expand)
+    if not (same_side and expanding):
+        return False, "BLOCK_3M_EMA3_NOT_EXPANDING", (
+            "3M EMA3 未在順勢側持續往外擴張（動能收斂或回測中軌），禁止開倉"
+        ), meta
+
+    return True, "OK", "", meta
 
 
 def check_narrow_kc_width(
@@ -4612,6 +4678,14 @@ def final_entry_gate(
     de_ok, de_code, de_zh, de_meta = check_dual_ema_resonance(side_u, quote_val, closed_3m, closed_5m, atr_1m)
     if not de_ok:
         return False, de_code, de_zh, de_meta
+    ex_ok, ex_code, ex_zh, ex_meta = check_3m_ema3_mid_expansion(
+        side_u,
+        closed_3m,
+        min_dist_ratio=float(_kwargs.get("min_3m_ema3_mid_dist_ratio", MIN_3M_EMA3_MID_DIST_RATIO)),
+        min_expand_ratio=float(_kwargs.get("min_3m_ema3_expand_delta_ratio", MIN_3M_EMA3_EXPAND_DELTA_RATIO)),
+    )
+    if not ex_ok:
+        return False, ex_code, ex_zh, ex_meta
 
     # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 強制順應 3M KC 中軌方向（不得逆大週期）
     if side_u == "LONG":
