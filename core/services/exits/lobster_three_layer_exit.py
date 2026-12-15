@@ -28,6 +28,11 @@ EXIT_EMA_BREAK_BUFFER_PCT = 0.0008          # 收盤站穩/跌破 5M EMA10 或 3
 TRAIL_BY_3M_EMA3_ON_EXPANSION = True        # 順勢乖離擴大時不主動全平，改將移動停利線單向追蹤 3M EMA3 緩衝區
 TRAIL_3M_EMA3_BUFFER_PCT = 0.0010           # 順勢擴張時追蹤 3M EMA3 外側之緩衝比例（預設 0.10%）
 
+# ── 作法 B（改方向平倉 + 保護性防線）開關與參數 ──
+ENABLE_PLAN_B_EMA10_DIRECTION_EXIT = True   # 作法 B 主開關：以 5M EMA10 明確改方向平倉為主，搭配浮盈保本與硬止損防線
+PLAN_B_BREAKEVEN_TRIGGER_ROE = 6.0          # 浮盈拉開達 +6.0% ROE 後啟動移動保本防線
+PLAN_B_BREAKEVEN_FLOOR_ROE = 1.0            # 保本底線 +1.0% ROE（覆蓋雙邊手續費，避免獲利單變虧損單）
+
 
 def update_expansion_3m_ema3_trail(
     side_u: str,
@@ -498,26 +503,50 @@ def evaluate_lobster_tick_emergency_exit(
             ),
         }
 
-        if tier >= 1 and peak_net_roi_pct >= 4.5 and net_roi_pct <= current_lock_floor_roi:
-            extra["exit_in_flight"] = True
-            return {
-                "reason": "EXIT_TRAILING_PROFIT_LOCK",
-                "zh_label": f"平滑階梯移動鎖利(保+{current_lock_floor_roi:.2f}%){side_zh}",
-                "exit_category": "PROFIT_LOCK_EXIT",
-                "direct_market_exit": True,
-                "reduce_only": True,
-                "reduceOnly": True,
-                "order_type": "MARKET",
-                "tier": tier,
-                "peak_net_roi_pct": peak_net_roi_pct,
-                "net_roi_pct": net_roi_pct,
-                "current_lock_floor_roi": current_lock_floor_roi,
-            }
+        if ENABLE_PLAN_B_EMA10_DIRECTION_EXIT:
+            # 作法 B 保護性防線 1：浮盈曾達 +6.0% 後啟動 +1.0% 保本防線，不因小幅鎖利早平
+            be_active = peak_net_roi_pct >= PLAN_B_BREAKEVEN_TRIGGER_ROE
+            be_floor = PLAN_B_BREAKEVEN_FLOOR_ROE if be_active else 0.0
+            extra["current_lock_floor_roi"] = be_floor
+            extra["net_roi_profit_lock_state"]["rule"] = (
+                f"硬止損 -8.0%｜作法B保本防線啟動（最高 +{peak_net_roi_pct:.2f}% / 保本底線 +{be_floor:.1f}%）"
+                if be_active
+                else f"硬止損 -8.0%｜作法B改方向平倉（最高 +{peak_net_roi_pct:.2f}% / 達+{PLAN_B_BREAKEVEN_TRIGGER_ROE:.0f}%啟動保本）"
+            )
+            if be_active and net_roi_pct <= be_floor:
+                extra["exit_in_flight"] = True
+                return {
+                    "reason": "EXIT_PLAN_B_BREAKEVEN_GUARD",
+                    "zh_label": f"作法B浮盈保本防線(+{be_floor:.1f}%){side_zh}",
+                    "exit_category": "BREAKEVEN_GUARD_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "reduceOnly": True,
+                    "order_type": "MARKET",
+                    "peak_net_roi_pct": peak_net_roi_pct,
+                    "net_roi_pct": net_roi_pct,
+                }
+        else:
+            if tier >= 1 and peak_net_roi_pct >= 4.5 and net_roi_pct <= current_lock_floor_roi:
+                extra["exit_in_flight"] = True
+                return {
+                    "reason": "EXIT_TRAILING_PROFIT_LOCK",
+                    "zh_label": f"平滑階梯移動鎖利(保+{current_lock_floor_roi:.2f}%){side_zh}",
+                    "exit_category": "PROFIT_LOCK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "reduceOnly": True,
+                    "order_type": "MARKET",
+                    "tier": tier,
+                    "peak_net_roi_pct": peak_net_roi_pct,
+                    "net_roi_pct": net_roi_pct,
+                    "current_lock_floor_roi": current_lock_floor_roi,
+                }
 
-        # ── 【第二層附加：3M EMA3 收斂單向防守（低浮盈提前平倉 / 高浮盈單向收緊鎖利線）】──
-        conv_ev = _evaluate_3m_ema3_convergence_defense(side_u, frame_3m, net_roi_pct, tier, extra)
-        if conv_ev is not None:
-            return conv_ev
+            # ── 【第二層附加：3M EMA3 收斂單向防守（低浮盈提前平倉 / 高浮盈單向收緊鎖利線）】──
+            conv_ev = _evaluate_3m_ema3_convergence_defense(side_u, frame_3m, net_roi_pct, tier, extra)
+            if conv_ev is not None:
+                return conv_ev
 
     # ── 【第三層：趨勢護航級】雙線分階段動態護城河（5M EMA5 深層防洗 ↔ 3M EMA3 高檔轉折鎖利，多空 100% 對稱）──
     closed_3m_pre = _closed_rows(frame_3m)

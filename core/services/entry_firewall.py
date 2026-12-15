@@ -3929,6 +3929,7 @@ ENABLE_NARROW_KC_WIDTH_FILTER = True      # 分項 1：窄幅箱體震盪過濾
 ENABLE_3M_EMA3_SWEET_SPOT_FILTER = True   # 分項 2：3M EMA3 甜蜜區間與擴張確認
 ENABLE_3M_KC_DIRECTION_FILTER = True      # 分項 3：3M KC 中軌方向防逆勢
 ENABLE_PULLBACK_CONFIRM_FILTER = True     # 分項 4：急跌/急漲回踩反抽確認
+ENABLE_5M_EMA10_ABOVE_MID_NO_LONG = True  # 作法 B：5M EMA10 位於通道中軌上方時預設不開多單
 
 # ── 可調整之進場通道防呆參數（寬鬆起手，多空 100% 對稱）──
 MAX_KC_HALF_WIDTH_RATIO = 0.78            # 防追末端：偏離 1M KC 中軌不得超過通道半寬 78%（起手寬鬆）
@@ -4758,6 +4759,24 @@ def final_entry_gate(
     pb_ok, pb_code, pb_zh, pb_meta = check_pullback_confirm(side_u, closed_1m, closed_3m)
     if not pb_ok:
         return False, pb_code, pb_zh, pb_meta
+
+    # 作法 B：當 5M EMA10 位於 1M KC 中軌上方時，預設不開多單（防反彈/震盪拉鋸區追高）
+    if ENABLE_5M_EMA10_ABOVE_MID_NO_LONG and side_u == "LONG" and closed_5m is not None and len(closed_5m) >= 1:
+        try:
+            _e10_s = (
+                closed_5m["ema10"].astype(float)
+                if "ema10" in closed_5m.columns
+                else closed_5m["close"].astype(float).ewm(span=10, adjust=False).mean()
+            )
+            _e10_val = float(_e10_s.iloc[-1])
+            if math.isfinite(_e10_val) and _e10_val > mid_1m:
+                # 僅在結構未偏空且價格有效站穩 5M EMA10 上方超過 0.1% 時才例外放行
+                if not (mid_1m >= mid_1m_prev and quote_val > _e10_val * 1.001):
+                    return False, "BLOCK_LONG_5M_EMA10_ABOVE_MID", (
+                        f"LONG / 5M EMA10({_e10_val:.6f})>中軌({mid_1m:.6f})，預設不開多"
+                    ), {"ema10_5m": round(_e10_val, 8), "mid_1m": round(mid_1m, 8)}
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
 
     # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 強制順應 3M KC 中軌方向（含走平容忍區間）
     if side_u == "LONG":
