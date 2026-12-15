@@ -3659,9 +3659,16 @@ class BinanceTestnetAccount:
             return False
 
         from core.services.entry_contract import entry_candle_color_problem
+        _is_manual_ctx = bool(
+            isinstance(entry_context, dict)
+            and (
+                entry_context.get("manual_entry") in (True, "true", "TRUE")
+                or str(entry_context.get("source") or "").upper() == "MANUAL"
+            )
+        )
         color_problem = (
             None
-            if _lobster_verified_entry or (entry_context or {}).get("entry_authority") == "WAIT"
+            if _is_manual_ctx or _lobster_verified_entry or (entry_context or {}).get("entry_authority") == "WAIT"
             else entry_candle_color_problem(
                 _guard_frame, price, side.upper(), symbol=symbol,
             )
@@ -4271,7 +4278,21 @@ class BinanceTestnetAccount:
             _guard_frame = getattr(self, "_channel_exit_frames", {}).get(symbol)
 
         from core.services.entry_contract import entry_candle_color_problem
-        color_problem = entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
+        _is_manual_limit = bool(
+            is_manual
+            or (
+                isinstance(entry_context, dict)
+                and (
+                    entry_context.get("manual_entry") in (True, "true", "TRUE")
+                    or str(entry_context.get("source") or "").upper() == "MANUAL"
+                )
+            )
+        )
+        color_problem = (
+            None
+            if _is_manual_limit
+            else entry_candle_color_problem(_guard_frame, price, side.upper(), symbol=symbol)
+        )
         if color_problem:
             self.log(f"ENTRY_CANDLE_COLOR_VETO {symbol} {side}: {color_problem}", "CRITICAL")
             return False
