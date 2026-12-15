@@ -594,14 +594,14 @@ def evaluate_lobster_tick_emergency_exit(
                 # 順勢擴張時單向往下推 3M EMA3 移動停利線，不因乖離大提前全平
                 if e3_valid and e3_c < e3_p and c1 < e3_c:
                     update_expansion_3m_ema3_trail("SHORT", e3_c, extra)
-                if e5_c <= (e5_p + deadzone_5m) and c1 < (e5_c + e5_c * EXIT_EMA_BREAK_BUFFER_PCT):
+                if e5_c <= (e5_p + deadzone_5m) or c1 < (e5_c + e5_c * EXIT_EMA_BREAK_BUFFER_PCT):
                     extra["htf_hold_status"] = "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
                     return None
-                if c1 >= (e5_c + e5_c * EXIT_EMA_BREAK_BUFFER_PCT) and (e5_c > (e5_p + deadzone_5m) or (e3_valid and e3_c > e3_p and c1 > e5_c)):
+                if c1 >= (e5_c + e5_c * EXIT_EMA_BREAK_BUFFER_PCT) and e5_c > (e5_p + deadzone_5m):
                     extra["exit_in_flight"] = True
                     return {
-                        "reason": "EXIT_5M_EMA10_STRUCTURE_BREAK_SHORT",
-                        "zh_label": "5M EMA10收盤確認破位平空",
+                        "reason": "EXIT_5M_EMA10_DIRECTION_REVERSED_SHORT",
+                        "zh_label": "5M EMA10明確改方向平空",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,
                         "reduce_only": True,
@@ -611,14 +611,14 @@ def evaluate_lobster_tick_emergency_exit(
             else:
                 if e3_valid and e3_c > e3_p and c1 > e3_c:
                     update_expansion_3m_ema3_trail("LONG", e3_c, extra)
-                if e5_c >= (e5_p - deadzone_5m) and c1 > (e5_c - e5_c * EXIT_EMA_BREAK_BUFFER_PCT):
+                if e5_c >= (e5_p - deadzone_5m) or c1 > (e5_c - e5_c * EXIT_EMA_BREAK_BUFFER_PCT):
                     extra["htf_hold_status"] = "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
                     return None
-                if c1 <= (e5_c - e5_c * EXIT_EMA_BREAK_BUFFER_PCT) and (e5_c < (e5_p - deadzone_5m) or (e3_valid and e3_c < e3_p and c1 < e5_c)):
+                if c1 <= (e5_c - e5_c * EXIT_EMA_BREAK_BUFFER_PCT) and e5_c < (e5_p - deadzone_5m):
                     extra["exit_in_flight"] = True
                     return {
-                        "reason": "EXIT_5M_EMA10_STRUCTURE_BREAK_LONG",
-                        "zh_label": "5M EMA10收盤確認破位平多",
+                        "reason": "EXIT_5M_EMA10_DIRECTION_REVERSED_LONG",
+                        "zh_label": "5M EMA10明確改方向平多",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,
                         "reduce_only": True,
