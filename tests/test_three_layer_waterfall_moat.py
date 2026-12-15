@@ -180,3 +180,68 @@ def test_scenarios_1_to_5_fakeout_spike_kc_outer_and_hard_sl_status(side):
     ])
     ev_sl = evaluate_lobster_tick_emergency_exit(pos_sl, df_slow_sl, None, 1.000 - 0.017 * s)
     assert ev_sl is not None and ev_sl["reason"] == "EXIT_HARD_SL_ROE_8PCT" and ev_sl["reduceOnly"] is True
+
+
+def test_dual_ema_entry_resonance_long_and_short():
+    """雙線互補開倉共振：5M EMA5 定方向 + 3M EMA3 抓時機（多空對稱）。"""
+    from core.services.entry_firewall import check_dual_ema_resonance
+
+    df3_bull = pd.DataFrame({"close": [0.00980, 0.00990], "ema3": [0.00985, 0.00992]})
+    df5_bull = pd.DataFrame({"close": [0.00975, 0.00985], "ema5": [0.00980, 0.00985]})
+    ok_l, code_l, _, _ = check_dual_ema_resonance("LONG", 0.00996, df3_bull, df5_bull, 0.00010)
+    assert ok_l is True and code_l == ""
+
+    # 逆勢開多（5M EMA5 明顯向下）必擋
+    df5_bear = pd.DataFrame({"close": [0.01010, 0.00995], "ema5": [0.01005, 0.00998]})
+    ok_l_blk, code_l_blk, _, _ = check_dual_ema_resonance("LONG", 0.00996, df3_bull, df5_bear, 0.00010)
+    assert ok_l_blk is False and code_l_blk == "BLOCKED_DUAL_EMA_TREND_MISMATCH"
+
+    # 空單完全對稱
+    df3_bear = pd.DataFrame({"close": [0.01020, 0.01010], "ema3": [0.01015, 0.01008]})
+    df5_bear2 = pd.DataFrame({"close": [0.01025, 0.01015], "ema5": [0.01020, 0.01015]})
+    ok_s, code_s, _, _ = check_dual_ema_resonance("SHORT", 0.01004, df3_bear, df5_bear2, 0.00010)
+    assert ok_s is True and code_s == ""
+
+    ok_s_blk, code_s_blk, _, _ = check_dual_ema_resonance("SHORT", 0.01004, df3_bear, df5_bull, 0.00010)
+    assert ok_s_blk is False and code_s_blk == "BLOCKED_DUAL_EMA_TREND_MISMATCH"
+
+
+def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
+    """第三層雙線分階段動態護城河：低浮盈(<5%)守 5M EMA5，曾達>=5%切換 3M EMA3 敏銳抓轉折（多空對稱）。"""
+    from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
+    df1 = pd.DataFrame({
+        "open": [0.01000, 0.00998, 0.00996],
+        "high": [0.01002, 0.01000, 0.00998],
+        "low": [0.00996, 0.00994, 0.00992],
+        "close": [0.00998, 0.00996, 0.00995],
+        "atr": [0.00010, 0.00010, 0.00010],
+        "is_closed": [True, True, True],
+    })
+    df3_turn_up = pd.DataFrame({"close": [0.00990, 0.00992], "ema3": [0.00988, 0.00991], "is_closed": [True, True]})
+    df5_down = pd.DataFrame({"close": [0.01010, 0.01005], "ema5": [0.01008, 0.01005], "is_closed": [True, True]})
+
+    # 階段 A（空單，peak_roe < 5%）：5M EMA5 向下且收盤 < 5M EMA5 - 0.25*ATR -> 續抱防洗
+    pos_s_a = {"side": "SHORT", "entry_price": 0.01000, "leverage": 5.0, "extra": {"peak_net_roi_pct": 2.0}}
+    reason_a, _, _ = evaluate_lobster_three_layer_exit(df1, pos_s_a, 0.00995, frame_3m=df3_turn_up, frame_5m=df5_down)
+    assert reason_a is None
+    assert pos_s_a["extra"].get("htf_hold_status") == "HOLD_5M_EMA5_DEEP_MOAT_INTACT"
+
+    # 階段 B（空單，已鎖定 peak_roe >= 5%）：3M EMA3 拐頭向上且收盤 > 3M EMA3 + 0.2*ATR -> 立即鎖利平空
+    pos_s_b = {"side": "SHORT", "entry_price": 0.01010, "leverage": 5.0, "extra": {"peak_net_roi_pct": 6.0}}
+    reason_b, _, _ = evaluate_lobster_three_layer_exit(df1, pos_s_b, 0.00995, frame_3m=df3_turn_up, frame_5m=df5_down)
+    assert reason_b == "EXIT_PROFIT_3M_EMA3_TURN_SHORT"
+
+    # 多單對稱：階段 B（peak_roe >= 5%）3M EMA3 拐頭向下且收盤 < 3M EMA3 - 0.2*ATR -> 立即鎖利平多
+    df1_l = pd.DataFrame({
+        "open": [0.01000, 0.01002, 0.01004],
+        "high": [0.01004, 0.01006, 0.01006],
+        "low": [0.00998, 0.01000, 0.01000],
+        "close": [0.01002, 0.01004, 0.01005],
+        "atr": [0.00010, 0.00010, 0.00010],
+        "is_closed": [True, True, True],
+    })
+    df3_turn_dn = pd.DataFrame({"close": [0.01010, 0.01008], "ema3": [0.01012, 0.01009], "is_closed": [True, True]})
+    df5_up = pd.DataFrame({"close": [0.00990, 0.00995], "ema5": [0.00992, 0.00995], "is_closed": [True, True]})
+    pos_l_b = {"side": "LONG", "entry_price": 0.00990, "leverage": 5.0, "extra": {"peak_net_roi_pct": 6.0}}
+    reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.01005, frame_3m=df3_turn_dn, frame_5m=df5_up)
+    assert reason_lb == "EXIT_PROFIT_3M_EMA3_TURN_LONG"

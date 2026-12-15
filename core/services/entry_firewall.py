@@ -4403,6 +4403,74 @@ def check_anti_knife_catching_guards(
     return True, "OK", "", {}
 
 
+def check_dual_ema_resonance(
+    side: str,
+    quote_val: float,
+    closed_3m,
+    closed_5m,
+    atr_1m: float = 0.0,
+) -> tuple[bool, str, str, dict]:
+    """雙線互補開倉共振濾網（5M EMA5 定方向 + 3M EMA3 抓時機，多空 100% 對稱）。"""
+    side_u = str(side or "").upper()
+    if side_u not in {"LONG", "SHORT"} or not (math.isfinite(quote_val) and quote_val > 0):
+        return True, "", "", {}
+    if closed_3m is None or len(closed_3m) < 2 or closed_5m is None or len(closed_5m) < 2:
+        return True, "", "", {}
+    try:
+        e3_s = (
+            closed_3m["ema3"].astype(float)
+            if "ema3" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+        )
+        e5_s = (
+            closed_5m["ema5"].astype(float)
+            if "ema5" in closed_5m.columns
+            else closed_5m["close"].astype(float).ewm(span=5, adjust=False).mean()
+        )
+        ema3_curr, ema3_prev = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
+        ema5_curr, ema5_prev = float(e5_s.iloc[-1]), float(e5_s.iloc[-2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return True, "", "", {}
+
+    if not all(math.isfinite(v) and v > 0 for v in (ema3_curr, ema3_prev, ema5_curr, ema5_prev)):
+        return True, "", "", {}
+
+    atr_ok = math.isfinite(atr_1m) and atr_1m > 0
+    tol_5m = 0.05 * atr_1m if atr_ok else quote_val * 0.0002
+    tol_align = 0.15 * atr_1m if atr_ok else quote_val * 0.0006
+    meta = {
+        "ema3_3m_curr": round(ema3_curr, 8),
+        "ema3_3m_prev": round(ema3_prev, 8),
+        "ema5_5m_curr": round(ema5_curr, 8),
+        "ema5_5m_prev": round(ema5_prev, 8),
+        "quote": round(quote_val, 8),
+        "atr_1m": round(atr_1m, 8) if atr_ok else 0.0,
+    }
+
+    if side_u == "LONG":
+        ok = (
+            ema5_curr >= ema5_prev - tol_5m
+            and quote_val > ema5_curr
+            and ema3_curr > ema3_prev
+            and quote_val > ema3_curr
+            and ema3_curr >= ema5_curr - tol_align
+        )
+        if not ok:
+            return False, "BLOCKED_DUAL_EMA_TREND_MISMATCH", "5M EMA5 與 3M EMA3 多頭未共鳴禁開多", meta
+    else:
+        ok = (
+            ema5_curr <= ema5_prev + tol_5m
+            and quote_val < ema5_curr
+            and ema3_curr < ema3_prev
+            and quote_val < ema3_curr
+            and ema3_curr <= ema5_curr + tol_align
+        )
+        if not ok:
+            return False, "BLOCKED_DUAL_EMA_TREND_MISMATCH", "5M EMA5 與 3M EMA3 空頭未共鳴禁開空", meta
+
+    return True, "", "", meta
+
+
 def final_entry_gate(
     side: str,
     closed_1m,
@@ -4489,6 +4557,9 @@ def final_entry_gate(
     fk_ok, fk_code, fk_zh, fk_meta = check_fakeout_spike_and_kc_outer_guard(side_u, closed_1m, quote_val)
     if not fk_ok:
         return False, fk_code, fk_zh, fk_meta
+    de_ok, de_code, de_zh, de_meta = check_dual_ema_resonance(side_u, quote_val, closed_3m, closed_5m, atr_1m)
+    if not de_ok:
+        return False, de_code, de_zh, de_meta
 
     # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 3M KC 中軌同步同向
     if side_u == "LONG":

@@ -329,50 +329,134 @@ def evaluate_lobster_tick_emergency_exit(
                 "current_lock_floor_roi": current_lock_floor_roi,
             }
 
-    # ── 【第三層：趨勢護航級】3M EMA3 結構護城河（防止 1M 小反彈早平，多空 100% 對稱）──
+    # ── 【第三層：趨勢護航級】雙線分階段動態護城河（5M EMA5 深層防洗 ↔ 3M EMA3 高檔轉折鎖利，多空 100% 對稱）──
     closed_3m_pre = _closed_rows(frame_3m)
-    if closed_3m_pre is not None and len(closed_3m_pre) >= 2 and c1 > 0:
+    closed_5m_pre = _closed_rows(frame_5m)
+    e3_c = e3_p = 0.0
+    e3_valid = False
+    if closed_3m_pre is not None and len(closed_3m_pre) >= 2:
         try:
             _e3_pre_s = (
                 closed_3m_pre["ema3"].astype(float)
                 if "ema3" in closed_3m_pre.columns
                 else closed_3m_pre["close"].astype(float).ewm(span=3, adjust=False).mean()
             )
-            e3_c, e3_p = float(_e3_pre_s.iloc[-1]), float(_e3_pre_s.iloc[-2])
-            if math.isfinite(e3_c) and math.isfinite(e3_p) and e3_c > 0 and e3_p > 0:
-                moat_buf = (0.3 * atr_1m) if atr_1m_valid else 0.0
-                if side_u == "SHORT":
-                    if e3_c <= e3_p and c1 < (e3_c - moat_buf):
-                        extra["htf_hold_status"] = "HOLD_3M_EMA3_MOAT_INTACT"
-                        return None
-                    if c1 >= (e3_c - moat_buf) and (e3_c > e3_p or c1 > e3_c):
-                        extra["exit_in_flight"] = True
-                        return {
-                            "reason": "EXIT_3M_EMA3_STRUCTURE_REVERSAL_SHORT",
-                            "zh_label": "3M EMA3結構反轉平空",
-                            "exit_category": "STRUCTURE_BREAK_EXIT",
-                            "direct_market_exit": True,
-                            "reduce_only": True,
-                            "reduceOnly": True,
-                            "order_type": "MARKET",
-                        }
-                else:
-                    if e3_c >= e3_p and c1 > (e3_c + moat_buf):
-                        extra["htf_hold_status"] = "HOLD_3M_EMA3_MOAT_INTACT"
-                        return None
-                    if c1 <= (e3_c + moat_buf) and (e3_c < e3_p or c1 < e3_c):
-                        extra["exit_in_flight"] = True
-                        return {
-                            "reason": "EXIT_3M_EMA3_STRUCTURE_REVERSAL_LONG",
-                            "zh_label": "3M EMA3結構反轉平多",
-                            "exit_category": "STRUCTURE_BREAK_EXIT",
-                            "direct_market_exit": True,
-                            "reduce_only": True,
-                            "reduceOnly": True,
-                            "order_type": "MARKET",
-                        }
+            _c3, _p3 = float(_e3_pre_s.iloc[-1]), float(_e3_pre_s.iloc[-2])
+            if math.isfinite(_c3) and math.isfinite(_p3) and _c3 > 0 and _p3 > 0:
+                e3_c, e3_p, e3_valid = _c3, _p3, True
         except (KeyError, TypeError, ValueError, IndexError):
             pass
+
+    e5_c = e5_p = 0.0
+    e5_valid = False
+    if closed_5m_pre is not None and len(closed_5m_pre) >= 2:
+        try:
+            _e5_pre_s = (
+                closed_5m_pre["ema5"].astype(float)
+                if "ema5" in closed_5m_pre.columns
+                else closed_5m_pre["close"].astype(float).ewm(span=5, adjust=False).mean()
+            )
+            _c5, _p5 = float(_e5_pre_s.iloc[-1]), float(_e5_pre_s.iloc[-2])
+            if math.isfinite(_c5) and math.isfinite(_p5) and _c5 > 0 and _p5 > 0:
+                e5_c, e5_p, e5_valid = _c5, _p5, True
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    if c1 > 0 and e5_valid:
+        peak_roe_latched = float(extra.get("peak_net_roi_pct") or 0.0)
+        if peak_roe_latched < 5.0:
+            # 階段 A（低浮盈防洗期 peak_roe < 5.0%）：以 5M EMA5 為深層結構護城河
+            buf_5m = (0.25 * atr_1m) if atr_1m_valid else 0.0
+            if side_u == "SHORT":
+                if e5_c <= e5_p and c1 < (e5_c - buf_5m):
+                    extra["htf_hold_status"] = "HOLD_5M_EMA5_DEEP_MOAT_INTACT"
+                    return None
+                if c1 >= (e5_c - buf_5m) and (e5_c > e5_p or (e3_valid and e3_c > e3_p and c1 > e5_c)):
+                    extra["exit_in_flight"] = True
+                    return {
+                        "reason": "EXIT_5M_EMA5_STRUCTURE_BREAK_SHORT",
+                        "zh_label": "5M EMA5深層護城河破位平空",
+                        "exit_category": "STRUCTURE_BREAK_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "reduceOnly": True,
+                        "order_type": "MARKET",
+                    }
+            else:
+                if e5_c >= e5_p and c1 > (e5_c + buf_5m):
+                    extra["htf_hold_status"] = "HOLD_5M_EMA5_DEEP_MOAT_INTACT"
+                    return None
+                if c1 <= (e5_c + buf_5m) and (e5_c < e5_p or (e3_valid and e3_c < e3_p and c1 < e5_c)):
+                    extra["exit_in_flight"] = True
+                    return {
+                        "reason": "EXIT_5M_EMA5_STRUCTURE_BREAK_LONG",
+                        "zh_label": "5M EMA5深層護城河破位平多",
+                        "exit_category": "STRUCTURE_BREAK_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "reduceOnly": True,
+                        "order_type": "MARKET",
+                    }
+        else:
+            # 階段 B（高浮盈敏銳鎖利期，鎖定一旦 peak_roe >= 5.0%）：切換為 3M EMA3 抓轉折 ＋ 5M EMA5 兜底
+            buf_3m = (0.2 * atr_1m) if atr_1m_valid else 0.0
+            if side_u == "SHORT":
+                if (e3_valid and e3_c > e3_p and c1 > (e3_c + buf_3m)) or (c1 > e5_c):
+                    extra["exit_in_flight"] = True
+                    return {
+                        "reason": "EXIT_PROFIT_3M_EMA3_TURN_SHORT",
+                        "zh_label": "高浮盈3M EMA3轉折鎖利平空",
+                        "exit_category": "PROFIT_TURN_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "reduceOnly": True,
+                        "order_type": "MARKET",
+                    }
+            else:
+                if (e3_valid and e3_c < e3_p and c1 < (e3_c - buf_3m)) or (c1 < e5_c):
+                    extra["exit_in_flight"] = True
+                    return {
+                        "reason": "EXIT_PROFIT_3M_EMA3_TURN_LONG",
+                        "zh_label": "高浮盈3M EMA3轉折鎖利平多",
+                        "exit_category": "PROFIT_TURN_EXIT",
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "reduceOnly": True,
+                        "order_type": "MARKET",
+                    }
+    elif c1 > 0 and e3_valid:
+        # 向下相容（未提供 5M 資料時退回 3M EMA3 結構護城河）
+        moat_buf = (0.3 * atr_1m) if atr_1m_valid else 0.0
+        if side_u == "SHORT":
+            if e3_c <= e3_p and c1 < (e3_c - moat_buf):
+                extra["htf_hold_status"] = "HOLD_3M_EMA3_MOAT_INTACT"
+                return None
+            if c1 >= (e3_c - moat_buf) and (e3_c > e3_p or c1 > e3_c):
+                extra["exit_in_flight"] = True
+                return {
+                    "reason": "EXIT_3M_EMA3_STRUCTURE_REVERSAL_SHORT",
+                    "zh_label": "3M EMA3結構反轉平空",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "reduceOnly": True,
+                    "order_type": "MARKET",
+                }
+        else:
+            if e3_c >= e3_p and c1 > (e3_c + moat_buf):
+                extra["htf_hold_status"] = "HOLD_3M_EMA3_MOAT_INTACT"
+                return None
+            if c1 <= (e3_c + moat_buf) and (e3_c < e3_p or c1 < e3_c):
+                extra["exit_in_flight"] = True
+                return {
+                    "reason": "EXIT_3M_EMA3_STRUCTURE_REVERSAL_LONG",
+                    "zh_label": "3M EMA3結構反轉平多",
+                    "exit_category": "STRUCTURE_BREAK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "reduceOnly": True,
+                    "order_type": "MARKET",
+                }
 
     return None
 

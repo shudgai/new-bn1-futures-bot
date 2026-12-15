@@ -1390,6 +1390,14 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "貼近1M上軌禁追多", "現價位於 1M KC 上半通道 >=80% 位置，風報比過差禁止追多"
     if "BLOCKED_TOO_CLOSE_TO_LOWER_KC" in r:
         return "貼近1M下軌禁追空", "現價位於 1M KC 下半通道 >=80% 位置，防地板反抽禁止追空"
+    if "BLOCKED_DUAL_EMA_TREND_MISMATCH" in r:
+        return "雙線(5M+3M)趨勢未共鳴禁開", "5M EMA5 與 3M EMA3 未同步多空排列或價格未同側共鳴，禁止開倉"
+    if "EXIT_5M_EMA5_STRUCTURE_BREAK" in r:
+        return "5M EMA5深層護城河破位平倉", "低浮盈階段價格實質突破 5M EMA5 深層護城河且斜率反轉，執行結構平倉"
+    if "EXIT_PROFIT_3M_EMA3_TURN" in r:
+        return "高浮盈3M EMA3轉折鎖利平倉", "曾達 +5% 以上浮盈後，3M EMA3 拐頭穿破（或破 5M EMA5），第一時間鎖利逃頂/抄底"
+    if "HOLD_5M_EMA5_DEEP_MOAT_INTACT" in r:
+        return "5M EMA5深層護城河保護續抱", "低浮盈階段 5M EMA5 趨勢護城河仍完好，忽略 1M 短線洗盤繼續抱單"
     if "EXIT_INTRABAR_WATERFALL" in r:
         return "盤中反向大瀑布即時平倉", "盤中單根>=1.5 ATR(或0.9%)或雙根>=2.0 ATR反向瀑布，最高優先級市價平倉"
     if "EXIT_HARD_SL_ROE_8PCT" in r:
@@ -2724,8 +2732,9 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                         "short_reason": short_r,
                     })
 
-        # 與後端完全同源的已收線 3M EMA3（3 分鐘桶重採樣 + ewm(span=3, adjust=False)，無未來函數與盤中漂移）
+        # 與後端完全同源的已收線 3M EMA3（3 分鐘桶重採樣 + ewm(span=3, adjust=False)）與 5M EMA5（5 分鐘桶重採樣 + ewm(span=5, adjust=False)）
         ema3_3m_by_index = {}
+        ema5_5m_by_index = {}
         try:
             _df_c = df[df["is_closed"] != False] if "is_closed" in df.columns else df  # noqa: E712
             if len(_df_c) >= 3:
@@ -2736,20 +2745,37 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 _ema3_3m_s = _g3.astype(float).ewm(span=3, adjust=False).mean()
                 _b3_keys = list(_ema3_3m_s.index)
                 _b3_vals = list(_ema3_3m_s.values)
+
+                _b5 = (_ts_ms // 300_000).astype("int64") * 300_000
+                _g5 = _df_c.assign(_b5=_b5).groupby("_b5", sort=True)["close"].last()
+                _ema5_5m_s = _g5.astype(float).ewm(span=5, adjust=False).mean()
+                _b5_keys = list(_ema5_5m_s.index)
+                _b5_vals = list(_ema5_5m_s.values)
+
                 for idx_i, row_i in df.iterrows():
                     _t_ms = int(float(row_i["timestamp"]) * 1000.0) if float(row_i["timestamp"]) < 1e11 else int(float(row_i["timestamp"]))
-                    _cur_b = (_t_ms // 180_000) * 180_000
-                    # 僅使用 <= 當前桶（且已收線）的最新 3M EMA3 值
-                    _val = None
+                    _cur_b3 = (_t_ms // 180_000) * 180_000
+                    _val3 = None
                     for _bk, _bv in zip(_b3_keys, _b3_vals):
-                        if _bk <= _cur_b and pd.notna(_bv):
-                            _val = float(_bv)
-                        elif _bk > _cur_b:
+                        if _bk <= _cur_b3 and pd.notna(_bv):
+                            _val3 = float(_bv)
+                        elif _bk > _cur_b3:
                             break
-                    if _val is not None:
-                        ema3_3m_by_index[idx_i] = _val
+                    if _val3 is not None:
+                        ema3_3m_by_index[idx_i] = _val3
+
+                    _cur_b5 = (_t_ms // 300_000) * 300_000
+                    _val5 = None
+                    for _bk, _bv in zip(_b5_keys, _b5_vals):
+                        if _bk <= _cur_b5 and pd.notna(_bv):
+                            _val5 = float(_bv)
+                        elif _bk > _cur_b5:
+                            break
+                    if _val5 is not None:
+                        ema5_5m_by_index[idx_i] = _val5
         except Exception:
             ema3_3m_by_index = {}
+            ema5_5m_by_index = {}
 
         # 準備資料
         result = []
@@ -2770,6 +2796,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
                 "kc_middle_5m_mapped": ema3_3m_by_index.get(index, mapped_5m_by_index.get(index)),
+                "ema5_5m_mapped": ema5_5m_by_index.get(index),
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],
                 "trade_markers": trade_markers.get(index, []),
                 "chop_markers": chop_markers.get(index, []),
