@@ -3932,7 +3932,7 @@ ENABLE_PULLBACK_CONFIRM_FILTER = True     # 分項 4：急跌/急漲回踩反抽
 ENABLE_5M_EMA10_ABOVE_MID_NO_LONG = True  # 作法 B：5M EMA10 位於通道中軌上方時預設不開多單
 
 # ── 可調整之進場通道防呆參數（寬鬆起手，多空 100% 對稱）──
-MAX_KC_HALF_WIDTH_RATIO = 0.78            # 防追末端：偏離 1M KC 中軌不得超過通道半寬 78%（起手寬鬆）
+MAX_KC_HALF_WIDTH_RATIO = 1.05            # 妖幣防追末端：偏離 1M KC 中軌不得超過通道半寬 105%（允許強勢貼軌，僅擋極端衝出外軌）
 MIN_KC_WIDTH_PCT = 0.004                  # 窄幅箱體震盪過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（起手 0.4%）
 MIN_3M_EMA3_MID_DIST_RATIO = 0.15         # 防黏著：3M EMA3 距 3M KC 中軌最小乖離門檻（起手 15% 半寬）
 MIN_3M_EMA3_EXPAND_DELTA_RATIO = 0.0      # 往外擴張最小增量（起手 0.0，不卡嚴格增量，只需 dist_now > dist_prev）
@@ -4163,15 +4163,15 @@ def check_overextended_from_mid(
     mid_1m: float,
     atr_1m: float,
 ) -> tuple[bool, str, str, dict]:
-    """開倉源頭過濾：距 1M KC 中軌乖離超過 1.8 * 1M_ATR 阻擋追單（多空 100% 對稱）。"""
+    """開倉源頭過濾：距 1M KC 中軌乖離超過 2.5 * 1M_ATR 阻擋追單（妖幣放寬版，多空 100% 對稱）。"""
     if not (math.isfinite(quote_val) and quote_val > 0 and math.isfinite(mid_1m) and mid_1m > 0 and math.isfinite(atr_1m) and atr_1m > 0):
         return True, "OK", "", {}
-    if side_u == "LONG" and (quote_val - mid_1m) > 1.8 * atr_1m:
-        return False, "BLOCKED_OVEREXTENDED_FROM_MID_LONG", "距1M中軌向上乖離超過1.8倍ATR禁追多", {
+    if side_u == "LONG" and (quote_val - mid_1m) > 2.5 * atr_1m:
+        return False, "BLOCKED_OVEREXTENDED_FROM_MID_LONG", "距1M中軌向上乖離超過2.5倍ATR禁追多", {
             "dist_atr": round((quote_val - mid_1m) / atr_1m, 3),
         }
-    if side_u == "SHORT" and (mid_1m - quote_val) > 1.8 * atr_1m:
-        return False, "BLOCKED_OVEREXTENDED_FROM_MID_SHORT", "距1M中軌向下乖離超過1.8倍ATR禁追空", {
+    if side_u == "SHORT" and (mid_1m - quote_val) > 2.5 * atr_1m:
+        return False, "BLOCKED_OVEREXTENDED_FROM_MID_SHORT", "距1M中軌向下乖離超過2.5倍ATR禁追空", {
             "dist_atr": round((mid_1m - quote_val) / atr_1m, 3),
         }
     return True, "OK", "", {}

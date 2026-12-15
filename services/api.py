@@ -1395,7 +1395,7 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
     if "EXIT_5M_EMA10_DIRECTION_REVERSED" in r:
         return "5M EMA10明確改方向平倉", "5M EMA10 確認翻轉改方向，執行趨勢出場"
     if "BLOCK_CHASE_KC_EDGE" in r:
-        return "貼近KC通道邊緣(>=78%)禁追", "現價偏離 1M KC 中軌超過 78% 通道半寬，避免追在末端反轉"
+        return "衝出KC通道外軌(>=105%)禁追", "現價衝出 1M KC 外軌超過 105% 通道半寬，避免追在極端末端"
     if "BLOCK_WAIT_PULLBACK_CONFIRM" in r:
         return "急回測待轉折確認", "急跌/急漲回測中軌期間，等待轉折確認 K 棒（TTL 4 根）"
     if "EXIT_3M_EMA3_CONVERGENCE_DEFENSE" in r:

@@ -128,8 +128,8 @@ def test_scenario_c_d_e_f_g_h_i_j_symmetric(side):
     blk2, _, _ = check_emergency_sl_cooldown(sym, side, current_price=1.000, mid_1m=1.000, now_ts=1060.0)
     assert blk2 is False
 
-    # 場景 I: 追單攔截 (距 1M 中軌超過 1.8 * 1M_ATR)
-    ok_i, code_i, _, _ = check_overextended_from_mid(side, 1.000 + 0.002 * s, 1.000, 0.001)
+    # 場景 I: 追單攔截 (距 1M 中軌超過 2.5 * 1M_ATR)
+    ok_i, code_i, _, _ = check_overextended_from_mid(side, 1.000 + 0.0026 * s, 1.000, 0.001)
     assert ok_i is False and code_i == f"BLOCKED_OVEREXTENDED_FROM_MID_{side}"
 
 
@@ -146,12 +146,12 @@ def test_scenarios_1_to_5_fakeout_spike_kc_outer_and_hard_sl_status(side):
     ok1, c1, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_fakeout, 1.000 + 0.0012 * s)
     assert ok1 is False and c1 == f"BLOCKED_FAKEOUT_SPIKE_PULLBACK_{side}"
 
-    # 場景 5: 貼近/衝出 KC 外軌 (>= 0.78 * kc_half_width) -> BLOCK_CHASE_KC_EDGE
+    # 場景 5: 衝出 KC 外軌 (>= 1.05 * kc_half_width) -> BLOCK_CHASE_KC_EDGE
     df_near_band = _df([
         {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
-        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0080 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0106 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
     ])
-    ok3, c3, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_near_band, 1.000 + 0.0080 * s)
+    ok3, c3, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_near_band, 1.000 + 0.0106 * s)
     assert ok3 is False and c3 == "BLOCK_CHASE_KC_EDGE"
 
     # 場景 4: 理想回踩確認進場 (距中軌 0.3 * kc_half_width、順向收線、前無暴衝反轉) -> PERMIT
@@ -327,14 +327,14 @@ def test_kc_end_60pct_3m_kc_direction_and_narrow_width_guards():
     ok_wide, _, _, _ = check_narrow_kc_width(1.0030, 0.9970, 1.0000)  # width = 0.006 >= 0.004
     assert ok_wide is True
 
-    # 2. 禁止追在 KC 通道末端 (>= 78% 半寬)
+    # 2. 禁止衝出 KC 通道外軌 (>= 105% 半寬)
     for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
         df_kc = _df([
             {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
-            {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0080 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
+            {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0106 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
         ])
-        ok_78, c_78, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_kc, 1.000 + 0.0080 * s)
-        assert ok_78 is False and c_78 == "BLOCK_CHASE_KC_EDGE"
+        ok_105, c_105, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_kc, 1.000 + 0.0106 * s)
+        assert ok_105 is False and c_105 == "BLOCK_CHASE_KC_EDGE"
 
     # 3. 3M KC 中軌方向過濾（多空對稱）
     df1_l = _df([
