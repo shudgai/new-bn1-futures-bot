@@ -33,6 +33,132 @@ ENABLE_1M_WATERFALL_EXIT = False             # 移除 1M 級別即時大瀑布�
 ENABLE_FIXED_HARD_SL_8PCT = False            # 取消固定 -8.0% 百分比硬止損，改為純 3M/5M 結構破壞認錯
 MIN_HOLD_3M_BARS_BEFORE_STRUCT_EXIT = 2      # 剛開倉緩衝保護：至少等待 2 根 3M 收盤確認（除非結構已明顯反轉）
 
+# ── 3M 級別大瀑布／急跌即時應對開關與參數（不改寫既有鎖利表，且防 1M 雜訊誤觸）──
+ENABLE_WATERFALL_FLASH_HANDLER = True        # 總開關：啟用多空雙向 3M 級別大瀑布／急跌即時應對
+WATERFALL_3M_ATR_MULT = 2.2                  # 急跌認定：3M 單段跌幅 >= 2.2 * 3M_ATR
+WATERFALL_MIN_DROP_PCT = 0.018               # 或單段急跌幅度 >= 1.8%
+SHORT_WATERFALL_EARLY_LOCK_MIN_ROE = 2.5     # 空單急跌提前加速啟動鎖利門檻（淨 ROE >= +2.5%）
+SHORT_WATERFALL_LOCK_RETAIN_RATIO = 0.65     # 空單急跌拉緊鎖利比例（保留 65% 峰值獲利，只升不降）
+
+
+def _evaluate_waterfall_flash_crash_exit(
+    side_u: str,
+    current_price: float,
+    frame_3m: Any,
+    frame_5m: Any,
+    net_roi_pct: Optional[float],
+    extra: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """3M 級別大瀑布／急跌即時應對（空單加速保利／反彈保護；多單破位加速認錯）。"""
+    if not ENABLE_WATERFALL_FLASH_HANDLER or not (math.isfinite(current_price) and current_price > 0):
+        return None
+    closed_3m = _closed_rows(frame_3m)
+    if closed_3m is None or len(closed_3m) < 2:
+        return None
+    try:
+        o3 = float(closed_3m["open"].iloc[-1]) if "open" in closed_3m.columns else float(closed_3m["close"].iloc[-1])
+        m3_c = float(closed_3m["kc_middle"].iloc[-1]) if "kc_middle" in closed_3m.columns else 0.0
+        m3_p = float(closed_3m["kc_middle"].iloc[-2]) if "kc_middle" in closed_3m.columns else 0.0
+        atr_3m = float(closed_3m["atr"].iloc[-1]) if "atr" in closed_3m.columns else 0.0
+        e7_3_s = (
+            closed_3m["ema7"].astype(float)
+            if "ema7" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=7, adjust=False).mean()
+        )
+        e7_3_c = float(e7_3_s.iloc[-1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+
+    if not all(math.isfinite(v) and v > 0 for v in (o3, e7_3_c)):
+        return None
+
+    e7_5_c = e10_5_c = 0.0
+    closed_5m = _closed_rows(frame_5m)
+    if closed_5m is not None and len(closed_5m) >= 1:
+        try:
+            e7_5_s = (
+                closed_5m["ema7"].astype(float)
+                if "ema7" in closed_5m.columns
+                else closed_5m["close"].astype(float).ewm(span=7, adjust=False).mean()
+            )
+            e10_5_s = (
+                closed_5m["ema10"].astype(float)
+                if "ema10" in closed_5m.columns
+                else closed_5m["close"].astype(float).ewm(span=10, adjust=False).mean()
+            )
+            e7_5_c = float(e7_5_s.iloc[-1])
+            e10_5_c = float(e10_5_s.iloc[-1])
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    drop_3m = max(0.0, o3 - current_price)
+    drop_pct = (drop_3m / o3) if o3 > 0 else 0.0
+    is_waterfall_drop = (
+        (math.isfinite(atr_3m) and atr_3m > 0 and drop_3m >= WATERFALL_3M_ATR_MULT * atr_3m)
+        or (drop_pct >= WATERFALL_MIN_DROP_PCT)
+    )
+
+    if side_u == "SHORT":
+        # 1. 空單急跌加速啟動鎖利並單向拉緊保護線
+        if is_waterfall_drop and net_roi_pct is not None and math.isfinite(net_roi_pct) and net_roi_pct >= SHORT_WATERFALL_EARLY_LOCK_MIN_ROE:
+            extra["short_waterfall_lock_active"] = True
+            tight_floor = round(net_roi_pct * SHORT_WATERFALL_LOCK_RETAIN_RATIO, 2)
+            prev_hi = float(extra.get("highest_lock_floor_roe") or 0.0)
+            if tight_floor > prev_hi:
+                extra["highest_lock_floor_roe"] = tight_floor
+                extra["current_lock_floor_roi"] = max(float(extra.get("current_lock_floor_roi") or 0.0), tight_floor)
+
+        # 2. 空單急跌後快速反彈站回 3M/5M EMA7 或觸及拉緊鎖利線 -> 立刻平空鎖利
+        if extra.get("short_waterfall_lock_active"):
+            bounced_above_ema = (current_price > e7_3_c) and (e7_5_c <= 0 or current_price > e7_5_c)
+            if bounced_above_ema:
+                extra["exit_in_flight"] = True
+                return {
+                    "reason": "SHORT_WATERFALL_PROFIT_LOCK",
+                    "zh_label": "空單急跌反彈站回均線鎖利平空",
+                    "exit_category": "PROFIT_LOCK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "reduceOnly": True,
+                    "order_type": "MARKET",
+                    "net_roi_pct": net_roi_pct,
+                }
+            hi_floor = float(extra.get("highest_lock_floor_roe") or 0.0)
+            if hi_floor > 0 and net_roi_pct is not None and math.isfinite(net_roi_pct) and net_roi_pct <= hi_floor:
+                extra["exit_in_flight"] = True
+                return {
+                    "reason": "SHORT_TRAIL_LOCK_EXIT",
+                    "zh_label": f"空單急跌移動鎖利(保+{hi_floor:.2f}%)平空",
+                    "exit_category": "PROFIT_LOCK_EXIT",
+                    "direct_market_exit": True,
+                    "reduce_only": True,
+                    "reduceOnly": True,
+                    "order_type": "MARKET",
+                    "net_roi_pct": net_roi_pct,
+                }
+    else:
+        # 多單遇急跌大瀑布：跌破 3M KC 中軌與 3M/5M 均線群，且（3M 中軌轉下 或 達大瀑布門檻）-> 立刻認錯平多
+        below_cluster = (
+            (m3_c > 0 and current_price < m3_c)
+            and (current_price < e7_3_c)
+            and (e10_5_c <= 0 or current_price < e10_5_c)
+        )
+        m3_turned_down = (m3_c > 0 and m3_p > 0 and m3_c < m3_p)
+        if is_waterfall_drop and below_cluster and (m3_turned_down or drop_pct >= WATERFALL_MIN_DROP_PCT):
+            extra["exit_in_flight"] = True
+            return {
+                "reason": "LONG_WATERFALL_BREAKDOWN_EXIT",
+                "zh_label": "多單急跌破位加速認錯平多",
+                "exit_category": "STRUCTURE_BREAK_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "reduceOnly": True,
+                "order_type": "MARKET",
+                "net_roi_pct": net_roi_pct,
+            }
+
+    return None
+
 # ── 作法 B（改方向平倉 + 保護性防線）開關與參數 ──
 ENABLE_PLAN_B_EMA10_DIRECTION_EXIT = False  # 關閉簡化保本，全面啟用平滑遞進鎖利表（Monotonic Ratchet）＋ A 方案 3M 結構 OR 並行
 PLAN_B_BREAKEVEN_TRIGGER_ROE = 6.0          # 浮盈拉開達 +6.0% ROE 後啟動移動保本防線
@@ -455,6 +581,11 @@ def evaluate_lobster_tick_emergency_exit(
             "net_roi_pct": net_roi_pct,
             "trigger_emergency_cooldown": True,
         }
+
+    # (2.5) 3M 級別大瀑布／急跌即時應對（空單加速保利與反彈保護；多單破位加速認錯）
+    wf_ev = _evaluate_waterfall_flash_crash_exit(side_u, current_price, frame_3m, frame_5m, net_roi_pct, extra)
+    if wf_ev is not None:
+        return wf_ev
 
     # ── 【第二層：利潤保護級】3% 起步階梯移動鎖利（3->1, 5->2, 7->4, 8->5, >10% 回撤40%）──
     if net_roi_pct is not None and math.isfinite(net_roi_pct):

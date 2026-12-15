@@ -911,6 +911,9 @@ def lobster_close_authority_problem(
         or reason_upper.startswith("EXIT_5M_EMA10_DIRECTION_REVERSED_")
         or reason_upper.startswith("EXIT_3M_EMA3_KC_MID_REVERSAL_")
         or reason_upper.startswith("EXIT_3M_STRUCTURE_BREAK_")
+        or reason_upper.startswith("SHORT_WATERFALL_PROFIT_LOCK")
+        or reason_upper.startswith("SHORT_TRAIL_LOCK_EXIT")
+        or reason_upper.startswith("LONG_WATERFALL_BREAKDOWN_EXIT")
         or reason_upper.startswith("EXIT_PROFIT_3M_EMA3_TURN_")
         or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
         or reason_upper == "EXIT_STRUCTURE_INVALIDATED"

@@ -1386,6 +1386,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "SHORT_WATERFALL_PROFIT_LOCK" in r:
+        return "空單急跌反彈鎖利平空", "空單急跌啟動加速鎖利後快速反彈站回 3M/5M EMA7，立刻市價鎖利平空"
+    if "SHORT_TRAIL_LOCK_EXIT" in r:
+        return "空單急跌移動鎖利平空", "空單急跌拉緊移動鎖利線後回撤觸線，立刻市價平空鎖住獲利"
+    if "LONG_WATERFALL_BREAKDOWN_EXIT" in r:
+        return "多單急跌破位加速認錯", "多單遇 3M 級別急跌大瀑布且跌破 3M/5M 均線群與中軌，立刻平多停損不硬扛"
     if "LONG_BLOCKED_EMA_EXTENDED_UP" in r:
         return "EMA向上乖離過大禁多", "價格與 3M EMA7 / 5M EMA7 / 5M EMA10 向上乖離過大，禁止追高開多"
     if "SHORT_BLOCKED_EMA_EXTENDED_DOWN" in r:

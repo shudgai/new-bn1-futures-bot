@@ -87,3 +87,41 @@ def test_no_1m_waterfall_no_fixed_hard_sl_and_3m_structure_break_exit():
     })
     reason_s, _, _ = evaluate_lobster_three_layer_exit(df1_drop, pos_s, 1.005, frame_3m=df3_break_s)
     assert reason_s == "EXIT_3M_STRUCTURE_BREAK_SHORT"
+
+
+def test_3m_waterfall_short_early_lock_bounce_and_long_breakdown():
+    """驗證 3M 級別大瀑布：空單急跌加速鎖利與反彈平空、多單急跌破位加速認錯、1M 雜訊不誤觸發。"""
+    from core.services.exits.lobster_three_layer_exit import _evaluate_waterfall_flash_crash_exit
+
+    df3_wf = pd.DataFrame({
+        "open": [1.000, 1.000],
+        "close": [1.000, 0.980],
+        "kc_middle": [0.996, 0.994],  # 轉下
+        "ema7": [0.995, 0.988],
+        "atr": [0.005, 0.005],        # 2.2 * ATR = 0.011; drop = 0.020 (2.0% >= 1.8%)
+        "is_closed": [True, True],
+    })
+    df5_wf = pd.DataFrame({"close": [0.995, 0.990], "ema7": [0.994, 0.989], "ema10": [0.996, 0.992], "is_closed": [True, True]})
+
+    # 1. 空單急跌：浮盈 +4.0% (<5% 常規門檻) -> 提前啟動加速鎖利，拉緊底線至 4.0*0.65 = 2.60%
+    ex_s = {}
+    assert _evaluate_waterfall_flash_crash_exit("SHORT", 0.980, df3_wf, df5_wf, 4.0, ex_s) is None
+    assert ex_s.get("short_waterfall_lock_active") is True and ex_s.get("highest_lock_floor_roe") == 2.6
+
+    # 2. 空單急跌後回撤觸及拉緊鎖利線 (2.5% <= 2.6%) -> SHORT_TRAIL_LOCK_EXIT
+    ev_trail = _evaluate_waterfall_flash_crash_exit("SHORT", 0.984, df3_wf, df5_wf, 2.5, ex_s)
+    assert ev_trail is not None and ev_trail["reason"] == "SHORT_TRAIL_LOCK_EXIT"
+
+    # 3. 空單急跌後快速反彈站回 3M/5M EMA7 之上 (0.992 > 0.988 & 0.989) -> SHORT_WATERFALL_PROFIT_LOCK
+    ex_s2 = {"short_waterfall_lock_active": True, "highest_lock_floor_roe": 2.0}
+    ev_bounce = _evaluate_waterfall_flash_crash_exit("SHORT", 0.992, df3_wf, df5_wf, 3.0, ex_s2)
+    assert ev_bounce is not None and ev_bounce["reason"] == "SHORT_WATERFALL_PROFIT_LOCK"
+
+    # 4. 多單遇急跌大瀑布且跌破 3M 中軌與 3M/5M 均線群 -> LONG_WATERFALL_BREAKDOWN_EXIT
+    ex_l = {}
+    ev_long = _evaluate_waterfall_flash_crash_exit("LONG", 0.980, df3_wf, df5_wf, -5.0, ex_l)
+    assert ev_long is not None and ev_long["reason"] == "LONG_WATERFALL_BREAKDOWN_EXIT"
+
+    # 5. 一般小幅波動 (drop 0.3% < 1.8% 且 < 2.2 ATR) -> 不誤觸發大瀑布
+    ex_l2 = {}
+    assert _evaluate_waterfall_flash_crash_exit("LONG", 0.997, df3_wf, df5_wf, -1.0, ex_l2) is None
