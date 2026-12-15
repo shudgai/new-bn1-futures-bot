@@ -146,12 +146,12 @@ def test_scenarios_1_to_5_fakeout_spike_kc_outer_and_hard_sl_status(side):
     ok1, c1, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_fakeout, 1.000 + 0.0012 * s)
     assert ok1 is False and c1 == f"BLOCKED_FAKEOUT_SPIKE_PULLBACK_{side}"
 
-    # 場景 3: 貼近 KC 外軌 (>= 0.80 * kc_half_width) -> BLOCKED_TOO_CLOSE_TO_*_KC_*
+    # 場景 5: 貼近/衝出 KC 外軌 (>= 0.95 * kc_half_width) -> BLOCKED_TOO_CLOSE_TO_*_KC_*
     df_near_band = _df([
         {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
-        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0085 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0096 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
     ])
-    ok3, c3, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_near_band, 1.000 + 0.0085 * s)
+    ok3, c3, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_near_band, 1.000 + 0.0096 * s)
     assert ok3 is False and c3 == (
         "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG" if side == "LONG" else "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT"
     )
@@ -183,31 +183,40 @@ def test_scenarios_1_to_5_fakeout_spike_kc_outer_and_hard_sl_status(side):
 
 
 def test_dual_ema_entry_resonance_long_and_short():
-    """雙線互補開倉共振：5M EMA5 定方向 + 3M EMA3 抓時機（多空對稱）。"""
+    """場景 1~4：5M EMA10 雙模式放行（模式 A 順向貼線 / 模式 B 強勢脫離）+ 2.2 ATR 魚尾攔截（多空對稱）。"""
     from core.services.entry_firewall import check_dual_ema_resonance
 
+    # 場景 2（模式 A 開多）：5M EMA10 向上、3M EMA3 向上、現價在 ema10 + 0.15*ATR
     df3_bull = pd.DataFrame({"close": [0.00980, 0.00990], "ema3": [0.00985, 0.00992]})
     df5_bull = pd.DataFrame({"close": [0.00975, 0.00985], "ema10": [0.00980, 0.00985]})
-    ok_l, code_l, _, _ = check_dual_ema_resonance("LONG", 0.00996, df3_bull, df5_bull, 0.00010)
-    assert ok_l is True and code_l == ""
+    ok_a, code_a, _, _ = check_dual_ema_resonance("LONG", 0.00996, df3_bull, df5_bull, 0.00010)
+    assert ok_a is True and code_a == ""
 
-    # 逆勢開多（5M EMA10 明顯向下）必擋
-    df5_bear = pd.DataFrame({"close": [0.01010, 0.00995], "ema10": [0.01005, 0.00998]})
-    ok_l_blk, code_l_blk, _, _ = check_dual_ema_resonance("LONG", 0.00996, df3_bull, df5_bear, 0.00010)
-    assert ok_l_blk is False and code_l_blk == "BLOCKED_DUAL_EMA_TREND_MISMATCH"
+    # 場景 3（模式 B 強勢脫離首波開多）：5M EMA10 仍微幅向下，但現價衝上 ema10 + 0.40*ATR 且 3M EMA3 > 5M EMA10
+    df5_slight_dn = pd.DataFrame({"close": [0.00995, 0.00985], "ema10": [0.00992, 0.00985]})
+    df3_break = pd.DataFrame({"close": [0.00984, 0.00988], "ema3": [0.00984, 0.00987]})
+    ok_b, code_b, _, _ = check_dual_ema_resonance("LONG", 0.009895, df3_break, df5_slight_dn, 0.00010)
+    assert ok_b is True and code_b == ""
 
-    # 空單完全對稱
-    df3_bear = pd.DataFrame({"close": [0.01020, 0.01010], "ema3": [0.01015, 0.01008]})
+    # 場景 1（復現 08:53~09:01 慢線托底陷阱）：5M EMA10 向上墊高、現價貼線未破 0.35*ATR -> 阻擋開空
+    df3_bear = pd.DataFrame({"close": [0.00990, 0.00986], "ema3": [0.00989, 0.00986]})
+    ok_trap, code_trap, _, _ = check_dual_ema_resonance("SHORT", 0.00983, df3_bear, df5_bull, 0.00010)
+    assert ok_trap is False and code_trap == "BLOCKED_SLOW_EMA10_SUPPORT_OR_MISMATCH_SHORT"
+
+    # 場景 4（魚尾過度發散 > 2.2*ATR 攔截）
+    df3_fish = pd.DataFrame({"close": [0.01005, 0.01010], "ema3": [0.01006, 0.01010]})
+    ok_fish, code_fish, _, _ = check_dual_ema_resonance("LONG", 0.01012, df3_fish, df5_bull, 0.00010)
+    assert ok_fish is False and code_fish == "BLOCKED_SLOW_EMA10_RESISTANCE_OR_MISMATCH_LONG"
+
+    # 空單模式 A 正常放行
+    df3_bear2 = pd.DataFrame({"close": [0.01020, 0.01010], "ema3": [0.01015, 0.01008]})
     df5_bear2 = pd.DataFrame({"close": [0.01025, 0.01015], "ema10": [0.01020, 0.01015]})
-    ok_s, code_s, _, _ = check_dual_ema_resonance("SHORT", 0.01004, df3_bear, df5_bear2, 0.00010)
+    ok_s, code_s, _, _ = check_dual_ema_resonance("SHORT", 0.01004, df3_bear2, df5_bear2, 0.00010)
     assert ok_s is True and code_s == ""
-
-    ok_s_blk, code_s_blk, _, _ = check_dual_ema_resonance("SHORT", 0.01004, df3_bear, df5_bull, 0.00010)
-    assert ok_s_blk is False and code_s_blk == "BLOCKED_DUAL_EMA_TREND_MISMATCH"
 
 
 def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
-    """第三層雙線分階段動態護城河：低浮盈(<5%)守 5M EMA5，曾達>=5%切換 3M EMA3 敏銳抓轉折（多空對稱）。"""
+    """場景 6~8：第三層雙線分階段動態護城河（低浮盈<5%守 5M EMA10，曾達>=5%切換 3M EMA3 抓轉折＋5M EMA10 兜底）。"""
     from core.services.exits.lobster_three_layer_exit import evaluate_lobster_three_layer_exit
     df1 = pd.DataFrame({
         "open": [0.01000, 0.00998, 0.00996],
@@ -220,28 +229,28 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
     df3_turn_up = pd.DataFrame({"close": [0.00990, 0.00992], "ema3": [0.00988, 0.00991], "is_closed": [True, True]})
     df5_down = pd.DataFrame({"close": [0.01010, 0.01005], "ema10": [0.01008, 0.01005], "is_closed": [True, True]})
 
-    # 階段 A（空單，peak_roe < 5%）：5M EMA5 向下且收盤 < 5M EMA5 - 0.25*ATR -> 續抱防洗
+    # 場景 6（階段 A 空單，peak_roe < 5%）：5M EMA10 向下且收盤 < 5M EMA10 - 0.25*ATR -> 續抱防洗
     pos_s_a = {"side": "SHORT", "entry_price": 0.01000, "leverage": 5.0, "extra": {"peak_net_roi_pct": 2.0}}
     reason_a, _, _ = evaluate_lobster_three_layer_exit(df1, pos_s_a, 0.00995, frame_3m=df3_turn_up, frame_5m=df5_down)
     assert reason_a is None
-    assert pos_s_a["extra"].get("htf_hold_status") == "HOLD_5M_EMA5_DEEP_MOAT_INTACT"
+    assert pos_s_a["extra"].get("htf_hold_status") == "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
 
-    # 階段 B（空單，已鎖定 peak_roe >= 5%）：3M EMA3 拐頭向上且收盤 > 3M EMA3 + 0.2*ATR -> 立即鎖利平空
-    pos_s_b = {"side": "SHORT", "entry_price": 0.01010, "leverage": 5.0, "extra": {"peak_net_roi_pct": 6.0}}
+    # 場景 7（階段 B 空單，鎖定 peak_roe >= 5%）：3M EMA3 拐頭向上且收盤 > 3M EMA3 + 0.2*ATR -> 立即鎖利平空
+    pos_s_b = {"side": "SHORT", "entry_price": 0.01010, "leverage": 5.0, "extra": {"peak_net_roi_pct": 7.5}}
     reason_b, _, _ = evaluate_lobster_three_layer_exit(df1, pos_s_b, 0.00995, frame_3m=df3_turn_up, frame_5m=df5_down)
     assert reason_b == "EXIT_PROFIT_3M_EMA3_TURN_SHORT"
 
-    # 多單對稱：階段 B（peak_roe >= 5%）3M EMA3 拐頭向下且收盤 < 3M EMA3 - 0.2*ATR -> 立即鎖利平多
+    # 場景 8（階段 B 多單貫穿 5M EMA10 兜底逃命，未觸發大瀑布）
     df1_l = pd.DataFrame({
-        "open": [0.01000, 0.01002, 0.01004],
-        "high": [0.01004, 0.01006, 0.01006],
-        "low": [0.00998, 0.01000, 0.01000],
-        "close": [0.01002, 0.01004, 0.01005],
+        "open": [0.01000, 0.00999, 0.00998],
+        "high": [0.01002, 0.01001, 0.00999],
+        "low": [0.00998, 0.00997, 0.00991],
+        "close": [0.00999, 0.00998, 0.00992],
         "atr": [0.00010, 0.00010, 0.00010],
         "is_closed": [True, True, True],
     })
-    df3_turn_dn = pd.DataFrame({"close": [0.01010, 0.01008], "ema3": [0.01012, 0.01009], "is_closed": [True, True]})
+    df3_still_up = pd.DataFrame({"close": [0.01005, 0.01008], "ema3": [0.01005, 0.01007], "is_closed": [True, True]})
     df5_up = pd.DataFrame({"close": [0.00990, 0.00995], "ema10": [0.00992, 0.00995], "is_closed": [True, True]})
-    pos_l_b = {"side": "LONG", "entry_price": 0.00990, "leverage": 5.0, "extra": {"peak_net_roi_pct": 6.0}}
-    reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.01005, frame_3m=df3_turn_dn, frame_5m=df5_up)
+    pos_l_b = {"side": "LONG", "entry_price": 0.00980, "leverage": 5.0, "extra": {"peak_net_roi_pct": 7.5}}
+    reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.00992, frame_3m=df3_still_up, frame_5m=df5_up)
     assert reason_lb == "EXIT_PROFIT_3M_EMA3_TURN_LONG"

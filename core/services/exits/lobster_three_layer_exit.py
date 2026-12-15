@@ -365,16 +365,17 @@ def evaluate_lobster_tick_emergency_exit(
     if c1 > 0 and e5_valid:
         peak_roe_latched = float(extra.get("peak_net_roi_pct") or 0.0)
         if peak_roe_latched < 5.0:
-            # 階段 A（低浮盈防洗期 peak_roe < 5.0%）：以 5M EMA5 為深層結構護城河
+            # 階段 A（低浮盈防洗期 peak_roe < 5.0%）：以 5M EMA10 為深層結構護城河（含 0.02*ATR 死區）
             buf_5m = (0.25 * atr_1m) if atr_1m_valid else 0.0
+            deadzone_5m = (0.02 * atr_1m) if atr_1m_valid else 0.0
             if side_u == "SHORT":
-                if e5_c <= e5_p and c1 < (e5_c - buf_5m):
-                    extra["htf_hold_status"] = "HOLD_5M_EMA5_DEEP_MOAT_INTACT"
+                if e5_c <= (e5_p + deadzone_5m) and c1 < (e5_c - buf_5m):
+                    extra["htf_hold_status"] = "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
                     return None
-                if c1 >= (e5_c - buf_5m) and (e5_c > e5_p or (e3_valid and e3_c > e3_p and c1 > e5_c)):
+                if c1 >= (e5_c - buf_5m) and (e5_c > (e5_p + deadzone_5m) or (e3_valid and e3_c > e3_p and c1 > e5_c)):
                     extra["exit_in_flight"] = True
                     return {
-                        "reason": "EXIT_5M_EMA5_STRUCTURE_BREAK_SHORT",
+                        "reason": "EXIT_5M_EMA10_STRUCTURE_BREAK_SHORT",
                         "zh_label": "5M EMA10深層護城河破位平空",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,
@@ -383,13 +384,13 @@ def evaluate_lobster_tick_emergency_exit(
                         "order_type": "MARKET",
                     }
             else:
-                if e5_c >= e5_p and c1 > (e5_c + buf_5m):
-                    extra["htf_hold_status"] = "HOLD_5M_EMA5_DEEP_MOAT_INTACT"
+                if e5_c >= (e5_p - deadzone_5m) and c1 > (e5_c + buf_5m):
+                    extra["htf_hold_status"] = "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
                     return None
-                if c1 <= (e5_c + buf_5m) and (e5_c < e5_p or (e3_valid and e3_c < e3_p and c1 < e5_c)):
+                if c1 <= (e5_c + buf_5m) and (e5_c < (e5_p - deadzone_5m) or (e3_valid and e3_c < e3_p and c1 < e5_c)):
                     extra["exit_in_flight"] = True
                     return {
-                        "reason": "EXIT_5M_EMA5_STRUCTURE_BREAK_LONG",
+                        "reason": "EXIT_5M_EMA10_STRUCTURE_BREAK_LONG",
                         "zh_label": "5M EMA10深層護城河破位平多",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,

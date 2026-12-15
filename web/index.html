@@ -2010,7 +2010,8 @@
                             if (d.kc_upper !== null) kcUpper.push({ time: d.time, value: d.kc_upper });
                             if (d.kc_middle !== null && d.kc_middle !== undefined) kcMiddle.push({ time: d.time, value: d.kc_middle });
                             if (d.kc_middle_5m_mapped !== null && d.kc_middle_5m_mapped !== undefined) kcMiddle5m.push({ time: d.time, value: d.kc_middle_5m_mapped });
-                            if (d.ema5_5m_mapped !== null && d.ema5_5m_mapped !== undefined) ema5_5m.push({ time: d.time, value: d.ema5_5m_mapped });
+                            const _e10 = (d.ema10_5m_mapped !== null && d.ema10_5m_mapped !== undefined) ? d.ema10_5m_mapped : d.ema5_5m_mapped;
+                            if (_e10 !== null && _e10 !== undefined) ema5_5m.push({ time: d.time, value: _e10 });
                             if (d.kc_lower !== null) kcLower.push({ time: d.time, value: d.kc_lower });
                             const positionGroups = {};
                             [...(d.trade_markers || [])]

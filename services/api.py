@@ -1390,13 +1390,17 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "貼近1M上軌禁追多", "現價位於 1M KC 上半通道 >=80% 位置，風報比過差禁止追多"
     if "BLOCKED_TOO_CLOSE_TO_LOWER_KC" in r:
         return "貼近1M下軌禁追空", "現價位於 1M KC 下半通道 >=80% 位置，防地板反抽禁止追空"
+    if "BLOCKED_SLOW_EMA10_RESISTANCE_OR_MISMATCH_LONG" in r:
+        return "5M EMA10壓制或雙線未共鳴禁多", "未達 5M EMA10 模式A/B放行條件或雙線魚尾過遠，禁止開多"
+    if "BLOCKED_SLOW_EMA10_SUPPORT_OR_MISMATCH_SHORT" in r:
+        return "5M EMA10托底或雙線未共鳴禁空", "未達 5M EMA10 模式A/B放行條件或雙線魚尾過遠，禁止開空"
     if "BLOCKED_DUAL_EMA_TREND_MISMATCH" in r:
         return "雙線(5M10+3M3)趨勢未共鳴禁開", "5M EMA10 與 3M EMA3 未同步多空排列或價格未同側共鳴，禁止開倉"
-    if "EXIT_5M_EMA5_STRUCTURE_BREAK" in r:
+    if "EXIT_5M_EMA10_STRUCTURE_BREAK" in r or "EXIT_5M_EMA5_STRUCTURE_BREAK" in r:
         return "5M EMA10深層護城河破位平倉", "低浮盈階段價格實質突破 5M EMA10 深層護城河且斜率反轉，執行結構平倉"
     if "EXIT_PROFIT_3M_EMA3_TURN" in r:
         return "高浮盈3M EMA3轉折鎖利平倉", "曾達 +5% 以上浮盈後，3M EMA3 拐頭穿破（或破 5M EMA10），第一時間鎖利逃頂/抄底"
-    if "HOLD_5M_EMA5_DEEP_MOAT_INTACT" in r:
+    if "HOLD_5M_EMA10_DEEP_MOAT_INTACT" in r or "HOLD_5M_EMA5_DEEP_MOAT_INTACT" in r:
         return "5M EMA10深層護城河保護續抱", "低浮盈階段 5M EMA10 趨勢護城河仍完好，忽略 1M 短線洗盤繼續抱單"
     if "EXIT_INTRABAR_WATERFALL" in r:
         return "盤中反向大瀑布即時平倉", "盤中單根>=1.5 ATR(或0.9%)或雙根>=2.0 ATR反向瀑布，最高優先級市價平倉"
@@ -2796,6 +2800,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
                 "kc_middle_5m_mapped": ema3_3m_by_index.get(index, mapped_5m_by_index.get(index)),
+                "ema10_5m_mapped": ema5_5m_by_index.get(index),
                 "ema5_5m_mapped": ema5_5m_by_index.get(index),
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],
                 "trade_markers": trade_markers.get(index, []),

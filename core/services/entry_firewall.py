@@ -3961,15 +3961,15 @@ def check_fakeout_spike_and_kc_outer_guard(
                         "spike_body": ro - rc, "atr_1m": atr_1m,
                     }
 
-    # 2. 禁止貼著 1M KC 外軌追高殺低（>= 0.80 * kc_half_width）
+    # 2. 禁止貼著/衝出 1M KC 外軌追高殺低（>= 0.95 * kc_half_width）
     kc_half_width = u1 - mid_1m
     if math.isfinite(kc_half_width) and kc_half_width > 0 and mid_1m > 0:
-        if side_u == "LONG" and quote_val >= (mid_1m + 0.80 * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價貼近1M KC上軌(>=80%半寬)禁追多", {
+        if side_u == "LONG" and quote_val >= (mid_1m + 0.95 * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價貼近/衝出1M KC上軌(>=95%半寬)禁追多", {
                 "ratio": round((quote_val - mid_1m) / kc_half_width, 3),
             }
-        if side_u == "SHORT" and quote_val <= (mid_1m - 0.80 * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價貼近1M KC下軌(>=80%半寬)禁追空", {
+        if side_u == "SHORT" and quote_val <= (mid_1m - 0.95 * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價貼近/衝出1M KC下軌(>=95%半寬)禁追空", {
                 "ratio": round((mid_1m - quote_val) / kc_half_width, 3),
             }
 
@@ -3982,15 +3982,15 @@ def check_overextended_from_mid(
     mid_1m: float,
     atr_1m: float,
 ) -> tuple[bool, str, str, dict]:
-    """開倉源頭過濾：距 1M KC 中軌乖離超過 1.8 * 1M_ATR 阻擋追單（多空 100% 對稱）。"""
+    """開倉源頭過濾：距 1M KC 中軌乖離超過 2.0 * 1M_ATR 阻擋追單（多空 100% 對稱）。"""
     if not (math.isfinite(quote_val) and quote_val > 0 and math.isfinite(mid_1m) and mid_1m > 0 and math.isfinite(atr_1m) and atr_1m > 0):
         return True, "OK", "", {}
-    if side_u == "LONG" and (quote_val - mid_1m) > 1.8 * atr_1m:
-        return False, "BLOCKED_OVEREXTENDED_FROM_MID_LONG", "距1M中軌向上乖離超過1.8倍ATR禁追多", {
+    if side_u == "LONG" and (quote_val - mid_1m) > 2.0 * atr_1m:
+        return False, "BLOCKED_OVEREXTENDED_FROM_MID_LONG", "距1M中軌向上乖離超過2.0倍ATR禁追多", {
             "dist_atr": round((quote_val - mid_1m) / atr_1m, 3),
         }
-    if side_u == "SHORT" and (mid_1m - quote_val) > 1.8 * atr_1m:
-        return False, "BLOCKED_OVEREXTENDED_FROM_MID_SHORT", "距1M中軌向下乖離超過1.8倍ATR禁追空", {
+    if side_u == "SHORT" and (mid_1m - quote_val) > 2.0 * atr_1m:
+        return False, "BLOCKED_OVEREXTENDED_FROM_MID_SHORT", "距1M中軌向下乖離超過2.0倍ATR禁追空", {
             "dist_atr": round((mid_1m - quote_val) / atr_1m, 3),
         }
     return True, "OK", "", {}
@@ -4436,37 +4436,39 @@ def check_dual_ema_resonance(
         return True, "", "", {}
 
     atr_ok = math.isfinite(atr_1m) and atr_1m > 0
-    tol_5m = 0.05 * atr_1m if atr_ok else quote_val * 0.0002
-    tol_align = 0.15 * atr_1m if atr_ok else quote_val * 0.0006
+    tol_slope = 0.05 * atr_1m if atr_ok else quote_val * 0.0002
+    tol_mode_a = 0.10 * atr_1m if atr_ok else quote_val * 0.0004
+    tol_mode_b = 0.35 * atr_1m if atr_ok else quote_val * 0.0014
+    max_fishtail = 2.2 * atr_1m if atr_ok else quote_val * 0.012
     meta = {
         "ema3_3m_curr": round(ema3_curr, 8),
         "ema3_3m_prev": round(ema3_prev, 8),
-        "ema5_5m_curr": round(ema5_curr, 8),
-        "ema5_5m_prev": round(ema5_prev, 8),
+        "ema10_5m_curr": round(ema5_curr, 8),
+        "ema10_5m_prev": round(ema5_prev, 8),
         "quote": round(quote_val, 8),
         "atr_1m": round(atr_1m, 8) if atr_ok else 0.0,
     }
 
     if side_u == "LONG":
-        ok = (
-            ema5_curr >= ema5_prev - tol_5m
-            and quote_val > ema5_curr
-            and ema3_curr > ema3_prev
+        fast_ok = (
+            ema3_curr > ema3_prev
             and quote_val > ema3_curr
-            and ema3_curr >= ema5_curr - tol_align
+            and (ema3_curr - ema5_curr) <= max_fishtail
         )
-        if not ok:
-            return False, "BLOCKED_DUAL_EMA_TREND_MISMATCH", "5M EMA5 與 3M EMA3 多頭未共鳴禁開多", meta
+        mode_a = (ema5_curr >= ema5_prev - tol_slope) and (quote_val >= ema5_curr + tol_mode_a)
+        mode_b = (quote_val >= ema5_curr + tol_mode_b) and (ema3_curr > ema5_curr)
+        if not (fast_ok and (mode_a or mode_b)):
+            return False, "BLOCKED_SLOW_EMA10_RESISTANCE_OR_MISMATCH_LONG", "5M EMA10 壓制或雙線未共鳴/魚尾過遠禁開多", meta
     else:
-        ok = (
-            ema5_curr <= ema5_prev + tol_5m
-            and quote_val < ema5_curr
-            and ema3_curr < ema3_prev
+        fast_ok = (
+            ema3_curr < ema3_prev
             and quote_val < ema3_curr
-            and ema3_curr <= ema5_curr + tol_align
+            and (ema5_curr - ema3_curr) <= max_fishtail
         )
-        if not ok:
-            return False, "BLOCKED_DUAL_EMA_TREND_MISMATCH", "5M EMA5 與 3M EMA3 空頭未共鳴禁開空", meta
+        mode_a = (ema5_curr <= ema5_prev + tol_slope) and (quote_val <= ema5_curr - tol_mode_a)
+        mode_b = (quote_val <= ema5_curr - tol_mode_b) and (ema3_curr < ema5_curr)
+        if not (fast_ok and (mode_a or mode_b)):
+            return False, "BLOCKED_SLOW_EMA10_SUPPORT_OR_MISMATCH_SHORT", "5M EMA10 托底或雙線未共鳴/魚尾過遠禁開空", meta
 
     return True, "", "", meta
 
