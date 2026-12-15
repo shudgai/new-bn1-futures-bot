@@ -313,3 +313,46 @@ def test_scenarios_6_9_16_17_18_wick_persistence_ratchet_and_dust(tmp_path):
     assert cleared["peak_roe"] == 0.0 and cleared["stage_b_locked"] is False and cleared["highest_lock_floor_roe"] == 0.0
     reloaded = load_exit_state_machine("龙虾/USDT", path=sm_file)
     assert reloaded["peak_roe"] == 0.0 and reloaded["stage_b_locked"] is False
+
+
+def test_kc_end_60pct_3m_kc_direction_and_narrow_width_guards():
+    """驗證三項進場防呆：60% 通道半寬防追末端、3M KC 方向防逆勢、0.6% 窄幅通道防震盪雙巴（多空對稱）。"""
+    from core.services.entry_firewall import (
+        check_fakeout_spike_and_kc_outer_guard,
+        check_narrow_kc_width,
+        final_entry_gate,
+    )
+
+    # 1. 窄幅箱體震盪過濾 (Upper - Lower) / Mid < 0.006 -> BLOCK_NARROW_KC_WIDTH
+    ok_nw, code_nw, _, _ = check_narrow_kc_width(1.0025, 0.9975, 1.0000)  # width = 0.005 < 0.006
+    assert ok_nw is False and code_nw == "BLOCK_NARROW_KC_WIDTH"
+    ok_wide, _, _, _ = check_narrow_kc_width(1.0040, 0.9960, 1.0000)  # width = 0.008 >= 0.006
+    assert ok_wide is True
+
+    # 2. 禁止追在 KC 通道末端 (>= 60% 半寬)
+    for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
+        df_kc = _df([
+            {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
+            {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0062 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
+        ])
+        ok_60, c_60, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_kc, 1.000 + 0.0062 * s)
+        assert ok_60 is False and c_60 == (
+            "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG" if side == "LONG" else "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT"
+        )
+
+    # 3. 3M KC 中軌方向過濾（多空對稱）
+    df1_l = _df([
+        {"open": 1.000, "high": 1.002, "low": 0.999, "close": 1.001, "kc_middle": 0.999, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.002, "is_closed": True},
+        {"open": 1.001, "high": 1.003, "low": 1.000, "close": 1.002, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.002, "is_closed": True},
+    ])
+    df3_down = pd.DataFrame({"close": [1.005, 1.001], "kc_middle": [1.004, 1.002], "ema3": [1.000, 1.001]})
+    ok_l3, c_l3, _, _ = final_entry_gate("LONG", df1_l, 1.002, closed_3m=df3_down)
+    assert ok_l3 is False and c_l3 == "BLOCK_LONG_3M_KC_DOWN"
+
+    df1_s = _df([
+        {"open": 1.000, "high": 1.001, "low": 0.998, "close": 0.999, "kc_middle": 1.001, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.002, "is_closed": True},
+        {"open": 0.999, "high": 1.000, "low": 0.997, "close": 0.998, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.002, "is_closed": True},
+    ])
+    df3_up = pd.DataFrame({"close": [0.995, 0.999], "kc_middle": [0.996, 0.998], "ema3": [1.000, 0.999]})
+    ok_s3, c_s3, _, _ = final_entry_gate("SHORT", df1_s, 0.998, closed_3m=df3_up)
+    assert ok_s3 is False and c_s3 == "BLOCK_SHORT_3M_KC_UP"

@@ -3923,6 +3923,28 @@ def check_emergency_sl_cooldown(
     return True, "BLOCKED_EMERGENCY_SL_COOLDOWN_10M", {"remaining_sec": round(until_ts - now_v, 1)}
 
 
+# 可調整之進場通道防呆參數（多空 100% 對稱）
+MAX_KC_HALF_WIDTH_RATIO = 0.60  # 禁止追在 KC 通道末端（偏離 1M KC 中軌不得超過通道半寬 60%）
+MIN_KC_WIDTH_PCT = 0.006        # 窄幅箱體震盪過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（預設 0.6%）
+
+
+def check_narrow_kc_width(
+    u1: float,
+    l1: float,
+    mid_1m: float,
+    min_kc_width_pct: float = MIN_KC_WIDTH_PCT,
+) -> tuple[bool, str, str, dict]:
+    """窄幅箱體震盪過濾：(Upper - Lower) / Mid < min_kc_width_pct 時判定為死魚盤禁開。"""
+    if not all(math.isfinite(v) and v > 0 for v in (u1, l1, mid_1m)) or u1 <= l1:
+        return True, "OK", "", {}
+    kc_width_pct = (u1 - l1) / mid_1m
+    if kc_width_pct < float(min_kc_width_pct):
+        return False, "BLOCK_NARROW_KC_WIDTH", (
+            f"1M KC 通道寬度過窄({kc_width_pct * 100:.2f}% < {min_kc_width_pct * 100:.2f}%)，死魚盤禁開"
+        ), {"kc_width_pct": round(kc_width_pct, 6), "min_kc_width_pct": float(min_kc_width_pct)}
+    return True, "OK", "", {"kc_width_pct": round(kc_width_pct, 6)}
+
+
 def check_fakeout_spike_and_kc_outer_guard(
     side_u: str,
     closed_1m,
@@ -3982,16 +4004,18 @@ def check_fakeout_spike_and_kc_outer_guard(
                         "lower_wick": round(lower_wick, 8), "wick_low": round(rl, 8), "atr_1m": atr_1m,
                     }
 
-    # 2. 禁止貼著/衝出 1M KC 外軌追高殺低（>= 0.90 * kc_half_width）
+    # 2. 禁止追在 1M KC 通道末端（>= 0.60 * kc_half_width，保留至少 40% 剩餘空間）
     kc_half_width = u1 - mid_1m
     if math.isfinite(kc_half_width) and kc_half_width > 0 and mid_1m > 0:
-        if side_u == "LONG" and quote_val >= (mid_1m + 0.90 * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價貼近/衝出1M KC上軌(>=90%半寬)禁追多", {
+        if side_u == "LONG" and quote_val >= (mid_1m + MAX_KC_HALF_WIDTH_RATIO * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價偏離1M中軌超過60%半寬(貼近上軌)禁追多", {
                 "ratio": round((quote_val - mid_1m) / kc_half_width, 3),
+                "max_ratio": MAX_KC_HALF_WIDTH_RATIO,
             }
-        if side_u == "SHORT" and quote_val <= (mid_1m - 0.90 * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價貼近/衝出1M KC下軌(>=90%半寬)禁追空", {
+        if side_u == "SHORT" and quote_val <= (mid_1m - MAX_KC_HALF_WIDTH_RATIO * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價偏離1M中軌超過60%半寬(貼近下軌)禁追空", {
                 "ratio": round((mid_1m - quote_val) / kc_half_width, 3),
+                "max_ratio": MAX_KC_HALF_WIDTH_RATIO,
             }
 
     return True, "OK", "", {}
@@ -4577,6 +4601,11 @@ def final_entry_gate(
     oe_ok, oe_code, oe_zh, oe_meta = check_overextended_from_mid(side_u, quote_val, mid_1m, atr_1m)
     if not oe_ok:
         return False, oe_code, oe_zh, oe_meta
+    nw_ok, nw_code, nw_zh, nw_meta = check_narrow_kc_width(
+        u1, l1, mid_1m, min_kc_width_pct=float(_kwargs.get("min_kc_width_pct", MIN_KC_WIDTH_PCT))
+    )
+    if not nw_ok:
+        return False, nw_code, nw_zh, nw_meta
     fk_ok, fk_code, fk_zh, fk_meta = check_fakeout_spike_and_kc_outer_guard(side_u, closed_1m, quote_val)
     if not fk_ok:
         return False, fk_code, fk_zh, fk_meta
@@ -4584,24 +4613,24 @@ def final_entry_gate(
     if not de_ok:
         return False, de_code, de_zh, de_meta
 
-    # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 3M KC 中軌同步同向
+    # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 強制順應 3M KC 中軌方向（不得逆大週期）
     if side_u == "LONG":
+        if mid_3m is not None and mid_3m_prev is not None and mid_3m < mid_3m_prev:
+            return False, "BLOCK_LONG_3M_KC_DOWN", "3M KC中軌向下，嚴禁逆勢開多", {
+                "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
+            }
         if mid_1m <= mid_1m_prev:
             return False, "BLOCKED_LONG_MIDLINE_NOT_RISING", "1M KC中軌未嚴格向上禁止開多", {
                 "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev,
             }
-        if mid_3m is not None and mid_3m_prev is not None and mid_3m <= mid_3m_prev:
-            return False, "BLOCKED_TREND_MISMATCH", "3M KC中軌未同步向上禁多", {
+    else:
+        if mid_3m is not None and mid_3m_prev is not None and mid_3m > mid_3m_prev:
+            return False, "BLOCK_SHORT_3M_KC_UP", "3M KC中軌向上，嚴禁逆勢開空", {
                 "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
             }
-    else:
         if mid_1m >= mid_1m_prev:
             return False, "BLOCKED_SHORT_MIDLINE_NOT_FALLING", "1M KC中軌未嚴格向下禁止開空", {
                 "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev,
-            }
-        if mid_3m is not None and mid_3m_prev is not None and mid_3m >= mid_3m_prev:
-            return False, "BLOCKED_TREND_MISMATCH", "3M KC中軌未同步向下禁空", {
-                "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
             }
 
     # 2. 均線結構支撐/壓制（允許逆色 K 棒順勢開倉：只要收盤守住 1M KC 中軌與 3M EMA3 同側即可）

@@ -1386,10 +1386,16 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "BLOCK_LONG_3M_KC_DOWN" in r:
+        return "3M KC中軌向下禁多", "大週期 3M KC 中軌明確向下，嚴格攔截逆勢做多訊號"
+    if "BLOCK_SHORT_3M_KC_UP" in r:
+        return "3M KC中軌向上禁空", "大週期 3M KC 中軌明確向上，嚴格攔截逆勢做空訊號"
+    if "BLOCK_NARROW_KC_WIDTH" in r:
+        return "KC通道過窄(死魚盤)禁開", "1M KC 通道寬度 (Upper-Lower)/Mid < 0.6%，屬窄幅箱體震盪禁止開倉"
     if "BLOCKED_TOO_CLOSE_TO_UPPER_KC" in r:
-        return "貼近1M上軌禁追多", "現價位於 1M KC 上半通道 >=80% 位置，風報比過差禁止追多"
+        return "貼近1M上軌(>=60%半寬)禁追多", "現價偏離 1M KC 中軌超過 60% 半寬，剩餘上漲空間不足禁止追多"
     if "BLOCKED_TOO_CLOSE_TO_LOWER_KC" in r:
-        return "貼近1M下軌禁追空", "現價位於 1M KC 下半通道 >=80% 位置，防地板反抽禁止追空"
+        return "貼近1M下軌(>=60%半寬)禁追空", "現價偏離 1M KC 中軌超過 60% 半寬，剩餘下跌空間不足禁止追空"
     if "BLOCKED_UPPER_WICK_REJECTION_LONG" in r:
         return "長上影線遇阻禁追多", "前1~2根出現 >=1.2 ATR 長上影線且未突破高點，上方賣壓沉重禁止追多"
     if "BLOCKED_LOWER_WICK_REJECTION_SHORT" in r:
