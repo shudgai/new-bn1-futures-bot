@@ -4692,9 +4692,9 @@ def check_dual_ema_resonance(
             else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
         )
         e5_s = (
-            closed_5m["ema10"].astype(float)
-            if "ema10" in closed_5m.columns
-            else closed_5m["close"].astype(float).ewm(span=10, adjust=False).mean()
+            closed_5m["ema7"].astype(float)
+            if "ema7" in closed_5m.columns
+            else closed_5m["close"].astype(float).ewm(span=7, adjust=False).mean()
         )
         ema3_curr, ema3_prev = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
         ema5_curr, ema5_prev = float(e5_s.iloc[-1]), float(e5_s.iloc[-2])
@@ -4712,7 +4712,7 @@ def check_dual_ema_resonance(
         ), {"ema10_slope": round(ema5_curr - ema5_prev, 8), "deadzone": round(deadzone_5m, 8)}
     tol_slope = 0.05 * atr_1m if atr_ok else quote_val * 0.0002
     tol_mode_a = 0.10 * atr_1m if atr_ok else quote_val * 0.0004
-    tol_mode_b = 0.35 * atr_1m if atr_ok else quote_val * 0.0014
+    tol_mode_b = 0.20 * atr_1m if atr_ok else quote_val * 0.0008
     max_fishtail = 6.0 * atr_1m if atr_ok else quote_val * 0.030
     meta = {
         "ema3_3m_curr": round(ema3_curr, 8),
