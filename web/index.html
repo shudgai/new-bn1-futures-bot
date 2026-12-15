@@ -2693,9 +2693,9 @@
                     const peak = Number(net.peak_net_roi ?? pos.peak_net_roi_pct ?? 0);
                     const reCnt = Number(net.re_entry_count_in_wave || 0);
                     if (tier > 0 && floor > 0) {
-                        return `無硬止損｜第${tier}階(峰值+${peak.toFixed(2)}% / 底線+${floor.toFixed(2)}% / 接回${reCnt}/2)`;
+                        return `硬止損 -8.0%｜第${tier}階(峰值+${peak.toFixed(2)}% / 底線+${floor.toFixed(2)}% / 接回${reCnt}/2)`;
                     }
-                    return `無硬止損｜未啟動(峰值+${peak.toFixed(2)}% / 需達+10.0% / 接回${reCnt}/2)`;
+                    return `硬止損 -8.0%｜未啟動(峰值+${peak.toFixed(2)}% / 需達+3.0% / 接回${reCnt}/2)`;
                 },
                 getLockedProfitStatusTitle(pos, symbol) {
                     if (!pos) return '';
@@ -2705,7 +2705,7 @@
                     const peak = Number(net.peak_net_roi ?? pos.peak_net_roi_pct ?? 0);
                     const curr = Number(net.current_net_roi ?? pos.current_net_roi_pct ?? 0);
                     const reCnt = Number(net.re_entry_count_in_wave || 0);
-                    return `無硬止損模式｜第${tier}階鎖利；最高淨ROI +${peak.toFixed(2)}%；目前淨ROI ${curr.toFixed(2)}%；共用鎖利底線(current_lock_floor_roi) +${floor.toFixed(2)}%；單波段延續接回 ${reCnt}/2。達標即無條件直通市價全平。`;
+                    return `硬止損 -8.0% ROE｜第${tier}階鎖利；最高淨ROI +${peak.toFixed(2)}%；目前淨ROI ${curr.toFixed(2)}%；共用鎖利底線(current_lock_floor_roi) +${floor.toFixed(2)}%；單波段延續接回 ${reCnt}/2。`;
                 },
                 getProfitLockCondition(pos) {
                     const net = pos && pos.net_roi_profit_lock_state;

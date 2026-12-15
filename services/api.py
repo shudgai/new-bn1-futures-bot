@@ -1384,6 +1384,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
+        return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "BLOCKED_TOO_CLOSE_TO_UPPER_KC" in r:
+        return "貼近1M上軌禁追多", "現價位於 1M KC 上半通道 >=80% 位置，風報比過差禁止追多"
+    if "BLOCKED_TOO_CLOSE_TO_LOWER_KC" in r:
+        return "貼近1M下軌禁追空", "現價位於 1M KC 下半通道 >=80% 位置，防地板反抽禁止追空"
     if "EXIT_INTRABAR_WATERFALL" in r:
         return "盤中反向大瀑布即時平倉", "盤中單根>=1.5 ATR(或0.9%)或雙根>=2.0 ATR反向瀑布，最高優先級市價平倉"
     if "EXIT_HARD_SL_ROE_8PCT" in r:

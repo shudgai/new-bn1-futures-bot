@@ -299,6 +299,7 @@ def evaluate_lobster_tick_emergency_exit(
         extra["net_roi_profit_lock_state"] = {
             "active": tier > 0,
             "tier": tier,
+            "hard_stop_roe_pct": -8.0,
             "peak_net_roi": round(peak_net_roi_pct, 2),
             "current_net_roi": round(net_roi_pct, 2),
             "locked_roi_floor": current_lock_floor_roi,
@@ -306,9 +307,9 @@ def evaluate_lobster_tick_emergency_exit(
             "lock_floor_price": lock_price,
             "re_entry_count_in_wave": re_cnt,
             "rule": (
-                f"第{tier}階鎖利（最高淨ROI +{peak_net_roi_pct:.2f}% / 鎖利底線 +{current_lock_floor_roi:.2f}%）"
+                f"硬止損 -8.0%｜第{tier}階鎖利（最高淨ROI +{peak_net_roi_pct:.2f}% / 鎖利底線 +{current_lock_floor_roi:.2f}%）"
                 if tier > 0
-                else f"未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +3.0%）"
+                else f"硬止損 -8.0%｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +3.0%）"
             ),
         }
 

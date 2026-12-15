@@ -6,6 +6,7 @@ import pytest
 from core.services.entry_firewall import (
     _EMERGENCY_SL_COOLDOWN,
     check_emergency_sl_cooldown,
+    check_fakeout_spike_and_kc_outer_guard,
     check_overextended_from_mid,
     record_emergency_sl_cooldown,
 )
@@ -130,3 +131,52 @@ def test_scenario_c_d_e_f_g_h_i_j_symmetric(side):
     # 場景 I: 追單攔截 (距 1M 中軌超過 1.8 * 1M_ATR)
     ok_i, code_i, _, _ = check_overextended_from_mid(side, 1.000 + 0.002 * s, 1.000, 0.001)
     assert ok_i is False and code_i == f"BLOCKED_OVEREXTENDED_FROM_MID_{side}"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_scenarios_1_to_5_fakeout_spike_kc_outer_and_hard_sl_status(side):
+    """場景 1~5: 08:50 假突破誘多/誘空、貼近 KC 外軌 80% 攔截、理想回踩放行、-8.0% 硬止損狀態顯示與觸發。"""
+    s = 1.0 if side == "LONG" else -1.0
+
+    # 場景 1 & 2: 前一根 1.5*1M_ATR 暴衝 + 當前收反色 K 棒 -> BLOCKED_FAKEOUT_SPIKE_PULLBACK_*
+    df_fakeout = _df([
+        {"open": 1.000, "close": 1.000 + 0.0015 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+        {"open": 1.000 + 0.0015 * s, "close": 1.000 + 0.0012 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+    ])
+    ok1, c1, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_fakeout, 1.000 + 0.0012 * s)
+    assert ok1 is False and c1 == f"BLOCKED_FAKEOUT_SPIKE_PULLBACK_{side}"
+
+    # 場景 3: 貼近 KC 外軌 (>= 0.80 * kc_half_width) -> BLOCKED_TOO_CLOSE_TO_*_KC_*
+    df_near_band = _df([
+        {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0085 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+    ])
+    ok3, c3, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_near_band, 1.000 + 0.0085 * s)
+    assert ok3 is False and c3 == (
+        "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG" if side == "LONG" else "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT"
+    )
+
+    # 場景 4: 理想回踩確認進場 (距中軌 0.3 * kc_half_width、順向收線、前無暴衝反轉) -> PERMIT
+    df_ideal = _df([
+        {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0030 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+    ])
+    ok4, _, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_ideal, 1.000 + 0.0030 * s)
+    assert ok4 is True
+
+    # 場景 5: -8.0% 硬止損狀態顯示與 ROE = -8.1% 立即平倉
+    pos_sl = {"side": side, "entry_price": 1.000, "qty": 100.0, "leverage": 5.0, "position_uid": f"sl5_{side}", "extra": {}}
+    df_hold = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000, "close": 1.000, "kc_middle": 1.000, "atr": 0.005, "is_closed": True},
+        {"timestamp": 1_700_000_060_000, "open": 1.000, "close": 1.000, "kc_middle": 1.000, "atr": 0.005, "is_closed": False},
+    ])
+    assert evaluate_lobster_tick_emergency_exit(pos_sl, df_hold, None, 1.000 + 0.001 * s) is None
+    lock_st = pos_sl["extra"]["net_roi_profit_lock_state"]
+    assert lock_st["hard_stop_roe_pct"] == -8.0 and "硬止損 -8.0%" in lock_st["rule"]
+
+    df_slow_sl = _df([
+        {"timestamp": 1_700_000_000_000, "open": 1.000 - 0.015 * s, "close": 1.000 - 0.015 * s, "kc_middle": 1.000, "atr": 0.005, "is_closed": True},
+        {"timestamp": 1_700_000_060_000, "open": 1.000 - 0.015 * s, "close": 1.000 - 0.017 * s, "kc_middle": 1.000, "atr": 0.005, "is_closed": False},
+    ])
+    ev_sl = evaluate_lobster_tick_emergency_exit(pos_sl, df_slow_sl, None, 1.000 - 0.017 * s)
+    assert ev_sl is not None and ev_sl["reason"] == "EXIT_HARD_SL_ROE_8PCT" and ev_sl["reduceOnly"] is True

@@ -3923,6 +3923,59 @@ def check_emergency_sl_cooldown(
     return True, "BLOCKED_EMERGENCY_SL_COOLDOWN_10M", {"remaining_sec": round(until_ts - now_v, 1)}
 
 
+def check_fakeout_spike_and_kc_outer_guard(
+    side_u: str,
+    closed_1m,
+    quote_val: float,
+) -> tuple[bool, str, str, dict]:
+    """開倉防假突破追單濾網（多空 100% 對稱）：
+    1. 前 1~2 根出現 >= 1.4*1M_ATR 單根暴衝，且當根收反向 K 棒 -> 阻擋假突破誘多/誘空追單。
+    2. 現價距 1M KC 中軌 >= 0.80 * kc_half_width（貼近外軌）-> 阻擋追高/殺低。
+    """
+    if closed_1m is None or len(closed_1m) < 2 or not (math.isfinite(quote_val) and quote_val > 0):
+        return True, "OK", "", {}
+    try:
+        c1 = float(closed_1m["close"].iloc[-1])
+        o1 = float(closed_1m["open"].iloc[-1]) if "open" in closed_1m.columns else c1
+        mid_1m = float(closed_1m["kc_middle"].iloc[-1]) if "kc_middle" in closed_1m.columns else 0.0
+        u1 = float(closed_1m["kc_upper"].iloc[-1]) if "kc_upper" in closed_1m.columns else 0.0
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+    except (KeyError, TypeError, ValueError, IndexError):
+        return True, "OK", "", {}
+
+    # 1. 單根暴衝後反向回踩第一根攔截
+    if math.isfinite(atr_1m) and atr_1m > 0:
+        lookback = closed_1m.iloc[-3:-1] if len(closed_1m) >= 3 else closed_1m.iloc[-2:-1]
+        if side_u == "LONG" and c1 < o1:
+            for _, r in lookback.iterrows():
+                ro, rc = float(r.get("open", 0.0) or 0.0), float(r.get("close", 0.0) or 0.0)
+                if (rc - ro) >= 1.4 * atr_1m:
+                    return False, "BLOCKED_FAKEOUT_SPIKE_PULLBACK_LONG", "暴衝陽線後首根陰線防假突破誘多禁開", {
+                        "spike_body": rc - ro, "atr_1m": atr_1m,
+                    }
+        elif side_u == "SHORT" and c1 > o1:
+            for _, r in lookback.iterrows():
+                ro, rc = float(r.get("open", 0.0) or 0.0), float(r.get("close", 0.0) or 0.0)
+                if (ro - rc) >= 1.4 * atr_1m:
+                    return False, "BLOCKED_FAKEOUT_SPIKE_PULLBACK_SHORT", "暴衝陰線後首根陽線防假跌破誘空禁開", {
+                        "spike_body": ro - rc, "atr_1m": atr_1m,
+                    }
+
+    # 2. 禁止貼著 1M KC 外軌追高殺低（>= 0.80 * kc_half_width）
+    kc_half_width = u1 - mid_1m
+    if math.isfinite(kc_half_width) and kc_half_width > 0 and mid_1m > 0:
+        if side_u == "LONG" and quote_val >= (mid_1m + 0.80 * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價貼近1M KC上軌(>=80%半寬)禁追多", {
+                "ratio": round((quote_val - mid_1m) / kc_half_width, 3),
+            }
+        if side_u == "SHORT" and quote_val <= (mid_1m - 0.80 * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價貼近1M KC下軌(>=80%半寬)禁追空", {
+                "ratio": round((mid_1m - quote_val) / kc_half_width, 3),
+            }
+
+    return True, "OK", "", {}
+
+
 def check_overextended_from_mid(
     side_u: str,
     quote_val: float,
@@ -4433,6 +4486,9 @@ def final_entry_gate(
     oe_ok, oe_code, oe_zh, oe_meta = check_overextended_from_mid(side_u, quote_val, mid_1m, atr_1m)
     if not oe_ok:
         return False, oe_code, oe_zh, oe_meta
+    fk_ok, fk_code, fk_zh, fk_meta = check_fakeout_spike_and_kc_outer_guard(side_u, closed_1m, quote_val)
+    if not fk_ok:
+        return False, fk_code, fk_zh, fk_meta
 
     # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 3M KC 中軌同步同向
     if side_u == "LONG":
