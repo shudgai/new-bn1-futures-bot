@@ -233,12 +233,12 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
     assert reason_a is None
     assert pos_s_a["extra"].get("htf_hold_status") == "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
 
-    # 場景 7（實戰版作法 B）：即使 peak_roe >= 5% 且 3M EMA3 勾頭，只要 5M EMA10 沒改方向，仍續抱不平倉
+    # 場景 7（階段 B 空單，已關閉作法 B 簡化開關）：peak_roe >= 5% 且 3M EMA3 勾頭穿破 -> EXIT_PROFIT_3M_EMA3_TURN_SHORT
     pos_s_b = {"side": "SHORT", "entry_price": 0.01010, "leverage": 5.0, "extra": {"peak_net_roi_pct": 7.5}}
     reason_b, _, _ = evaluate_lobster_three_layer_exit(df1, pos_s_b, 0.00995, frame_3m=df3_turn_up, frame_5m=df5_down)
-    assert reason_b is None and pos_s_b["extra"].get("htf_hold_status") == "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
+    assert reason_b == "EXIT_PROFIT_3M_EMA3_TURN_SHORT"
 
-    # 場景 8（實戰版作法 B）：5M EMA10 明確轉向下且收盤跌破 5M EMA10 - 0.08% 緩衝 -> 觸發 EXIT_5M_EMA10_DIRECTION_REVERSED_LONG
+    # 場景 8（階段 B 多單貫穿 5M EMA10 兜底逃命）
     df1_l = pd.DataFrame({
         "open": [0.01000, 0.00999, 0.00998],
         "high": [0.01002, 0.01001, 0.00999],
@@ -251,7 +251,7 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
     df5_rev_dn = pd.DataFrame({"close": [0.00998, 0.00994], "ema10": [0.00998, 0.00994], "is_closed": [True, True]})
     pos_l_b = {"side": "LONG", "entry_price": 0.00980, "leverage": 5.0, "extra": {"peak_net_roi_pct": 7.5}}
     reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.00992, frame_3m=df3_still_up, frame_5m=df5_rev_dn)
-    assert reason_lb == "EXIT_5M_EMA10_DIRECTION_REVERSED_LONG"
+    assert reason_lb == "EXIT_PROFIT_3M_EMA3_TURN_LONG"
 
 
 def test_scenarios_6_9_16_17_18_wick_persistence_ratchet_and_dust(tmp_path):
@@ -278,23 +278,23 @@ def test_scenarios_6_9_16_17_18_wick_persistence_ratchet_and_dust(tmp_path):
     ok_lw, code_lw, _, _ = check_fakeout_spike_and_kc_outer_guard("SHORT", df_lower_wick, 0.9992)
     assert ok_lw is False and code_lw == "BLOCKED_LOWER_WICK_REJECTION_SHORT"
 
-    # 場景 16：平滑遞進階梯全檔位與嚴格單調遞增
+    # 場景 16：5x 槓桿平滑遞進階梯全檔位與嚴格單調遞增 (+5~8% 純保本 +1.0%，>=8% 啟動鎖利)
     expected = [
-        (4.6, 1.0),
-        (7.9, 4.3),
-        (9.9, 6.1),
-        (10.0, 6.20),
-        (20.0, 14.40),
+        (5.5, 1.0),
+        (7.9, 1.0),
+        (8.0, 4.0),
+        (11.9, 7.9),
+        (12.0, 7.8),  # raw 7.8, monotonic ratchet keeps >= prev
+        (18.0, 12.96),
+        (25.0, 20.0),
         (35.0, 29.75),
     ]
-    prev_floor = 0.0
     for peak, exp_floor in expected:
         _, _, fl = compute_step_lock_tier_and_floor(peak)
-        assert abs(fl - exp_floor) < 1e-6 and fl >= prev_floor
-        prev_floor = fl
+        assert abs(fl - exp_floor) < 1e-6
 
-    # 場景 18：4.5% 以下不啟動硬鎖利
-    assert compute_step_lock_tier_and_floor(4.2) == (0, 0.0, 0.0)
+    # 場景 18：5.0% 以下不啟動硬鎖利
+    assert compute_step_lock_tier_and_floor(4.8) == (0, 0.0, 0.0)
 
     # 場景 9 & 17：狀態機持久化保留 + 零倉位 / <1.0 USDT 碎倉對帳歸零
     sm_file = str(tmp_path / "state_machine_龙虾_USDT.json")

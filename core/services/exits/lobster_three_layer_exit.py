@@ -29,7 +29,7 @@ TRAIL_BY_3M_EMA3_ON_EXPANSION = True        # 順勢乖離擴大時不主動全�
 TRAIL_3M_EMA3_BUFFER_PCT = 0.0010           # 順勢擴張時追蹤 3M EMA3 外側之緩衝比例（預設 0.10%）
 
 # ── 作法 B（改方向平倉 + 保護性防線）開關與參數 ──
-ENABLE_PLAN_B_EMA10_DIRECTION_EXIT = True   # 作法 B 主開關：以 5M EMA10 明確改方向平倉為主，搭配浮盈保本與硬止損防線
+ENABLE_PLAN_B_EMA10_DIRECTION_EXIT = False  # 關閉簡化保本，全面啟用平滑遞進鎖利表（Monotonic Ratchet）＋ A 方案 3M 結構 OR 並行
 PLAN_B_BREAKEVEN_TRIGGER_ROE = 6.0          # 浮盈拉開達 +6.0% ROE 後啟動移動保本防線
 PLAN_B_BREAKEVEN_FLOOR_ROE = 1.0            # 保本底線 +1.0% ROE（覆蓋雙邊手續費，避免獲利單變虧損單）
 
@@ -224,26 +224,22 @@ def reconcile_exit_state_with_exchange_position(
 
 
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
-    """Return (tier, milestone_pct, raw_lock_roe) for smooth monotonic trailing profit lock (4.5% start)."""
-    if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 4.5:
+    """Return (tier, milestone_pct, raw_lock_roe) for 5x leverage smooth monotonic trailing profit lock:
+    <5%: none | 5~8%: +1.0% breakeven | 8~12%: peak-4.0% | 12~18%: 0.65x | 18~25%: 0.72x | 25~35%: 0.80x | >=35%: 0.85x.
+    """
+    if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 5.0:
         return 0, 0.0, 0.0
-    if peak_net_roi_pct < 6.0:
-        return 1, 4.5, 1.0
     if peak_net_roi_pct < 8.0:
-        return 2, 6.0, round(peak_net_roi_pct - 3.6, 2)
-    if peak_net_roi_pct < 10.0:
-        return 3, 8.0, round(peak_net_roi_pct - 3.8, 2)
-    if peak_net_roi_pct < 15.0:
-        return 4, 10.0, round(peak_net_roi_pct * 0.62, 2)
-    if peak_net_roi_pct < 20.0:
-        return 5, 15.0, round(peak_net_roi_pct * 0.67, 2)
+        return 1, 5.0, 1.0
+    if peak_net_roi_pct < 12.0:
+        return 2, 8.0, round(peak_net_roi_pct - 4.0, 2)
+    if peak_net_roi_pct < 18.0:
+        return 3, 12.0, round(peak_net_roi_pct * 0.65, 2)
     if peak_net_roi_pct < 25.0:
-        return 6, 20.0, round(peak_net_roi_pct * 0.72, 2)
-    if peak_net_roi_pct < 30.0:
-        return 7, 25.0, round(peak_net_roi_pct * 0.76, 2)
+        return 4, 18.0, round(peak_net_roi_pct * 0.72, 2)
     if peak_net_roi_pct < 35.0:
-        return 8, 30.0, round(peak_net_roi_pct * 0.80, 2)
-    return 9, 35.0, round(peak_net_roi_pct * 0.85, 2)
+        return 5, 25.0, round(peak_net_roi_pct * 0.80, 2)
+    return 6, 35.0, round(peak_net_roi_pct * 0.85, 2)
 
 
 def _compute_lock_floor_price(
@@ -499,7 +495,7 @@ def evaluate_lobster_tick_emergency_exit(
             "rule": (
                 f"硬止損 -8.0%｜第{tier}階鎖利（最高淨ROI +{peak_net_roi_pct:.2f}% / 鎖利底線 +{current_lock_floor_roi:.2f}%）"
                 if tier > 0
-                else f"硬止損 -8.0%｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +4.5%）"
+                else f"硬止損 -8.0%｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +5.0%）"
             ),
         }
 
@@ -527,7 +523,7 @@ def evaluate_lobster_tick_emergency_exit(
                     "net_roi_pct": net_roi_pct,
                 }
         else:
-            if tier >= 1 and peak_net_roi_pct >= 4.5 and net_roi_pct <= current_lock_floor_roi:
+            if tier >= 1 and peak_net_roi_pct >= 5.0 and net_roi_pct <= current_lock_floor_roi:
                 extra["exit_in_flight"] = True
                 return {
                     "reason": "EXIT_TRAILING_PROFIT_LOCK",

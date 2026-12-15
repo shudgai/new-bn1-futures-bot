@@ -5401,16 +5401,20 @@ async def _run_step4_dry_run_pipeline(
                         )
                         persist_exit_outcome(symbol, _closed_side_str, float(realized_pnl))
                         from core.services.pending_reversal_gate import (
+                            record_profit_lock_watch,
                             register_pending_reversal,
                             should_register_pending_reversal,
                         )
-                        _rev_target = should_register_pending_reversal(str(intent.reason or ""), _closed_side_str)
+                        _exit_r_str = str(intent.reason or "")
+                        _rev_target = should_register_pending_reversal(_exit_r_str, _closed_side_str)
                         if _rev_target:
                             register_pending_reversal(symbol, _rev_target, trigger_bar_ts=int(now_ms or 0))
                             logger.info(
                                 "🧭 [PLAN_A_PENDING_REV_REGISTERED] symbol=%s closed=%s target=%s reason=%s",
                                 symbol, _closed_side_str, _rev_target, intent.reason,
                             )
+                        elif "PROFIT_LOCK" in _exit_r_str.upper() or "BREAKEVEN" in _exit_r_str.upper():
+                            record_profit_lock_watch(symbol, _closed_side_str, trigger_bar_ts=int(now_ms or 0))
                     except Exception:
                         pass
                     # ── [TREND_REVERSAL_COOLDOWN_EXEMPT] 大週期反轉豁免冷卻 ──
