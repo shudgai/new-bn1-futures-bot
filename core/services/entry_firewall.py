@@ -3961,15 +3961,36 @@ def check_fakeout_spike_and_kc_outer_guard(
                         "spike_body": ro - rc, "atr_1m": atr_1m,
                     }
 
-    # 2. 禁止貼著/衝出 1M KC 外軌追高殺低（>= 0.95 * kc_half_width）
+    # 1.5. 避雷針長影線遇阻攔截（前 1~2 根上/下影線 >= 1.2 * 1M_ATR 且未突破影線極值）
+    if math.isfinite(atr_1m) and atr_1m > 0 and "high" in closed_1m.columns and "low" in closed_1m.columns:
+        lookback_w = closed_1m.iloc[-3:-1] if len(closed_1m) >= 3 else closed_1m.iloc[-2:-1]
+        for _, r in lookback_w.iterrows():
+            ro = float(r.get("open", 0.0) or 0.0)
+            rc = float(r.get("close", 0.0) or 0.0)
+            rh = float(r.get("high", 0.0) or 0.0)
+            rl = float(r.get("low", 0.0) or 0.0)
+            if side_u == "LONG":
+                upper_wick = rh - max(ro, rc)
+                if upper_wick >= 1.2 * atr_1m and c1 <= rh:
+                    return False, "BLOCKED_UPPER_WICK_REJECTION_LONG", "前K棒出現長上影線遇阻且未突破高點禁追多", {
+                        "upper_wick": round(upper_wick, 8), "wick_high": round(rh, 8), "atr_1m": atr_1m,
+                    }
+            elif side_u == "SHORT":
+                lower_wick = min(ro, rc) - rl
+                if lower_wick >= 1.2 * atr_1m and c1 >= rl:
+                    return False, "BLOCKED_LOWER_WICK_REJECTION_SHORT", "前K棒出現長下影線承接且未跌破低點禁追空", {
+                        "lower_wick": round(lower_wick, 8), "wick_low": round(rl, 8), "atr_1m": atr_1m,
+                    }
+
+    # 2. 禁止貼著/衝出 1M KC 外軌追高殺低（>= 0.90 * kc_half_width）
     kc_half_width = u1 - mid_1m
     if math.isfinite(kc_half_width) and kc_half_width > 0 and mid_1m > 0:
-        if side_u == "LONG" and quote_val >= (mid_1m + 0.95 * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價貼近/衝出1M KC上軌(>=95%半寬)禁追多", {
+        if side_u == "LONG" and quote_val >= (mid_1m + 0.90 * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價貼近/衝出1M KC上軌(>=90%半寬)禁追多", {
                 "ratio": round((quote_val - mid_1m) / kc_half_width, 3),
             }
-        if side_u == "SHORT" and quote_val <= (mid_1m - 0.95 * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價貼近/衝出1M KC下軌(>=95%半寬)禁追空", {
+        if side_u == "SHORT" and quote_val <= (mid_1m - 0.90 * kc_half_width):
+            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價貼近/衝出1M KC下軌(>=90%半寬)禁追空", {
                 "ratio": round((mid_1m - quote_val) / kc_half_width, 3),
             }
 

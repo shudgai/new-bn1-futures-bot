@@ -1390,6 +1390,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "貼近1M上軌禁追多", "現價位於 1M KC 上半通道 >=80% 位置，風報比過差禁止追多"
     if "BLOCKED_TOO_CLOSE_TO_LOWER_KC" in r:
         return "貼近1M下軌禁追空", "現價位於 1M KC 下半通道 >=80% 位置，防地板反抽禁止追空"
+    if "BLOCKED_UPPER_WICK_REJECTION_LONG" in r:
+        return "長上影線遇阻禁追多", "前1~2根出現 >=1.2 ATR 長上影線且未突破高點，上方賣壓沉重禁止追多"
+    if "BLOCKED_LOWER_WICK_REJECTION_SHORT" in r:
+        return "長下影線承接禁追空", "前1~2根出現 >=1.2 ATR 長下影線且未跌破低點，下方買盤承接禁止追空"
+    if "EXIT_TRAILING_PROFIT_LOCK" in r:
+        return "平滑階梯移動鎖利平倉", "盤中淨ROI觸及只升不降移動鎖利線，最高優先級市價全平鎖利"
     if "BLOCKED_SLOW_EMA10_RESISTANCE_OR_MISMATCH_LONG" in r:
         return "5M EMA10壓制或雙線未共鳴禁多", "未達 5M EMA10 模式A/B放行條件或雙線魚尾過遠，禁止開多"
     if "BLOCKED_SLOW_EMA10_SUPPORT_OR_MISMATCH_SHORT" in r:

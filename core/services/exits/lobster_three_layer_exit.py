@@ -5,7 +5,9 @@ Exit B (before +3.0% activation): Closed-bar 1M KC midline cross exit (0.08% buf
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from typing import Any, Dict, Optional, Tuple
 
 # 唯一一套 7 階漸進收緊抗洗盤移動停利
@@ -29,6 +31,7 @@ def reset_exit_dynamic_state(extra: Optional[Dict[str, Any]], state_machine: Any
             "dynamic_lock_floor_price", "net_roi_profit_lock_state",
             "htf_hold_status", "_peak_roi_pos_key", "high_water_price",
             "max_ema3_kc_spread", "exit_in_flight",
+            "stage_b_locked", "highest_lock_floor_roe",
         ):
             extra.pop(key, None)
     if state_machine is not None:
@@ -49,21 +52,102 @@ def compute_htf_cooldown_until_ts(exit_ts: Optional[float] = None, cooldown_sec:
     return base + float(cooldown_sec)
 
 
+def _state_machine_path(symbol: str, path: Optional[str] = None) -> str:
+    if path:
+        return path
+    safe_sym = str(symbol or "龙虾_USDT").replace("/", "_").replace(":", "_")
+    return os.path.join("data", f"state_machine_{safe_sym}.json")
+
+
+def save_exit_state_machine(symbol: str, state: Dict[str, Any], path: Optional[str] = None) -> str:
+    """持久化儲存 peak_roe、stage_b_locked、highest_lock_floor_roe 與 exit_in_flight。"""
+    target = _state_machine_path(symbol, path)
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    payload = {
+        "peak_roe": round(float(state.get("peak_roe", state.get("peak_net_roi_pct", 0.0)) or 0.0), 4),
+        "stage_b_locked": bool(state.get("stage_b_locked", False)),
+        "highest_lock_floor_roe": round(float(state.get("highest_lock_floor_roe", 0.0) or 0.0), 4),
+        "exit_in_flight": bool(state.get("exit_in_flight", False)),
+    }
+    tmp_path = f"{target}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, target)
+    return target
+
+
+def load_exit_state_machine(symbol: str, path: Optional[str] = None) -> Dict[str, Any]:
+    """載入持久化狀態機（重啟不遺失 peak_roe / stage_b_locked / highest_lock_floor_roe）。"""
+    target = _state_machine_path(symbol, path)
+    default_state = {
+        "peak_roe": 0.0,
+        "stage_b_locked": False,
+        "highest_lock_floor_roe": 0.0,
+        "exit_in_flight": False,
+    }
+    if not os.path.exists(target):
+        return default_state
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            return default_state
+        return {
+            "peak_roe": round(float(raw.get("peak_roe", 0.0) or 0.0), 4),
+            "stage_b_locked": bool(raw.get("stage_b_locked", False)),
+            "highest_lock_floor_roe": round(float(raw.get("highest_lock_floor_roe", 0.0) or 0.0), 4),
+            "exit_in_flight": bool(raw.get("exit_in_flight", False)),
+        }
+    except Exception:
+        return default_state
+
+
+def reconcile_exit_state_with_exchange_position(
+    symbol: str,
+    position_amt: float,
+    mark_price: float,
+    state: Optional[Dict[str, Any]] = None,
+    path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """交易所真實倉位對帳防呆：實際持倉為 0 或名義價值 < 1.0 USDT 碎倉時，自動清空殘留狀態。"""
+    notional = abs(float(position_amt or 0.0)) * abs(float(mark_price or 0.0))
+    if abs(float(position_amt or 0.0)) <= 0.0 or notional < 1.0:
+        clean = {
+            "peak_roe": 0.0,
+            "stage_b_locked": False,
+            "highest_lock_floor_roe": 0.0,
+            "exit_in_flight": False,
+        }
+        if isinstance(state, dict):
+            reset_exit_dynamic_state(state)
+            state.update(clean)
+        save_exit_state_machine(symbol, clean, path=path)
+        return clean
+    cur = dict(state) if isinstance(state, dict) else load_exit_state_machine(symbol, path=path)
+    return cur
+
+
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
-    """Return (tier, milestone_pct, current_lock_floor_roi) for 5x leverage trailing profit lock:
-    3%->1%, 5%->2%, 7%->4%, 8%->5%, >10% -> 40% drawdown (retain 60% of peak).
-    """
-    if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 3.0:
+    """Return (tier, milestone_pct, raw_lock_roe) for smooth monotonic trailing profit lock (4.5% start)."""
+    if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 4.5:
         return 0, 0.0, 0.0
-    if peak_net_roi_pct < 5.0:
-        return 1, 3.0, 1.0
-    if peak_net_roi_pct < 7.0:
-        return 2, 5.0, 2.0
+    if peak_net_roi_pct < 6.0:
+        return 1, 4.5, 1.0
     if peak_net_roi_pct < 8.0:
-        return 3, 7.0, 4.0
-    if peak_net_roi_pct <= 10.0:
-        return 4, 8.0, 5.0
-    return 5, 10.0, round(peak_net_roi_pct * 0.60, 2)
+        return 2, 6.0, round(peak_net_roi_pct - 3.6, 2)
+    if peak_net_roi_pct < 10.0:
+        return 3, 8.0, round(peak_net_roi_pct - 3.8, 2)
+    if peak_net_roi_pct < 15.0:
+        return 4, 10.0, round(peak_net_roi_pct * 0.62, 2)
+    if peak_net_roi_pct < 20.0:
+        return 5, 15.0, round(peak_net_roi_pct * 0.67, 2)
+    if peak_net_roi_pct < 25.0:
+        return 6, 20.0, round(peak_net_roi_pct * 0.72, 2)
+    if peak_net_roi_pct < 30.0:
+        return 7, 25.0, round(peak_net_roi_pct * 0.76, 2)
+    if peak_net_roi_pct < 35.0:
+        return 8, 30.0, round(peak_net_roi_pct * 0.80, 2)
+    return 9, 35.0, round(peak_net_roi_pct * 0.85, 2)
 
 
 def _compute_lock_floor_price(
@@ -282,14 +366,22 @@ def evaluate_lobster_tick_emergency_exit(
             extra["_peak_roi_pos_key"] = pos_key
             extra["peak_net_roi_pct"] = 0.0
             extra["current_lock_floor_roi"] = 0.0
+            extra["highest_lock_floor_roe"] = 0.0
+            extra["stage_b_locked"] = False
             extra["lock_tier"] = 0
             extra["lock_floor_pct"] = 0.0
 
         peak_net_roi_pct = max(float(extra.get("peak_net_roi_pct") or 0.0), net_roi_pct)
         extra["peak_net_roi_pct"] = round(peak_net_roi_pct, 4)
         extra["current_net_roi_pct"] = round(net_roi_pct, 4)
+        if peak_net_roi_pct >= 5.0:
+            extra["stage_b_locked"] = True
 
-        tier, milestone, current_lock_floor_roi = compute_step_lock_tier_and_floor(peak_net_roi_pct)
+        tier, milestone, raw_lock_roe = compute_step_lock_tier_and_floor(peak_net_roi_pct)
+        prev_highest_lock = float(extra.get("highest_lock_floor_roe") or 0.0)
+        current_lock_floor_roi = round(max(prev_highest_lock, raw_lock_roe), 2) if tier > 0 else 0.0
+        if current_lock_floor_roi > prev_highest_lock:
+            extra["highest_lock_floor_roe"] = current_lock_floor_roi
         re_cnt = int(extra.get("re_entry_count_in_wave") or 0)
         extra["lock_tier"] = tier
         extra["lock_floor_pct"] = current_lock_floor_roi
@@ -304,20 +396,22 @@ def evaluate_lobster_tick_emergency_exit(
             "current_net_roi": round(net_roi_pct, 2),
             "locked_roi_floor": current_lock_floor_roi,
             "current_lock_floor_roi": current_lock_floor_roi,
+            "highest_lock_floor_roe": float(extra.get("highest_lock_floor_roe") or 0.0),
+            "stage_b_locked": bool(extra.get("stage_b_locked", False)),
             "lock_floor_price": lock_price,
             "re_entry_count_in_wave": re_cnt,
             "rule": (
                 f"硬止損 -8.0%｜第{tier}階鎖利（最高淨ROI +{peak_net_roi_pct:.2f}% / 鎖利底線 +{current_lock_floor_roi:.2f}%）"
                 if tier > 0
-                else f"硬止損 -8.0%｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +3.0%）"
+                else f"硬止損 -8.0%｜未啟動（最高淨ROI +{peak_net_roi_pct:.2f}% / 需達 +4.5%）"
             ),
         }
 
-        if tier >= 1 and net_roi_pct <= current_lock_floor_roi:
+        if tier >= 1 and peak_net_roi_pct >= 4.5 and net_roi_pct <= current_lock_floor_roi:
             extra["exit_in_flight"] = True
             return {
-                "reason": f"EXIT_7TIER_LOCK_T{tier}_{side_u}",
-                "zh_label": f"第{tier}階鎖利({int(milestone)}%保{current_lock_floor_roi:.1f}%){side_zh}",
+                "reason": "EXIT_TRAILING_PROFIT_LOCK",
+                "zh_label": f"平滑階梯移動鎖利(保+{current_lock_floor_roi:.2f}%){side_zh}",
                 "exit_category": "PROFIT_LOCK_EXIT",
                 "direct_market_exit": True,
                 "reduce_only": True,
@@ -364,7 +458,10 @@ def evaluate_lobster_tick_emergency_exit(
 
     if c1 > 0 and e5_valid:
         peak_roe_latched = float(extra.get("peak_net_roi_pct") or 0.0)
-        if peak_roe_latched < 5.0:
+        stage_b_locked = bool(extra.get("stage_b_locked", False)) or (peak_roe_latched >= 5.0)
+        if stage_b_locked:
+            extra["stage_b_locked"] = True
+        if not stage_b_locked:
             # 階段 A（低浮盈防洗期 peak_roe < 5.0%）：以 5M EMA10 為深層結構護城河（含 0.02*ATR 死區）
             buf_5m = (0.25 * atr_1m) if atr_1m_valid else 0.0
             deadzone_5m = (0.02 * atr_1m) if atr_1m_valid else 0.0

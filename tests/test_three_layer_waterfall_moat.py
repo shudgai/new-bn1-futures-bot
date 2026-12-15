@@ -254,3 +254,62 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
     pos_l_b = {"side": "LONG", "entry_price": 0.00980, "leverage": 5.0, "extra": {"peak_net_roi_pct": 7.5}}
     reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.00992, frame_3m=df3_still_up, frame_5m=df5_up)
     assert reason_lb == "EXIT_PROFIT_3M_EMA3_TURN_LONG"
+
+
+def test_scenarios_6_9_16_17_18_wick_persistence_ratchet_and_dust(tmp_path):
+    """場景 6, 9, 16, 17, 18：避雷針長影線、狀態機持久化、平滑只升不降階梯鎖利、碎倉對帳、4.5%以下抗洗盤。"""
+    from core.services.exits.lobster_three_layer_exit import (
+        compute_step_lock_tier_and_floor,
+        load_exit_state_machine,
+        reconcile_exit_state_with_exchange_position,
+        save_exit_state_machine,
+    )
+
+    # 場景 6：避雷針長上影線 (>= 1.2*ATR) 未突破高點 -> 阻擋開多；長下影線完全對稱
+    df_upper_wick = _df([
+        {"open": 1.0000, "high": 1.0020, "low": 0.9998, "close": 1.0005, "kc_middle": 1.0000, "kc_upper": 1.0100, "atr": 0.0010, "is_closed": True},
+        {"open": 1.0005, "high": 1.0010, "low": 1.0000, "close": 1.0008, "kc_middle": 1.0000, "kc_upper": 1.0100, "atr": 0.0010, "is_closed": True},
+    ])
+    ok_uw, code_uw, _, _ = check_fakeout_spike_and_kc_outer_guard("LONG", df_upper_wick, 1.0008)
+    assert ok_uw is False and code_uw == "BLOCKED_UPPER_WICK_REJECTION_LONG"
+
+    df_lower_wick = _df([
+        {"open": 1.0000, "high": 1.0002, "low": 0.9980, "close": 0.9995, "kc_middle": 1.0000, "kc_upper": 1.0100, "atr": 0.0010, "is_closed": True},
+        {"open": 0.9995, "high": 1.0000, "low": 0.9990, "close": 0.9992, "kc_middle": 1.0000, "kc_upper": 1.0100, "atr": 0.0010, "is_closed": True},
+    ])
+    ok_lw, code_lw, _, _ = check_fakeout_spike_and_kc_outer_guard("SHORT", df_lower_wick, 0.9992)
+    assert ok_lw is False and code_lw == "BLOCKED_LOWER_WICK_REJECTION_SHORT"
+
+    # 場景 16：平滑遞進階梯全檔位與嚴格單調遞增
+    expected = [
+        (4.6, 1.0),
+        (7.9, 4.3),
+        (9.9, 6.1),
+        (10.0, 6.20),
+        (20.0, 14.40),
+        (35.0, 29.75),
+    ]
+    prev_floor = 0.0
+    for peak, exp_floor in expected:
+        _, _, fl = compute_step_lock_tier_and_floor(peak)
+        assert abs(fl - exp_floor) < 1e-6 and fl >= prev_floor
+        prev_floor = fl
+
+    # 場景 18：4.5% 以下不啟動硬鎖利
+    assert compute_step_lock_tier_and_floor(4.2) == (0, 0.0, 0.0)
+
+    # 場景 9 & 17：狀態機持久化保留 + 零倉位 / <1.0 USDT 碎倉對帳歸零
+    sm_file = str(tmp_path / "state_machine_龙虾_USDT.json")
+    save_exit_state_machine(
+        "龙虾/USDT",
+        {"peak_roe": 7.5, "stage_b_locked": True, "highest_lock_floor_roe": 3.9, "exit_in_flight": False},
+        path=sm_file,
+    )
+    loaded = load_exit_state_machine("龙虾/USDT", path=sm_file)
+    assert loaded["peak_roe"] == 7.5 and loaded["stage_b_locked"] is True and loaded["highest_lock_floor_roe"] == 3.9
+
+    # 碎倉 (< 1.0 USDT) 自動清空
+    cleared = reconcile_exit_state_with_exchange_position("龙虾/USDT", position_amt=50.0, mark_price=0.009, state=loaded, path=sm_file)
+    assert cleared["peak_roe"] == 0.0 and cleared["stage_b_locked"] is False and cleared["highest_lock_floor_roe"] == 0.0
+    reloaded = load_exit_state_machine("龙虾/USDT", path=sm_file)
+    assert reloaded["peak_roe"] == 0.0 and reloaded["stage_b_locked"] is False
