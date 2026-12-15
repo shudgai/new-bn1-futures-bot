@@ -1384,6 +1384,16 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "破5M EMA中軌結構平倉", "已收線 K 棒跌破/站上 5M EMA 中軌防線或斜率反轉，結構平倉"
     if "EXIT_CONSOLIDATION_TIMEOUT" in r:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
+    if "EXIT_INTRABAR_WATERFALL" in r:
+        return "盤中反向大瀑布即時平倉", "盤中單根>=1.5 ATR(或0.9%)或雙根>=2.0 ATR反向瀑布，最高優先級市價平倉"
+    if "EXIT_HARD_SL_ROE_8PCT" in r:
+        return "硬止損(-8%ROE)強制平倉", "即時未實現報酬率 <= -8.0%，無條件市價止損保護本金"
+    if "EXIT_3M_EMA3_STRUCTURE_REVERSAL" in r:
+        return "3M EMA3結構反轉平倉", "價格實際觸及/突破 3M EMA3 護城河且斜率反轉，執行結構平倉"
+    if "BLOCKED_OVEREXTENDED_FROM_MID" in r:
+        return "距1M中軌乖離過大禁追單", "現價距 1M KC 中軌超過 1.8 倍 1M ATR，避免追在瀑布末端"
+    if "BLOCKED_EMERGENCY_SL_COOLDOWN_10M" in r:
+        return "緊急止損後10m同向冷卻", "大瀑布或 -8% 止損後強制同向冷卻 10 分鐘（或待價格回測 1M 中軌解除）"
     if "EXIT_STRUCTURE_INVALIDATED" in r:
         return "波段結構點失效平倉", "1M/3M收盤價跌破起漲低點-0.5×3M_ATR（多）或漲破起跌高點+0.5×3M_ATR（空），結構失效平倉"
     if "EXIT_BREAKEVEN_GUARD_1_5PCT" in r:

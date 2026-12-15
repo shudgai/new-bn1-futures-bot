@@ -3879,6 +3879,70 @@ def check_ribbon_bands_and_5m_ema5_flat(
     return True, "OK", "", {}
 
 
+_EMERGENCY_SL_COOLDOWN: dict[str, dict] = {}
+EMERGENCY_SL_COOLDOWN_SEC = 600.0  # 10 分鐘同向強制冷卻鎖
+
+
+def record_emergency_sl_cooldown(symbol: str, side: str, *, now_ts: float | None = None) -> dict:
+    """凡因大瀑布或 -8% 硬止損虧損平倉，啟動同方向 10 分鐘冷卻鎖（回測 1M KC 中軌可解除）。"""
+    sym = str(symbol or "DEFAULT").upper()
+    now_v = float(now_ts if now_ts is not None else time.time())
+    st = {
+        "side": str(side or "").upper(),
+        "until_ts": now_v + EMERGENCY_SL_COOLDOWN_SEC,
+        "retested_mid": False,
+    }
+    _EMERGENCY_SL_COOLDOWN[sym] = st
+    return dict(st)
+
+
+def check_emergency_sl_cooldown(
+    symbol: str,
+    side: str,
+    *,
+    current_price: float = 0.0,
+    mid_1m: float = 0.0,
+    now_ts: float | None = None,
+) -> tuple[bool, str, dict]:
+    """回傳 (blocked, reason_code, meta)。同向冷卻中禁止原地重開，滿 10 分鐘或價格回測 1M KC 中軌即解除。"""
+    sym = str(symbol or "DEFAULT").upper()
+    side_u = str(side or "").upper()
+    st = _EMERGENCY_SL_COOLDOWN.get(sym)
+    if not isinstance(st, dict) or st.get("side") != side_u:
+        return False, "OK", {}
+    now_v = float(now_ts if now_ts is not None else time.time())
+    until_ts = float(st.get("until_ts") or 0.0)
+    if now_v >= until_ts:
+        _EMERGENCY_SL_COOLDOWN.pop(sym, None)
+        return False, "OK", {}
+    # 若價格已重新回測 1M KC 中軌，解除冷卻鎖
+    if current_price > 0 and mid_1m > 0:
+        if (side_u == "LONG" and current_price <= mid_1m) or (side_u == "SHORT" and current_price >= mid_1m):
+            _EMERGENCY_SL_COOLDOWN.pop(sym, None)
+            return False, "OK", {}
+    return True, "BLOCKED_EMERGENCY_SL_COOLDOWN_10M", {"remaining_sec": round(until_ts - now_v, 1)}
+
+
+def check_overextended_from_mid(
+    side_u: str,
+    quote_val: float,
+    mid_1m: float,
+    atr_1m: float,
+) -> tuple[bool, str, str, dict]:
+    """開倉源頭過濾：距 1M KC 中軌乖離超過 1.8 * 1M_ATR 阻擋追單（多空 100% 對稱）。"""
+    if not (math.isfinite(quote_val) and quote_val > 0 and math.isfinite(mid_1m) and mid_1m > 0 and math.isfinite(atr_1m) and atr_1m > 0):
+        return True, "OK", "", {}
+    if side_u == "LONG" and (quote_val - mid_1m) > 1.8 * atr_1m:
+        return False, "BLOCKED_OVEREXTENDED_FROM_MID_LONG", "距1M中軌向上乖離超過1.8倍ATR禁追多", {
+            "dist_atr": round((quote_val - mid_1m) / atr_1m, 3),
+        }
+    if side_u == "SHORT" and (mid_1m - quote_val) > 1.8 * atr_1m:
+        return False, "BLOCKED_OVEREXTENDED_FROM_MID_SHORT", "距1M中軌向下乖離超過1.8倍ATR禁追空", {
+            "dist_atr": round((mid_1m - quote_val) / atr_1m, 3),
+        }
+    return True, "OK", "", {}
+
+
 def check_same_side_reentry_cooldown_3m(
     side_u: str,
     closed_1m,
@@ -4358,6 +4422,17 @@ def final_entry_gate(
 
     side_zh = "多" if side_u == "LONG" else "空"
     round_trip_fee = 2.0 * float(fee_rate) * quote_val
+
+    # 0.5. 緊急止損後 10 分鐘同向冷卻鎖 ＋ 距 1M 中軌 1.8 ATR 追單攔截（疊加 AND，多空對稱）
+    if symbol:
+        emg_blocked, emg_code, emg_meta = check_emergency_sl_cooldown(
+            symbol, side_u, current_price=quote_val, mid_1m=mid_1m, now_ts=now_ts,
+        )
+        if emg_blocked:
+            return False, emg_code, "緊急止損後同向冷卻鎖生效，禁止原地重開", emg_meta
+    oe_ok, oe_code, oe_zh, oe_meta = check_overextended_from_mid(side_u, quote_val, mid_1m, atr_1m)
+    if not oe_ok:
+        return False, oe_code, oe_zh, oe_meta
 
     # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 3M KC 中軌同步同向
     if side_u == "LONG":

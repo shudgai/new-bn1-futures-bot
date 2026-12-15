@@ -900,6 +900,9 @@ def lobster_close_authority_problem(
         or reason_upper.startswith("EXIT_PEAK_EMA5_REVERSAL")
         or reason_upper.startswith("EXIT_PEAK_INTRABAR_TRAIL")
         or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
+        or reason_upper.startswith("EXIT_INTRABAR_WATERFALL_")
+        or reason_upper == "EXIT_HARD_SL_ROE_8PCT"
+        or reason_upper.startswith("EXIT_3M_EMA3_STRUCTURE_REVERSAL_")
         or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
         or reason_upper == "EXIT_STRUCTURE_INVALIDATED"
         or reason_upper == "EXIT_BREAKEVEN_GUARD_1_5PCT"

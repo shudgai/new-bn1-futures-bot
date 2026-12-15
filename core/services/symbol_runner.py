@@ -5073,6 +5073,9 @@ async def _run_step4_dry_run_pipeline(
                     or reason_upper.startswith("EXIT_SHORT_PRE_CROSS_")
                     or reason_upper.startswith("EXIT_LONG_INITIAL_")
                     or reason_upper.startswith("EXIT_SHORT_INITIAL_")
+                    or reason_upper.startswith("EXIT_INTRABAR_WATERFALL_")
+                    or reason_upper == "EXIT_HARD_SL_ROE_8PCT"
+                    or reason_upper.startswith("EXIT_3M_EMA3_STRUCTURE_REVERSAL_")
                     or reason_upper.startswith("EXIT_1M_TREND_REVERSAL")
                     or reason_upper.startswith("EXIT_3M_EMA3_REVERSAL_")
                     or reason_upper == "EXIT_STRUCTURE_INVALIDATED"
