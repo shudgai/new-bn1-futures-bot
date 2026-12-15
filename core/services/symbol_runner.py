@@ -4099,10 +4099,7 @@ async def _run_step4_dry_run_pipeline(
                 diag_risk_reasons.append(f"IN_POSITION({sm.status.value})")
             if diag_bs_frozen:
                 diag_risk_reasons.append(f"BS_COOLDOWN({diag_bs_rem:.0f}s)")
-            if getattr(sm, "wave_trade_count", 0) >= 2:
-                diag_risk_reasons.append(f"WAVE_MAX({sm.wave_trade_count}/2)")
-            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
-                diag_risk_reasons.append("LAST_EXIT_SL_LOCK")
+            # 已依需求移除 WAVE_MAX 與 LAST_EXIT_SL_LOCK 舊鎖定，由雙線與緊急冷卻規則統一控管
             diag_risk_ok = len(diag_risk_reasons) == 0
             logger.info(
                 "🔬 [ENTRY_DIAG] symbol=%s htf_ok=%s(dir=%s,reason=%s) ltf_ok=%s(side=%s,reason=%s) risk_pos_ok=%s(status=%s,wave=%d/2,last_exit=%s,reason=%s)",
@@ -4440,49 +4437,11 @@ async def _run_step4_dry_run_pipeline(
                 if is_profit_lock_reentry and not str(intent.reason or "").startswith("REENTRY_"):
                     intent.reason = f"REENTRY_{intent.side.value}:{intent.reason}"
 
-            # 鐵律 1: 波段次數上限鎖 (一般開倉最多 2 次；PROFIT_LOCK Re-Entry 改由 re_entry_count_in_wave <= 2 管制；FLIP 反手不阻擋)
-            if getattr(sm, "wave_trade_count", 0) >= 2 and not (
-                is_profit_lock_reentry or is_pivot_flip_intent
-                or lobster_htf_reversal_bypass or lobster_mapped_turn_reversal
-                or post_exit_fast_flip_candidate or is_lobster_5m_state_entry
-            ):
-                logger.info("🛡️ [LOCK] symbol=%s 本波段已滿2單 (count=%d)，等待大週期轉向", symbol, sm.wave_trade_count)
-                audit_entry_block(
-                    "WAVE_TRADE_LIMIT",
-                    f"BLOCKED_WAVE_TRADE_LIMIT_{sm.wave_trade_count}",
-                    intent.side.value if intent.side else "NONE",
-                )
-                return
-
-            # 鐵律 2: 上一筆止損平倉後進入有限冷卻與 HTF 確認解鎖機制（Phase 4）
-            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS" and not (
-                lobster_htf_reversal_bypass or lobster_mapped_turn_reversal
-                or is_lobster_5m_state_entry
-            ):
-                from core.services.exits.htf_only_exit import evaluate_sl_lock_unlock
-                sl_unlocked, sl_unlock_reason = evaluate_sl_lock_unlock(
-                    sm, frame, now_ms=now_ms, persist=persist_enabled,
-                    target_side=intent.side.value if intent.side else "",
-                )
-                if not sl_unlocked:
-                    logger.info(
-                        "🛡️ [LAST_EXIT_SL_LOCK] symbol=%s reason=%s — 鎖定中禁止開倉",
-                        symbol, sl_unlock_reason,
-                    )
-                    audit_entry_block(
-                        "STOP_LOSS_REENTRY_LOCK",
-                        str(sl_unlock_reason),
-                        intent.side.value if intent.side else "NONE",
-                    )
-                    return
-            elif (lobster_htf_reversal_bypass or lobster_mapped_turn_reversal) and getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
+            # 已依需求移除舊版 WAVE_MAX(波段次數上限) 與 LAST_EXIT_SL_LOCK(止損鎖) 阻擋，避免卡死自動開單
+            if getattr(sm, "last_exit_reason", "") == "STOP_LOSS":
                 sm.last_exit_reason = ""
                 if persist_enabled:
                     sm.save()
-                logger.info(
-                    "LOBSTER_SL_LOCK_RELEASED_BY_CONFIRMED_HTF_REVERSAL symbol=%s from=%s to=%s",
-                    symbol, getattr(sm, "last_closed_side", ""), intent.side.value,
-                )
 
             is_reversal_exit_reason = (
                 last_closed_reason_str == "EXIT_BY_HTF_CYCLE_END"
