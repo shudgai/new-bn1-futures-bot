@@ -3995,12 +3995,12 @@ def check_ema_forbid_entry_rules(
             f"{side_u} / 3M/5M EMA糾纏貼近3M中軌(spread={bundle_spread_pct*100:.3f}%)，震盪模糊區禁開"
         ), meta
 
-    # 規則 1：均線位置已跑高／壓低或價格乖離過大
+    # 規則 1：價格與快線 3M EMA7 乖離過大（避免拿慢線 5M EMA10 誤殺強趨勢順勢單）
     atr_ok = math.isfinite(atr_1m) and atr_1m > 0
     max_ext = MAX_EMA_EXTENDED_ATR * atr_1m if atr_ok else quote_val * 0.005
     if side_u == "LONG":
-        if (quote_val - min(e7_3_c, e7_5_c, e10_5_c)) > max_ext:
-            return False, "LONG_BLOCKED_EMA_EXTENDED_UP", "LONG / 價格與EMA向上乖離過大，禁止追高開多", meta
+        if (quote_val - e7_3_c) > max_ext:
+            return False, "LONG_BLOCKED_EMA_EXTENDED_UP", "LONG / 價格與3M EMA7向上乖離過大，禁止追高開多", meta
         # 規則 2：均線呈空頭或走弱壓制
         if (e7_3_c < e10_5_c and e7_3_c <= e7_3_p and e10_5_c <= e10_5_p) or (quote_val < e7_3_c and quote_val < e10_5_c):
             return False, "LONG_BLOCKED_EMA_BEARISH_PRESSURE", "LONG / 3M EMA7與5M EMA10空頭壓制，禁止開多", meta
@@ -4008,8 +4008,8 @@ def check_ema_forbid_entry_rules(
         if (e7_3_p >= e7_5_p and e7_3_c < e7_5_c) or (e7_3_p >= e10_5_p and e7_3_c < e10_5_c):
             return False, "LONG_BLOCKED_EMA_CROSS_DOWN", "LONG / 3M EMA7剛下穿5M均線動能轉弱，禁止開多", meta
     else:
-        if (max(e7_3_c, e7_5_c, e10_5_c) - quote_val) > max_ext:
-            return False, "SHORT_BLOCKED_EMA_EXTENDED_DOWN", "SHORT / 價格與EMA向下乖離過大，禁止追空", meta
+        if (e7_3_c - quote_val) > max_ext:
+            return False, "SHORT_BLOCKED_EMA_EXTENDED_DOWN", "SHORT / 價格與3M EMA7向下乖離過大，禁止追空", meta
         # 規則 2：均線呈多頭或走強支撐
         if (e7_3_c > e10_5_c and e7_3_c >= e7_3_p and e10_5_c >= e10_5_p) or (quote_val > e7_3_c and quote_val > e10_5_c):
             return False, "SHORT_BLOCKED_EMA_BULLISH_SUPPORT", "SHORT / 3M EMA7與5M EMA10多頭支撐，禁止開空", meta
