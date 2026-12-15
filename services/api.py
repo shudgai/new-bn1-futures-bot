@@ -2785,6 +2785,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
         # 與後端完全同源的已收線 3M EMA3（3 分鐘桶重採樣 + ewm(span=3, adjust=False)）與 5M EMA5（5 分鐘桶重採樣 + ewm(span=5, adjust=False)）
         ema3_3m_by_index = {}
         ema5_5m_by_index = {}
+        ema10_5m_by_index = {}
         try:
             _df_c = df[df["is_closed"] != False] if "is_closed" in df.columns else df  # noqa: E712
             if len(_df_c) >= 3:
@@ -2801,6 +2802,10 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 _ema5_5m_s = _g5.astype(float).ewm(span=7, adjust=False).mean()
                 _b5_keys = list(_ema5_5m_s.index)
                 _b5_vals = list(_ema5_5m_s.values)
+
+                _ema10_5m_s = _g5.astype(float).ewm(span=10, adjust=False).mean()
+                _b10_keys = list(_ema10_5m_s.index)
+                _b10_vals = list(_ema10_5m_s.values)
 
                 for idx_i, row_i in df.iterrows():
                     _t_ms = int(float(row_i["timestamp"]) * 1000.0) if float(row_i["timestamp"]) < 1e11 else int(float(row_i["timestamp"]))
@@ -2823,9 +2828,19 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                             break
                     if _val5 is not None:
                         ema5_5m_by_index[idx_i] = _val5
+
+                    _val10 = None
+                    for _bk, _bv in zip(_b10_keys, _b10_vals):
+                        if _bk <= _cur_b5 and pd.notna(_bv):
+                            _val10 = float(_bv)
+                        elif _bk > _cur_b5:
+                            break
+                    if _val10 is not None:
+                        ema10_5m_by_index[idx_i] = _val10
         except Exception:
             ema3_3m_by_index = {}
             ema5_5m_by_index = {}
+            ema10_5m_by_index = {}
 
         # 準備資料
         result = []
@@ -2846,7 +2861,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
                 "kc_middle_5m_mapped": ema3_3m_by_index.get(index, mapped_5m_by_index.get(index)),
-                "ema10_5m_mapped": ema5_5m_by_index.get(index),
+                "ema10_5m_mapped": ema10_5m_by_index.get(index),
                 "ema5_5m_mapped": ema5_5m_by_index.get(index),
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],
                 "trade_markers": trade_markers.get(index, []),

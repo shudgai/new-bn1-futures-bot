@@ -1944,6 +1944,8 @@
                     ctx.kcMiddle5mSeries = chart.addLineSeries({ color: '#EC4899', lineWidth: 2, lineStyle: 0, title: '3M EMA7', lastValueVisible: true, priceLineVisible: false, crosshairMarkerVisible: false });
                     // 5M EMA7 趨勢參考線 = 紫色（#9333EA）2px 虛線
                     ctx.ema5_5mSeries = chart.addLineSeries({ color: '#9333EA', lineWidth: 2, lineStyle: 2, title: '5M EMA7', lastValueVisible: true, priceLineVisible: false, crosshairMarkerVisible: false });
+                    // 5M EMA10 深層趨勢線 = 咖啡色（#8B4513）2px 實線
+                    ctx.ema10_5mSeries = chart.addLineSeries({ color: '#8B4513', lineWidth: 2, lineStyle: 0, title: '5M EMA10', lastValueVisible: true, priceLineVisible: false, crosshairMarkerVisible: false });
                     ctx.kcLowerSeries = chart.addLineSeries({ color: '#0284c7', lineWidth: 2, title: '', lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
                     this._charts = this._charts || {};
                     this._charts[symbol] = ctx;
@@ -1998,6 +2000,7 @@
                         const kcMiddle = [];
                         const kcMiddle5m = [];
                         const ema5_5m = [];
+                        const ema10_5m = [];
                         const kcLower = [];
                         const tradeMarkers = [];
 
@@ -2010,8 +2013,8 @@
                             if (d.kc_upper !== null) kcUpper.push({ time: d.time, value: d.kc_upper });
                             if (d.kc_middle !== null && d.kc_middle !== undefined) kcMiddle.push({ time: d.time, value: d.kc_middle });
                             if (d.kc_middle_5m_mapped !== null && d.kc_middle_5m_mapped !== undefined) kcMiddle5m.push({ time: d.time, value: d.kc_middle_5m_mapped });
-                            const _e10 = (d.ema10_5m_mapped !== null && d.ema10_5m_mapped !== undefined) ? d.ema10_5m_mapped : d.ema5_5m_mapped;
-                            if (_e10 !== null && _e10 !== undefined) ema5_5m.push({ time: d.time, value: _e10 });
+                            if (d.ema5_5m_mapped !== null && d.ema5_5m_mapped !== undefined) ema5_5m.push({ time: d.time, value: d.ema5_5m_mapped });
+                            if (d.ema10_5m_mapped !== null && d.ema10_5m_mapped !== undefined) ema10_5m.push({ time: d.time, value: d.ema10_5m_mapped });
                             if (d.kc_lower !== null) kcLower.push({ time: d.time, value: d.kc_lower });
                             const positionGroups = {};
                             [...(d.trade_markers || [])]
@@ -2057,7 +2060,7 @@
                         const precision = referencePrice < 0.01 ? 8 : referencePrice < 1 ? 6 : referencePrice < 100 ? 4 : 2;
                         const priceFormat = { type: 'price', precision, minMove: 10 ** -precision };
                         [ctx.candlestickSeries, ctx.ma3Series, ctx.ma5Series, ctx.ma15Series,
-                        ctx.kcUpperSeries, ctx.kcMiddleSeries, ctx.kcMiddle5mSeries, ctx.ema5_5mSeries, ctx.kcLowerSeries]
+                        ctx.kcUpperSeries, ctx.kcMiddleSeries, ctx.kcMiddle5mSeries, ctx.ema5_5mSeries, ctx.ema10_5mSeries, ctx.kcLowerSeries]
                             .filter(Boolean)
                             .forEach(series => series.applyOptions({ priceFormat }));
 
@@ -2066,7 +2069,7 @@
                         const previousBarTime = candles.length > 1 ? candles[candles.length - 2].time : 0;
                         const historySignature = JSON.stringify([
                             symbol, candles.slice(0, -1), ma3.slice(0, -1), ma5.slice(0, -1), ma15.slice(0, -1),
-                            kcUpper.slice(0, -1), kcMiddle.slice(0, -1), kcMiddle5m.slice(0, -1), ema5_5m.slice(0, -1), kcLower.slice(0, -1)
+                            kcUpper.slice(0, -1), kcMiddle.slice(0, -1), kcMiddle5m.slice(0, -1), ema5_5m.slice(0, -1), ema10_5m.slice(0, -1), kcLower.slice(0, -1)
                         ]);
                         const fullRefresh = ctx.historySignature !== historySignature;
                         if (fullRefresh) {
@@ -2079,6 +2082,7 @@
                             ctx.kcMiddleSeries.setData(kcMiddle);
                             if (ctx.kcMiddle5mSeries) ctx.kcMiddle5mSeries.setData(kcMiddle5m);
                             if (ctx.ema5_5mSeries) ctx.ema5_5mSeries.setData(ema5_5m);
+                            if (ctx.ema10_5mSeries) ctx.ema10_5mSeries.setData(ema10_5m);
                             ctx.kcLowerSeries.setData(kcLower);
                             ctx.historySignature = historySignature;
                         } else {
@@ -2087,7 +2091,7 @@
                                 [
                                     [ctx.ma3Series, ma3], [ctx.ma5Series, ma5], [ctx.ma15Series, ma15],
                                     [ctx.kcUpperSeries, kcUpper],
-                                    [ctx.kcMiddleSeries, kcMiddle], [ctx.kcMiddle5mSeries, kcMiddle5m], [ctx.ema5_5mSeries, ema5_5m], [ctx.kcLowerSeries, kcLower],
+                                    [ctx.kcMiddleSeries, kcMiddle], [ctx.kcMiddle5mSeries, kcMiddle5m], [ctx.ema5_5mSeries, ema5_5m], [ctx.ema10_5mSeries, ema10_5m], [ctx.kcLowerSeries, kcLower],
                                 ].forEach(([series, values]) => {
                                     if (series && values.length > 0) series.update(values[values.length - 1]);
                                 });
@@ -2101,6 +2105,7 @@
                                 ctx.kcMiddleSeries.setData(kcMiddle);
                                 if (ctx.kcMiddle5mSeries) ctx.kcMiddle5mSeries.setData(kcMiddle5m);
                                 if (ctx.ema5_5mSeries) ctx.ema5_5mSeries.setData(ema5_5m);
+                                if (ctx.ema10_5mSeries) ctx.ema10_5mSeries.setData(ema10_5m);
                                 ctx.kcLowerSeries.setData(kcLower);
                                 ctx.historySignature = historySignature;
                             }
