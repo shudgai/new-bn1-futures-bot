@@ -2718,6 +2718,33 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                         "short_reason": short_r,
                     })
 
+        # 與後端完全同源的已收線 3M EMA3（3 分鐘桶重採樣 + ewm(span=3, adjust=False)，無未來函數與盤中漂移）
+        ema3_3m_by_index = {}
+        try:
+            _df_c = df[df["is_closed"] != False] if "is_closed" in df.columns else df  # noqa: E712
+            if len(_df_c) >= 3:
+                _ts_c = pd.to_numeric(_df_c["timestamp"], errors="coerce")
+                _ts_ms = _ts_c.where(_ts_c >= 1e11, _ts_c * 1000.0)
+                _b3 = (_ts_ms // 180_000).astype("int64") * 180_000
+                _g3 = _df_c.assign(_b3=_b3).groupby("_b3", sort=True)["close"].last()
+                _ema3_3m_s = _g3.astype(float).ewm(span=3, adjust=False).mean()
+                _b3_keys = list(_ema3_3m_s.index)
+                _b3_vals = list(_ema3_3m_s.values)
+                for idx_i, row_i in df.iterrows():
+                    _t_ms = int(float(row_i["timestamp"]) * 1000.0) if float(row_i["timestamp"]) < 1e11 else int(float(row_i["timestamp"]))
+                    _cur_b = (_t_ms // 180_000) * 180_000
+                    # 僅使用 <= 當前桶（且已收線）的最新 3M EMA3 值
+                    _val = None
+                    for _bk, _bv in zip(_b3_keys, _b3_vals):
+                        if _bk <= _cur_b and pd.notna(_bv):
+                            _val = float(_bv)
+                        elif _bk > _cur_b:
+                            break
+                    if _val is not None:
+                        ema3_3m_by_index[idx_i] = _val
+        except Exception:
+            ema3_3m_by_index = {}
+
         # 準備資料
         result = []
         for index, row in df.iterrows():
@@ -2736,7 +2763,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "atr": None if pd.isna(indicators.loc[index, 'atr']) else indicators.loc[index, 'atr'],
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
-                "kc_middle_5m_mapped": mapped_5m_by_index.get(index),
+                "kc_middle_5m_mapped": ema3_3m_by_index.get(index, mapped_5m_by_index.get(index)),
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],
                 "trade_markers": trade_markers.get(index, []),
                 "chop_markers": chop_markers.get(index, []),
