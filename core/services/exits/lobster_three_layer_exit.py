@@ -19,10 +19,35 @@ SEVEN_TIER_FIXED_BANDS: Tuple[Tuple[int, float, float, float], ...] = (
 )
 MIDLINE_BREAK_BUFFER_PCT = 0.0008  # 0.08% 過濾 1 tick 摩擦毛刺
 
-# ── 持倉 3M EMA3 收斂單向防守開關與參數（只做提前止損或單向收緊停利，絕不放寬）──
+# ── 持倉 3M EMA3 收斂單向防守與防洗盤開關參數（只做提前止損或單向收緊停利，絕不放寬）──
 ENABLE_3M_EMA3_CONVERGENCE_DEFENSE = True   # 總開關：持倉 3M EMA3 向中軌收斂單向防守
 MIN_PROFIT_ROE_FOR_TIGHTEN = 3.0            # 起手預設：浮盈 >= 3.0% 改為單向收緊鎖利，< 3.0% 提前平倉防守
 CONVERGENCE_EXIT_DIST_RATIO = 0.15          # 收斂縮回 3M KC 通道半寬 <= 15%（或反穿中軌）時觸發提前防守
+EXIT_REQUIRE_CANDLE_CLOSE = True            # 技術性均線離場一律以「已收盤 K 線」確認，防盤中假反抽/假回測插針洗出場
+EXIT_EMA_BREAK_BUFFER_PCT = 0.0008          # 收盤站穩/跌破 5M EMA10 或 3M KC 中軌之緩衝比例（預設 0.08%）
+TRAIL_BY_3M_EMA3_ON_EXPANSION = True        # 順勢乖離擴大時不主動全平，改將移動停利線單向追蹤 3M EMA3 緩衝區
+TRAIL_3M_EMA3_BUFFER_PCT = 0.0010           # 順勢擴張時追蹤 3M EMA3 外側之緩衝比例（預設 0.10%）
+
+
+def update_expansion_3m_ema3_trail(
+    side_u: str,
+    e3_c: float,
+    extra: Dict[str, Any],
+    *,
+    buffer_pct: float = TRAIL_3M_EMA3_BUFFER_PCT,
+) -> float:
+    """順勢乖離擴大時單向推進 3M EMA3 貼身移動停利線（多單只升不降、空單只降不升）。"""
+    if not (TRAIL_BY_3M_EMA3_ON_EXPANSION and math.isfinite(e3_c) and e3_c > 0):
+        return float(extra.get("ema3_trail_stop_price") or 0.0)
+    prev_trail = float(extra.get("ema3_trail_stop_price") or 0.0)
+    if side_u == "LONG":
+        cand = round(e3_c * (1.0 - float(buffer_pct)), 8)
+        new_trail = max(prev_trail, cand) if prev_trail > 0 else cand
+    else:
+        cand = round(e3_c * (1.0 + float(buffer_pct)), 8)
+        new_trail = min(prev_trail, cand) if prev_trail > 0 else cand
+    extra["ema3_trail_stop_price"] = new_trail
+    return new_trail
 
 
 def _evaluate_3m_ema3_convergence_defense(
@@ -533,18 +558,21 @@ def evaluate_lobster_tick_emergency_exit(
         if stage_b_locked:
             extra["stage_b_locked"] = True
         if not stage_b_locked:
-            # 階段 A（低浮盈防洗期 peak_roe < 5.0%）：以 5M EMA10 為深層結構護城河（含 0.02*ATR 死區）
-            buf_5m = (0.25 * atr_1m) if atr_1m_valid else 0.0
+            # 階段 A（低浮盈防洗期 peak_roe < 5.0%）：以已收盤 K 線確認突破 5M EMA10（含緩衝比例）才平倉
+            buf_5m = max((0.25 * atr_1m) if atr_1m_valid else 0.0, e5_c * EXIT_EMA_BREAK_BUFFER_PCT)
             deadzone_5m = (0.02 * atr_1m) if atr_1m_valid else 0.0
             if side_u == "SHORT":
-                if e5_c <= (e5_p + deadzone_5m) and c1 < (e5_c - buf_5m):
+                # 順勢擴張時單向往下推 3M EMA3 移動停利線，不因乖離大提前全平
+                if e3_valid and e3_c < e3_p and c1 < e3_c:
+                    update_expansion_3m_ema3_trail("SHORT", e3_c, extra)
+                if e5_c <= (e5_p + deadzone_5m) and c1 < (e5_c + e5_c * EXIT_EMA_BREAK_BUFFER_PCT):
                     extra["htf_hold_status"] = "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
                     return None
-                if c1 >= (e5_c - buf_5m) and (e5_c > (e5_p + deadzone_5m) or (e3_valid and e3_c > e3_p and c1 > e5_c)):
+                if c1 >= (e5_c + e5_c * EXIT_EMA_BREAK_BUFFER_PCT) and (e5_c > (e5_p + deadzone_5m) or (e3_valid and e3_c > e3_p and c1 > e5_c)):
                     extra["exit_in_flight"] = True
                     return {
                         "reason": "EXIT_5M_EMA10_STRUCTURE_BREAK_SHORT",
-                        "zh_label": "5M EMA10深層護城河破位平空",
+                        "zh_label": "5M EMA10收盤確認破位平空",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,
                         "reduce_only": True,
@@ -552,14 +580,16 @@ def evaluate_lobster_tick_emergency_exit(
                         "order_type": "MARKET",
                     }
             else:
-                if e5_c >= (e5_p - deadzone_5m) and c1 > (e5_c + buf_5m):
+                if e3_valid and e3_c > e3_p and c1 > e3_c:
+                    update_expansion_3m_ema3_trail("LONG", e3_c, extra)
+                if e5_c >= (e5_p - deadzone_5m) and c1 > (e5_c - e5_c * EXIT_EMA_BREAK_BUFFER_PCT):
                     extra["htf_hold_status"] = "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
                     return None
-                if c1 <= (e5_c + buf_5m) and (e5_c < (e5_p - deadzone_5m) or (e3_valid and e3_c < e3_p and c1 < e5_c)):
+                if c1 <= (e5_c - e5_c * EXIT_EMA_BREAK_BUFFER_PCT) and (e5_c < (e5_p - deadzone_5m) or (e3_valid and e3_c < e3_p and c1 < e5_c)):
                     extra["exit_in_flight"] = True
                     return {
                         "reason": "EXIT_5M_EMA10_STRUCTURE_BREAK_LONG",
-                        "zh_label": "5M EMA10深層護城河破位平多",
+                        "zh_label": "5M EMA10收盤確認破位平多",
                         "exit_category": "STRUCTURE_BREAK_EXIT",
                         "direct_market_exit": True,
                         "reduce_only": True,

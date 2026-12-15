@@ -421,3 +421,38 @@ def test_pullback_confirm_and_one_way_convergence_defense():
     extra_hi = {"highest_lock_floor_roe": 2.0, "current_lock_floor_roi": 2.0}
     ev_hi = _evaluate_3m_ema3_convergence_defense("LONG", df3_conv, net_roi_pct=5.0, tier=1, extra=extra_hi)
     assert ev_hi is None and extra_hi["highest_lock_floor_roe"] == 3.5 and extra_hi["convergence_tightened"] is True
+
+
+def test_closed_candle_buffer_exit_and_expansion_3m_ema3_trail():
+    """驗證收盤站穩均線緩衝確認防洗盤 ＋ 順勢乖離擴大單向推進 3M EMA3 移動停利線（多空對稱）。"""
+    from core.services.exits.lobster_three_layer_exit import (
+        evaluate_lobster_three_layer_exit,
+        update_expansion_3m_ema3_trail,
+    )
+
+    # 1. 空單順勢下跌中，已收盤價僅微幅反彈至 5M EMA10 (0.01005) 未超過 +0.08% 緩衝 -> 續抱防洗
+    df1_s = pd.DataFrame({
+        "open": [0.01000, 0.01001, 0.01002],
+        "high": [0.01002, 0.01003, 0.01009],  # 盤中插針上影線穿過 5M EMA10
+        "low": [0.00998, 0.00999, 0.01001],
+        "close": [0.01001, 0.01002, 0.01005],  # 收盤仍在緩衝內 (0.01005 < 0.01005 * 1.0008)
+        "atr": [0.00010, 0.00010, 0.00010],
+        "is_closed": [True, True, True],
+    })
+    df5_dn = pd.DataFrame({"close": [0.01010, 0.01005], "ema10": [0.01008, 0.01005], "is_closed": [True, True]})
+    pos_s = {"side": "SHORT", "entry_price": 0.01006, "leverage": 5.0, "extra": {"peak_net_roi_pct": 1.0}}
+    reason_s, _, _ = evaluate_lobster_three_layer_exit(df1_s, pos_s, 0.01005, frame_5m=df5_dn)
+    assert reason_s is None and pos_s["extra"].get("htf_hold_status") == "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
+
+    # 2. 順勢乖離擴大：3M EMA3 移動停利線單向推進（多單只升不降、空單只降不升）
+    ex_l = {}
+    t1 = update_expansion_3m_ema3_trail("LONG", 1.010, ex_l)
+    t2 = update_expansion_3m_ema3_trail("LONG", 1.020, ex_l)
+    t3 = update_expansion_3m_ema3_trail("LONG", 1.015, ex_l)  # 回落不可調鬆
+    assert t2 > t1 and t3 == t2
+
+    ex_s = {}
+    s1 = update_expansion_3m_ema3_trail("SHORT", 0.990, ex_s)
+    s2 = update_expansion_3m_ema3_trail("SHORT", 0.980, ex_s)
+    s3 = update_expansion_3m_ema3_trail("SHORT", 0.985, ex_s)  # 反彈不可調鬆
+    assert s2 < s1 and s3 == s2
