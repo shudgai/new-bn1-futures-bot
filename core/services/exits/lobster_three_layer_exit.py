@@ -19,6 +19,72 @@ SEVEN_TIER_FIXED_BANDS: Tuple[Tuple[int, float, float, float], ...] = (
 )
 MIDLINE_BREAK_BUFFER_PCT = 0.0008  # 0.08% 過濾 1 tick 摩擦毛刺
 
+# ── 持倉 3M EMA3 收斂單向防守開關與參數（只做提前止損或單向收緊停利，絕不放寬）──
+ENABLE_3M_EMA3_CONVERGENCE_DEFENSE = True   # 總開關：持倉 3M EMA3 向中軌收斂單向防守
+MIN_PROFIT_ROE_FOR_TIGHTEN = 3.0            # 起手預設：浮盈 >= 3.0% 改為單向收緊鎖利，< 3.0% 提前平倉防守
+CONVERGENCE_EXIT_DIST_RATIO = 0.15          # 收斂縮回 3M KC 通道半寬 <= 15%（或反穿中軌）時觸發提前防守
+
+
+def _evaluate_3m_ema3_convergence_defense(
+    side_u: str,
+    frame_3m: Any,
+    net_roi_pct: Optional[float],
+    tier: int,
+    extra: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """單向防守：3M EMA3 向 3M KC 中軌收斂時，低浮盈提前平倉、高浮盈單向收緊鎖利線。"""
+    if not ENABLE_3M_EMA3_CONVERGENCE_DEFENSE or net_roi_pct is None or not math.isfinite(net_roi_pct):
+        return None
+    closed_3m = _closed_rows(frame_3m)
+    if closed_3m is None or len(closed_3m) < 2:
+        return None
+    if "kc_middle" not in closed_3m.columns or "kc_upper" not in closed_3m.columns:
+        return None
+    try:
+        mid_c = float(closed_3m["kc_middle"].iloc[-1])
+        mid_p = float(closed_3m["kc_middle"].iloc[-2])
+        half_w = float(closed_3m["kc_upper"].iloc[-1]) - mid_c
+        e3_s = (
+            closed_3m["ema3"].astype(float)
+            if "ema3" in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+        )
+        e3_c, e3_p = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in (mid_c, mid_p, half_w, e3_c, e3_p)):
+        return None
+
+    dist_now = abs(e3_c - mid_c)
+    dist_prev = abs(e3_p - mid_p)
+    if dist_now >= dist_prev:
+        return None  # 仍在擴張，不介入
+
+    crossed_opposite = (e3_c <= mid_c) if side_u == "LONG" else (e3_c >= mid_c)
+    if net_roi_pct < MIN_PROFIT_ROE_FOR_TIGHTEN and tier == 0:
+        if dist_now <= CONVERGENCE_EXIT_DIST_RATIO * half_w or crossed_opposite:
+            extra["exit_in_flight"] = True
+            side_zh = "平多" if side_u == "LONG" else "平空"
+            return {
+                "reason": f"EXIT_3M_EMA3_CONVERGENCE_DEFENSE_{side_u}",
+                "zh_label": f"3M EMA3收斂提前防守{side_zh}",
+                "exit_category": "CONVERGENCE_DEFENSE_EXIT",
+                "direct_market_exit": True,
+                "reduce_only": True,
+                "reduceOnly": True,
+                "order_type": "MARKET",
+                "net_roi_pct": net_roi_pct,
+            }
+    else:
+        # 已達明顯浮盈（>= 3.0% 或已啟動鎖利）：單向往獲利方向收緊鎖利線，絕不調鬆
+        tighten_floor = round(net_roi_pct * 0.70, 2)
+        prev_hi = float(extra.get("highest_lock_floor_roe") or 0.0)
+        if tighten_floor > prev_hi:
+            extra["highest_lock_floor_roe"] = tighten_floor
+            extra["current_lock_floor_roi"] = max(float(extra.get("current_lock_floor_roi") or 0.0), tighten_floor)
+            extra["convergence_tightened"] = True
+    return None
+
 
 def reset_exit_dynamic_state(extra: Optional[Dict[str, Any]], state_machine: Any = None) -> None:
     """Clean-reset all dynamic lock state immediately upon position close (position_amt == 0)."""
@@ -422,6 +488,11 @@ def evaluate_lobster_tick_emergency_exit(
                 "net_roi_pct": net_roi_pct,
                 "current_lock_floor_roi": current_lock_floor_roi,
             }
+
+        # ── 【第二層附加：3M EMA3 收斂單向防守（低浮盈提前平倉 / 高浮盈單向收緊鎖利線）】──
+        conv_ev = _evaluate_3m_ema3_convergence_defense(side_u, frame_3m, net_roi_pct, tier, extra)
+        if conv_ev is not None:
+            return conv_ev
 
     # ── 【第三層：趨勢護航級】雙線分階段動態護城河（5M EMA5 深層防洗 ↔ 3M EMA3 高檔轉折鎖利，多空 100% 對稱）──
     closed_3m_pre = _closed_rows(frame_3m)

@@ -1386,6 +1386,12 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "BLOCK_CHASE_KC_EDGE" in r:
+        return "貼近KC通道邊緣(>=78%)禁追", "現價偏離 1M KC 中軌超過 78% 通道半寬，避免追在末端反轉"
+    if "BLOCK_WAIT_PULLBACK_CONFIRM" in r:
+        return "急回測待轉折確認", "急跌/急漲回測中軌期間，等待轉折確認 K 棒（TTL 4 根）"
+    if "EXIT_3M_EMA3_CONVERGENCE_DEFENSE" in r:
+        return "3M EMA3收斂提前防守平倉", "未達明顯浮盈(<3%)且 3M EMA3 向中軌收斂縮回<=15%半寬或穿過中軌，提前平倉防守"
     if "BLOCK_3M_EMA3_TOO_CLOSE_TO_MID" in r:
         return "3M EMA3貼近中軌禁開", "3M EMA3 距 3M KC 中軌小於 25% 通道半寬，均線黏著洗盤禁止開倉"
     if "BLOCK_3M_EMA3_NOT_EXPANDING" in r:

@@ -146,15 +146,13 @@ def test_scenarios_1_to_5_fakeout_spike_kc_outer_and_hard_sl_status(side):
     ok1, c1, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_fakeout, 1.000 + 0.0012 * s)
     assert ok1 is False and c1 == f"BLOCKED_FAKEOUT_SPIKE_PULLBACK_{side}"
 
-    # 場景 5: 貼近/衝出 KC 外軌 (>= 0.95 * kc_half_width) -> BLOCKED_TOO_CLOSE_TO_*_KC_*
+    # 場景 5: 貼近/衝出 KC 外軌 (>= 0.78 * kc_half_width) -> BLOCK_CHASE_KC_EDGE
     df_near_band = _df([
         {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
-        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0096 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
+        {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0080 * s, "kc_middle": 1.000, "kc_upper": 1.010, "atr": 0.001, "is_closed": True},
     ])
-    ok3, c3, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_near_band, 1.000 + 0.0096 * s)
-    assert ok3 is False and c3 == (
-        "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG" if side == "LONG" else "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT"
-    )
+    ok3, c3, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_near_band, 1.000 + 0.0080 * s)
+    assert ok3 is False and c3 == "BLOCK_CHASE_KC_EDGE"
 
     # 場景 4: 理想回踩確認進場 (距中軌 0.3 * kc_half_width、順向收線、前無暴衝反轉) -> PERMIT
     df_ideal = _df([
@@ -323,22 +321,20 @@ def test_kc_end_60pct_3m_kc_direction_and_narrow_width_guards():
         final_entry_gate,
     )
 
-    # 1. 窄幅箱體震盪過濾 (Upper - Lower) / Mid < 0.006 -> BLOCK_NARROW_KC_WIDTH
-    ok_nw, code_nw, _, _ = check_narrow_kc_width(1.0025, 0.9975, 1.0000)  # width = 0.005 < 0.006
+    # 1. 窄幅箱體震盪過濾 (Upper - Lower) / Mid < 0.004 -> BLOCK_NARROW_KC_WIDTH
+    ok_nw, code_nw, _, _ = check_narrow_kc_width(1.0015, 0.9985, 1.0000)  # width = 0.003 < 0.004
     assert ok_nw is False and code_nw == "BLOCK_NARROW_KC_WIDTH"
-    ok_wide, _, _, _ = check_narrow_kc_width(1.0040, 0.9960, 1.0000)  # width = 0.008 >= 0.006
+    ok_wide, _, _, _ = check_narrow_kc_width(1.0030, 0.9970, 1.0000)  # width = 0.006 >= 0.004
     assert ok_wide is True
 
-    # 2. 禁止追在 KC 通道末端 (>= 60% 半寬)
+    # 2. 禁止追在 KC 通道末端 (>= 78% 半寬)
     for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
         df_kc = _df([
             {"open": 1.000, "close": 1.000 + 0.0005 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
-            {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0062 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
+            {"open": 1.000 + 0.0005 * s, "close": 1.000 + 0.0080 * s, "kc_middle": 1.000, "kc_upper": 1.010, "kc_lower": 0.990, "atr": 0.001, "is_closed": True},
         ])
-        ok_60, c_60, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_kc, 1.000 + 0.0062 * s)
-        assert ok_60 is False and c_60 == (
-            "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG" if side == "LONG" else "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT"
-        )
+        ok_78, c_78, _, _ = check_fakeout_spike_and_kc_outer_guard(side, df_kc, 1.000 + 0.0080 * s)
+        assert ok_78 is False and c_78 == "BLOCK_CHASE_KC_EDGE"
 
     # 3. 3M KC 中軌方向過濾（多空對稱）
     df1_l = _df([
@@ -363,12 +359,12 @@ def test_3m_ema3_mid_distance_and_expansion_guard():
     from core.services.entry_firewall import check_3m_ema3_mid_expansion
 
     for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
-        # A. 離中軌過近 (< 25% 半寬) -> BLOCK_3M_EMA3_TOO_CLOSE_TO_MID
+        # A. 離中軌過近 (< 15% 半寬) -> BLOCK_3M_EMA3_TOO_CLOSE_TO_MID
         df3_close = pd.DataFrame({
             "close": [1.000, 1.000 + 0.001 * s],
             "kc_middle": [1.000, 1.000],
             "kc_upper": [1.010, 1.010],
-            "ema3": [1.000 + 0.001 * s, 1.000 + 0.002 * s],  # dist = 0.002 = 20% < 25%
+            "ema3": [1.000 + 0.0005 * s, 1.000 + 0.0012 * s],  # dist = 0.0012 = 12% < 15%
         })
         ok_c, code_c, _, _ = check_3m_ema3_mid_expansion(side, df3_close)
         assert ok_c is False and code_c == "BLOCK_3M_EMA3_TOO_CLOSE_TO_MID"
@@ -392,3 +388,36 @@ def test_3m_ema3_mid_distance_and_expansion_guard():
         })
         ok_p, code_p, _, _ = check_3m_ema3_mid_expansion(side, df3_expand)
         assert ok_p is True and code_p == "OK"
+
+
+def test_pullback_confirm_and_one_way_convergence_defense():
+    """驗證急回測轉折確認（TTL）與持倉 3M EMA3 收斂單向防守（低浮盈提前平倉 / 高浮盈單向收緊鎖利）。"""
+    from core.services.entry_firewall import check_pullback_confirm
+    from core.services.exits.lobster_three_layer_exit import _evaluate_3m_ema3_convergence_defense
+
+    # 1. 急跌回測中軌但尚未收綠轉折 -> BLOCK_WAIT_PULLBACK_CONFIRM
+    df1_pb = _df([
+        {"open": 1.005, "close": 1.002, "atr": 0.002, "is_closed": True},  # 急跌 >= 1.0 ATR
+        {"open": 1.002, "close": 1.001, "atr": 0.002, "is_closed": True},
+        {"open": 1.001, "close": 1.0005, "atr": 0.002, "is_closed": True},  # 仍收黑
+    ])
+    df3_mid = pd.DataFrame({"kc_middle": [0.999, 0.999]})
+    ok_pb, code_pb, _, _ = check_pullback_confirm("LONG", df1_pb, df3_mid)
+    assert ok_pb is False and code_pb == "BLOCK_WAIT_PULLBACK_CONFIRM"
+
+    # 2. 持倉單向防守：低浮盈 (< 3.0%) + 收斂至 <= 15% 半寬 -> 提前平倉防守
+    df3_conv = pd.DataFrame({
+        "close": [1.003, 1.001],
+        "kc_middle": [1.000, 1.000],
+        "kc_upper": [1.010, 1.010],
+        "ema3": [1.003, 1.001],  # dist 0.003 -> 0.001 (10% <= 15%)
+        "is_closed": [True, True],
+    })
+    extra_low = {}
+    ev_low = _evaluate_3m_ema3_convergence_defense("LONG", df3_conv, net_roi_pct=1.2, tier=0, extra=extra_low)
+    assert ev_low is not None and ev_low["reason"] == "EXIT_3M_EMA3_CONVERGENCE_DEFENSE_LONG"
+
+    # 3. 持倉單向防守：高浮盈 (>= 3.0%) + 收斂 -> 單向收緊 highest_lock_floor_roe，不調鬆
+    extra_hi = {"highest_lock_floor_roe": 2.0, "current_lock_floor_roi": 2.0}
+    ev_hi = _evaluate_3m_ema3_convergence_defense("LONG", df3_conv, net_roi_pct=5.0, tier=1, extra=extra_hi)
+    assert ev_hi is None and extra_hi["highest_lock_floor_roe"] == 3.5 and extra_hi["convergence_tightened"] is True

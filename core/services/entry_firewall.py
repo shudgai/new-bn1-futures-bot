@@ -3923,11 +3923,73 @@ def check_emergency_sl_cooldown(
     return True, "BLOCKED_EMERGENCY_SL_COOLDOWN_10M", {"remaining_sec": round(until_ts - now_v, 1)}
 
 
-# 可調整之進場通道防呆參數（多空 100% 對稱）
-MAX_KC_HALF_WIDTH_RATIO = 0.60         # 禁止追在 KC 通道末端（偏離 1M KC 中軌不得超過通道半寬 60%）
-MIN_KC_WIDTH_PCT = 0.006               # 窄幅箱體震盪過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（預設 0.6%）
-MIN_3M_EMA3_MID_DIST_RATIO = 0.25      # 3M EMA3 距 3M KC 中軌最小乖離門檻（預設 3M 通道半寬之 25%）
-MIN_3M_EMA3_EXPAND_DELTA_RATIO = 0.01  # 3M EMA3 往外擴張最小增量（預設 3M 通道半寬之 1%，過濾 1 tick 抖動）
+# ── 總開關與分項獨立開關（安全整合，隨時可單獨啟停）──
+ENABLE_3M_EMA3_DYNAMIC_RULES = True       # 總開關：啟用 3M EMA3 動態進出場風控規則
+ENABLE_NARROW_KC_WIDTH_FILTER = True      # 分項 1：窄幅箱體震盪過濾
+ENABLE_3M_EMA3_SWEET_SPOT_FILTER = True   # 分項 2：3M EMA3 甜蜜區間與擴張確認
+ENABLE_3M_KC_DIRECTION_FILTER = True      # 分項 3：3M KC 中軌方向防逆勢
+ENABLE_PULLBACK_CONFIRM_FILTER = True     # 分項 4：急跌/急漲回踩反抽確認
+
+# ── 可調整之進場通道防呆參數（寬鬆起手，多空 100% 對稱）──
+MAX_KC_HALF_WIDTH_RATIO = 0.78            # 防追末端：偏離 1M KC 中軌不得超過通道半寬 78%（起手寬鬆）
+MIN_KC_WIDTH_PCT = 0.004                  # 窄幅箱體震盪過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（起手 0.4%）
+MIN_3M_EMA3_MID_DIST_RATIO = 0.15         # 防黏著：3M EMA3 距 3M KC 中軌最小乖離門檻（起手 15% 半寬）
+MIN_3M_EMA3_EXPAND_DELTA_RATIO = 0.0      # 往外擴張最小增量（起手 0.0，不卡嚴格增量，只需 dist_now > dist_prev）
+KC_3M_FLAT_TOLERANCE_RATIO = 0.0002       # 3M KC 中軌走平容忍區間（0.02%，避免微幅波動誤判反向）
+MAX_PULLBACK_WAIT_BARS = 4                # 回踩/反抽最長等待 K 線數（TTL = 4 根）
+
+
+def check_pullback_confirm(
+    side_u: str,
+    closed_1m,
+    closed_3m,
+    *,
+    max_wait_bars: int = MAX_PULLBACK_WAIT_BARS,
+) -> tuple[bool, str, str, dict]:
+    """僅在急跌回測/急漲反抽時觸發的回踩確認（一般順勢起漲/起跌不阻擋，TTL 超時自動解除）。"""
+    if not (ENABLE_3M_EMA3_DYNAMIC_RULES and ENABLE_PULLBACK_CONFIRM_FILTER):
+        return True, "OK", "", {}
+    if side_u not in {"LONG", "SHORT"} or closed_1m is None or len(closed_1m) < 3:
+        return True, "OK", "", {}
+    try:
+        c1 = float(closed_1m["close"].iloc[-1])
+        o1 = float(closed_1m["open"].iloc[-1])
+        atr_1m = float(closed_1m["atr"].iloc[-1]) if "atr" in closed_1m.columns else 0.0
+    except (KeyError, TypeError, ValueError, IndexError):
+        return True, "OK", "", {}
+    if not (math.isfinite(atr_1m) and atr_1m > 0):
+        return True, "OK", "", {}
+
+    # 若已收盤 K 線已有效跌破/突破 3M KC 中軌，立即重置等待狀態（不卡在回踩）
+    if closed_3m is not None and len(closed_3m) >= 1 and "kc_middle" in closed_3m.columns:
+        try:
+            m3 = float(closed_3m["kc_middle"].iloc[-1])
+            if math.isfinite(m3) and m3 > 0:
+                if (side_u == "LONG" and c1 < m3) or (side_u == "SHORT" and c1 > m3):
+                    return True, "OK", "", {}
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+
+    # 僅在最近 max_wait_bars 根內出現急跌/急漲反向實體 (>= 1.0 * ATR) 時才要求轉折確認 K 線
+    window = closed_1m.iloc[-(max_wait_bars + 1):-1]
+    sharp_pullback = False
+    for _, r in window.iterrows():
+        ro, rc = float(r.get("open", 0.0) or 0.0), float(r.get("close", 0.0) or 0.0)
+        if side_u == "LONG" and (ro - rc) >= 1.0 * atr_1m:
+            sharp_pullback = True
+            break
+        if side_u == "SHORT" and (rc - ro) >= 1.0 * atr_1m:
+            sharp_pullback = True
+            break
+    if not sharp_pullback:
+        return True, "OK", "", {}
+
+    # 觸及支撐/阻力不破且出現轉折 K 線（收綠做多 / 收紅做空）即放行
+    if (side_u == "LONG" and c1 <= o1) or (side_u == "SHORT" and c1 >= o1):
+        return False, "BLOCK_WAIT_PULLBACK_CONFIRM", (
+            f"{side_u} / 急回測待轉折確認(TTL={max_wait_bars})"
+        ), {"max_wait_bars": max_wait_bars}
+    return True, "OK", "", {}
 
 
 def check_3m_ema3_mid_expansion(
@@ -3937,7 +3999,9 @@ def check_3m_ema3_mid_expansion(
     min_dist_ratio: float = MIN_3M_EMA3_MID_DIST_RATIO,
     min_expand_ratio: float = MIN_3M_EMA3_EXPAND_DELTA_RATIO,
 ) -> tuple[bool, str, str, dict]:
-    """3M EMA3 離 3M KC 中軌最小乖離與往外擴張動能確認（多空 100% 對稱）。"""
+    """3M EMA3 離 3M KC 中軌最小乖離與往外擴張動能確認（寬鬆起手，多空 100% 對稱）。"""
+    if not (ENABLE_3M_EMA3_DYNAMIC_RULES and ENABLE_3M_EMA3_SWEET_SPOT_FILTER):
+        return True, "OK", "", {}
     if side_u not in {"LONG", "SHORT"} or closed_3m is None or len(closed_3m) < 2:
         return True, "OK", "", {}
     if "kc_middle" not in closed_3m.columns:
@@ -3967,20 +4031,21 @@ def check_3m_ema3_mid_expansion(
 
     dist_now = abs(e3_c - mid_c)
     dist_prev = abs(e3_p - mid_p)
+    dist_ratio = dist_now / half_w
     min_dist = float(min_dist_ratio) * half_w
     min_expand = float(min_expand_ratio) * half_w
     meta = {
         "dist_now": round(dist_now, 8),
         "dist_prev": round(dist_prev, 8),
         "half_width_3m": round(half_w, 8),
-        "dist_ratio": round(dist_now / half_w, 3),
+        "dist_ratio": round(dist_ratio, 3),
         "min_dist_ratio": float(min_dist_ratio),
     }
 
-    # A. 最小乖離距離門檻（不能離中軌太近）
+    # A. 防黏著（距離太近不開）
     if dist_now < min_dist:
         return False, "BLOCK_3M_EMA3_TOO_CLOSE_TO_MID", (
-            f"3M EMA3 距 3M KC 中軌過近({dist_now / half_w * 100:.1f}% < {min_dist_ratio * 100:.0f}% 半寬)，黏著洗盤禁開"
+            f"{side_u} / dist {dist_ratio:.2f}<{min_dist_ratio:.2f}（3M EMA3貼近中軌）"
         ), meta
 
     # B. 方向一致性與持續往外擴張確認
@@ -3988,7 +4053,7 @@ def check_3m_ema3_mid_expansion(
     expanding = dist_now > (dist_prev + min_expand)
     if not (same_side and expanding):
         return False, "BLOCK_3M_EMA3_NOT_EXPANDING", (
-            "3M EMA3 未在順勢側持續往外擴張（動能收斂或回測中軌），禁止開倉"
+            f"{side_u} / dist {dist_now:.6f}<={dist_prev:.6f}（3M EMA3未往外擴張）"
         ), meta
 
     return True, "OK", "", meta
@@ -4001,12 +4066,14 @@ def check_narrow_kc_width(
     min_kc_width_pct: float = MIN_KC_WIDTH_PCT,
 ) -> tuple[bool, str, str, dict]:
     """窄幅箱體震盪過濾：(Upper - Lower) / Mid < min_kc_width_pct 時判定為死魚盤禁開。"""
+    if not (ENABLE_3M_EMA3_DYNAMIC_RULES and ENABLE_NARROW_KC_WIDTH_FILTER):
+        return True, "OK", "", {}
     if not all(math.isfinite(v) and v > 0 for v in (u1, l1, mid_1m)) or u1 <= l1:
         return True, "OK", "", {}
     kc_width_pct = (u1 - l1) / mid_1m
     if kc_width_pct < float(min_kc_width_pct):
         return False, "BLOCK_NARROW_KC_WIDTH", (
-            f"1M KC 通道寬度過窄({kc_width_pct * 100:.2f}% < {min_kc_width_pct * 100:.2f}%)，死魚盤禁開"
+            f"KC_W {kc_width_pct:.4f}<{min_kc_width_pct:.4f}（窄幅死魚盤禁開）"
         ), {"kc_width_pct": round(kc_width_pct, 6), "min_kc_width_pct": float(min_kc_width_pct)}
     return True, "OK", "", {"kc_width_pct": round(kc_width_pct, 6)}
 
@@ -4070,17 +4137,19 @@ def check_fakeout_spike_and_kc_outer_guard(
                         "lower_wick": round(lower_wick, 8), "wick_low": round(rl, 8), "atr_1m": atr_1m,
                     }
 
-    # 2. 禁止追在 1M KC 通道末端（>= 0.60 * kc_half_width，保留至少 40% 剩餘空間）
+    # 2. 禁止追在 1M KC 通道末端（>= 0.78 * kc_half_width，寬鬆起手）
     kc_half_width = u1 - mid_1m
     if math.isfinite(kc_half_width) and kc_half_width > 0 and mid_1m > 0:
         if side_u == "LONG" and quote_val >= (mid_1m + MAX_KC_HALF_WIDTH_RATIO * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_UPPER_KC_LONG", "現價偏離1M中軌超過60%半寬(貼近上軌)禁追多", {
-                "ratio": round((quote_val - mid_1m) / kc_half_width, 3),
+            ratio_l = (quote_val - mid_1m) / kc_half_width
+            return False, "BLOCK_CHASE_KC_EDGE", f"LONG / ratio {ratio_l:.2f}>={MAX_KC_HALF_WIDTH_RATIO:.2f}（貼近上軌禁追）", {
+                "ratio": round(ratio_l, 3),
                 "max_ratio": MAX_KC_HALF_WIDTH_RATIO,
             }
         if side_u == "SHORT" and quote_val <= (mid_1m - MAX_KC_HALF_WIDTH_RATIO * kc_half_width):
-            return False, "BLOCKED_TOO_CLOSE_TO_LOWER_KC_SHORT", "現價偏離1M中軌超過60%半寬(貼近下軌)禁追空", {
-                "ratio": round((mid_1m - quote_val) / kc_half_width, 3),
+            ratio_s = (mid_1m - quote_val) / kc_half_width
+            return False, "BLOCK_CHASE_KC_EDGE", f"SHORT / ratio {ratio_s:.2f}>={MAX_KC_HALF_WIDTH_RATIO:.2f}（貼近下軌禁追）", {
+                "ratio": round(ratio_s, 3),
                 "max_ratio": MAX_KC_HALF_WIDTH_RATIO,
             }
 
@@ -4686,11 +4755,20 @@ def final_entry_gate(
     )
     if not ex_ok:
         return False, ex_code, ex_zh, ex_meta
+    pb_ok, pb_code, pb_zh, pb_meta = check_pullback_confirm(side_u, closed_1m, closed_3m)
+    if not pb_ok:
+        return False, pb_code, pb_zh, pb_meta
 
-    # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 強制順應 3M KC 中軌方向（不得逆大週期）
+    # 1. 雙中軌趨勢確認：1M KC 中軌斜率嚴格同向 ＋ 強制順應 3M KC 中軌方向（含走平容忍區間）
     if side_u == "LONG":
-        if mid_3m is not None and mid_3m_prev is not None and mid_3m < mid_3m_prev:
-            return False, "BLOCK_LONG_3M_KC_DOWN", "3M KC中軌向下，嚴禁逆勢開多", {
+        if (
+            ENABLE_3M_EMA3_DYNAMIC_RULES
+            and ENABLE_3M_KC_DIRECTION_FILTER
+            and mid_3m is not None
+            and mid_3m_prev is not None
+            and mid_3m < mid_3m_prev * (1.0 - KC_3M_FLAT_TOLERANCE_RATIO)
+        ):
+            return False, "BLOCK_LONG_3M_KC_DOWN", "LONG / 3M KC中軌向下禁多", {
                 "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
             }
         if mid_1m <= mid_1m_prev:
@@ -4698,8 +4776,14 @@ def final_entry_gate(
                 "mid_1m": mid_1m, "mid_1m_prev": mid_1m_prev,
             }
     else:
-        if mid_3m is not None and mid_3m_prev is not None and mid_3m > mid_3m_prev:
-            return False, "BLOCK_SHORT_3M_KC_UP", "3M KC中軌向上，嚴禁逆勢開空", {
+        if (
+            ENABLE_3M_EMA3_DYNAMIC_RULES
+            and ENABLE_3M_KC_DIRECTION_FILTER
+            and mid_3m is not None
+            and mid_3m_prev is not None
+            and mid_3m > mid_3m_prev * (1.0 + KC_3M_FLAT_TOLERANCE_RATIO)
+        ):
+            return False, "BLOCK_SHORT_3M_KC_UP", "SHORT / 3M KC中軌向上禁空", {
                 "mid_3m": mid_3m, "mid_3m_prev": mid_3m_prev,
             }
         if mid_1m >= mid_1m_prev:
