@@ -12,10 +12,13 @@ from typing import Any, Dict, Optional, Tuple
 
 # ── Feature Flag 與可調參數（關閉總開關即可 100% 退回既有舊邏輯）──
 ENABLE_TWO_STAGE_REVERSAL_PLAN_A = True    # 總開關：啟用 A 方案兩段式轉向平倉與反向開倉閘門
+ENABLE_PLAN_A_LONG_REVERSAL = True         # 多單方向獨立開關（空轉多）
+ENABLE_PLAN_A_SHORT_REVERSAL = True        # 空單方向獨立開關（多轉空）
+PENDING_REV_3M_FAST_EMA_SPAN = 7           # 3M 快線週期（預設 7 即 3M EMA7，可切 3 比較 EMA3）
+PENDING_REV_5M_MA_SPAN = 7                 # 5M 順逆風參考均線週期（預設 7 即 5M EMA7，對齊 ema7_5m）
 PENDING_REV_MAX_WAIT_BARS = 4              # 最大等待已收盤 1M K 棒數（3~5 根可調），逾時自動作廢
 PENDING_REV_COOLDOWN_BARS = 1              # 平倉後冷卻根數（至少間隔 1 根完整收線才評估反向開倉）
-PENDING_REV_5M_MA_SPAN = 10                # 5M 順逆風參考均線週期（支援 10 或 7）
-PENDING_REV_COUNTER_5M_SIZE_RATIO = 0.50   # 逆 5M 方向進場時的保守倉位比例（順 5M 為 1.0）
+PENDING_REV_COUNTER_5M_SIZE_RATIO = 0.50   # 逆 5M 方向（含貼齊均線）進場時的保守倉位比例（順 5M 為 1.0）
 
 
 @dataclass
@@ -71,8 +74,12 @@ def clear_all_pending_reversals() -> None:
     _PENDING_REVERSALS.clear()
 
 
-def detect_3m_ema3_kc_mid_cross(closed_3m: Any) -> Optional[str]:
-    """判定已收盤 3M EMA3 是否上穿或下穿黑色 3M KC 中軌。
+def detect_3m_ema3_kc_mid_cross(
+    closed_3m: Any,
+    *,
+    fast_span: int = PENDING_REV_3M_FAST_EMA_SPAN,
+) -> Optional[str]:
+    """判定已收盤 3M 快線（預設 3M EMA7，可切 EMA3）是否上穿或下穿黑色 3M KC 中軌。
     回傳 "LONG"（上穿）、"SHORT"（下穿）或 None（未穿越）。
     """
     if closed_3m is None or len(closed_3m) < 2 or "kc_middle" not in closed_3m.columns:
@@ -80,21 +87,25 @@ def detect_3m_ema3_kc_mid_cross(closed_3m: Any) -> Optional[str]:
     try:
         mid_c = float(closed_3m["kc_middle"].iloc[-1])
         mid_p = float(closed_3m["kc_middle"].iloc[-2])
-        e3_s = (
-            closed_3m["ema3"].astype(float)
-            if "ema3" in closed_3m.columns
-            else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+        col_fast = f"ema{int(fast_span)}"
+        e_s = (
+            closed_3m[col_fast].astype(float)
+            if col_fast in closed_3m.columns
+            else closed_3m["close"].astype(float).ewm(span=int(fast_span), adjust=False).mean()
         )
-        e3_c, e3_p = float(e3_s.iloc[-1]), float(e3_s.iloc[-2])
+        e_c, e_p = float(e_s.iloc[-1]), float(e_s.iloc[-2])
     except (KeyError, TypeError, ValueError, IndexError):
         return None
-    if not all(math.isfinite(v) and v > 0 for v in (mid_c, mid_p, e3_c, e3_p)):
+    if not all(math.isfinite(v) and v > 0 for v in (mid_c, mid_p, e_c, e_p)):
         return None
-    if e3_p <= mid_p and e3_c > mid_c:
+    if e_p <= mid_p and e_c > mid_c:
         return "LONG"
-    if e3_p >= mid_p and e3_c < mid_c:
+    if e_p >= mid_p and e_c < mid_c:
         return "SHORT"
     return None
+
+
+detect_3m_fast_ema_kc_mid_cross = detect_3m_ema3_kc_mid_cross
 
 
 def evaluate_pending_reversal_entry(
@@ -105,7 +116,9 @@ def evaluate_pending_reversal_entry(
     quote_val: float,
     *,
     has_position: bool = False,
+    exit_in_flight: bool = False,
     cooldown_bars: int = PENDING_REV_COOLDOWN_BARS,
+    fast_span_3m: int = PENDING_REV_3M_FAST_EMA_SPAN,
     ma_span_5m: int = PENDING_REV_5M_MA_SPAN,
     counter_5m_size_ratio: float = PENDING_REV_COUNTER_5M_SIZE_RATIO,
 ) -> Tuple[bool, str, float, Dict[str, Any]]:
@@ -117,9 +130,18 @@ def evaluate_pending_reversal_entry(
     if pr is None:
         return False, "NO_PENDING_REVERSAL", 0.0, {}
 
+    if exit_in_flight:
+        return False, "PENDING_REV_WAIT_CLOSE_COMPLETE", 0.0, {"target_side": pr.target_side}
+
     if has_position:
         clear_pending_reversal(sym)
         return False, "PENDING_REV_CLEARED_HAS_POSITION", 0.0, {}
+
+    if (pr.target_side == "LONG" and not ENABLE_PLAN_A_LONG_REVERSAL) or (
+        pr.target_side == "SHORT" and not ENABLE_PLAN_A_SHORT_REVERSAL
+    ):
+        clear_pending_reversal(sym)
+        return False, "PENDING_REV_SIDE_DISABLED", 0.0, {"target_side": pr.target_side}
 
     if closed_1m is None or len(closed_1m) < 2 or not (math.isfinite(quote_val) and quote_val > 0):
         return False, "PENDING_REV_WAIT_COOLDOWN", 0.0, {"target_side": pr.target_side}
@@ -149,14 +171,15 @@ def evaluate_pending_reversal_entry(
             "target_side": pr.target_side, "bars_elapsed": bars_elapsed, "cooldown_bars": int(cooldown_bars),
         }
 
-    # 3. 結構失效作廢（3M EMA3 重新穿回原本方向）
+    # 3. 結構失效作廢（3M 快線重新穿回原本方向）
     if closed_3m is not None and len(closed_3m) >= 1 and "kc_middle" in closed_3m.columns:
         try:
             mid3_c = float(closed_3m["kc_middle"].iloc[-1])
+            col_fast = f"ema{int(fast_span_3m)}"
             e3_s = (
-                closed_3m["ema3"].astype(float)
-                if "ema3" in closed_3m.columns
-                else closed_3m["close"].astype(float).ewm(span=3, adjust=False).mean()
+                closed_3m[col_fast].astype(float)
+                if col_fast in closed_3m.columns
+                else closed_3m["close"].astype(float).ewm(span=int(fast_span_3m), adjust=False).mean()
             )
             e3_c = float(e3_s.iloc[-1])
             if math.isfinite(mid3_c) and math.isfinite(e3_c):

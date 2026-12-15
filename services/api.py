@@ -1386,6 +1386,8 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "PENDING_REV_WAIT_CLOSE_COMPLETE" in r:
+        return "A方案等待原倉平倉完成", "原倉位尚在平倉中（exit_in_flight），禁止提前誤開反向倉"
     if "PENDING_REV_WAIT_COOLDOWN" in r:
         return "A方案等待平倉冷卻", "轉向平倉後至少間隔 1 根完整收線才評估反向開倉，防同根劇烈波動反覆進出"
     if "PENDING_REV_WAIT_DEVIATION_CONVERGE" in r:

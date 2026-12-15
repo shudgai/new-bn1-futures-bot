@@ -33,7 +33,7 @@ def test_stage1_cross_exit_registers_no_direct_flip():
     df3_cross_dn = pd.DataFrame({
         "close": [1.002, 0.998],
         "kc_middle": [1.000, 1.000],
-        "ema3": [1.001, 0.999],  # 前一根在上方，當根下穿中軌
+        "ema7": [1.001, 0.999],  # 前一根在上方，當根下穿中軌
         "is_closed": [True, True],
     })
     assert detect_3m_ema3_kc_mid_cross(df3_cross_dn) == "SHORT"
@@ -79,8 +79,8 @@ def test_stage2_invalidation_expiry_and_symbol_isolation():
     register_pending_reversal("龙虾/USDT", "SHORT", trigger_bar_ts=t0, max_wait_bars=3)
     register_pending_reversal("BTC/USDT", "LONG", trigger_bar_ts=t0, max_wait_bars=3)
 
-    # 結構穿回原方向 (ema3 > mid3) -> 作廢，且不影響 BTC/USDT
-    df3_reverted = pd.DataFrame({"kc_middle": [1.000, 1.000], "ema3": [0.999, 1.002]})
+    # 結構穿回原方向 (ema7 > mid3) -> 作廢，且不影響 BTC/USDT
+    df3_reverted = pd.DataFrame({"kc_middle": [1.000, 1.000], "ema7": [0.999, 1.002]})
     ok_inv, c_inv, _, _ = evaluate_pending_reversal_entry("龙虾/USDT", _mk_1m(t0 + 60_000, 1.001), df3_reverted, None, 1.001)
     assert ok_inv is False and c_inv == "PENDING_REV_STRUCTURE_INVALIDATED"
     assert get_pending_reversal("龙虾/USDT") is None
@@ -90,3 +90,40 @@ def test_stage2_invalidation_expiry_and_symbol_isolation():
     ok_exp, c_exp, _, _ = evaluate_pending_reversal_entry("BTC/USDT", _mk_1m(t0 + 240_000, 1.001), df3_reverted, None, 1.001)
     assert ok_exp is False and c_exp == "PENDING_REV_EXPIRED"
     assert get_pending_reversal("BTC/USDT") is None
+
+
+def test_ema7_vs_ema3_switch_5m_tie_exit_in_flight_and_defense_priority():
+    """驗證 3M EMA7/EMA3 切換、5M EMA7 貼線保守歸類、平倉未完成不誤開、與既有硬止損防守不衝突。"""
+    clear_all_pending_reversals()
+    t0 = 1_700_000_000_000
+
+    # 1. 3M EMA7 vs EMA3 切換
+    df3_dual = pd.DataFrame({
+        "close": [1.002, 0.998],
+        "kc_middle": [1.000, 1.000],
+        "ema7": [1.001, 0.999],  # EMA7 下穿
+        "ema3": [1.002, 1.001],  # EMA3 尚未下穿
+    })
+    assert detect_3m_ema3_kc_mid_cross(df3_dual, fast_span=7) == "SHORT"
+    assert detect_3m_ema3_kc_mid_cross(df3_dual, fast_span=3) is None
+
+    # 2. 原倉位平倉未完成 (exit_in_flight=True) -> 禁止誤開反向倉且不丟失狀態
+    register_pending_reversal("龙虾/USDT", "SHORT", trigger_bar_ts=t0, max_wait_bars=4)
+    df5_tie = pd.DataFrame({"close": [0.999, 0.999], "ema7": [0.999, 0.999]})
+    ok_inf, c_inf, _, _ = evaluate_pending_reversal_entry(
+        "龙虾/USDT", _mk_1m(t0 + 60_000, 0.999), df3_dual, df5_tie, 0.999, exit_in_flight=True,
+    )
+    assert ok_inf is False and c_inf == "PENDING_REV_WAIT_CLOSE_COMPLETE"
+    assert get_pending_reversal("龙虾/USDT") is not None
+
+    # 3. 貼齊 5M EMA7 (quote == ema7_5m) -> 保守歸類為逆 5M 減碼倉 (0.5x)
+    ok_tie, c_tie, sz_tie, _ = evaluate_pending_reversal_entry(
+        "龙虾/USDT", _mk_1m(t0 + 60_000, 0.999), df3_dual, df5_tie, 0.999, exit_in_flight=False,
+    )
+    assert ok_tie is True and c_tie == "PENDING_REV_PASS_COUNTER_5M_REDUCED" and sz_tie == 0.5
+
+    # 4. 既有硬止損 (-8% ROE) 優先於 A 方案轉向平倉，且不誤登記 PendingReversal
+    pos_sl = {"side": "LONG", "entry_price": 1.020, "leverage": 5.0, "extra": {}}
+    reason_sl, _, meta_sl = evaluate_lobster_three_layer_exit(_mk_1m(t0 + 60_000, 0.998), pos_sl, 0.998, frame_3m=df3_dual)
+    assert reason_sl == "EXIT_HARD_SL_ROE_8PCT"
+    assert "register_pending_reversal_side" not in meta_sl
