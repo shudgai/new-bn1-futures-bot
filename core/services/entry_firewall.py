@@ -4625,7 +4625,7 @@ def check_dual_ema_resonance(
     tol_slope = 0.05 * atr_1m if atr_ok else quote_val * 0.0002
     tol_mode_a = 0.10 * atr_1m if atr_ok else quote_val * 0.0004
     tol_mode_b = 0.35 * atr_1m if atr_ok else quote_val * 0.0014
-    max_fishtail = 2.2 * atr_1m if atr_ok else quote_val * 0.012
+    max_fishtail = 6.0 * atr_1m if atr_ok else quote_val * 0.030
     meta = {
         "ema3_3m_curr": round(ema3_curr, 8),
         "ema3_3m_prev": round(ema3_prev, 8),

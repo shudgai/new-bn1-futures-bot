@@ -201,9 +201,9 @@ def test_dual_ema_entry_resonance_long_and_short():
     ok_trap, code_trap, _, _ = check_dual_ema_resonance("SHORT", 0.00983, df3_bear, df5_bull, 0.00010)
     assert ok_trap is False and code_trap == "BLOCKED_SLOW_EMA10_SUPPORT_OR_MISMATCH_SHORT"
 
-    # 場景 4（魚尾過度發散 > 2.2*ATR 攔截）
-    df3_fish = pd.DataFrame({"close": [0.01005, 0.01010], "ema3": [0.01006, 0.01010]})
-    ok_fish, code_fish, _, _ = check_dual_ema_resonance("LONG", 0.01012, df3_fish, df5_bull, 0.00010)
+    # 場景 4（極端魚尾過度發散 > 6.0*ATR 攔截）
+    df3_fish = pd.DataFrame({"close": [0.01045, 0.01050], "ema3": [0.01046, 0.01050]})
+    ok_fish, code_fish, _, _ = check_dual_ema_resonance("LONG", 0.01052, df3_fish, df5_bull, 0.00010)
     assert ok_fish is False and code_fish == "BLOCKED_SLOW_EMA10_RESISTANCE_OR_MISMATCH_LONG"
 
     # 空單模式 A 正常放行
