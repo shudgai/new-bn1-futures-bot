@@ -1937,12 +1937,12 @@
                     });
                     ctx.ma15Series = chart.addLineSeries({ color: 'rgba(239, 68, 68, 0.65)', lineWidth: 1, title: '', lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
 
-                    ctx.kcUpperSeries = chart.addLineSeries({ color: 'rgba(6, 182, 212, 0.70)', lineWidth: 1, title: '', lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
+                    ctx.kcUpperSeries = chart.addLineSeries({ color: '#0284c7', lineWidth: 2, title: '', lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
                     // v9.2/v9.3: KC 中軌（黑線）= 深黑色 #111111 實線
                     ctx.kcMiddleSeries = chart.addLineSeries({ color: '#111111', lineWidth: 2, lineStyle: 0, title: '', lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
                     // 3M EMA3 趨勢輔助線 = 紫色（#9333EA）2px 主視覺實線
                     ctx.kcMiddle5mSeries = chart.addLineSeries({ color: '#9333EA', lineWidth: 2, lineStyle: 0, title: '3M EMA3', lastValueVisible: true, priceLineVisible: false, crosshairMarkerVisible: false });
-                    ctx.kcLowerSeries = chart.addLineSeries({ color: 'rgba(6, 182, 212, 0.70)', lineWidth: 1, title: '', lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
+                    ctx.kcLowerSeries = chart.addLineSeries({ color: '#0284c7', lineWidth: 2, title: '', lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false });
                     this._charts = this._charts || {};
                     this._charts[symbol] = ctx;
 
