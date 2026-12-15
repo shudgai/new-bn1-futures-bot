@@ -1386,6 +1386,22 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "WAIT_COOLDOWN" in r:
+        return "A方案等待平倉冷卻", "平倉歸零後須滿指定 1M 收線根數才評估反向開倉"
+    if "WAIT_BIAS_CONVERGE" in r:
+        return "A方案等待乖離收斂", "1M 中軌乖離過大或仍在同向擴張，暫緩等待收斂後放行"
+    if "BLOCK_5M_FILTER" in r:
+        return "5M EMA7/10逆風禁開", "counter_5m_mode=BLOCK 下逆 5M 或雙線貼近走平鈍化禁止開倉"
+    if "REDUCE_5M_COUNTER" in r:
+        return "5M逆風/鈍化減碼放行", "以保守倉位(0.4x)放行，避免 V 轉初期卡死不開倉"
+    if "PASS_5M_ALIGNED" in r:
+        return "A方案順5M標準倉放行", "5M EMA7/10 順向排列，以 100% 標準倉位放行"
+    if "PASS_FLAT_ENTRY" in r:
+        return "空手常規開倉放行", "FLAT 狀態通過既有常規結構與 5M 權重審查"
+    if "INVALID_TIMEOUT" in r:
+        return "A方案逾時作廢", "超過最大等待 3M K 棒數，清除待觀察反向意圖退回 FLAT"
+    if "INVALID_STRUCTURE" in r:
+        return "A方案結構失效作廢", "3M 快線重新穿回原方向，清除待觀察反向意圖退回 FLAT"
     if "PENDING_REV_WAIT_CLOSE_COMPLETE" in r:
         return "A方案等待原倉平倉完成", "原倉位尚在平倉中（exit_in_flight），禁止提前誤開反向倉"
     if "PENDING_REV_WAIT_COOLDOWN" in r:
@@ -2791,9 +2807,14 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
             if len(_df_c) >= 3:
                 _ts_c = pd.to_numeric(_df_c["timestamp"], errors="coerce")
                 _ts_ms = _ts_c.where(_ts_c >= 1e11, _ts_c * 1000.0)
+                try:
+                    from core.services.pending_reversal_gate import PLAN_A_CONFIG as _plan_a_cfg
+                    _fast_3m_span = int(_plan_a_cfg.get("fast_ema_3m_span", 7))
+                except Exception:
+                    _fast_3m_span = 7
                 _b3 = (_ts_ms // 180_000).astype("int64") * 180_000
                 _g3 = _df_c.assign(_b3=_b3).groupby("_b3", sort=True)["close"].last()
-                _ema3_3m_s = _g3.astype(float).ewm(span=7, adjust=False).mean()
+                _ema3_3m_s = _g3.astype(float).ewm(span=_fast_3m_span, adjust=False).mean()
                 _b3_keys = list(_ema3_3m_s.index)
                 _b3_vals = list(_ema3_3m_s.values)
 
@@ -2861,6 +2882,7 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 "kc_upper": None if pd.isna(indicators.loc[index, 'kc_upper']) else indicators.loc[index, 'kc_upper'],
                 "kc_middle": None if pd.isna(indicators.loc[index, 'ema_20']) else indicators.loc[index, 'ema_20'],
                 "kc_middle_5m_mapped": ema3_3m_by_index.get(index, mapped_5m_by_index.get(index)),
+                "ema_fast_3m_mapped": ema3_3m_by_index.get(index),
                 "ema10_5m_mapped": ema10_5m_by_index.get(index),
                 "ema5_5m_mapped": ema5_5m_by_index.get(index),
                 "kc_lower": None if pd.isna(indicators.loc[index, 'kc_lower']) else indicators.loc[index, 'kc_lower'],

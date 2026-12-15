@@ -138,3 +138,54 @@ def test_should_register_pending_reversal_policy():
     assert should_register_pending_reversal("EXIT_HARD_SL_ROE_8PCT", "LONG") is None
     assert should_register_pending_reversal("EXIT_PLAN_B_BREAKEVEN_GUARD", "SHORT") is None
     assert should_register_pending_reversal("EXIT_TRAILING_PROFIT_LOCK", "LONG") is None
+
+
+def test_5m_ema7_ema10_regime_profit_lock_watch_and_startup_sync():
+    """驗證 5M EMA7/10 量化門檻(REDUCE/BLOCK)、鎖利後 3 根 3M 觀察視窗、與重啟真實倉位同步。"""
+    from core.services.pending_reversal_gate import (
+        PLAN_A_CONFIG,
+        STATE_FLAT,
+        STATE_IN_POSITION,
+        STATE_PENDING_REVERSAL,
+        check_profit_lock_watch_upgrade,
+        evaluate_5m_ema7_ema10_regime,
+        get_symbol_state,
+        record_profit_lock_watch,
+        sync_symbol_state_on_startup,
+    )
+
+    clear_all_pending_reversals()
+
+    # 1. 5M EMA7/EMA10 順風 (1.0x) vs 逆風/鈍化 (REDUCE 0.4x vs BLOCK 0.0x)
+    df5_bull = pd.DataFrame({
+        "close": [1.000, 1.005],
+        "ema7": [1.0020, 1.0040],   # slope +0.20% >= 0.02%, spread +0.20% >= 0.05%
+        "ema10": [1.0010, 1.0020],
+    })
+    ok_a, c_a, sz_a, _ = evaluate_5m_ema7_ema10_regime(df5_bull, "LONG")
+    assert ok_a is True and c_a == "PASS_5M_ALIGNED" and sz_a == 1.0
+
+    # 逆風做空：REDUCE 模式 -> 0.4x；BLOCK 模式 -> 禁開
+    ok_r, c_r, sz_r, _ = evaluate_5m_ema7_ema10_regime(df5_bull, "SHORT", config={**PLAN_A_CONFIG, "counter_5m_mode": "REDUCE"})
+    assert ok_r is True and c_r == "REDUCE_5M_COUNTER" and sz_r == 0.40
+    ok_b, c_b, sz_b, _ = evaluate_5m_ema7_ema10_regime(df5_bull, "SHORT", config={**PLAN_A_CONFIG, "counter_5m_mode": "BLOCK"})
+    assert ok_b is False and c_b == "BLOCK_5M_FILTER" and sz_b == 0.0
+
+    # 2. 鎖利平多後 3 根 3M K 棒內出現 3M EMA7 下穿 -> 升級 PENDING_REVERSAL；逾時 (>3 根) 退回 FLAT
+    t0 = 1_700_000_000_000
+    df3_cross_dn = pd.DataFrame({"close": [1.002, 0.998], "kc_middle": [1.000, 1.000], "ema7": [1.001, 0.999]})
+    record_profit_lock_watch("龙虾/USDT", "LONG", trigger_bar_ts=t0)
+    assert get_symbol_state("龙虾/USDT") == STATE_FLAT
+    pr_up = check_profit_lock_watch_upgrade("龙虾/USDT", df3_cross_dn, curr_ts_ms=t0 + 2 * 180_000)
+    assert pr_up is not None and pr_up.target_side == "SHORT"
+    assert get_symbol_state("龙虾/USDT") == STATE_PENDING_REVERSAL
+
+    # 逾時 (4 根 3M K 棒 > 3) -> 不升級，維持 FLAT
+    record_profit_lock_watch("BTC/USDT", "LONG", trigger_bar_ts=t0)
+    pr_exp = check_profit_lock_watch_upgrade("BTC/USDT", df3_cross_dn, curr_ts_ms=t0 + 4 * 180_000)
+    assert pr_exp is None and get_symbol_state("BTC/USDT") == STATE_FLAT
+
+    # 3. 服務重啟狀態同步：有真實持倉 -> IN_POSITION 且清空殘留 PendingReversal；無持倉 -> FLAT
+    assert sync_symbol_state_on_startup("龙虾/USDT", position_amt=1200.0) == STATE_IN_POSITION
+    assert get_pending_reversal("龙虾/USDT") is None
+    assert sync_symbol_state_on_startup("龙虾/USDT", position_amt=0.0) == STATE_FLAT
