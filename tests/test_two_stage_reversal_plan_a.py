@@ -189,3 +189,28 @@ def test_5m_ema7_ema10_regime_profit_lock_watch_and_startup_sync():
     assert sync_symbol_state_on_startup("龙虾/USDT", position_amt=1200.0) == STATE_IN_POSITION
     assert get_pending_reversal("龙虾/USDT") is None
     assert sync_symbol_state_on_startup("龙虾/USDT", position_amt=0.0) == STATE_FLAT
+
+
+def test_true_pivot_reversal_confirm_symmetric():
+    """驗證真谷底平空／真峰頂平多自動登記反手試單：不破底/頂即放行(順5M 1.0x / 逆5M 0.5x)，破底/頂作廢。"""
+    from core.services.pending_reversal_gate import (
+        evaluate_true_pivot_reversal_confirm,
+        should_register_pending_reversal,
+    )
+
+    clear_all_pending_reversals()
+    assert should_register_pending_reversal("EXIT_TRUE_VALLEY_PIVOT_SHORT", "SHORT") == "LONG"
+    assert should_register_pending_reversal("EXIT_TRUE_PEAK_PIVOT_LONG", "LONG") == "SHORT"
+
+    t0 = 1_700_000_000_000
+    register_pending_reversal("龙虾/USDT", "LONG", trigger_bar_ts=t0, max_wait_bars=4)
+    df1_ok = pd.DataFrame({"timestamp": [t0 + 60_000], "open": [0.994], "high": [0.997], "low": [0.993], "close": [0.996]})
+    df5_bear = pd.DataFrame({"close": [1.005], "ema7": [1.002]})
+    ok, code, sz, _ = evaluate_true_pivot_reversal_confirm("龙虾/USDT", df1_ok, df5_bear, 0.996, pivot_extreme_price=0.990)
+    assert ok is True and code == "PENDING_REV_PASS_COUNTER_5M_REDUCED" and sz == 0.5
+
+    # 破谷底新低 (0.988 < 0.990) -> 立即作廢
+    register_pending_reversal("龙虾/USDT", "LONG", trigger_bar_ts=t0, max_wait_bars=4)
+    df1_brk = pd.DataFrame({"timestamp": [t0 + 60_000], "open": [0.992], "high": [0.993], "low": [0.988], "close": [0.989]})
+    ok_b, code_b, sz_b, _ = evaluate_true_pivot_reversal_confirm("龙虾/USDT", df1_brk, df5_bear, 0.989, pivot_extreme_price=0.990)
+    assert ok_b is False and code_b == "PENDING_REV_STRUCTURE_INVALIDATED" and sz_b == 0.0

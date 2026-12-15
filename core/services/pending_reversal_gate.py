@@ -41,6 +41,7 @@ ENABLE_TWO_STAGE_REVERSAL_PLAN_A = True    # 總開關：啟用 A 方案兩段�
 ENABLE_PLAN_A_LONG_REVERSAL = True         # 多單方向獨立開關（空轉多）
 ENABLE_PLAN_A_SHORT_REVERSAL = True        # 空單方向獨立開關（多轉空）
 ENABLE_WATERFALL_PENDING_REVERSAL = True   # 急衝大瀑布反轉平倉後是否登記 PendingReversal（仍須過冷卻與乖離收斂）
+ENABLE_TRUE_PIVOT_PENDING_REVERSAL = True  # 真峰谷(EXIT_TRUE_PEAK/VALLEY_PIVOT)平倉後自動登記反手試單（不破底/頂即放行）
 PENDING_REV_3M_FAST_EMA_SPAN = 7           # 3M 快線週期（預設 7 即 3M EMA7，可切 3 比較 EMA3）
 PENDING_REV_5M_MA_SPAN = 7                 # 5M 順逆風參考均線週期（預設 7 即 5M EMA7，對齊 ema7_5m）
 PENDING_REV_MAX_WAIT_BARS = 4              # 最大等待已收盤 1M K 棒數（3~5 根可調），逾時自動作廢
@@ -121,9 +122,80 @@ def should_register_pending_reversal(exit_reason: str, closed_side: str) -> Opti
         return None
     if "EXIT_3M_EMA3_KC_MID_REVERSAL" in r:
         return target
+    if ENABLE_TRUE_PIVOT_PENDING_REVERSAL and ("EXIT_TRUE_PEAK_PIVOT" in r or "EXIT_TRUE_VALLEY_PIVOT" in r):
+        return target
     if ENABLE_WATERFALL_PENDING_REVERSAL and "EXIT_INTRABAR_WATERFALL" in r:
         return target
     return None
+
+
+def evaluate_true_pivot_reversal_confirm(
+    symbol: str,
+    closed_1m: Any,
+    closed_5m: Any,
+    quote_val: float,
+    *,
+    pivot_extreme_price: float = 0.0,
+    has_position: bool = False,
+) -> Tuple[bool, str, float, Dict[str, Any]]:
+    """真峰谷平倉後反手試單確認（多空 100% 對稱）：
+    下一根 1M 收盤確認不破谷底新低（做多）／不破峰頂新高（做空）即放行（順 5M 1.0x、逆 5M 0.5x）。
+    """
+    sym = _norm_sym(symbol)
+    pr = _PENDING_REVERSALS.get(sym)
+    if pr is None:
+        return False, "NO_PENDING_REVERSAL", 0.0, {}
+    if has_position:
+        clear_pending_reversal(sym)
+        return False, "PENDING_REV_CLEARED_HAS_POSITION", 0.0, {}
+    if closed_1m is None or len(closed_1m) < 1:
+        return False, "PENDING_REV_WAIT_COOLDOWN", 0.0, {}
+
+    try:
+        o0 = float(closed_1m["open"].iloc[-1])
+        h0 = float(closed_1m["high"].iloc[-1])
+        l0 = float(closed_1m["low"].iloc[-1])
+        c0 = float(closed_1m["close"].iloc[-1])
+        ts_raw = float(closed_1m["timestamp"].iloc[-1]) if "timestamp" in closed_1m.columns else 0.0
+        curr_ts_ms = int(ts_raw * 1000.0) if (0 < ts_raw < 1e11) else int(ts_raw)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False, "PENDING_REV_WAIT_COOLDOWN", 0.0, {}
+
+    bars_elapsed = max(0, (curr_ts_ms - pr.trigger_bar_ts) // 60_000) if (pr.trigger_bar_ts > 0 and curr_ts_ms > 0) else 1
+    if bars_elapsed < 1:
+        return False, "PENDING_REV_WAIT_COOLDOWN", 0.0, {"target_side": pr.target_side}
+    if bars_elapsed > pr.max_wait_bars:
+        clear_pending_reversal(sym)
+        return False, "PENDING_REV_EXPIRED", 0.0, {"target_side": pr.target_side}
+
+    # 破底（多）或破頂（空）立即作廢
+    if pr.target_side == "LONG":
+        if pivot_extreme_price > 0 and l0 < pivot_extreme_price:
+            clear_pending_reversal(sym)
+            return False, "PENDING_REV_STRUCTURE_INVALIDATED", 0.0, {"target_side": "LONG"}
+        if c0 < o0:
+            return False, "PENDING_REV_WAIT_COOLDOWN", 0.0, {"target_side": "LONG"}
+    else:
+        if pivot_extreme_price > 0 and h0 > pivot_extreme_price:
+            clear_pending_reversal(sym)
+            return False, "PENDING_REV_STRUCTURE_INVALIDATED", 0.0, {"target_side": "SHORT"}
+        if c0 > o0:
+            return False, "PENDING_REV_WAIT_COOLDOWN", 0.0, {"target_side": "SHORT"}
+
+    with_5m = True
+    if closed_5m is not None and len(closed_5m) >= 1:
+        try:
+            e5_s = closed_5m["ema7"].astype(float) if "ema7" in closed_5m.columns else closed_5m["close"].astype(float).ewm(span=7, adjust=False).mean()
+            e5_v = float(e5_s.iloc[-1])
+            if math.isfinite(e5_v) and e5_v > 0:
+                with_5m = (quote_val > e5_v) if pr.target_side == "LONG" else (quote_val < e5_v)
+        except (KeyError, TypeError, ValueError, IndexError):
+            with_5m = True
+
+    size_ratio = 1.0 if with_5m else float(PENDING_REV_COUNTER_5M_SIZE_RATIO)
+    code = "PENDING_REV_PASS_WITH_5M" if with_5m else "PENDING_REV_PASS_COUNTER_5M_REDUCED"
+    clear_pending_reversal(sym)
+    return True, code, size_ratio, {"target_side": pr.target_side, "size_ratio": size_ratio}
 
 
 def clear_all_pending_reversals() -> None:
