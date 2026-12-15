@@ -225,21 +225,25 @@ def reconcile_exit_state_with_exchange_position(
 
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float) -> Tuple[int, float, float]:
     """Return (tier, milestone_pct, raw_lock_roe) for 5x leverage smooth monotonic trailing profit lock:
-    <5%: none | 5~8%: +1.0% breakeven | 8~12%: peak-4.0% | 12~18%: 0.65x | 18~25%: 0.72x | 25~35%: 0.80x | >=35%: 0.85x.
+    <5%: none | 5~6%: +1% | 6~7%: +2% | 7~8%: +3% | 8~12%: peak-4.0% (+4%起) | 12~18%: 0.65x | 18~25%: 0.72x | 25~35%: 0.80x | >=35%: 0.85x.
     """
     if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 5.0:
         return 0, 0.0, 0.0
-    if peak_net_roi_pct < 8.0:
+    if peak_net_roi_pct < 6.0:
         return 1, 5.0, 1.0
+    if peak_net_roi_pct < 7.0:
+        return 2, 6.0, 2.0
+    if peak_net_roi_pct < 8.0:
+        return 3, 7.0, 3.0
     if peak_net_roi_pct < 12.0:
-        return 2, 8.0, round(peak_net_roi_pct - 4.0, 2)
+        return 4, 8.0, round(peak_net_roi_pct - 4.0, 2)
     if peak_net_roi_pct < 18.0:
-        return 3, 12.0, round(peak_net_roi_pct * 0.65, 2)
+        return 5, 12.0, round(peak_net_roi_pct * 0.65, 2)
     if peak_net_roi_pct < 25.0:
-        return 4, 18.0, round(peak_net_roi_pct * 0.72, 2)
+        return 6, 18.0, round(peak_net_roi_pct * 0.72, 2)
     if peak_net_roi_pct < 35.0:
-        return 5, 25.0, round(peak_net_roi_pct * 0.80, 2)
-    return 6, 35.0, round(peak_net_roi_pct * 0.85, 2)
+        return 7, 25.0, round(peak_net_roi_pct * 0.80, 2)
+    return 8, 35.0, round(peak_net_roi_pct * 0.85, 2)
 
 
 def _compute_lock_floor_price(

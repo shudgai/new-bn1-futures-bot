@@ -278,10 +278,11 @@ def test_scenarios_6_9_16_17_18_wick_persistence_ratchet_and_dust(tmp_path):
     ok_lw, code_lw, _, _ = check_fakeout_spike_and_kc_outer_guard("SHORT", df_lower_wick, 0.9992)
     assert ok_lw is False and code_lw == "BLOCKED_LOWER_WICK_REJECTION_SHORT"
 
-    # 場景 16：5x 槓桿平滑遞進階梯全檔位與嚴格單調遞增 (+5~8% 純保本 +1.0%，>=8% 啟動鎖利)
+    # 場景 16：5x 槓桿平滑遞進階梯全檔位 (5%鎖1%, 6%鎖2%, 7%鎖3%, 8%鎖4%起)
     expected = [
         (5.5, 1.0),
-        (7.9, 1.0),
+        (6.5, 2.0),
+        (7.5, 3.0),
         (8.0, 4.0),
         (11.9, 7.9),
         (12.0, 7.8),  # raw 7.8, monotonic ratchet keeps >= prev
