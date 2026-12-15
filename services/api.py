@@ -2792,13 +2792,13 @@ async def _load_klines(symbol: str, timeframe: str, limit: int, include_live: bo
                 _ts_ms = _ts_c.where(_ts_c >= 1e11, _ts_c * 1000.0)
                 _b3 = (_ts_ms // 180_000).astype("int64") * 180_000
                 _g3 = _df_c.assign(_b3=_b3).groupby("_b3", sort=True)["close"].last()
-                _ema3_3m_s = _g3.astype(float).ewm(span=3, adjust=False).mean()
+                _ema3_3m_s = _g3.astype(float).ewm(span=7, adjust=False).mean()
                 _b3_keys = list(_ema3_3m_s.index)
                 _b3_vals = list(_ema3_3m_s.values)
 
                 _b5 = (_ts_ms // 300_000).astype("int64") * 300_000
                 _g5 = _df_c.assign(_b5=_b5).groupby("_b5", sort=True)["close"].last()
-                _ema5_5m_s = _g5.astype(float).ewm(span=10, adjust=False).mean()
+                _ema5_5m_s = _g5.astype(float).ewm(span=7, adjust=False).mean()
                 _b5_keys = list(_ema5_5m_s.index)
                 _b5_vals = list(_ema5_5m_s.values)
 
