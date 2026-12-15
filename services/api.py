@@ -1386,6 +1386,8 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "BLOCK_5M_EMA10_FLAT_DEADZONE" in r:
+        return "5M EMA10橫盤死區禁開", "5M EMA10 斜率處於死區（橫盤走平），無持倉不新開倉"
     if "BLOCK_LONG_5M_EMA10_ABOVE_MID" in r:
         return "5M EMA10在中軌上方禁多", "5M EMA10 位於通道中軌上方且未有效站穩突破，作法B預設不開多單"
     if "EXIT_PLAN_B_BREAKEVEN_GUARD" in r:

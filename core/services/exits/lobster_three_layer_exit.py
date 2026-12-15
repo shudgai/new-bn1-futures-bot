@@ -586,7 +586,7 @@ def evaluate_lobster_tick_emergency_exit(
         stage_b_locked = bool(extra.get("stage_b_locked", False)) or (peak_roe_latched >= 5.0)
         if stage_b_locked:
             extra["stage_b_locked"] = True
-        if not stage_b_locked:
+        if ENABLE_PLAN_B_EMA10_DIRECTION_EXIT or (not stage_b_locked):
             # 階段 A（低浮盈防洗期 peak_roe < 5.0%）：以已收盤 K 線確認突破 5M EMA10（含緩衝比例）才平倉
             buf_5m = max((0.25 * atr_1m) if atr_1m_valid else 0.0, e5_c * EXIT_EMA_BREAK_BUFFER_PCT)
             deadzone_5m = (0.02 * atr_1m) if atr_1m_valid else 0.0

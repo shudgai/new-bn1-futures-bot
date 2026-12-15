@@ -233,12 +233,12 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
     assert reason_a is None
     assert pos_s_a["extra"].get("htf_hold_status") == "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
 
-    # 場景 7（階段 B 空單，鎖定 peak_roe >= 5%）：3M EMA3 拐頭向上且收盤 > 3M EMA3 + 0.2*ATR -> 立即鎖利平空
+    # 場景 7（實戰版作法 B）：即使 peak_roe >= 5% 且 3M EMA3 勾頭，只要 5M EMA10 沒改方向，仍續抱不平倉
     pos_s_b = {"side": "SHORT", "entry_price": 0.01010, "leverage": 5.0, "extra": {"peak_net_roi_pct": 7.5}}
     reason_b, _, _ = evaluate_lobster_three_layer_exit(df1, pos_s_b, 0.00995, frame_3m=df3_turn_up, frame_5m=df5_down)
-    assert reason_b == "EXIT_PROFIT_3M_EMA3_TURN_SHORT"
+    assert reason_b is None and pos_s_b["extra"].get("htf_hold_status") == "HOLD_5M_EMA10_DEEP_MOAT_INTACT"
 
-    # 場景 8（階段 B 多單貫穿 5M EMA10 兜底逃命，未觸發大瀑布）
+    # 場景 8（實戰版作法 B）：5M EMA10 明確轉向下且收盤跌破 5M EMA10 - 0.08% 緩衝 -> 觸發 EXIT_5M_EMA10_DIRECTION_REVERSED_LONG
     df1_l = pd.DataFrame({
         "open": [0.01000, 0.00999, 0.00998],
         "high": [0.01002, 0.01001, 0.00999],
@@ -248,10 +248,10 @@ def test_layer3_dual_ema_stage_a_moat_and_stage_b_profit_turn():
         "is_closed": [True, True, True],
     })
     df3_still_up = pd.DataFrame({"close": [0.01005, 0.01008], "ema3": [0.01005, 0.01007], "is_closed": [True, True]})
-    df5_up = pd.DataFrame({"close": [0.00990, 0.00995], "ema10": [0.00992, 0.00995], "is_closed": [True, True]})
+    df5_rev_dn = pd.DataFrame({"close": [0.00998, 0.00994], "ema10": [0.00998, 0.00994], "is_closed": [True, True]})
     pos_l_b = {"side": "LONG", "entry_price": 0.00980, "leverage": 5.0, "extra": {"peak_net_roi_pct": 7.5}}
-    reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.00992, frame_3m=df3_still_up, frame_5m=df5_up)
-    assert reason_lb == "EXIT_PROFIT_3M_EMA3_TURN_LONG"
+    reason_lb, _, _ = evaluate_lobster_three_layer_exit(df1_l, pos_l_b, 0.00992, frame_3m=df3_still_up, frame_5m=df5_rev_dn)
+    assert reason_lb == "EXIT_5M_EMA10_DIRECTION_REVERSED_LONG"
 
 
 def test_scenarios_6_9_16_17_18_wick_persistence_ratchet_and_dust(tmp_path):
