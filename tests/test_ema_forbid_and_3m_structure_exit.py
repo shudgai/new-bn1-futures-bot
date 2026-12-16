@@ -128,29 +128,36 @@ def test_3m_waterfall_short_early_lock_bounce_and_long_breakdown():
 
 
 def test_true_peak_valley_pivot_exit_and_pullback_hold():
-    """驗證回踩不平倉（峰值<2%續抱）＋ 獲利展開後三點真峰頂/真谷底及時平倉（多空 100% 對稱）。"""
+    """驗證中繼換手不誤平（未破 MA5 與前低續抱）＋ 峰值>=3.5% 且破 MA5 與前低/前高才觸發真峰谷平倉（多空 100% 對稱）。"""
     from core.services.exits.lobster_three_layer_exit import _evaluate_true_peak_valley_pivot_exit
 
-    # 多單三點真峰頂：中間棒 High 最高，第三棒收陰跌破中間棒實體中點 (1.005)
-    df1_peak = pd.DataFrame({
+    # 中繼換手假峰頂（未跌破中間棒低點 l1=1.001）-> 絕不整筆平多
+    df1_fake_peak = pd.DataFrame({
         "open": [1.000, 1.002, 1.007],
         "high": [1.004, 1.010, 1.008],
         "low": [0.999, 1.001, 1.003],
         "close": [1.002, 1.008, 1.004],
     })
-    # 成本區回踩 (peak < 2.0%) -> 絕不平倉
-    assert _evaluate_true_peak_valley_pivot_exit("LONG", df1_peak, peak_net_roi_pct=1.2, extra={}) is None
-    # 獲利已展開 (peak >= 2.0%) -> 真峰頂立刻平多
-    ev_l = _evaluate_true_peak_valley_pivot_exit("LONG", df1_peak, peak_net_roi_pct=3.2, extra={})
+    assert _evaluate_true_peak_valley_pivot_exit("LONG", df1_fake_peak, peak_net_roi_pct=4.0, extra={}) is None
+
+    # 真峰頂結構確認（跌破 MA5 且跌破中間棒低點 l1=1.003）-> 峰值 >= 3.5% 立刻平多
+    df1_true_peak = pd.DataFrame({
+        "open": [1.000, 1.004, 1.007],
+        "high": [1.004, 1.010, 1.008],
+        "low": [0.999, 1.003, 0.999],
+        "close": [1.004, 1.008, 1.000],
+    })
+    assert _evaluate_true_peak_valley_pivot_exit("LONG", df1_true_peak, peak_net_roi_pct=2.5, extra={}) is None
+    ev_l = _evaluate_true_peak_valley_pivot_exit("LONG", df1_true_peak, peak_net_roi_pct=4.0, extra={})
     assert ev_l is not None and ev_l["reason"] == "EXIT_TRUE_PEAK_PIVOT_LONG"
 
-    # 空單三點真谷底：中間棒 Low 最低，第三棒收陽突破中間棒實體中點 (0.995)
-    df1_valley = pd.DataFrame({
-        "open": [1.000, 0.998, 0.993],
-        "high": [1.001, 0.999, 0.997],
+    # 空單真谷底對稱（突破 MA5 且突破中間棒高點 h1=0.997）-> 峰值 >= 3.5% 立刻平空
+    df1_true_valley = pd.DataFrame({
+        "open": [1.000, 0.996, 0.993],
+        "high": [1.001, 0.997, 1.001],
         "low": [0.996, 0.990, 0.992],
-        "close": [0.998, 0.992, 0.996],
+        "close": [0.996, 0.992, 1.000],
     })
-    assert _evaluate_true_peak_valley_pivot_exit("SHORT", df1_valley, peak_net_roi_pct=1.5, extra={}) is None
-    ev_s = _evaluate_true_peak_valley_pivot_exit("SHORT", df1_valley, peak_net_roi_pct=3.5, extra={})
+    assert _evaluate_true_peak_valley_pivot_exit("SHORT", df1_true_valley, peak_net_roi_pct=2.5, extra={}) is None
+    ev_s = _evaluate_true_peak_valley_pivot_exit("SHORT", df1_true_valley, peak_net_roi_pct=4.0, extra={})
     assert ev_s is not None and ev_s["reason"] == "EXIT_TRUE_VALLEY_PIVOT_SHORT"

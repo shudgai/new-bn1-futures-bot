@@ -21,8 +21,8 @@ MIDLINE_BREAK_BUFFER_PCT = 0.0008  # 0.08% 過濾 1 tick 摩擦毛刺
 
 # ── 持倉 3M EMA3 收斂單向防守與防洗盤開關參數（只做提前止損或單向收緊停利，絕不放寬）──
 ENABLE_3M_EMA3_CONVERGENCE_DEFENSE = False  # 關閉成本區間收斂洗盤，改由真峰谷三點樞紐獲利了結 ＋ 3M 結構破壞認錯
-ENABLE_TRUE_PEAK_VALLEY_PIVOT_EXIT = True   # 啟用真峰谷三點樞紐平倉（獲利展開後在峰頂/谷底及時了結，回踩不平倉）
-TRUE_PIVOT_MIN_PEAK_ROE = 2.0               # 須波段最高淨浮盈 >= +2.0% 才啟動真峰谷平倉（< 2% 一律視為回踩不平倉）
+ENABLE_TRUE_PEAK_VALLEY_PIVOT_EXIT = True   # 啟用真峰谷三點樞紐平倉（須同時破 MA5 與前低/前高確認，防中繼換手誤平）
+TRUE_PIVOT_MIN_PEAK_ROE = 3.5               # 須波段最高淨浮盈 >= +3.5% 才啟動真峰谷整筆平倉（< 3.5% 交由分批止盈/續抱）
 
 
 def _evaluate_true_peak_valley_pivot_exit(
@@ -31,7 +31,7 @@ def _evaluate_true_peak_valley_pivot_exit(
     peak_net_roi_pct: float,
     extra: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
-    """真峰谷三點樞紐及時平倉（回踩不平倉，峰頂/谷底確立立刻了結，多空 100% 對稱）。"""
+    """真峰谷三點樞紐及時平倉（須同時跌破 1M MA5 與中間棒低點/突破 MA5 與中間棒高點，防中繼換手誤平，多空 100% 對稱）。"""
     if not ENABLE_TRUE_PEAK_VALLEY_PIVOT_EXIT or peak_net_roi_pct < TRUE_PIVOT_MIN_PEAK_ROE:
         return None
     if closed_1m is None or len(closed_1m) < 3:
@@ -40,19 +40,25 @@ def _evaluate_true_peak_valley_pivot_exit(
         o2, h2, l2, c2 = float(closed_1m["open"].iloc[-3]), float(closed_1m["high"].iloc[-3]), float(closed_1m["low"].iloc[-3]), float(closed_1m["close"].iloc[-3])
         o1, h1, l1, c1 = float(closed_1m["open"].iloc[-2]), float(closed_1m["high"].iloc[-2]), float(closed_1m["low"].iloc[-2]), float(closed_1m["close"].iloc[-2])
         o0, h0, l0, c0 = float(closed_1m["open"].iloc[-1]), float(closed_1m["high"].iloc[-1]), float(closed_1m["low"].iloc[-1]), float(closed_1m["close"].iloc[-1])
+        if "MA5" in closed_1m.columns:
+            ma5_1m = float(closed_1m["MA5"].iloc[-1])
+        elif "ma5" in closed_1m.columns:
+            ma5_1m = float(closed_1m["ma5"].iloc[-1])
+        else:
+            ma5_1m = float(closed_1m["close"].astype(float).rolling(5, min_periods=1).mean().iloc[-1])
     except (KeyError, TypeError, ValueError, IndexError):
         return None
-    if not all(math.isfinite(v) and v > 0 for v in (o2, h2, l2, c2, o1, h1, l1, c1, o0, h0, l0, c0)):
+    if not all(math.isfinite(v) and v > 0 for v in (o2, h2, l2, c2, o1, h1, l1, c1, o0, h0, l0, c0, ma5_1m)):
         return None
 
     mid_body_1 = (o1 + c1) / 2.0
     if side_u == "LONG":
-        # 多單真峰頂：中間棒 High 嚴格高於前後兩棒，且確認棒收陰跌破中間棒實體中點
-        if h1 > h2 and h1 > h0 and c0 < o0 and c0 < mid_body_1:
+        # 多單真峰頂：中間棒 High 鶴立雞群，且確認棒收陰跌破實體中點、1M MA5 與中間棒低點 l1（防中繼換手誤平）
+        if h1 > h2 and h1 > h0 and c0 < o0 and c0 < mid_body_1 and c0 < ma5_1m and c0 < l1:
             extra["exit_in_flight"] = True
             return {
                 "reason": "EXIT_TRUE_PEAK_PIVOT_LONG",
-                "zh_label": f"真峰頂三點樞紐獲利平多(峰值+{peak_net_roi_pct:.2f}%)",
+                "zh_label": f"真峰頂結構確認平多(峰值+{peak_net_roi_pct:.2f}%)",
                 "exit_category": "TRUE_PIVOT_EXIT",
                 "direct_market_exit": True,
                 "reduce_only": True,
@@ -61,12 +67,12 @@ def _evaluate_true_peak_valley_pivot_exit(
                 "peak_net_roi_pct": peak_net_roi_pct,
             }
     else:
-        # 空單真谷底：中間棒 Low 嚴格低於前後兩棒，且確認棒收陽突破中間棒實體中點
-        if l1 < l2 and l1 < l0 and c0 > o0 and c0 > mid_body_1:
+        # 空單真谷底：中間棒 Low 探底，且確認棒收陽突破實體中點、1M MA5 與中間棒高點 h1（防中繼換手誤平）
+        if l1 < l2 and l1 < l0 and c0 > o0 and c0 > mid_body_1 and c0 > ma5_1m and c0 > h1:
             extra["exit_in_flight"] = True
             return {
                 "reason": "EXIT_TRUE_VALLEY_PIVOT_SHORT",
-                "zh_label": f"真谷底三點樞紐獲利平空(峰值+{peak_net_roi_pct:.2f}%)",
+                "zh_label": f"真谷底結構確認平空(峰值+{peak_net_roi_pct:.2f}%)",
                 "exit_category": "TRUE_PIVOT_EXIT",
                 "direct_market_exit": True,
                 "reduce_only": True,
