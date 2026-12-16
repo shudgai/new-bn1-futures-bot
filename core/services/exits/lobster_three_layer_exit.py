@@ -53,8 +53,8 @@ def _evaluate_true_peak_valley_pivot_exit(
 
     mid_body_1 = (o1 + c1) / 2.0
     if side_u == "LONG":
-        # 多單真峰頂：中間棒 High 鶴立雞群，且確認棒收陰跌破實體中點、1M MA5 與中間棒低點 l1（防中繼換手誤平）
-        if h1 > h2 and h1 > h0 and c0 < o0 and c0 < mid_body_1 and c0 < ma5_1m and c0 < l1:
+        # 多單真峰頂：中間棒 High 鶴立雞群，且確認棒收陰跌破實體中點與 1M MA5
+        if h1 > h2 and h1 > h0 and c0 < o0 and c0 < mid_body_1 and c0 < ma5_1m:
             extra["exit_in_flight"] = True
             return {
                 "reason": "EXIT_TRUE_PEAK_PIVOT_LONG",
@@ -67,8 +67,8 @@ def _evaluate_true_peak_valley_pivot_exit(
                 "peak_net_roi_pct": peak_net_roi_pct,
             }
     else:
-        # 空單真谷底：中間棒 Low 探底，且確認棒收陽突破實體中點、1M MA5 與中間棒高點 h1（防中繼換手誤平）
-        if l1 < l2 and l1 < l0 and c0 > o0 and c0 > mid_body_1 and c0 > ma5_1m and c0 > h1:
+        # 空單真谷底：中間棒 Low 探底，且確認棒收陽突破實體中點與 1M MA5
+        if l1 < l2 and l1 < l0 and c0 > o0 and c0 > mid_body_1 and c0 > ma5_1m:
             extra["exit_in_flight"] = True
             return {
                 "reason": "EXIT_TRUE_VALLEY_PIVOT_SHORT",

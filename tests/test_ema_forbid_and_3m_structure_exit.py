@@ -131,12 +131,12 @@ def test_true_peak_valley_pivot_exit_and_pullback_hold():
     """驗證中繼換手不誤平（未破 MA5 與前低續抱）＋ 峰值>=3.5% 且破 MA5 與前低/前高才觸發真峰谷平倉（多空 100% 對稱）。"""
     from core.services.exits.lobster_three_layer_exit import _evaluate_true_peak_valley_pivot_exit
 
-    # 中繼換手假峰頂（未跌破中間棒低點 l1=1.001）-> 絕不整筆平多
+    # 中繼換手假峰頂（收盤仍守在 1M MA5 之上）-> 絕不整筆平多
     df1_fake_peak = pd.DataFrame({
         "open": [1.000, 1.002, 1.007],
         "high": [1.004, 1.010, 1.008],
-        "low": [0.999, 1.001, 1.003],
-        "close": [1.002, 1.008, 1.004],
+        "low": [0.999, 1.001, 1.004],
+        "close": [1.002, 1.008, 1.005],
     })
     assert _evaluate_true_peak_valley_pivot_exit("LONG", df1_fake_peak, peak_net_roi_pct=4.0, extra={}) is None
 
