@@ -621,7 +621,14 @@ def evaluate_lobster_tick_emergency_exit(
             except (TypeError, ValueError):
                 pass
 
-        if ENABLE_1M_WATERFALL_EXIT and (single_waterfall or two_bar_waterfall):
+        mid_1m_val = float(live_row.get("kc_middle", 0.0) or 0.0)
+        mid_break_waterfall = (
+            atr_1m_valid
+            and mid_1m_val > 0
+            and adverse_body_curr >= 1.2 * atr_1m
+            and ((side_u == "LONG" and current_price < mid_1m_val) or (side_u == "SHORT" and current_price > mid_1m_val))
+        )
+        if ENABLE_1M_WATERFALL_EXIT and (single_waterfall or two_bar_waterfall or mid_break_waterfall):
             extra["exit_in_flight"] = True
             return {
                 "reason": f"EXIT_INTRABAR_WATERFALL_{side_u}",
