@@ -421,21 +421,27 @@ def reconcile_exit_state_with_exchange_position(
 
 def compute_step_lock_tier_and_floor(peak_net_roi_pct: float, atr_roe: float = 0.0) -> Tuple[int, float, float]:
     """Return (tier, milestone_pct, raw_lock_roe) for 5x leverage monotonic ROE ladder + high-peak ATR trail:
-    <4%: none | 4~7.89%: +1.2% | 7.9~8.99%: +3.0% | 9~13.99%: +5.0% | 14~18.99%: +10.0% | >=19%: MFE - max(3.0%, 1.2 * atr_roe).
+    <4%: none | 4~5.99%: +1.2% | 6~6.99%: +2.0% | 7~7.99%: +3.0% | 8~8.99%: +4.0% | 9~9.99%: +5.0% | 10~13.99%: +6.0% | 14~18.99%: +10.0% | >=19%: MFE - max(3.0%, 1.2 * atr_roe).
     """
     if not math.isfinite(peak_net_roi_pct) or peak_net_roi_pct < 4.0:
         return 0, 0.0, 0.0
-    if peak_net_roi_pct < 7.9:
+    if peak_net_roi_pct < 6.0:
         return 1, 4.0, 1.2
+    if peak_net_roi_pct < 7.0:
+        return 2, 6.0, 2.0
+    if peak_net_roi_pct < 8.0:
+        return 3, 7.0, 3.0
     if peak_net_roi_pct < 9.0:
-        return 2, 7.9, 3.0
+        return 4, 8.0, 4.0
+    if peak_net_roi_pct < 10.0:
+        return 5, 9.0, 5.0
     if peak_net_roi_pct < 14.0:
-        return 3, 9.0, 5.0
+        return 6, 10.0, 6.0
     if peak_net_roi_pct < 19.0:
-        return 4, 14.0, 10.0
+        return 7, 14.0, 10.0
     safe_atr_roe = atr_roe if (math.isfinite(atr_roe) and atr_roe > 0.0) else 0.0
     trail_dist = max(3.0, 1.2 * safe_atr_roe)
-    return 5, 19.0, round(max(10.0, peak_net_roi_pct - trail_dist), 2)
+    return 8, 19.0, round(max(10.0, peak_net_roi_pct - trail_dist), 2)
 
 
 def _compute_lock_floor_price(
