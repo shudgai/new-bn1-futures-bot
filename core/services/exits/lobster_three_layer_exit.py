@@ -1071,7 +1071,8 @@ def evaluate_lobster_three_layer_exit(
         position, frame_1m, frame_3m, float(current_price or 0.0), frame_5m=frame_5m,
     )
     if emergency_ev is not None:
-        return str(emergency_ev["reason"]), 1.0, {
+        _ratio = float(emergency_ev.get("close_ratio", 1.0) or 1.0)
+        return str(emergency_ev["reason"]), _ratio, {
             "stage": -1,
             "exit_reason": emergency_ev["reason"],
             **emergency_ev,
