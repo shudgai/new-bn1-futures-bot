@@ -355,6 +355,67 @@ def test_kc_end_60pct_3m_kc_direction_and_narrow_width_guards():
     assert ok_s3 is False and c_s3 == "BLOCK_SHORT_3M_KC_UP"
 
 
+def test_short_anti_chasing_filter():
+    from core.services.entry_firewall import check_short_anti_chasing
+
+    def frame(lows):
+        rows = []
+        for i, low in enumerate(lows):
+            close = low + 0.002
+            rows.append({
+                "open": close + 0.001,
+                "high": close + 0.002,
+                "low": low,
+                "close": close,
+            })
+        return pd.DataFrame(rows)
+
+    ind_1m = {
+        "kc_mid_slope": -0.001,
+        "kc_mid": 1.012,
+        "kc_upper": 1.020,
+        "kc_lower": 1.000,
+    }
+    ind_3m = {"kc_mid_slope": -0.001, "ema7": 1.010}
+    ind_5m = {"ema10": 1.011}
+    lows = [1.017 - i * 0.001 for i in range(15)]
+    df = frame(lows)
+
+    allowed, reason = check_short_anti_chasing(df, ind_1m, ind_3m, ind_5m)
+    assert allowed is True
+    assert reason == "PASS"
+
+    allowed, reason = check_short_anti_chasing(
+        df,
+        ind_1m,
+        {"kc_mid_slope": 0.0, "ema7": 1.010},
+        ind_5m,
+    )
+    assert allowed is False
+    assert reason == "BLOCK_3M_KC_NOT_DOWN"
+
+    allowed, reason = check_short_anti_chasing(
+        df,
+        ind_1m,
+        ind_3m,
+        {"ema10": 1.000},
+    )
+    assert allowed is False
+    assert reason == "BLOCK_ABOVE_EMA"
+
+    higher_lows_frame = frame([1.000, 1.000, 1.000, 1.000, 1.000, 1.000,
+                               1.000, 1.000, 1.000, 1.000, 1.000, 1.000,
+                               0.995, 0.994, 0.993])
+    allowed, reason = check_short_anti_chasing(
+        higher_lows_frame,
+        ind_1m,
+        ind_3m,
+        ind_5m,
+    )
+    assert allowed is False
+    assert reason in {"BLOCK_HIGHER_LOWS", "BLOCK_OVERSOLD_KC"}
+
+
 def test_3m_ema3_mid_distance_and_expansion_guard():
     """驗證 3M EMA3 距 3M KC 中軌最小乖離(>=25%半寬)與持續往外擴張確認（多空 100% 對稱）。"""
     from core.services.entry_firewall import check_3m_ema3_mid_expansion

@@ -134,6 +134,51 @@ def _atr14(closed: pd.DataFrame) -> float | None:
         return None
 
 
+def _closed_middle_slope(frame: Any, interval_ms: int) -> str | None:
+    closed = _closed_frame(frame, interval_ms)
+    if len(closed) < 2:
+        return None
+    try:
+        current = float(closed.iloc[-1]["kc_middle"])
+        previous = float(closed.iloc[-2]["kc_middle"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(value) and value > 0 for value in (current, previous)):
+        return None
+    if current > previous:
+        return "UP"
+    if current < previous:
+        return "DOWN"
+    return "FLAT"
+
+
+def _all_holding_trends_align(
+    frame_1m: Any,
+    frame_3m: Any,
+    side: str,
+) -> bool:
+    """Suppress 1.2 ATR opposite-bar fast exit only when every available macro trend agrees."""
+    attrs = getattr(frame_1m, "attrs", {}) or {}
+    frame_5m = attrs.get("df_5m") if isinstance(attrs, dict) else None
+    frame_15m = attrs.get("df_15m") if isinstance(attrs, dict) else None
+    if frame_3m is None:
+        frame_3m = attrs.get("df_3m") if isinstance(attrs, dict) else None
+    if frame_3m is None or frame_5m is None or frame_15m is None:
+        return False
+
+    slopes = (
+        _closed_middle_slope(frame_1m, 60_000),
+        _closed_middle_slope(frame_3m, 180_000),
+        _closed_middle_slope(frame_5m, 300_000),
+        _closed_middle_slope(frame_15m, 900_000),
+    )
+    if any(slope is None or slope == "FLAT" for slope in slopes):
+        return False
+
+    aligned = "DOWN" if str(side).upper() == "SHORT" else "UP"
+    return all(slope == aligned for slope in slopes)
+
+
 def _state_for(position_data: dict[str, Any], side: str) -> dict[str, Any]:
     extra = position_data.get("extra")
     if not isinstance(extra, dict):
@@ -388,8 +433,19 @@ def evaluate_lobster_kc_exit(
             str(existing_state.get("pending_reason") or "")
             if isinstance(existing_state, dict) else ""
         )
+        holding_trends_aligned = _all_holding_trends_align(
+            frame_1m,
+            frame_3m,
+            side_upper,
+        )
+        if holding_trends_aligned and isinstance(existing_state, dict):
+            existing_state.update({
+                "pending_reason": "",
+                "last_path": "HOLD_ALL_TRENDS_ALIGNED",
+            })
         if pending_reason in _PATH_LABELS:
-            return _evidence(existing_state, pending_reason)
+            if not holding_trends_aligned:
+                return _evidence(existing_state, pending_reason)
 
         fresh, _ = _quote_is_fresh(frame_1m, now_ms)
         if not fresh:
@@ -435,6 +491,7 @@ def evaluate_lobster_kc_exit(
         if (
             precondition and adverse_color and body_atr >= 1.2
             and body_pct >= 0.003
+            and not holding_trends_aligned
         ):
             reason = EXIT_REASONS["LONG_BODY"]
             state.update({
@@ -448,6 +505,15 @@ def evaluate_lobster_kc_exit(
                 side_upper, _PATH_LABELS[reason], body_atr, close_time_ms,
             )
             return _evidence(state, reason)
+
+        if holding_trends_aligned:
+            state.update({
+                "active": False,
+                "count": 0,
+                "kind": "",
+                "last_path": "HOLD_ALL_TRENDS_ALIGNED",
+            })
+            return None
 
         if safe_side:
             was_active = bool(state.get("active"))

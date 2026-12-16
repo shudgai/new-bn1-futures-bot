@@ -4747,6 +4747,77 @@ def check_dual_ema_resonance(
     return True, "", "", meta
 
 
+def check_short_anti_chasing(df_1m, ind_1m, ind_3m, ind_5m):
+    """防止空單追殺低位：只檔空單，不影響多單。"""
+    if df_1m is None or len(df_1m) < 15:
+        return False, "BLOCK_SHORT_ANTI_CHASE_DATA_MISSING"
+    try:
+        close_1m = float(df_1m["close"].iloc[-1])
+        open_1m = float(df_1m["open"].iloc[-1])
+        low_1m = float(df_1m["low"].iloc[-1])
+        kc_mid_slope_3m = float(ind_3m["kc_mid_slope"])
+        kc_mid_1m = float(ind_1m["kc_mid"])
+        kc_mid_slope_1m = float(ind_1m["kc_mid_slope"])
+        kc_upper = float(ind_1m["kc_upper"])
+        kc_lower = float(ind_1m["kc_lower"])
+        ema7_3m = ind_3m.get("ema7")
+        ema10_5m = ind_5m.get("ema10")
+        ema7_3m = float(ema7_3m) if ema7_3m is not None else math.nan
+        ema10_5m = float(ema10_5m) if ema10_5m is not None else math.nan
+    except (KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return False, "BLOCK_SHORT_ANTI_CHASE_DATA_MISSING"
+    values = (
+        close_1m,
+        open_1m,
+        low_1m,
+        kc_mid_slope_3m,
+        kc_mid_1m,
+        kc_mid_slope_1m,
+        kc_upper,
+        kc_lower,
+        ema7_3m,
+        ema10_5m,
+    )
+    if not all(math.isfinite(value) for value in values):
+        return False, "BLOCK_SHORT_ANTI_CHASE_DATA_MISSING"
+
+    if kc_mid_slope_3m >= 0:
+        return False, "BLOCK_3M_KC_NOT_DOWN"
+    if kc_mid_slope_1m > 0 or close_1m >= kc_mid_1m:
+        return False, "BLOCK_1M_REBOUND"
+    if close_1m >= ema7_3m or close_1m >= ema10_5m:
+        return False, "BLOCK_ABOVE_EMA"
+
+    try:
+        lows_values = df_1m["low"].astype(float).tail(12).tolist()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False, "BLOCK_SHORT_ANTI_CHASE_DATA_MISSING"
+    if len(lows_values) < 12 or not all(math.isfinite(value) for value in lows_values):
+        return False, "BLOCK_SHORT_ANTI_CHASE_DATA_MISSING"
+    recent_min = float(min(lows_values[:-3]))
+    last_3_lows = [float(value) for value in lows_values[-3:]]
+    is_higher_lows = (
+        last_3_lows[2] > last_3_lows[1]
+        and last_3_lows[1] > last_3_lows[0]
+    )
+    not_breaking_bottom = last_3_lows[2] > recent_min
+    if is_higher_lows and not_breaking_bottom:
+        return False, "BLOCK_HIGHER_LOWS"
+
+    kc_width = kc_upper - kc_lower
+    if kc_width > 0:
+        pos_in_kc = (close_1m - kc_lower) / kc_width
+        if pos_in_kc < 0.15:
+            return False, "BLOCK_OVERSOLD_KC"
+
+    body = abs(close_1m - open_1m)
+    lower_wick = min(close_1m, open_1m) - low_1m
+    if lower_wick > body * 1.5 and close_1m >= open_1m:
+        return False, "BLOCK_LOWER_WICK"
+
+    return True, "PASS"
+
+
 def final_entry_gate(
     side: str,
     closed_1m,
@@ -4827,6 +4898,54 @@ def final_entry_gate(
         )
         if emg_blocked:
             return False, emg_code, "緊急止損後同向冷卻鎖生效，禁止原地重開", emg_meta
+
+    if (
+        side_u == "SHORT"
+        and closed_3m is not None
+        and len(closed_3m) >= 2
+        and closed_5m is not None
+        and len(closed_5m) >= 1
+        and mid_3m is not None
+    ):
+        ind_3m = {
+            "kc_mid_slope": (
+                mid_3m - mid_3m_prev
+                if mid_3m is not None and mid_3m_prev is not None
+                else 0.0
+            ),
+            "ema7": (
+                float(closed_3m["ema7"].iloc[-1])
+                if closed_3m is not None and "ema7" in closed_3m.columns and len(closed_3m) >= 1
+                else ema3_3m
+            ),
+        }
+        ind_5m = {"ema10": None}
+        if closed_5m is not None and len(closed_5m) >= 1:
+            ema10_s = (
+                closed_5m["ema10"].astype(float)
+                if "ema10" in closed_5m.columns
+                else closed_5m["close"].astype(float).ewm(span=10, adjust=False).mean()
+            )
+            ind_5m["ema10"] = float(ema10_s.iloc[-1])
+        ind_1m = {
+            "kc_mid_slope": mid_1m - mid_1m_prev,
+            "kc_mid": mid_1m,
+            "kc_upper": u1,
+            "kc_lower": l1,
+        }
+        anti_allowed, anti_reason = check_short_anti_chasing(
+            closed_1m,
+            ind_1m,
+            ind_3m,
+            ind_5m,
+        )
+        if not anti_allowed:
+            return False, anti_reason, "空單防追底濾網阻擋", {
+                "close_1m": c1,
+                "ind_1m": ind_1m,
+                "ind_3m": ind_3m,
+                "ind_5m": ind_5m,
+            }
     oe_ok, oe_code, oe_zh, oe_meta = check_overextended_from_mid(side_u, quote_val, mid_1m, atr_1m)
     if not oe_ok:
         return False, oe_code, oe_zh, oe_meta

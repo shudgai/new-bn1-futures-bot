@@ -59,6 +59,33 @@ def _position(side, *, entry_timestamp_ms=None, extra=None):
     }
 
 
+def _trend_frame(interval_ms, middle_previous, middle_current):
+    base = _BASE_MS
+    rows = [
+        {
+            "timestamp": base,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "kc_middle": middle_previous,
+            "is_closed": True,
+        },
+        {
+            "timestamp": base + interval_ms,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "kc_middle": middle_current,
+            "is_closed": True,
+        },
+    ]
+    frame = pd.DataFrame(rows)
+    frame.attrs.update(timeframe_ms=interval_ms)
+    return frame
+
+
 @pytest.mark.parametrize(
     ("side", "opened", "closed"),
     [("LONG", 100.0, 97.0), ("SHORT", 100.0, 103.0)],
@@ -79,6 +106,91 @@ def test_closed_opposite_long_body_exits_immediately(side, opened, closed, monke
     assert evidence["reason"] == EXIT_REASONS["LONG_BODY"]
     assert evidence["body_atr"] >= 1.2
     assert position["extra"][LOBSTER_EXIT_STATE_KEY]["pending_reason"] == evidence["reason"]
+
+
+@pytest.mark.parametrize(
+    ("side", "opened", "closed", "previous_middle", "current_middle"),
+    [
+        ("SHORT", 100.0, 103.0, 101.0, 99.0),
+        ("LONG", 100.0, 97.0, 99.0, 101.0),
+    ],
+)
+def test_closed_opposite_body_does_not_exit_when_all_multi_timeframes_align(
+    side, opened, closed, previous_middle, current_middle, monkeypatch,
+):
+    frame = _frame(15, final_open=opened, final_close=closed)
+    frame.loc[frame.index[:-2], "kc_middle"] = previous_middle
+    frame.loc[frame.index[-2], "kc_middle"] = current_middle
+    frame.loc[frame.index[-1], "kc_middle"] = current_middle
+    frame.attrs["df_3m"] = _trend_frame(
+        180_000,
+        previous_middle,
+        current_middle,
+    )
+    frame.attrs["df_5m"] = _trend_frame(
+        300_000,
+        previous_middle,
+        current_middle,
+    )
+    frame.attrs["df_15m"] = _trend_frame(
+        900_000,
+        previous_middle,
+        current_middle,
+    )
+    monkeypatch.setattr(
+        "core.services.lobster_kc_exit_monitor.time.time",
+        lambda: frame.attrs["snapshot_ms"] / 1000,
+    )
+    position = _position(side, entry_timestamp_ms=_BASE_MS + 14 * 60_000)
+
+    evidence = evaluate_lobster_kc_exit(
+        frame,
+        side,
+        position,
+        frame_3m=frame.attrs["df_3m"],
+        now_ms=frame.attrs["snapshot_ms"],
+    )
+
+    assert evidence is None
+
+
+def test_pending_1_2_atr_exit_is_cleared_when_all_trends_align(monkeypatch):
+    frame = _frame(15, final_open=100.0, final_close=103.0)
+    frame.loc[frame.index[:-2], "kc_middle"] = 101.0
+    frame.loc[frame.index[-2:], "kc_middle"] = 99.0
+    frame.attrs["df_3m"] = _trend_frame(180_000, 101.0, 99.0)
+    frame.attrs["df_5m"] = _trend_frame(300_000, 101.0, 99.0)
+    frame.attrs["df_15m"] = _trend_frame(900_000, 101.0, 99.0)
+    monkeypatch.setattr(
+        "core.services.lobster_kc_exit_monitor.time.time",
+        lambda: frame.attrs["snapshot_ms"] / 1000,
+    )
+    position = _position(
+        "SHORT",
+        entry_timestamp_ms=_BASE_MS + 14 * 60_000,
+        extra={
+            LOBSTER_EXIT_STATE_KEY: {
+                "side": "SHORT",
+                "position_id": str(_BASE_MS + 14 * 60_000),
+                "pending_reason": EXIT_REASONS["LONG_BODY"],
+                "active": True,
+                "count": 0,
+                "kind": "",
+                "last_close_time_ms": 0,
+            },
+        },
+    )
+
+    evidence = evaluate_lobster_kc_exit(
+        frame,
+        "SHORT",
+        position,
+        frame_3m=frame.attrs["df_3m"],
+        now_ms=frame.attrs["snapshot_ms"],
+    )
+
+    assert evidence is None
+    assert position["extra"][LOBSTER_EXIT_STATE_KEY]["pending_reason"] == ""
 
 
 def test_repeated_poll_does_not_increment_observation_and_two_medium_bars_exit(monkeypatch):
