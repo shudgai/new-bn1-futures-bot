@@ -5017,7 +5017,7 @@ async def _run_step4_dry_run_pipeline(
                 )
                 is_partial_take_profit = (
                     intent.intent_type == IntentType.CLOSE_PARTIAL
-                    and reason_upper == "LOBSTER_PARTIAL_TAKE_PROFIT_50"
+                    and reason_upper in {"LOBSTER_PARTIAL_TAKE_PROFIT_50", "EXIT_V3_PARTIAL_TP_50PCT"}
                 )
                 from core.services.lobster_5m_policy import LOBSTER_TREND_EXIT_REASONS
                 is_lobster_kc_exit = reason_upper in LOBSTER_TREND_EXIT_REASONS
