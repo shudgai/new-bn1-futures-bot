@@ -3926,12 +3926,12 @@ def check_emergency_sl_cooldown(
 # ── 總開關與分項獨立開關（安全整合，隨時可單獨啟停）──
 ENABLE_3M_EMA3_DYNAMIC_RULES = True       # 總開關：啟用 3M EMA3 動態進出場風控規則
 ENABLE_NARROW_KC_WIDTH_FILTER = True      # 分項 1：窄幅箱體震盪過濾
-ENABLE_3M_EMA3_SWEET_SPOT_FILTER = True   # 分項 2：3M EMA3 甜蜜區間與擴張確認
+ENABLE_3M_EMA3_SWEET_SPOT_FILTER = False  # 分項 2：妖幣放寬，不卡貼軌禁追與 3M EMA3 擴張門檻
 ENABLE_3M_KC_DIRECTION_FILTER = True      # 分項 3：3M KC 中軌方向防逆勢
 ENABLE_PULLBACK_CONFIRM_FILTER = True     # 分項 4：急跌/急漲回踩反抽確認
 ENABLE_5M_EMA10_ABOVE_MID_NO_LONG = True  # 作法 B：5M EMA10 位於通道中軌上方時預設不開多單
 ENABLE_EMA_FORBID_ENTRY_RULES = True      # EMA 禁開倉規則總開關（過熱乖離 / 均線壓制 / 剛交叉 / 糾纏盤整）
-MAX_EMA_EXTENDED_ATR = 1.5                # 價格距 3M EMA7 / 5M EMA7 / 5M EMA10 最大允許乖離（1.5 ATR）
+MAX_EMA_EXTENDED_ATR = 2.5                # 妖幣放寬：價格距 3M EMA7 / 5M EMA7 / 5M EMA10 最大允許乖離（2.5 ATR）
 MIN_EMA_BUNDLE_SPREAD_PCT = 0.0005        # 3M EMA7 / 5M EMA7 / 5M EMA10 糾纏貼近門檻（0.05%）
 
 

@@ -17,15 +17,15 @@ def test_ema_forbid_entry_rules_symmetric():
     ok_f, c_f, _, _ = check_ema_forbid_entry_rules("LONG", 1.0001, df3_flat, df5_flat, 0.001)
     assert ok_f is False and c_f == "BLOCKED_EMA_NEAR_KC_MID"
 
-    # 2. 向上／向下乖離過大 (> 1.5 ATR)
-    df3_up = pd.DataFrame({"close": [1.000, 1.005], "ema7": [1.001, 1.003], "kc_middle": [0.998, 0.999]})
+    # 2. 向上／向下乖離過大 (> 2.5 ATR)
+    df3_up = pd.DataFrame({"close": [1.000, 1.006], "ema7": [1.001, 1.003], "kc_middle": [0.998, 0.999]})
     df5_up = pd.DataFrame({"close": [1.000, 1.004], "ema7": [1.000, 1.002], "ema10": [0.999, 1.001]})
-    ok_lu, c_lu, _, _ = check_ema_forbid_entry_rules("LONG", 1.005, df3_up, df5_up, 0.001)  # 1.005 - 1.001 = 4 ATR > 1.5 ATR
+    ok_lu, c_lu, _, _ = check_ema_forbid_entry_rules("LONG", 1.006, df3_up, df5_up, 0.001)  # 1.006 - 1.003 = 3 ATR > 2.5 ATR
     assert ok_lu is False and c_lu == "LONG_BLOCKED_EMA_EXTENDED_UP"
 
-    df3_dn = pd.DataFrame({"close": [1.000, 0.995], "ema7": [0.999, 0.997], "kc_middle": [1.002, 1.001]})
+    df3_dn = pd.DataFrame({"close": [1.000, 0.994], "ema7": [0.999, 0.997], "kc_middle": [1.002, 1.001]})
     df5_dn = pd.DataFrame({"close": [1.000, 0.996], "ema7": [1.000, 0.998], "ema10": [1.001, 0.999]})
-    ok_sd, c_sd, _, _ = check_ema_forbid_entry_rules("SHORT", 0.995, df3_dn, df5_dn, 0.001)
+    ok_sd, c_sd, _, _ = check_ema_forbid_entry_rules("SHORT", 0.994, df3_dn, df5_dn, 0.001)
     assert ok_sd is False and c_sd == "SHORT_BLOCKED_EMA_EXTENDED_DOWN"
 
     # 3. 均線空頭壓制禁多 / 多頭支撐禁空
