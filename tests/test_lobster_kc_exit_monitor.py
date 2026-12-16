@@ -113,6 +113,40 @@ def test_repeated_poll_does_not_increment_observation_and_two_medium_bars_exit(m
     assert evidence["observation_count"] == 2
 
 
+def test_three_layer_exit_uses_closed_1m_fast_body(monkeypatch):
+    from core.services.exits.lobster_three_layer_exit import (
+        evaluate_lobster_three_layer_exit,
+    )
+
+    frame = _frame(
+        15,
+        final_open=100.0,
+        final_close=97.0,
+        live_price=97.0,
+        middle=98.5,
+    )
+    snapshot_ms = int(frame.attrs["snapshot_ms"])
+    monkeypatch.setattr(
+        "core.services.lobster_kc_exit_monitor.time.time",
+        lambda: snapshot_ms / 1000,
+    )
+    position = _position(
+        "LONG",
+        entry_timestamp_ms=_BASE_MS,
+    )
+
+    reason, ratio, details = evaluate_lobster_three_layer_exit(
+        frame,
+        position,
+        99.5,
+        now_ms=snapshot_ms,
+    )
+
+    assert reason == EXIT_REASONS["LONG_BODY"]
+    assert ratio == 1.0
+    assert details["lobster_closed_1m_evidence"]["reason"] == reason
+
+
 def test_safe_side_close_releases_observation(monkeypatch):
     position = _position("LONG", entry_timestamp_ms=_BASE_MS)
     broken = _frame(15, final_open=100.0, final_close=98.7)

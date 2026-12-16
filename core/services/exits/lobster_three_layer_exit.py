@@ -1092,4 +1092,46 @@ def evaluate_lobster_three_layer_exit(
             "exit_reason": emergency_ev["reason"],
             **emergency_ev,
         }
+
+    # Closed 1M KC/ATR exit authority must run in the sole Lobster exit funnel.
+    # Earlier fallbacks could evaluate only 3M/5M structure and silently miss
+    # a confirmed opposite long/short body that the monitor already classified.
+    try:
+        from core.services.lobster_kc_exit_monitor import evaluate_lobster_kc_exit
+
+        side = str(
+            position.get("side")
+            if isinstance(position, dict)
+            else getattr(position.side, "value", position.side)
+        ).upper()
+        closed_ev = evaluate_lobster_kc_exit(
+            frame_1m,
+            side,
+            position,
+            frame_3m=frame_3m,
+            now_ms=now_ms,
+        )
+        if closed_ev is not None:
+            reason = str(closed_ev.get("reason") or "EXIT_BY_LOBSTER_1M_KC_EXIT")
+            extra = (
+                position.get("extra")
+                if isinstance(position, dict)
+                else getattr(position, "extra", None)
+            )
+            if not isinstance(extra, dict):
+                extra = {}
+                if isinstance(position, dict):
+                    position["extra"] = extra
+                else:
+                    position.extra = extra
+            extra["exit_in_flight"] = True
+            return reason, 1.0, {
+                "stage": 0,
+                "exit_reason": reason,
+                "lobster_closed_1m_evidence": closed_ev,
+                **closed_ev,
+            }
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        pass
+
     return None, 0.0, {"reason": "HOLD", "no_hard_stop_mode": True}
