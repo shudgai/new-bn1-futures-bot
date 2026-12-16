@@ -890,7 +890,7 @@ def evaluate_lobster_tick_emergency_exit(
                     struct_turned = m3_c < m3_p
                     two_bars_below = (c3_c < m3_c) and (c3_p < m3_p)
                     ema7_below_ema10 = bool(e5_valid and e7_3_c < e5_c)
-                    if struct_turned and (c3_c < m3_c) and (ema7_below_ema10 or two_bars_below):
+                    if struct_turned and (c3_c < m3_c):
                         if _bars_held_3m >= MIN_HOLD_3M_BARS_BEFORE_STRUCT_EXIT or struct_turned:
                             extra["exit_in_flight"] = True
                             return {
@@ -906,7 +906,7 @@ def evaluate_lobster_tick_emergency_exit(
                     struct_turned = m3_c > m3_p
                     two_bars_above = (c3_c > m3_c) and (c3_p > m3_p)
                     ema7_above_ema10 = bool(e5_valid and e7_3_c > e5_c)
-                    if struct_turned and (c3_c > m3_c) and (ema7_above_ema10 or two_bars_above):
+                    if struct_turned and (c3_c > m3_c):
                         if _bars_held_3m >= MIN_HOLD_3M_BARS_BEFORE_STRUCT_EXIT or struct_turned:
                             extra["exit_in_flight"] = True
                             return {
