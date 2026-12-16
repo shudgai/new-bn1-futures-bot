@@ -24,19 +24,22 @@ def _make_df(closes, highs=None, lows=None, start_ts=1797380000):
 def test_1_roe_ladder_tiers_and_atr_guard():
     # < 4% -> unarmed
     assert compute_step_lock_tier_and_floor(3.99, atr_roe=1.0) == (0, 0.0, 0.0)
-    # 4~8.99% -> +1.2%
+    # 4~7.89% -> +1.2%
     assert compute_step_lock_tier_and_floor(4.0, atr_roe=1.0) == (1, 4.0, 1.2)
-    assert compute_step_lock_tier_and_floor(8.99, atr_roe=1.0) == (1, 4.0, 1.2)
+    assert compute_step_lock_tier_and_floor(7.89, atr_roe=1.0) == (1, 4.0, 1.2)
+    # 7.9~8.99% -> +3.0%
+    assert compute_step_lock_tier_and_floor(7.9, atr_roe=1.0) == (2, 7.9, 3.0)
+    assert compute_step_lock_tier_and_floor(8.99, atr_roe=1.0) == (2, 7.9, 3.0)
     # 9~13.99% -> +5.0%
-    assert compute_step_lock_tier_and_floor(9.0, atr_roe=1.0) == (2, 9.0, 5.0)
+    assert compute_step_lock_tier_and_floor(9.0, atr_roe=1.0) == (3, 9.0, 5.0)
     # 14~18.99% -> +10.0%
-    assert compute_step_lock_tier_and_floor(14.0, atr_roe=1.0) == (3, 14.0, 10.0)
+    assert compute_step_lock_tier_and_floor(14.0, atr_roe=1.0) == (4, 14.0, 10.0)
     # >= 19% -> MFE - max(3.0, 1.2 * atr_roe)
-    assert compute_step_lock_tier_and_floor(20.0, atr_roe=1.0) == (4, 19.0, 17.0)
-    assert compute_step_lock_tier_and_floor(20.0, atr_roe=4.0) == (4, 19.0, 15.2)
+    assert compute_step_lock_tier_and_floor(20.0, atr_roe=1.0) == (5, 19.0, 17.0)
+    assert compute_step_lock_tier_and_floor(20.0, atr_roe=4.0) == (5, 19.0, 15.2)
     # Safety guard: negative / NaN atr_roe falls back to 3.0%
-    assert compute_step_lock_tier_and_floor(20.0, atr_roe=-5.0) == (4, 19.0, 17.0)
-    assert compute_step_lock_tier_and_floor(20.0, atr_roe=float("nan")) == (4, 19.0, 17.0)
+    assert compute_step_lock_tier_and_floor(20.0, atr_roe=-5.0) == (5, 19.0, 17.0)
+    assert compute_step_lock_tier_and_floor(20.0, atr_roe=float("nan")) == (5, 19.0, 17.0)
 
 
 def test_2_dual_layer_anti_wick_and_crash_guard():
