@@ -4021,7 +4021,7 @@ def check_ema_forbid_entry_rules(
 
 # ── 可調整之進場通道防呆參數（寬鬆起手，多空 100% 對稱）──
 MAX_KC_HALF_WIDTH_RATIO = 1.05            # 妖幣防追末端：偏離 1M KC 中軌不得超過通道半寬 105%（允許強勢貼軌，僅擋極端衝出外軌）
-MIN_KC_WIDTH_PCT = 0.004                  # 窄幅箱體震盪過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（起手 0.4%）
+MIN_KC_WIDTH_PCT = 0.0055                 # 窄幅箱體震盪硬過濾：1M KC 通道寬度 (Upper - Lower) / Mid 最低門檻（0.55%）
 MIN_3M_EMA3_MID_DIST_RATIO = 0.15         # 防黏著：3M EMA3 距 3M KC 中軌最小乖離門檻（起手 15% 半寬）
 MIN_3M_EMA3_EXPAND_DELTA_RATIO = 0.0      # 往外擴張最小增量（起手 0.0，不卡嚴格增量，只需 dist_now > dist_prev）
 KC_3M_FLAT_TOLERANCE_RATIO = 0.0002       # 3M KC 中軌走平容忍區間（0.02%，避免微幅波動誤判反向）

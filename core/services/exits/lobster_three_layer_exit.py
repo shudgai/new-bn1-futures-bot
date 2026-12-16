@@ -84,7 +84,12 @@ TRAIL_3M_EMA3_BUFFER_PCT = 0.0010           # 順勢擴張時追蹤 3M EMA3 外�
 
 # ── 持倉結構破壞平倉與防秒平開關（移除 1M 短線出口與固定百分比硬止損）──
 ENABLE_1M_WATERFALL_EXIT = False             # 移除 1M 級別即時大瀑布／短線平倉出口
-ENABLE_FIXED_HARD_SL_8PCT = False            # 取消固定 -8.0% 百分比硬止損，改為純 3M/5M 結構破壞認錯
+ENABLE_FIXED_HARD_SL_8PCT = True             # 保底硬止損（-8.0% ROE，最高優先權、絕不被任何濾網阻擋）
+ENABLE_V3_PARTIAL_TP_AND_STAGNATION = True   # V3 分批止盈(50%外軌鎖利+保本移動) ＋ 18 根 1M 停滯出場
+V3_PARTIAL_TP_MIN_ROE = 2.5                  # 第一批 50% 止盈門檻（觸及 1M KC 外軌且淨 ROE >= +2.5%）
+V3_PARTIAL_TP_BREAKEVEN_FLOOR = 0.8          # 50% 止盈後剩餘倉位鎖利底線立即移至 +0.8% 保本
+V3_MIN_REMAINING_NOTIONAL_USDT = 5.0         # 分批平倉精度防呆：剩餘名義價值 < 5 USDT 則直接全平
+V3_STAGNATION_BARS = 18                      # 停滯出場：持倉滿 18 根 1M K 線仍無動能推進 (|ROE| < 1.0%) 提前離場
 MIN_HOLD_3M_BARS_BEFORE_STRUCT_EXIT = 2      # 剛開倉緩衝保護：至少等待 2 根 3M 收盤確認（除非結構已明顯反轉）
 
 # ── 3M 級別大瀑布／急跌即時應對開關與參數（不改寫既有鎖利表，且防 1M 雜訊誤觸）──
@@ -733,10 +738,58 @@ def evaluate_lobster_tick_emergency_exit(
                     "current_lock_floor_roi": current_lock_floor_roi,
                 }
 
+            # ── 【V3 分批止盈（觸及 1M KC 外軌且淨 ROE >= +2.5% 先平 50% ＋ 剩餘移至 +0.8% 保本）】──
+            if ENABLE_V3_PARTIAL_TP_AND_STAGNATION and not bool(extra.get("v3_partial_tp_done")) and net_roi_pct >= V3_PARTIAL_TP_MIN_ROE:
+                _u1 = float(closed_1m["kc_upper"].iloc[-1]) if (closed_1m is not None and len(closed_1m) >= 1 and "kc_upper" in closed_1m.columns) else 0.0
+                _l1 = float(closed_1m["kc_lower"].iloc[-1]) if (closed_1m is not None and len(closed_1m) >= 1 and "kc_lower" in closed_1m.columns) else 0.0
+                _hit_outer = (side_u == "LONG" and _u1 > 0 and current_price >= _u1) or (side_u == "SHORT" and _l1 > 0 and current_price <= _l1)
+                if _hit_outer:
+                    _qty_pos = abs(float((position.get("qty") if isinstance(position, dict) else getattr(position, "qty", 0.0)) or 0.0))
+                    _rem_notional = (_qty_pos * 0.5) * current_price if _qty_pos > 0 else 999.0
+                    _close_ratio = 0.5 if _rem_notional >= V3_MIN_REMAINING_NOTIONAL_USDT else 1.0
+                    extra["v3_partial_tp_done"] = True
+                    extra["highest_lock_floor_roe"] = max(float(extra.get("highest_lock_floor_roe") or 0.0), V3_PARTIAL_TP_BREAKEVEN_FLOOR)
+                    extra["current_lock_floor_roi"] = max(float(extra.get("current_lock_floor_roi") or 0.0), V3_PARTIAL_TP_BREAKEVEN_FLOOR)
+                    if _close_ratio >= 1.0:
+                        extra["exit_in_flight"] = True
+                    return {
+                        "reason": "EXIT_V3_PARTIAL_TP_50PCT",
+                        "zh_label": f"V3外軌分批止盈({int(_close_ratio*100)}%)並移保本+{V3_PARTIAL_TP_BREAKEVEN_FLOOR:.1f}%",
+                        "exit_category": "PARTIAL_PROFIT_LOCK_EXIT",
+                        "close_ratio": _close_ratio,
+                        "direct_market_exit": True,
+                        "reduce_only": True,
+                        "reduceOnly": True,
+                        "order_type": "MARKET",
+                        "net_roi_pct": net_roi_pct,
+                    }
+
             # ── 【真峰谷三點樞紐及時獲利了結（峰值 >= +2.0% 才啟動，成本區回踩不平倉）】──
             pv_ev = _evaluate_true_peak_valley_pivot_exit(side_u, closed_1m, peak_net_roi_pct, extra)
             if pv_ev is not None:
                 return pv_ev
+
+            # ── 【V3 時間／停滯出場（持倉滿 18 根 1M K 線仍無動能推進 |ROE| < 1.0% 提早離場）】──
+            if ENABLE_V3_PARTIAL_TP_AND_STAGNATION and _entry_ts_ms_guard > 0 and frame_1m is not None and len(frame_1m) >= 1 and "timestamp" in frame_1m.columns:
+                try:
+                    _t1_raw = float(frame_1m["timestamp"].iloc[-1])
+                    _curr_ts_1m = int(_t1_raw * 1000.0) if (0 < _t1_raw < 1e11) else int(_t1_raw)
+                except (TypeError, ValueError, IndexError):
+                    _curr_ts_1m = 0
+                if _curr_ts_1m > _entry_ts_ms_guard:
+                    _bars_held_1m = (_curr_ts_1m - _entry_ts_ms_guard) // 60_000
+                    if _bars_held_1m >= V3_STAGNATION_BARS and abs(net_roi_pct) < 1.0:
+                        extra["exit_in_flight"] = True
+                        return {
+                            "reason": "EXIT_V3_STAGNATION_EXIT",
+                            "zh_label": f"V3停滯超時({int(_bars_held_1m)}根無動能)提前{side_zh}",
+                            "exit_category": "STAGNATION_EXIT",
+                            "direct_market_exit": True,
+                            "reduce_only": True,
+                            "reduceOnly": True,
+                            "order_type": "MARKET",
+                            "net_roi_pct": net_roi_pct,
+                        }
 
             # ── 【第二層附加：3M EMA3 收斂單向防守（低浮盈提前平倉 / 高浮盈單向收緊鎖利線）】──
             conv_ev = _evaluate_3m_ema3_convergence_defense(side_u, frame_3m, net_roi_pct, tier, extra)

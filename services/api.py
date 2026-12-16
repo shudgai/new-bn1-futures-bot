@@ -1386,6 +1386,10 @@ def parse_intercept_info(reason: str) -> tuple[str, str]:
         return "6根橫盤超時平倉", "連續 6 根 1M K 棒未創新高/新低且 5M 中軌斜率鈍化，超時離場"
     if "BLOCKED_FAKEOUT_SPIKE_PULLBACK" in r:
         return "暴衝後首根反色防假突破", "前1~2根出現 >=1.4 ATR 暴衝後緊接反向K棒，防假突破誘多/誘空禁止追單"
+    if "EXIT_V3_PARTIAL_TP_50PCT" in r:
+        return "V3外軌分批止盈(50%)+保本", "觸及 1M KC 外軌且淨 ROE >= +2.5%，先平 50% 鎖利並將剩餘倉位移至 +0.8% 保本"
+    if "EXIT_V3_STAGNATION_EXIT" in r:
+        return "V3停滯超時提前平倉", "持倉滿 18 根 1M K 線仍無動能推進 (|ROE| < 1.0%)，提前釋放資金離場"
     if "EXIT_TRUE_PEAK_PIVOT" in r:
         return "真峰頂三點樞紐平多", "波段浮盈展開(>=+2%)後出現三點真峰頂反轉確認，及時於峰頂平多鎖利"
     if "EXIT_TRUE_VALLEY_PIVOT" in r:
