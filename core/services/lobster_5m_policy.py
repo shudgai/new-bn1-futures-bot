@@ -79,9 +79,11 @@ def _kc_midline_direction(
     ):
         return "FLAT", float("nan"), float("nan"), 0
     prev_mid, curr_mid = mids[-2], mids[-1]
-    direction = "UP" if curr_mid > prev_mid else (
-        "DOWN" if curr_mid < prev_mid else "FLAT"
-    )
+    rel_slope = abs(curr_mid - prev_mid) / prev_mid if prev_mid > 0 else 0.0
+    if rel_slope <= 0.00005:  # 0.005% 以內視為中軌走平 (FLAT)，防止浮點微小跳動誤判為 UP/DOWN
+        direction = "FLAT"
+    else:
+        direction = "UP" if curr_mid > prev_mid else "DOWN"
     return direction, prev_mid, curr_mid, int(timestamps_ms[-1])
 
 
